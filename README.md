@@ -10,9 +10,12 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 | --- | --- |
 | `crates/relay-gateway` | 请求编排，实现 next 的 `runtime::ports::Gateway`：鉴权、限流、冻结、调用上游、边读边转发、结算。只依赖 next 的契约，没有 IO，执行器由调用方注入 |
 | `crates/relay-openai` | OpenAI chat completions 协议的纯逻辑，实现 next 的 `router::ports::Adapter` 和 `UsageMeter`。没有 IO |
+| `crates/relay-server` | 可执行的网关服务：加载配置、监听端口、`GET /healthz`、优雅退出。IO 只在这个 crate |
 
 `baseline/harness`、`baseline/tool` 是旧中转的行为基线，各自是独立的 workspace，不在根 workspace 里，说明见 `baseline/README.md`。
 
+## relay-server
+`relay-server <配置文件>` 启动。参数个数不对时向 stderr 打印用法，退出码 2。不读环境变量。配置是 TOML，目前只有 `[server]` 里的 `listen = "127.0.0.1:8080"`。`listen` 必填，是套接字地址，允许端口 0。顶层和 `[server]` 都拒绝未知字段。缺字段、地址不合法或文件读不到时，进程把错误打到 stderr 并以非 0 退出。绑定成功后向 stdout 打印 `listening on <实际地址>`（端口 0 时是系统分配的端口）。`GET /healthz` 返回 200，`content-type: text/plain; charset=utf-8`，正文 `ok`。收到 Ctrl-C 或 SIGTERM 后不再接受新连接，处理完已在进行的请求，退出码 0。
 ## relay-openai
 
 `OpenAiChat::new` 接收允许的模型和各自的最大输出 token 数。模型名按原样精确匹配，区分大小写，不做前缀或别名回退。
