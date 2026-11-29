@@ -43,6 +43,8 @@ async fn listen(config: Config) -> Result<(), MainError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(MainError::Signal)?;
     #[cfg(unix)]
     let mut interrupt = signal(SignalKind::interrupt()).map_err(MainError::Signal)?;
+    #[cfg(windows)]
+    let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
     let bound = Bound::bind(config.listen())
         .await
         .map_err(MainError::Serve)?;
@@ -53,8 +55,8 @@ async fn listen(config: Config) -> Result<(), MainError> {
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}
             }
-            #[cfg(not(unix))]
-            drop(tokio::signal::ctrl_c().await);
+            #[cfg(windows)]
+            let _pressed = ctrl_c.recv().await;
         })
         .await
         .map_err(MainError::Serve)

@@ -21,7 +21,7 @@ impl Config {
         self.listen
     }
     /// # Errors
-    /// 读不到文件，或 TOML 不合法时返回 [`ConfigError`]。
+    /// 文件读不到，或 TOML 不合法。
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
@@ -53,14 +53,12 @@ struct ConfigFile {
 struct ServerFile {
     listen: SocketAddr,
 }
-#[derive(Debug)]
 pub struct Bound {
     listener: TcpListener,
     local_addr: SocketAddr,
 }
 impl Bound {
     /// # Errors
-    /// 绑定失败，或写出监听地址失败时返回 [`ServeError`]。
     pub async fn bind(listen: SocketAddr) -> Result<Self, ServeError> {
         let listener = TcpListener::bind(listen)
             .await
@@ -81,7 +79,6 @@ impl Bound {
         self.local_addr
     }
     /// # Errors
-    /// 服务循环失败时返回 [`ServeError`]。
     pub async fn serve<F>(self, shutdown: F) -> Result<(), ServeError>
     where
         F: Future<Output = ()> + Send + 'static,

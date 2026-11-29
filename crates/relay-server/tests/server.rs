@@ -65,8 +65,9 @@ fn config_file() {
 #[tokio::test]
 async fn http_and_shutdown() {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let listen = SocketAddr::from(([127, 0, 0, 1], 0));
-    let bound = Bound::bind(listen).await.unwrap();
+    let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
     let addr = bound.local_addr();
     let task = tokio::spawn(async move {
         bound
@@ -86,11 +87,8 @@ async fn http_and_shutdown() {
     let posted = exchange(addr, POST).await;
     assert!(posted.contains(" 405"), "{posted}");
     tx.send(()).unwrap();
-    tokio::time::timeout(LIMIT, task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let ended = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+    assert!(ended.is_ok(), "{ended:?}");
     tokio::time::timeout(LIMIT, async {
         while TcpStream::connect(addr).await.is_ok() {}
     })
@@ -108,9 +106,8 @@ fn process_exits() {
     let bad_file = TempFile::write("bad", bad);
     let output = run(&[bad_file.0.as_os_str()]);
     assert_ne!(output.status.code(), Some(0));
-    assert!(String::from_utf8(output.stderr)
-        .unwrap()
-        .contains("not_a_field"));
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("not_a_field"), "{err}");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let body = format!("[server]\nlisten = \"127.0.0.1:{port}\"\n");
@@ -161,13 +158,16 @@ async fn sigterm_exits_zero() {
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
     let pid = child.0.as_ref().unwrap().id().to_string();
     drop(Command::new("kill").args(["-TERM", &pid]).status());
-    let mut proc = child.0.take().unwrap();
-    let wait = tokio::task::spawn_blocking(move || proc.wait());
-    let status = tokio::time::timeout(LIMIT, wait).await.unwrap_or_else(|_| {
-        drop(Command::new("kill").args(["-KILL", &pid]).status());
-        panic!("timed out");
-    });
-    let status = status.unwrap().unwrap();
+    let status = tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
+                return status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed out");
     assert_eq!(status.code(), Some(0), "{status}");
 }
 #[cfg(unix)]
@@ -175,7 +175,7 @@ async fn sigterm_exits_zero() {
 async fn exhausted_fds_do_not_panic() {
     let file = TempFile::write("fds", "[server]\nlisten = \"127.0.0.1:0\"\n");
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", "ulimit -n 24; exec \"$0\" \"$1\"", EXE]);
+    cmd.args(["-c", "ulimit -n 24 && exec \"$0\" \"$1\"", EXE]);
     cmd.arg(&file.0);
     let mut child = Reap::pipe(&mut cmd);
     let addr = child.addr().await;
