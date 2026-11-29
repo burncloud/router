@@ -11,7 +11,7 @@ description = "可执行的网关服务：加载配置、监听端口、GET /hea
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 thiserror = "=2.0.21"
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "signal"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "signal", "time"] }
 toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]

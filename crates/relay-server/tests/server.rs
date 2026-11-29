@@ -1,9 +1,8 @@
 #![deny(warnings)]
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -29,15 +28,13 @@ impl Drop for TempFile {
         drop(std::fs::remove_file(&self.0));
     }
 }
-fn exe() -> &'static str {
-    env!("CARGO_BIN_EXE_relay-server")
-}
+const EXE: &str = env!("CARGO_BIN_EXE_relay-server");
 fn load(body: &str) -> Result<Config, relay_server::ConfigError> {
     let file = TempFile::write("cfg", body);
     Config::load(&file.0)
 }
 fn run(args: &[&OsStr]) -> Output {
-    Command::new(exe()).args(args).output().unwrap()
+    Command::new(EXE).args(args).output().unwrap()
 }
 async fn exchange(addr: SocketAddr, request: &str) -> String {
     let connect = TcpStream::connect(addr);
@@ -56,8 +53,10 @@ fn config_file() {
     assert!(top.to_string().contains("not_a_field"), "{top}");
     let nested = load("[server]\nlisten = \"127.0.0.1:8080\"\nnot_a_field = 1\n").unwrap_err();
     assert!(nested.to_string().contains("not_a_field"), "{nested}");
-    assert!(load("[server]\n").is_err());
-    assert!(load("[server]\nlisten = \"not-an-address\"\n").is_err());
+    let absent = load("[server]\n").unwrap_err();
+    assert!(absent.to_string().contains("listen"), "{absent}");
+    let bad_addr = load("[server]\nlisten = \"not-an-address\"\n").unwrap_err();
+    assert!(bad_addr.to_string().contains("listen"), "{bad_addr}");
     let path = std::env::temp_dir().join(format!("relay-absent-{}.toml", std::process::id()));
     let missing = Config::load(&path).unwrap_err();
     let shown = missing.to_string();
@@ -79,19 +78,24 @@ async fn http_and_shutdown() {
     let raw = exchange(addr, GET).await;
     let (head, body) = raw.split_once("\r\n\r\n").unwrap();
     assert!(head.starts_with("HTTP/1.1 200"), "{raw}");
-    let plain = head
-        .to_ascii_lowercase()
-        .contains("text/plain; charset=utf-8");
-    assert!(plain, "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("text/plain; charset=utf-8"), "{lower}");
     assert_eq!(body, "ok");
     let missing = exchange(addr, MISS).await;
     assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
     let posted = exchange(addr, POST).await;
     assert!(posted.contains(" 405"), "{posted}");
     tx.send(()).unwrap();
-    let ended = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
-    assert!(ended.is_ok());
-    assert!(TcpStream::connect(addr).await.is_err());
+    tokio::time::timeout(LIMIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(LIMIT, async {
+        while TcpStream::connect(addr).await.is_ok() {}
+    })
+    .await
+    .unwrap();
 }
 #[test]
 fn process_exits() {
@@ -116,32 +120,74 @@ fn process_exits() {
     drop(listener);
 }
 #[cfg(unix)]
+struct Reap(Option<std::process::Child>);
+#[cfg(unix)]
+impl Drop for Reap {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            drop(child.kill());
+            drop(child.wait());
+        }
+    }
+}
+#[cfg(unix)]
+impl Reap {
+    fn pipe(cmd: &mut Command) -> Self {
+        use std::process::Stdio;
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        Self(Some(cmd.spawn().unwrap()))
+    }
+    async fn addr(&mut self) -> SocketAddr {
+        use std::io::{BufRead, BufReader};
+        let out = self.0.as_mut().unwrap().stdout.take().unwrap();
+        let read = tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            BufReader::new(out).read_line(&mut line).unwrap();
+            line
+        });
+        let line = tokio::time::timeout(LIMIT, read).await.unwrap().unwrap();
+        let rest = line.trim().strip_prefix("listening on ").unwrap();
+        rest.parse().unwrap()
+    }
+}
+#[cfg(unix)]
 #[tokio::test]
 async fn sigterm_exits_zero() {
     let file = TempFile::write("live", "[server]\nlisten = \"127.0.0.1:0\"\n");
-    let mut child = Command::new(exe())
-        .arg(&file.0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let joined = tokio::task::spawn_blocking(move || {
-        let mut line = String::new();
-        BufReader::new(stdout).read_line(&mut line).unwrap();
-        line
+    let mut command = Command::new(EXE);
+    command.arg(&file.0);
+    let mut child = Reap::pipe(&mut command);
+    let raw = exchange(child.addr().await, GET).await;
+    assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+    let pid = child.0.as_ref().unwrap().id().to_string();
+    drop(Command::new("kill").args(["-TERM", &pid]).status());
+    let mut proc = child.0.take().unwrap();
+    let wait = tokio::task::spawn_blocking(move || proc.wait());
+    let status = tokio::time::timeout(LIMIT, wait).await.unwrap_or_else(|_| {
+        drop(Command::new("kill").args(["-KILL", &pid]).status());
+        panic!("timed out");
     });
-    let line = tokio::time::timeout(LIMIT, joined).await.unwrap().unwrap();
-    let rest = line.trim().strip_prefix("listening on ").unwrap();
-    let addr: SocketAddr = rest.parse().unwrap();
+    let status = status.unwrap().unwrap();
+    assert_eq!(status.code(), Some(0), "{status}");
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn exhausted_fds_do_not_panic() {
+    let file = TempFile::write("fds", "[server]\nlisten = \"127.0.0.1:0\"\n");
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "ulimit -n 24; exec \"$0\" \"$1\"", EXE]);
+    cmd.arg(&file.0);
+    let mut child = Reap::pipe(&mut cmd);
+    let addr = child.addr().await;
+    let mut held = Vec::new();
+    for _ in 0..27 {
+        if let Ok(stream) = TcpStream::connect(addr).await {
+            held.push(stream);
+        }
+    }
+    let status = child.0.as_mut().unwrap().try_wait().unwrap();
+    assert!(status.is_none(), "exited");
+    drop(held);
     let raw = exchange(addr, GET).await;
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
-    assert_eq!(raw.split_once("\r\n\r\n").unwrap().1, "ok");
-    let pid = child.id().to_string();
-    let killed = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
-    assert!(killed.success());
-    let joined = tokio::task::spawn_blocking(move || child.wait());
-    let waited = tokio::time::timeout(LIMIT, joined).await.unwrap().unwrap();
-    let status = waited.unwrap();
-    assert_eq!(status.code(), Some(0), "{status}");
 }
