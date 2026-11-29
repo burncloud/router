@@ -1,0 +1,21 @@
+[package]
+name = "relay-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "可执行的网关服务：加载配置、监听端口、GET /healthz、优雅退出。"
+
+[dependencies]
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "signal"] }
+toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["macros", "io-util", "time"] }
+
+[lints]
+workspace = true
