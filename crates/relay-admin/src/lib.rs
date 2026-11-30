@@ -27,25 +27,46 @@ mod paths {
     pub const LIST_HOLDS: Route = Route { method: "POST", path: "/admin/v1/holds" };
     pub const SETTLE_HOLD: Route = Route { method: "POST", path: "/admin/v1/holds/settle" };
     pub const RELEASE_HOLD: Route = Route { method: "POST", path: "/admin/v1/holds/release" };
+    pub const LEDGER: Route = Route { method: "POST", path: "/admin/v1/ledger" };
+    pub const EXPORT_LEDGER: Route = Route { method: "POST", path: "/admin/v1/ledger/export" };
+    pub const START_UPSTREAM_CHECK: Route = Route { method: "POST", path: "/admin/v1/upstream-checks" };
+    pub const LOOKUP_UPSTREAM_CHECK: Route = Route { method: "POST", path: "/admin/v1/upstream-checks/lookup" };
+    pub const LIST_PRICE_REVIEWS: Route = Route { method: "POST", path: "/admin/v1/price-reviews" };
+    pub const CONFIRM_PRICE_REVIEW: Route = Route { method: "POST", path: "/admin/v1/price-reviews/confirm" };
+    pub const REJECT_PRICE_REVIEW: Route = Route { method: "POST", path: "/admin/v1/price-reviews/reject" };
 }
 /// `POST /admin/v1/balances`。运营代查余额。
 pub use paths::BALANCE;
+/// `POST /admin/v1/price-reviews/confirm`。确认一条待确认新价。
+pub use paths::CONFIRM_PRICE_REVIEW;
 /// `POST /admin/v1/credits`。按 `CreditId` 入账。
 pub use paths::CREDIT;
 /// `POST /admin/v1/keys/disable`。按 `KeyId` 禁用。没有 enable，也不另分已吊销和已禁用。
 pub use paths::DISABLE_KEY;
+/// `POST /admin/v1/ledger/export`。导出同一批账本行，目前只支持 JSON。
+pub use paths::EXPORT_LEDGER;
 /// `POST /admin/v1/keys`。发 key，明文只在响应里出现一次。
 pub use paths::ISSUE_KEY;
+/// `POST /admin/v1/ledger`。按账户和时间范围查账单。
+pub use paths::LEDGER;
 /// `POST /admin/v1/holds`。列出挂起冻结，不带截止时间。
 pub use paths::LIST_HOLDS;
+/// `POST /admin/v1/price-reviews`。列出待确认新价。
+pub use paths::LIST_PRICE_REVIEWS;
+/// `POST /admin/v1/upstream-checks/lookup`。按运行标识查询核对结果。
+pub use paths::LOOKUP_UPSTREAM_CHECK;
 /// `POST /admin/v1/accounts`。按账户和币种开户。
 pub use paths::OPEN_ACCOUNT;
+/// `POST /admin/v1/price-reviews/reject`。驳回一条待确认新价。
+pub use paths::REJECT_PRICE_REVIEW;
 /// `POST /admin/v1/holds/release`。带 `HoldId` 显式释放。
 pub use paths::RELEASE_HOLD;
 /// `POST /admin/v1/keys/revoke`。按 `KeyId` 吊销。没有 enable。
 pub use paths::REVOKE_KEY;
 /// `POST /admin/v1/holds/settle`。带 `HoldId` 显式结算。
 pub use paths::SETTLE_HOLD;
+/// `POST /admin/v1/upstream-checks`。启动与上游账单逐笔核对的一次运行。
+pub use paths::START_UPSTREAM_CHECK;
 /// `POST /admin/v1/usage`。运营代查用量合计。
 pub use paths::USAGE;
 /// 线上币种，只有 `Currency` 的 `USD` 与 `CNY`。实现不接受时对应 `FundingRejection::UnsupportedCurrency`。
@@ -287,10 +308,17 @@ pub struct IssueKeyResponse {
     pub prefix: String,
 }
 mod ops;
+mod review;
 pub use ops::model::{
     BalanceRequest, BalanceResponse, HoldWire, KeyStateRequest, KeyStateResponse, ListHoldsRequest,
     ListHoldsResponse, QuoteWire, ReleaseHoldRequest, SettleHoldRequest, SuspendedWire,
     UsageRequest, UsageResponse,
+};
+pub use review::model::{
+    DifferenceItem, DifferenceState, EntryRefWire, ExportFormat, ExportLedgerRequest,
+    ExportLedgerResponse, LedgerAccountWire, LedgerDirection, LedgerLine, LedgerQuery,
+    LedgerResponse, LookupUpstreamCheck, PriceReview, PriceReviewAction, PriceReviewList,
+    ReviewState, StartUpstreamCheck, UpstreamCheck,
 };
 impl From<IssuedKey> for IssueKeyResponse {
     fn from(value: IssuedKey) -> Self {
