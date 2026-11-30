@@ -439,6 +439,7 @@ dependencies = [
  "billing 0.7.0",
  "identity 0.7.0",
  "kernel 0.7.0",
+ "runtime 0.7.0",
  "serde",
  "serde_json",
  "thiserror",
@@ -452,8 +453,8 @@ dependencies = [
  "identity 0.5.0",
  "kernel 0.5.0",
  "proptest",
- "router",
- "runtime",
+ "router 0.5.0",
+ "runtime 0.5.0",
  "thiserror",
 ]
 
@@ -464,7 +465,7 @@ dependencies = [
  "billing 0.6.0",
  "kernel 0.5.0",
  "proptest",
- "router",
+ "router 0.5.0",
  "serde",
  "serde_json",
  "thiserror",
@@ -490,6 +491,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "router"
+version = "0.7.0"
+source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
+dependencies = [
+ "billing 0.7.0",
+]
+
+[[package]]
 name = "runtime"
 version = "0.5.0"
 source = "git+https://github.com/burncloud/next?rev=d7df14eea60ee84a5cf88b6fc681219c0d53abc6#d7df14eea60ee84a5cf88b6fc681219c0d53abc6"
@@ -497,7 +506,18 @@ dependencies = [
  "billing 0.6.0",
  "identity 0.5.0",
  "kernel 0.5.0",
- "router",
+ "router 0.5.0",
+]
+
+[[package]]
+name = "runtime"
+version = "0.7.0"
+source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
+dependencies = [
+ "billing 0.7.0",
+ "identity 0.7.0",
+ "kernel 0.7.0",
+ "router 0.7.0",
 ]
 
 [[package]]
