@@ -65,7 +65,15 @@ name = "billing"
 version = "0.6.0"
 source = "git+https://github.com/burncloud/next?rev=d7df14eea60ee84a5cf88b6fc681219c0d53abc6#d7df14eea60ee84a5cf88b6fc681219c0d53abc6"
 dependencies = [
- "kernel",
+ "kernel 0.5.0",
+]
+
+[[package]]
+name = "billing"
+version = "0.7.0"
+source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
+dependencies = [
+ "kernel 0.7.0",
 ]
 
 [[package]]
@@ -260,7 +268,15 @@ name = "identity"
 version = "0.5.0"
 source = "git+https://github.com/burncloud/next?rev=d7df14eea60ee84a5cf88b6fc681219c0d53abc6#d7df14eea60ee84a5cf88b6fc681219c0d53abc6"
 dependencies = [
- "kernel",
+ "kernel 0.5.0",
+]
+
+[[package]]
+name = "identity"
+version = "0.7.0"
+source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
+dependencies = [
+ "kernel 0.7.0",
 ]
 
 [[package]]
@@ -283,6 +299,11 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "kernel"
 version = "0.5.0"
 source = "git+https://github.com/burncloud/next?rev=d7df14eea60ee84a5cf88b6fc681219c0d53abc6#d7df14eea60ee84a5cf88b6fc681219c0d53abc6"
+
+[[package]]
+name = "kernel"
+version = "0.7.0"
+source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
 
 [[package]]
 name = "libc"
@@ -412,12 +433,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "relay-admin"
+version = "0.5.0"
+dependencies = [
+ "billing 0.7.0",
+ "identity 0.7.0",
+ "kernel 0.7.0",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "relay-gateway"
 version = "0.5.0"
 dependencies = [
- "billing",
- "identity",
- "kernel",
+ "billing 0.6.0",
+ "identity 0.5.0",
+ "kernel 0.5.0",
  "proptest",
  "router",
  "runtime",
@@ -428,8 +461,8 @@ dependencies = [
 name = "relay-openai"
 version = "0.5.0"
 dependencies = [
- "billing",
- "kernel",
+ "billing 0.6.0",
+ "kernel 0.5.0",
  "proptest",
  "router",
  "serde",
@@ -453,7 +486,7 @@ name = "router"
 version = "0.5.0"
 source = "git+https://github.com/burncloud/next?rev=d7df14eea60ee84a5cf88b6fc681219c0d53abc6#d7df14eea60ee84a5cf88b6fc681219c0d53abc6"
 dependencies = [
- "billing",
+ "billing 0.6.0",
 ]
 
 [[package]]
@@ -461,9 +494,9 @@ name = "runtime"
 version = "0.5.0"
 source = "git+https://github.com/burncloud/next?rev=d7df14eea60ee84a5cf88b6fc681219c0d53abc6#d7df14eea60ee84a5cf88b6fc681219c0d53abc6"
 dependencies = [
- "billing",
- "identity",
- "kernel",
+ "billing 0.6.0",
+ "identity 0.5.0",
+ "kernel 0.5.0",
  "router",
 ]
 

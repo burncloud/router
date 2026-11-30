@@ -1,0 +1,254 @@
+#![forbid(unsafe_code)]
+//! 运营管理接口的 HTTP 契约：路径、请求与响应类型、错误码。
+//!
+//! `/admin/v1/` 下的路径认运营凭证，不认客户 API key。本 crate 不鉴权、不接路由、不写处理器。
+use billing::errors::{FundingError, FundingRejection};
+use billing::model::{Credited, Opened};
+use identity::errors::KeyLifecycleRejection;
+use identity::model::{IssuedKey, KeyPlaintext};
+use kernel::model::{AccountId, CreditId, Currency, KeyId, Money};
+use serde::{Deserialize, Serialize};
+/// 方法与路径模板。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Route {
+    pub method: &'static str,
+    pub path: &'static str,
+}
+#[rustfmt::skip]
+mod paths {
+    use super::Route;
+    pub const OPEN_ACCOUNT: Route = Route { method: "POST", path: "/admin/v1/accounts" };
+    pub const CREDIT: Route = Route { method: "POST", path: "/admin/v1/credits" };
+    pub const ISSUE_KEY: Route = Route { method: "POST", path: "/admin/v1/keys" };
+}
+/// `POST /admin/v1/credits`。按 `CreditId` 入账。
+pub use paths::CREDIT;
+/// `POST /admin/v1/keys`。发 key，明文只在响应里出现一次。
+pub use paths::ISSUE_KEY;
+/// `POST /admin/v1/accounts`。按账户和币种开户。
+pub use paths::OPEN_ACCOUNT;
+/// 线上币种，只有 `Currency` 的 `USD` 与 `CNY`。实现不接受时对应 `FundingRejection::UnsupportedCurrency`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CurrencyCode {
+    #[serde(rename = "USD")]
+    Usd,
+    #[serde(rename = "CNY")]
+    Cny,
+}
+impl From<CurrencyCode> for Currency {
+    fn from(code: CurrencyCode) -> Self {
+        match code {
+            CurrencyCode::Usd => Self::Usd,
+            CurrencyCode::Cny => Self::Cny,
+        }
+    }
+}
+/// 整数最小单位，不用浮点。0 可以表示余额；入账的 0 是 `ErrorCode::ZeroAmount`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoneyWire {
+    pub currency: CurrencyCode,
+    pub minor_units: u64,
+}
+impl From<MoneyWire> for Money {
+    fn from(value: MoneyWire) -> Self {
+        Self {
+            currency: value.currency.into(),
+            minor_units: value.minor_units,
+        }
+    }
+}
+/// 账户标识。是否为空与 `AccountId` 一致，入口不另加规则。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AccountWire(pub String);
+impl From<AccountWire> for AccountId {
+    fn from(value: AccountWire) -> Self {
+        Self(value.0)
+    }
+}
+/// 入账单号。空字符串转成 `CreditId` 时拒绝。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CreditIdWire(pub String);
+impl CreditIdWire {
+    /// # Errors
+    /// 单号为空时返回 `ErrorCode::EmptyCreditId`。
+    pub fn to_credit(self) -> Result<CreditId, ErrorCode> {
+        if self.0.is_empty() {
+            Err(ErrorCode::EmptyCreditId)
+        } else {
+            Ok(CreditId(self.0))
+        }
+    }
+}
+/// `KeyId` 的线上形式。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct KeyIdWire(pub String);
+impl From<KeyId> for KeyIdWire {
+    fn from(value: KeyId) -> Self {
+        Self(value.0)
+    }
+}
+macro_rules! error_codes {
+    ($($name:ident => $status:literal, $msg:literal;)*) => {
+        /// 与 `FundingRejection` 同名的变体一一对应。`Storage` 是存储失败。枚举不封闭，后续层可以再加变体。
+        #[non_exhaustive]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
+        #[serde(rename_all = "snake_case")]
+        pub enum ErrorCode {
+            $(#[error($msg)] $name,)*
+            #[error("account unavailable")] AccountUnavailable,
+            #[error("storage failed")] Storage,
+        }
+        impl ErrorCode {
+            /// 业务拒绝是 4xx，存储失败是 5xx。
+            #[must_use]
+            #[allow(clippy::match_same_arms, reason = "每个错误码一行，状态码由测试锁住")]
+            pub const fn status(self) -> u16 {
+                match self {
+                    $(Self::$name => $status,)*
+                    Self::AccountUnavailable => 404,
+                    Self::Storage => 500,
+                }
+            }
+        }
+        impl From<FundingRejection> for ErrorCode {
+            fn from(rejection: FundingRejection) -> Self {
+                match rejection {
+                    $(FundingRejection::$name => Self::$name,)*
+                }
+            }
+        }
+    };
+}
+error_codes! {
+    UnsupportedCurrency => 422, "unsupported currency";
+    EmptyCreditId => 400, "empty credit id";
+    ZeroAmount => 400, "zero amount";
+    NotOpened => 404, "account is not open";
+    ConflictingCredit => 409, "conflicting credit";
+    Overflow => 422, "amount overflow";
+}
+impl ErrorCode {
+    /// 发 key 只映射 `AccountUnavailable`。`UnknownKey` 与 `AlreadyInactive` 不在这一层。
+    #[must_use]
+    pub const fn from_issue(rejection: KeyLifecycleRejection) -> Option<Self> {
+        match rejection {
+            KeyLifecycleRejection::AccountUnavailable => Some(Self::AccountUnavailable),
+            KeyLifecycleRejection::UnknownKey | KeyLifecycleRejection::AlreadyInactive => None,
+        }
+    }
+}
+impl<E> From<FundingError<E>> for ErrorCode {
+    fn from(error: FundingError<E>) -> Self {
+        match error {
+            FundingError::Rejected(rejection) => Self::from(rejection),
+            FundingError::Storage(_) => Self::Storage,
+        }
+    }
+}
+/// 错误正文只放错误码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorBody {
+    pub code: ErrorCode,
+}
+/// 开户请求。没有付款渠道、支付单号或注册字段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAccountRequest {
+    pub account: AccountWire,
+    pub currency: CurrencyCode,
+}
+impl OpenAccountRequest {
+    /// 转成 `Funding::open_account` 的账户和币种。
+    #[must_use]
+    pub fn into_parts(self) -> (AccountId, Currency) {
+        (self.account.into(), self.currency.into())
+    }
+}
+/// 入账请求。金额是整数最小单位。同一 `CreditId` 同金额表示已入账，不同金额拒绝。入账和账本行只插入，不改已有行。币种用 `Currency`，不写死只收 `USD`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreditRequest {
+    pub account: AccountWire,
+    pub credit_id: CreditIdWire,
+    pub amount: MoneyWire,
+}
+impl CreditRequest {
+    /// # Errors
+    /// 单号为空时返回 `ErrorCode::EmptyCreditId`。金额为 0 时返回 `ErrorCode::ZeroAmount`。
+    pub fn into_parts(self) -> Result<(AccountId, CreditId, Money), ErrorCode> {
+        let credit = self.credit_id.to_credit()?;
+        if self.amount.minor_units == 0 {
+            return Err(ErrorCode::ZeroAmount);
+        }
+        Ok((self.account.into(), credit, self.amount.into()))
+    }
+}
+macro_rules! outcome_response {
+    ($enum_name:ident, $resp:ident, $src:ident, $doc:literal, $($var:ident),+ $(,)?) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $enum_name { $($var,)+ }
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $resp { pub outcome: $enum_name, }
+        impl From<$src> for $resp {
+            fn from(value: $src) -> Self {
+                Self { outcome: match value { $($src::$var => $enum_name::$var,)+ } }
+            }
+        }
+    };
+}
+outcome_response!(
+    OpenedOutcome,
+    OpenAccountResponse,
+    Opened,
+    "首次开户是 `Created`。同一账户同一币种再开是 `AlreadyOpen`，余额不变，也不写账本行。",
+    Created,
+    AlreadyOpen
+);
+outcome_response!(CreditedOutcome, CreditResponse, Credited, "首次入账是 `Applied`。同一账户、同一 `CreditId`、同一金额再入是 `AlreadyApplied`，不再追加分录。", Applied, AlreadyApplied);
+/// 发 key 的请求，只含账户。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueKeyRequest {
+    pub account: AccountWire,
+}
+impl From<IssueKeyRequest> for AccountId {
+    fn from(request: IssueKeyRequest) -> Self {
+        request.account.into()
+    }
+}
+/// 一次性明文。故意不实现 `Debug`。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+#[allow(missing_debug_implementations, reason = "明文不能进 Debug")]
+pub struct Plaintext(String);
+impl From<KeyPlaintext> for Plaintext {
+    fn from(value: KeyPlaintext) -> Self {
+        Self(value.0)
+    }
+}
+/// 发 key 的响应：`KeyId`、一次性明文、展示用前缀。故意不实现 `Debug`。明文只在 `plaintext`。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(missing_debug_implementations, reason = "明文不能进 Debug")]
+pub struct IssueKeyResponse {
+    pub key_id: KeyIdWire,
+    pub plaintext: Plaintext,
+    pub prefix: String,
+}
+impl From<IssuedKey> for IssueKeyResponse {
+    fn from(value: IssuedKey) -> Self {
+        Self {
+            key_id: value.key.into(),
+            plaintext: value.plaintext.into(),
+            prefix: value.prefix.0,
+        }
+    }
+}
