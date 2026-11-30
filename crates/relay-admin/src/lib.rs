@@ -93,7 +93,8 @@ impl From<KeyId> for KeyIdWire {
 }
 macro_rules! error_codes {
     ($($name:ident => $status:literal, $msg:literal;)*) => {
-        /// 与 `FundingRejection` 同名的变体一一对应。`Storage` 是存储失败。
+        /// 与 `FundingRejection` 同名的变体一一对应。`Storage` 是存储失败。枚举不封闭，后续层可以再加变体。
+        #[non_exhaustive]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
         #[serde(rename_all = "snake_case")]
         pub enum ErrorCode {
