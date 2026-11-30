@@ -53,12 +53,15 @@ struct ConfigFile {
 struct ServerFile {
     listen: SocketAddr,
 }
+#[derive(Debug)]
 pub struct Bound {
     listener: TcpListener,
     local_addr: SocketAddr,
 }
 impl Bound {
     /// # Errors
+    /// 绑定或读取本地地址失败时返回 `ServeError::Bind`。
+    /// 写出或刷新 `listening on` 失败时返回 `ServeError::Ready`。
     pub async fn bind(listen: SocketAddr) -> Result<Self, ServeError> {
         let listener = TcpListener::bind(listen)
             .await
@@ -79,6 +82,7 @@ impl Bound {
         self.local_addr
     }
     /// # Errors
+    /// `axum::serve` 失败时返回 `ServeError::Serve`。
     pub async fn serve<F>(self, shutdown: F) -> Result<(), ServeError>
     where
         F: Future<Output = ()> + Send + 'static,

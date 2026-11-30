@@ -148,6 +148,19 @@ impl Reap {
     }
 }
 #[cfg(unix)]
+async fn wait_exit(child: &mut Reap) -> std::process::ExitStatus {
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for process to exit")
+}
+#[cfg(unix)]
 #[tokio::test]
 async fn sigterm_exits_zero() {
     let file = TempFile::write("live", "[server]\nlisten = \"127.0.0.1:0\"\n");
@@ -158,16 +171,21 @@ async fn sigterm_exits_zero() {
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
     let pid = child.0.as_ref().unwrap().id().to_string();
     drop(Command::new("kill").args(["-TERM", &pid]).status());
-    let status = tokio::time::timeout(LIMIT, async {
-        loop {
-            if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
-                return status;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("timed out");
+    let status = wait_exit(&mut child).await;
+    assert_eq!(status.code(), Some(0), "{status}");
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_after_ready_exits_zero() {
+    let file = TempFile::write("ready", "[server]\nlisten = \"127.0.0.1:0\"\n");
+    let mut command = Command::new(EXE);
+    command.arg(&file.0);
+    let mut child = Reap::pipe(&mut command);
+    let _ready = child.addr().await;
+    let pid = child.0.as_ref().unwrap().id().to_string();
+    let killed = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(killed.success(), "{killed:?}");
+    let status = wait_exit(&mut child).await;
     assert_eq!(status.code(), Some(0), "{status}");
 }
 #[cfg(unix)]
