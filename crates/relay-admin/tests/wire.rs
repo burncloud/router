@@ -88,8 +88,8 @@ fn commands_and_error_codes_match_next() {
         assert_eq!(ErrorCode::from(FundingError::<&str>::Rejected(rejection)), code);
     }
     assert_eq!(ErrorCode::from(FundingError::<&str>::Storage("x")), ErrorCode::Storage);
-    assert_eq!(ErrorCode::from_issue(KeyLifecycleRejection::AccountUnavailable), Some(ErrorCode::AccountUnavailable));
-    assert_eq!(ErrorCode::from_issue(KeyLifecycleRejection::UnknownKey), None);
-    assert_eq!(ErrorCode::from_issue(KeyLifecycleRejection::AlreadyInactive), None);
+    assert_eq!(ErrorCode::from_issue(KeyLifecycleRejection::AccountUnavailable), ErrorCode::AccountUnavailable);
+    assert_eq!(ErrorCode::from_issue(KeyLifecycleRejection::UnknownKey), ErrorCode::UnknownKey);
+    assert_eq!(ErrorCode::from_issue(KeyLifecycleRejection::AlreadyInactive), ErrorCode::AlreadyInactive);
 }
 }

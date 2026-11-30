@@ -20,13 +20,34 @@ mod paths {
     pub const OPEN_ACCOUNT: Route = Route { method: "POST", path: "/admin/v1/accounts" };
     pub const CREDIT: Route = Route { method: "POST", path: "/admin/v1/credits" };
     pub const ISSUE_KEY: Route = Route { method: "POST", path: "/admin/v1/keys" };
+    pub const REVOKE_KEY: Route = Route { method: "POST", path: "/admin/v1/keys/revoke" };
+    pub const DISABLE_KEY: Route = Route { method: "POST", path: "/admin/v1/keys/disable" };
+    pub const BALANCE: Route = Route { method: "POST", path: "/admin/v1/balances" };
+    pub const USAGE: Route = Route { method: "POST", path: "/admin/v1/usage" };
+    pub const LIST_HOLDS: Route = Route { method: "POST", path: "/admin/v1/holds" };
+    pub const SETTLE_HOLD: Route = Route { method: "POST", path: "/admin/v1/holds/settle" };
+    pub const RELEASE_HOLD: Route = Route { method: "POST", path: "/admin/v1/holds/release" };
 }
+/// `POST /admin/v1/balances`。运营代查余额。
+pub use paths::BALANCE;
 /// `POST /admin/v1/credits`。按 `CreditId` 入账。
 pub use paths::CREDIT;
+/// `POST /admin/v1/keys/disable`。按 `KeyId` 禁用。没有 enable，也不另分已吊销和已禁用。
+pub use paths::DISABLE_KEY;
 /// `POST /admin/v1/keys`。发 key，明文只在响应里出现一次。
 pub use paths::ISSUE_KEY;
+/// `POST /admin/v1/holds`。列出挂起冻结，不带截止时间。
+pub use paths::LIST_HOLDS;
 /// `POST /admin/v1/accounts`。按账户和币种开户。
 pub use paths::OPEN_ACCOUNT;
+/// `POST /admin/v1/holds/release`。带 `HoldId` 显式释放。
+pub use paths::RELEASE_HOLD;
+/// `POST /admin/v1/keys/revoke`。按 `KeyId` 吊销。没有 enable。
+pub use paths::REVOKE_KEY;
+/// `POST /admin/v1/holds/settle`。带 `HoldId` 显式结算。
+pub use paths::SETTLE_HOLD;
+/// `POST /admin/v1/usage`。运营代查用量合计。
+pub use paths::USAGE;
 /// 线上币种，只有 `Currency` 的 `USD` 与 `CNY`。实现不接受时对应 `FundingRejection::UnsupportedCurrency`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CurrencyCode {
@@ -100,6 +121,23 @@ macro_rules! error_codes {
         pub enum ErrorCode {
             $(#[error($msg)] $name,)*
             #[error("account unavailable")] AccountUnavailable,
+            #[error("unknown key")] UnknownKey,
+            #[error("already inactive")] AlreadyInactive,
+            #[error("insufficient balance")] InsufficientBalance,
+            #[error("duplicate request")] DuplicateRequest,
+            #[error("limit exceeded")] LimitExceeded,
+            #[error("currency mismatch")] CurrencyMismatch,
+            #[error("hold not found")] HoldNotFound,
+            #[error("settlement exceeds hold")] SettlementExceedsHold,
+            #[error("already settled")] AlreadySettled,
+            #[error("already released")] AlreadyReleased,
+            #[error("unbalanced")] Unbalanced,
+            #[error("hold mismatch")] HoldMismatch,
+            #[error("not suspended")] NotSuspended,
+            #[error("wrong action")] WrongAction,
+            #[error("amount changed")] AmountChanged,
+            #[error("missing price")] MissingPrice,
+            #[error("zero price")] ZeroPrice,
             #[error("storage failed")] Storage,
         }
         impl ErrorCode {
@@ -109,7 +147,11 @@ macro_rules! error_codes {
             pub const fn status(self) -> u16 {
                 match self {
                     $(Self::$name => $status,)*
-                    Self::AccountUnavailable => 404,
+                    Self::AccountUnavailable | Self::UnknownKey | Self::HoldNotFound | Self::NotSuspended => 404,
+                    Self::AlreadyInactive | Self::DuplicateRequest | Self::AlreadySettled | Self::AlreadyReleased
+                        | Self::HoldMismatch | Self::WrongAction | Self::AmountChanged => 409,
+                    Self::InsufficientBalance | Self::LimitExceeded | Self::CurrencyMismatch
+                        | Self::SettlementExceedsHold | Self::Unbalanced | Self::MissingPrice | Self::ZeroPrice => 422,
                     Self::Storage => 500,
                 }
             }
@@ -132,12 +174,13 @@ error_codes! {
     Overflow => 422, "amount overflow";
 }
 impl ErrorCode {
-    /// 发 key 只映射 `AccountUnavailable`。`UnknownKey` 与 `AlreadyInactive` 不在这一层。
+    /// 发 key、吊销和禁用的拒绝。不区分已吊销和已禁用，也没有 enable。
     #[must_use]
-    pub const fn from_issue(rejection: KeyLifecycleRejection) -> Option<Self> {
+    pub const fn from_issue(rejection: KeyLifecycleRejection) -> Self {
         match rejection {
-            KeyLifecycleRejection::AccountUnavailable => Some(Self::AccountUnavailable),
-            KeyLifecycleRejection::UnknownKey | KeyLifecycleRejection::AlreadyInactive => None,
+            KeyLifecycleRejection::AccountUnavailable => Self::AccountUnavailable,
+            KeyLifecycleRejection::UnknownKey => Self::UnknownKey,
+            KeyLifecycleRejection::AlreadyInactive => Self::AlreadyInactive,
         }
     }
 }
@@ -243,6 +286,12 @@ pub struct IssueKeyResponse {
     pub plaintext: Plaintext,
     pub prefix: String,
 }
+mod ops;
+pub use ops::model::{
+    BalanceRequest, BalanceResponse, HoldWire, KeyStateRequest, KeyStateResponse, ListHoldsRequest,
+    ListHoldsResponse, QuoteWire, ReleaseHoldRequest, SettleHoldRequest, SuspendedWire,
+    UsageRequest, UsageResponse,
+};
 impl From<IssuedKey> for IssueKeyResponse {
     fn from(value: IssuedKey) -> Self {
         Self {
