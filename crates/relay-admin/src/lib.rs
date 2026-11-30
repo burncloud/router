@@ -121,6 +121,7 @@ macro_rules! error_codes {
         pub enum ErrorCode {
             $(#[error($msg)] $name,)*
             #[error("account unavailable")] AccountUnavailable,
+            #[error("storage failed")] Storage,
             #[error("unknown key")] UnknownKey,
             #[error("already inactive")] AlreadyInactive,
             #[error("insufficient balance")] InsufficientBalance,
@@ -138,7 +139,6 @@ macro_rules! error_codes {
             #[error("amount changed")] AmountChanged,
             #[error("missing price")] MissingPrice,
             #[error("zero price")] ZeroPrice,
-            #[error("storage failed")] Storage,
         }
         impl ErrorCode {
             /// 业务拒绝是 4xx，存储失败是 5xx。
