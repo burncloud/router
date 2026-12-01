@@ -2,6 +2,7 @@
 #![deny(warnings)]
 
 use std::error::Error;
+use std::future::Future;
 use std::hash::BuildHasher;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -297,40 +298,46 @@ struct FailingBackend;
 impl Funding for FailingBackend {
     type Error = FakeError;
 
-    async fn open_account(
+    fn open_account(
         &self,
         _account: &AccountId,
         _currency: Currency,
-    ) -> Result<Opened, FundingError<Self::Error>> {
-        Err(FundingError::Storage(FakeError))
+    ) -> impl Future<Output = Result<Opened, FundingError<Self::Error>>> {
+        std::future::ready(Err(FundingError::Storage(FakeError)))
     }
 
-    async fn credit(
+    fn credit(
         &self,
         _account: &AccountId,
         _credit: &CreditId,
         _amount: Money,
-    ) -> Result<Credited, FundingError<Self::Error>> {
-        Err(FundingError::Storage(FakeError))
+    ) -> impl Future<Output = Result<Credited, FundingError<Self::Error>>> {
+        std::future::ready(Err(FundingError::Storage(FakeError)))
     }
 }
 
 impl KeyLifecycle for FailingBackend {
     type Error = FakeError;
 
-    async fn issue(
+    fn issue(
         &self,
         _account: &IdentityAccountId,
-    ) -> Result<IssuedKey, KeyLifecycleError<Self::Error>> {
-        Err(KeyLifecycleError::Storage(FakeError))
+    ) -> impl Future<Output = Result<IssuedKey, KeyLifecycleError<Self::Error>>> {
+        std::future::ready(Err(KeyLifecycleError::Storage(FakeError)))
     }
 
-    async fn revoke(&self, _key: &IdentityKeyId) -> Result<(), KeyLifecycleError<Self::Error>> {
-        Err(KeyLifecycleError::Storage(FakeError))
+    fn revoke(
+        &self,
+        _key: &IdentityKeyId,
+    ) -> impl Future<Output = Result<(), KeyLifecycleError<Self::Error>>> {
+        std::future::ready(Err(KeyLifecycleError::Storage(FakeError)))
     }
 
-    async fn disable(&self, _key: &IdentityKeyId) -> Result<(), KeyLifecycleError<Self::Error>> {
-        Err(KeyLifecycleError::Storage(FakeError))
+    fn disable(
+        &self,
+        _key: &IdentityKeyId,
+    ) -> impl Future<Output = Result<(), KeyLifecycleError<Self::Error>>> {
+        std::future::ready(Err(KeyLifecycleError::Storage(FakeError)))
     }
 }
 
@@ -376,7 +383,10 @@ async fn rejects_bad_auth_invalid_body_and_storage_errors() -> TestResult {
         if configured {
             for (path, bad) in [
                 (OPEN_ACCOUNT.path, "{"),
-                (OPEN_ACCOUNT.path, r#"{"account":"a","currency":"USD","x":1}"#),
+                (
+                    OPEN_ACCOUNT.path,
+                    r#"{"account":"a","currency":"USD","x":1}"#,
+                ),
                 (CREDIT.path, bad_float),
             ] {
                 let (status, _, _) = client.send(path, Some(&auth), bad).await?;
@@ -452,7 +462,7 @@ async fn check_issue_and_auth(
     let body = client.ok(ISSUE_KEY.path, issue_req).await?;
     let _wire: IssueKeyResponse = serde_json::from_str(&body)?;
     let issued: IssuedBody = serde_json::from_str(&body)?;
-    assert!(!issued.prefix.is_empty());
+    assert_ne!(issued.prefix, "");
     let principal = keys.authenticate(&issued.plaintext).await?;
     assert_eq!(
         principal,
