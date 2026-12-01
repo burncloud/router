@@ -22,6 +22,8 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 
 模型目录：`relay_server::catalog::Routes::new` 装配一个 next 的 `Catalog`，生产用 `supply-postgres` 的 `PostgresCatalog`，也可以用任何实现。`resolve` 按模型原文精确匹配到一个渠道，不做前缀、别名或大小写回退。目录里没有这个模型或已下架时返回 `RouteError::UnknownModel`，读目录失败时返回 `RouteError::Storage`，都不回退到别的渠道。
 
+计费装配：`relay_server::billing::connect` 连接 Postgres、执行 billing 的迁移，返回 billing 的 `PostgresWallet`，网关服务用它做冻结、结算、释放和开户入账。连接串由调用方传入，不写进配置文件。只收 USD；结算超过冻结额时由网关按冻结额封顶。Postgres 测试需要 `DATABASE_URL`，本机没有时跳过，CI 通过 `postgres: true` 提供。
+
 ## relay-openai
 
 `OpenAiChat::new` 接收允许的模型和各自的最大输出 token 数。模型名按原样精确匹配，区分大小写，不做前缀或别名回退。
