@@ -15,6 +15,7 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 mod admin;
 pub use admin::AdminCredential;
+pub mod catalog;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     listen: SocketAddr,

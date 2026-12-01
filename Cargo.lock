@@ -513,11 +513,13 @@ name = "relay-server"
 version = "0.6.0"
 dependencies = [
  "axum",
+ "kernel 0.7.0",
  "relay-admin",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
+ "supply",
  "thiserror",
  "tokio",
  "toml",
@@ -663,6 +665,14 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "supply"
+version = "0.7.0"
+source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
+dependencies = [
+ "kernel 0.7.0",
+]
 
 [[package]]
 name = "syn"
