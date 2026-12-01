@@ -37,9 +37,12 @@ impl Config {
             path: path.to_path_buf(),
             source,
         })?;
-        let parsed: ConfigFile = toml::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
+        let parsed: ConfigFile = toml::from_str(&text).map_err(|mut source| {
+            source.set_input(None);
+            ConfigError::Parse {
+                path: path.to_path_buf(),
+                source,
+            }
         })?;
         let admin = parsed
             .admin

@@ -43,12 +43,25 @@ impl AdminCredential {
         }
         Ok(Self(hash))
     }
-    /// 对出示的凭证算 SHA-256，与配置的哈希做常量时间比较。
+    /// 对出示的凭证算 SHA-256，与配置的哈希做常量时间比较。空凭证一律拒绝。
     #[must_use]
     pub fn accepts(&self, presented: &[u8]) -> bool {
+        if presented.is_empty() {
+            return false;
+        }
         let digest: [u8; 32] = Sha256::digest(presented).into();
         self.0.ct_eq(&digest).into()
     }
+}
+fn bearer(value: &[u8]) -> Option<&[u8]> {
+    let space = value.iter().position(|byte| *byte == b' ')?;
+    let (scheme, rest) = (&value[..space], &value[space + 1..]);
+    if !scheme.eq_ignore_ascii_case(b"Bearer") {
+        return None;
+    }
+    let skipped = rest.iter().take_while(|byte| **byte == b' ').count();
+    let token = &rest[skipped..];
+    (!token.is_empty()).then_some(token)
 }
 pub(crate) fn resolve(config: &Path, reference: &Path) -> PathBuf {
     config
@@ -67,7 +80,7 @@ pub(crate) async fn guard(
     let token = request
         .headers()
         .get(AUTHORIZATION)
-        .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+        .and_then(|value| bearer(value.as_bytes()));
     match (admin.as_ref(), token) {
         (Some(credential), Some(token)) if credential.accepts(token) => next.run(request).await,
         _ => (

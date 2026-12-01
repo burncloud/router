@@ -116,6 +116,18 @@ fn process_exits() {
     assert_ne!(output.status.code(), Some(0));
     drop(listener);
 }
+#[test]
+fn inline_credential_not_in_process_output() {
+    let token = secret();
+    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential = \"{token}\"\n");
+    let file = TempFile::write("inline", &body);
+    let output = run(&[file.0.as_os_str()]);
+    assert_ne!(output.status.code(), Some(0));
+    let mut shown = String::from_utf8(output.stderr).unwrap();
+    shown.push_str(&String::from_utf8(output.stdout).unwrap());
+    assert!(shown.contains("credential"), "field name missing");
+    assert!(!shown.contains(&token), "credential leaked into output");
+}
 #[cfg(unix)]
 struct Reap(Option<std::process::Child>);
 #[cfg(unix)]
@@ -266,6 +278,7 @@ fn admin_config_holds_only_hash() {
     let credential = config.admin().unwrap();
     assert!(credential.accepts(token.as_bytes()));
     assert!(!credential.accepts(b"sk-customer"));
+    assert!(!credential.accepts(b""));
     let shown = format!("{config:?}");
     assert!(!shown.contains(&hex) && !shown.contains(&token), "{shown}");
     assert!(load("[server]\nlisten = \"127.0.0.1:0\"\n")
@@ -274,7 +287,8 @@ fn admin_config_holds_only_hash() {
         .is_none());
     let inline = format!("[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential = \"{token}\"\n");
     let rejected = load(&inline).unwrap_err().to_string();
-    assert!(rejected.contains("credential"), "{rejected}");
+    assert!(rejected.contains("credential"), "field name missing");
+    assert!(!rejected.contains(&token), "credential leaked into error");
     let plus = format!("+{}", &hex[1..]);
     for bad in [&hex[..63], "zz", &format!("{hex}00"), &token, &plus] {
         let shown = Config::load(&admin_files(bad).config.0)
@@ -303,29 +317,44 @@ async fn admin_requires_operator_credential() {
         let addr = bound.local_addr();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(bound.serve(admin, async move { drop(rx.await) }));
-        let good = format!("Bearer {token}");
+        let accepted = [
+            format!("Bearer {token}"),
+            format!("bearer {token}"),
+            format!("BEARER {token}"),
+            format!("BearEr {token}"),
+            format!("Bearer  {token}"),
+            format!("Bearer      {token}"),
+        ];
         let wrong = format!("Bearer {}", secret());
         let basic = format!("Basic {token}");
+        let tabbed = format!("Bearer\t{token}");
         let customer = "Bearer sk-customer-0123456789abcdef";
+        let rejected = [
+            None,
+            Some(wrong.as_str()),
+            Some(customer),
+            Some(basic.as_str()),
+            Some(tabbed.as_str()),
+            Some("Bearer"),
+            Some("Bearer "),
+            Some("Bearer    "),
+        ];
         for path in [
             relay_admin::ISSUE_KEY.path,
             relay_admin::CREDIT.path,
             "/admin",
             "/admin/x",
         ] {
-            for auth in [
-                None,
-                Some(wrong.as_str()),
-                Some(customer),
-                Some(basic.as_str()),
-            ] {
+            for auth in rejected {
                 assert_unauthorized(addr, path, auth).await;
             }
-            if configured {
-                let raw = exchange(addr, &admin_request(path, Some(&good))).await;
-                assert!(raw.starts_with("HTTP/1.1 404"), "{raw}");
-            } else {
-                assert_unauthorized(addr, path, Some(&good)).await;
+            for good in &accepted {
+                if configured {
+                    let raw = exchange(addr, &admin_request(path, Some(good))).await;
+                    assert!(raw.starts_with("HTTP/1.1 404"), "{raw}");
+                } else {
+                    assert_unauthorized(addr, path, Some(good)).await;
+                }
             }
         }
         assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
@@ -336,6 +365,28 @@ async fn admin_requires_operator_credential() {
             .unwrap()
             .is_ok());
     }
+}
+#[tokio::test]
+async fn empty_presented_credential_rejected() {
+    let config = Config::load(&admin_files(&sha256_hex("")).config.0).unwrap();
+    let credential = config.admin().unwrap();
+    assert!(!credential.accepts(b""));
+    let admin = config.admin().cloned();
+    let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = bound.local_addr();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(bound.serve(admin, async move { drop(rx.await) }));
+    for auth in ["Bearer", "Bearer ", "Bearer    "] {
+        assert_unauthorized(addr, relay_admin::ISSUE_KEY.path, Some(auth)).await;
+    }
+    tx.send(()).unwrap();
+    assert!(tokio::time::timeout(LIMIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_ok());
 }
 #[cfg(unix)]
 #[tokio::test]
