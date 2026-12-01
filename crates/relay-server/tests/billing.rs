@@ -1,6 +1,7 @@
 #![deny(warnings)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use billing::errors::{FundingError, FundingRejection, WalletError};
 use billing::model::{Credited, Direction, Entry, EntryRef, LedgerAccount, Opened};
@@ -10,7 +11,8 @@ use billing_memory::ManualClock;
 use billing_postgres::{PostgresError, PostgresWallet};
 use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Row};
+use sqlx::{Connection, PgConnection, PgPool, Row};
+use tokio::time::timeout;
 
 fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     match result {
@@ -32,26 +34,108 @@ fn database_url() -> Option<String> {
     }
 }
 
-fn next_schema() -> String {
+struct SchemaName(String);
+
+impl SchemaName {
+    fn new(raw: String) -> Self {
+        let bytes = raw.as_bytes();
+        let valid = bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        assert!(valid, "invalid schema identifier: {raw:?}");
+        Self(raw)
+    }
+}
+
+struct SchemaGuard {
+    url: String,
+    schema: Option<SchemaName>,
+    pool: Option<PgPool>,
+}
+
+impl SchemaGuard {
+    async fn cleanup(mut self) {
+        let schema = self.schema.take().expect("active schema");
+        if let Some(pool) = self.pool.take() {
+            pool.close().await;
+        }
+        let mut admin = ok(PgConnection::connect(&self.url).await);
+        assert!(ok(schema_exists(&mut admin, &schema).await));
+        ok(drop_schema(&mut admin, &schema).await);
+        assert!(!ok(schema_exists(&mut admin, &schema).await));
+        ok(admin.close().await);
+    }
+}
+
+impl Drop for SchemaGuard {
+    fn drop(&mut self) {
+        if let Some(schema) = self.schema.take() {
+            let (url, pool) = (std::mem::take(&mut self.url), self.pool.take());
+            if let Ok(handle) = std::thread::Builder::new().spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(async move {
+                        if let Some(pool) = pool {
+                            let _ = timeout(Duration::from_secs(5), pool.close()).await;
+                        }
+                        let _ = timeout(Duration::from_secs(10), async {
+                            if let Ok(mut admin) = PgConnection::connect(&url).await {
+                                let _ = drop_schema(&mut admin, &schema).await;
+                                let _ = admin.close().await;
+                            }
+                        })
+                        .await;
+                    });
+                }
+            }) {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn next_schema() -> SchemaName {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
+    SchemaName::new(format!(
         "b{}_{:x}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    )
+    ))
 }
 
-async fn schema_pool(url: &str) -> PgPool {
+async fn drop_schema(admin: &mut PgConnection, schema: &SchemaName) -> sqlx::Result<()> {
+    let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", schema.0);
+    sqlx::query(sqlx::AssertSqlSafe(sql)).execute(admin).await?;
+    Ok(())
+}
+
+async fn schema_exists(admin: &mut PgConnection, schema: &SchemaName) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)")
+        .bind(&schema.0)
+        .fetch_one(admin)
+        .await
+}
+
+async fn schema_pool(url: &str) -> (SchemaGuard, PgPool) {
     let schema = next_schema();
-    let admin = ok(PgPool::connect(url).await);
-    ok(
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await,
-    );
-    admin.close().await;
-    let search_path = format!("SET search_path TO {schema}");
-    ok(PgPoolOptions::new()
+    let search_path = format!("SET search_path TO {}", schema.0);
+    let mut admin = ok(PgConnection::connect(url).await);
+    let create = format!("CREATE SCHEMA {}", schema.0);
+    ok(sqlx::query(sqlx::AssertSqlSafe(create))
+        .execute(&mut admin)
+        .await);
+    let mut guard = SchemaGuard {
+        url: String::from(url),
+        schema: Some(schema),
+        pool: None,
+    };
+    ok(admin.close().await);
+    let pool = ok(PgPoolOptions::new()
         .max_connections(8)
         .after_connect(move |connection, _meta| {
             let search_path = search_path.clone();
@@ -63,14 +147,16 @@ async fn schema_pool(url: &str) -> PgPool {
             })
         })
         .connect(url)
-        .await)
+        .await);
+    guard.pool = Some(pool.clone());
+    (guard, pool)
 }
 
-async fn store(url: &str, now: u64) -> (PostgresWallet<ManualClock>, PgPool) {
-    let pool = schema_pool(url).await;
+async fn store(url: &str, now: u64) -> (SchemaGuard, PostgresWallet<ManualClock>, PgPool) {
+    let (guard, pool) = schema_pool(url).await;
     ok(PostgresWallet::<ManualClock>::migrate(&pool).await);
     let wallet = PostgresWallet::new(pool.clone(), ManualClock::new(UnixMillis(now)));
-    (wallet, pool)
+    (guard, wallet, pool)
 }
 
 fn ids(name: &str) -> (AccountId, KeyId, RequestId) {
@@ -213,7 +299,7 @@ async fn assert_ledger(pool: &PgPool) {
 #[tokio::test]
 async fn a_settled_hold_is_written_to_postgres() {
     let Some(url) = database_url() else { return };
-    let (wallet, pool) = store(&url, 10).await;
+    let (schema, wallet, pool) = store(&url, 10).await;
     let (account, key, request) = ids("settle");
     ok(wallet.open_account(&account, Currency::Usd).await);
     ok(wallet
@@ -225,12 +311,13 @@ async fn a_settled_hold_is_written_to_postgres() {
     assert_eq!(hold_state(&pool, &account, &request).await, "settled");
     assert_eq!(revenue(&pool).await, 20);
     assert_ledger(&pool).await;
+    schema.cleanup().await;
 }
 
 #[tokio::test]
 async fn a_released_hold_is_written_to_postgres() {
     let Some(url) = database_url() else { return };
-    let (wallet, pool) = store(&url, 20).await;
+    let (schema, wallet, pool) = store(&url, 20).await;
     let (account, key, request) = ids("release");
     ok(wallet.open_account(&account, Currency::Usd).await);
     ok(wallet
@@ -246,12 +333,13 @@ async fn a_released_hold_is_written_to_postgres() {
     assert_eq!(hold_state(&pool, &account, &request).await, "released");
     assert_eq!(revenue(&pool).await, 0);
     assert_ledger(&pool).await;
+    schema.cleanup().await;
 }
 
 #[tokio::test]
 async fn opening_an_account_and_crediting_it_lands_in_postgres() {
     let Some(url) = database_url() else { return };
-    let (wallet, pool) = store(&url, 30).await;
+    let (schema, wallet, pool) = store(&url, 30).await;
     let account = AccountId(String::from("funding"));
     assert_eq!(
         ok(wallet.open_account(&account, Currency::Usd).await),
@@ -282,6 +370,7 @@ async fn opening_an_account_and_crediting_it_lands_in_postgres() {
         ))
     ));
     assert_ledger(&pool).await;
+    schema.cleanup().await;
 }
 
 #[tokio::test]
