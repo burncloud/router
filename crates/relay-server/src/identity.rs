@@ -69,7 +69,7 @@ pub enum IdentityError {
 /// 由 Postgres 与 `WalletAccounts` 装配的密钥服务。
 pub type KeyService<C> = PostgresKeyService<SystemClock, WalletAccounts<C>>;
 
-/// 在已连接的 `PgPool` 上执行 identity 迁移，返回由 `wallet` 判定账户状态的 `PostgresKeyService`。
+/// 在已连接的 `PgPool` 上执行 identity 迁移，返回由 `wallet` 判定账户状态的 `PostgresKeyService`。与 billing 共用库时，传入的连接池需使用独立 schema（不要共用默认 `search_path`），否则两套 sqlx 迁移可能在 `_sqlx_migrations` 上冲突。
 ///
 /// # Errors
 ///
