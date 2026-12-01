@@ -49,14 +49,25 @@ async fn exchange(addr: SocketAddr, request: &str) -> String {
 fn config_file() {
     let config = load("[server]\nlisten = \"127.0.0.1:8080\"\n").unwrap();
     assert_eq!(config.listen(), SocketAddr::from(([127, 0, 0, 1], 8080)));
-    let top = load("not_a_field = 1\n[server]\nlisten = \"127.0.0.1:8080\"\n").unwrap_err();
-    assert!(top.to_string().contains("not_a_field"), "{top}");
-    let nested = load("[server]\nlisten = \"127.0.0.1:8080\"\nnot_a_field = 1\n").unwrap_err();
-    assert!(nested.to_string().contains("not_a_field"), "{nested}");
-    let absent = load("[server]\n").unwrap_err();
-    assert!(absent.to_string().contains("listen"), "{absent}");
-    let bad_addr = load("[server]\nlisten = \"not-an-address\"\n").unwrap_err();
-    assert!(bad_addr.to_string().contains("listen"), "{bad_addr}");
+    let top = load("not_a_field = 1\n[server]\nlisten = \"127.0.0.1:8080\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(top.contains("failed to parse config"), "{top}");
+    assert!(!top.contains("not_a_field"), "{top}");
+    let nested = load("[server]\nlisten = \"127.0.0.1:8080\"\nnot_a_field = 1\n")
+        .unwrap_err()
+        .to_string();
+    assert!(nested.contains("failed to parse config"), "{nested}");
+    assert!(!nested.contains("not_a_field"), "{nested}");
+    let absent = load("[server]\n").unwrap_err().to_string();
+    assert!(absent.contains("failed to parse config"), "{absent}");
+    assert!(!absent.contains("listen"), "{absent}");
+    let bad_addr = load("[server]\nlisten = \"not-an-address\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(bad_addr.contains("failed to parse config"), "{bad_addr}");
+    assert!(bad_addr.contains("line 2 column "), "{bad_addr}");
+    assert!(!bad_addr.contains("not-an-address"), "{bad_addr}");
     let path = std::env::temp_dir().join(format!("relay-absent-{}.toml", std::process::id()));
     let missing = Config::load(&path).unwrap_err();
     let shown = missing.to_string();
@@ -71,7 +82,7 @@ async fn http_and_shutdown() {
     let addr = bound.local_addr();
     let task = tokio::spawn(async move {
         bound
-            .serve(async move {
+            .serve(None, async move {
                 drop(rx.await);
             })
             .await
@@ -107,7 +118,8 @@ fn process_exits() {
     let output = run(&[bad_file.0.as_os_str()]);
     assert_ne!(output.status.code(), Some(0));
     let err = String::from_utf8(output.stderr).unwrap();
-    assert!(err.contains("not_a_field"), "{err}");
+    assert!(err.contains("failed to parse config"), "{err}");
+    assert!(!err.contains("not_a_field"), "{err}");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let body = format!("[server]\nlisten = \"127.0.0.1:{port}\"\n");
@@ -115,6 +127,43 @@ fn process_exits() {
     let output = run(&[busy.0.as_os_str()]);
     assert_ne!(output.status.code(), Some(0));
     drop(listener);
+}
+#[test]
+fn inline_credential_not_in_process_output() {
+    let token = secret();
+    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential = \"{token}\"\n");
+    let file = TempFile::write("inline", &body);
+    let output = run(&[file.0.as_os_str()]);
+    assert_ne!(output.status.code(), Some(0));
+    let mut shown = String::from_utf8(output.stderr).unwrap();
+    shown.push_str(&String::from_utf8(output.stdout).unwrap());
+    assert!(shown.contains("failed to parse config"), "{shown}");
+    assert!(!shown.contains(&token), "credential leaked into output");
+}
+#[test]
+fn config_values_not_in_process_output() {
+    {
+        let token = secret();
+        let body = format!("admin = \"{token}\"\n[server]\nlisten = \"127.0.0.1:0\"\n");
+        let file = TempFile::write("admin-string", &body);
+        let output = run(&[file.0.as_os_str()]);
+        assert_ne!(output.status.code(), Some(0));
+        let mut shown = String::from_utf8(output.stderr).unwrap();
+        shown.push_str(&String::from_utf8(output.stdout).unwrap());
+        assert!(shown.contains("failed to parse config"), "{shown}");
+        assert!(!shown.contains(&token), "config value leaked into output");
+    }
+    {
+        let token = secret();
+        let body = format!("[server]\nlisten = \"{token}\"\n");
+        let file = TempFile::write("bad-listen", &body);
+        let output = run(&[file.0.as_os_str()]);
+        assert_ne!(output.status.code(), Some(0));
+        let mut shown = String::from_utf8(output.stderr).unwrap();
+        shown.push_str(&String::from_utf8(output.stdout).unwrap());
+        assert!(shown.contains("failed to parse config"), "{shown}");
+        assert!(!shown.contains(&token), "config value leaked into output");
+    }
 }
 #[cfg(unix)]
 struct Reap(Option<std::process::Child>);
@@ -208,4 +257,218 @@ async fn exhausted_fds_do_not_panic() {
     drop(held);
     let raw = exchange(addr, GET).await;
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+}
+fn secret() -> String {
+    use std::hash::BuildHasher;
+    let a = std::hash::RandomState::new().hash_one(1_u8);
+    let b = std::hash::RandomState::new().hash_one(2_u8);
+    format!("adm-{a:016x}{b:016x}")
+}
+fn sha256_hex(token: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(token.as_bytes());
+    digest.iter().fold(String::new(), |mut hex, byte| {
+        use std::fmt::Write;
+        write!(hex, "{byte:02x}").unwrap();
+        hex
+    })
+}
+struct AdminFiles {
+    _hash: TempFile,
+    config: TempFile,
+}
+fn admin_files(hash_body: &str) -> AdminFiles {
+    let hash = TempFile::write("hash", hash_body);
+    let name = hash.0.file_name().unwrap().to_str().unwrap().to_owned();
+    let body = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential_sha256_file = \"{name}\"\n"
+    );
+    AdminFiles {
+        _hash: hash,
+        config: TempFile::write("admin", &body),
+    }
+}
+fn admin_request(path: &str, authorization: Option<&str>) -> String {
+    let header = authorization.map_or(String::new(), |value| format!("Authorization:{value}\r\n"));
+    format!(
+        "POST {path} HTTP/1.1\r\nHost:h\r\n{header}Content-Length:0\r\nConnection:close\r\n\r\n"
+    )
+}
+async fn assert_unauthorized(addr: SocketAddr, path: &str, authorization: Option<&str>) {
+    let raw = exchange(addr, &admin_request(path, authorization)).await;
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 401"), "{raw}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("www-authenticate: bearer"),
+        "{raw}"
+    );
+    let parsed: relay_admin::ErrorBody = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed.code, relay_admin::ErrorCode::Unauthorized);
+}
+#[test]
+fn admin_config_holds_only_hash() {
+    let token = secret();
+    let hex = sha256_hex(&token);
+    let files = admin_files(&format!("{}\n", hex.to_ascii_uppercase()));
+    let config = Config::load(&files.config.0).unwrap();
+    let credential = config.admin().unwrap();
+    assert!(credential.accepts(token.as_bytes()));
+    assert!(!credential.accepts(b"sk-customer"));
+    assert!(!credential.accepts(b""));
+    let shown = format!("{config:?}");
+    assert!(!shown.contains(&hex) && !shown.contains(&token), "{shown}");
+    assert!(load("[server]\nlisten = \"127.0.0.1:0\"\n")
+        .unwrap()
+        .admin()
+        .is_none());
+    let inline = format!("[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential = \"{token}\"\n");
+    let rejected = load(&inline).unwrap_err().to_string();
+    assert!(rejected.contains("failed to parse config"), "{rejected}");
+    assert!(!rejected.contains(&token), "credential leaked into error");
+    let plus = format!("+{}", &hex[1..]);
+    for bad in [&hex[..63], "zz", &format!("{hex}00"), &token, &plus] {
+        let shown = Config::load(&admin_files(bad).config.0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            shown.contains("64 hex digits") && !shown.contains(bad),
+            "{shown}"
+        );
+    }
+    let missing = "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential_sha256_file = \"/nonexistent/relay.sha256\"\n";
+    assert!(load(missing)
+        .unwrap_err()
+        .to_string()
+        .contains("relay.sha256"));
+}
+#[tokio::test]
+async fn admin_requires_operator_credential() {
+    let token = secret();
+    let config = Config::load(&admin_files(&sha256_hex(&token)).config.0).unwrap();
+    for admin in [config.admin().cloned(), None] {
+        let configured = admin.is_some();
+        let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = bound.local_addr();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(bound.serve(admin, async move { drop(rx.await) }));
+        let accepted = [
+            format!("Bearer {token}"),
+            format!("bearer {token}"),
+            format!("BEARER {token}"),
+            format!("BearEr {token}"),
+            format!("Bearer  {token}"),
+            format!("Bearer      {token}"),
+        ];
+        let wrong = format!("Bearer {}", secret());
+        let basic = format!("Basic {token}");
+        let tabbed = format!("Bearer\t{token}");
+        let customer = "Bearer sk-customer-0123456789abcdef";
+        let rejected = [
+            None,
+            Some(wrong.as_str()),
+            Some(customer),
+            Some(basic.as_str()),
+            Some(tabbed.as_str()),
+            Some("Bearer"),
+            Some("Bearer "),
+            Some("Bearer    "),
+        ];
+        for path in [
+            relay_admin::ISSUE_KEY.path,
+            relay_admin::CREDIT.path,
+            "/admin",
+            "/admin/x",
+        ] {
+            for auth in rejected {
+                assert_unauthorized(addr, path, auth).await;
+            }
+            for good in &accepted {
+                if configured {
+                    let raw = exchange(addr, &admin_request(path, Some(good))).await;
+                    assert!(raw.starts_with("HTTP/1.1 404"), "{raw}");
+                } else {
+                    assert_unauthorized(addr, path, Some(good)).await;
+                }
+            }
+        }
+        assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
+        tx.send(()).unwrap();
+        assert!(tokio::time::timeout(LIMIT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok());
+    }
+}
+#[tokio::test]
+async fn empty_presented_credential_rejected() {
+    let config = Config::load(&admin_files(&sha256_hex("")).config.0).unwrap();
+    let credential = config.admin().unwrap();
+    assert!(!credential.accepts(b""));
+    let admin = config.admin().cloned();
+    let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = bound.local_addr();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(bound.serve(admin, async move { drop(rx.await) }));
+    for auth in ["Bearer", "Bearer ", "Bearer    "] {
+        assert_unauthorized(addr, relay_admin::ISSUE_KEY.path, Some(auth)).await;
+    }
+    tx.send(()).unwrap();
+    assert!(tokio::time::timeout(LIMIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_ok());
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn credential_not_in_process_output() {
+    use std::io::Read;
+    use std::process::Stdio;
+    let token = secret();
+    let hex = sha256_hex(&token);
+    let files = admin_files(&hex);
+    let mut command = Command::new(EXE);
+    command
+        .arg(&files.config.0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = Reap(Some(command.spawn().unwrap()));
+    let mut stderr = child.0.as_mut().unwrap().stderr.take().unwrap();
+    let mut stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
+    let mut first = Vec::new();
+    let mut byte = [0_u8; 1];
+    while first.last() != Some(&b'\n') && stdout.read(&mut byte).unwrap() == 1 {
+        first.push(byte[0]);
+    }
+    let line = String::from_utf8(first).unwrap();
+    let addr: SocketAddr = line
+        .trim()
+        .strip_prefix("listening on ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let good = format!("Bearer {token}");
+    let ok = exchange(addr, &admin_request("/admin/v1/keys", Some(&good))).await;
+    assert!(ok.starts_with("HTTP/1.1 404"), "{ok}");
+    assert_unauthorized(addr, "/admin/v1/keys", Some(&format!("Bearer {token}x"))).await;
+    let pid = child.0.as_ref().unwrap().id().to_string();
+    assert!(Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(wait_exit(&mut child).await.code(), Some(0));
+    let mut logged = line;
+    stdout.read_to_string(&mut logged).unwrap();
+    stderr.read_to_string(&mut logged).unwrap();
+    assert!(
+        !logged.contains(&token) && !logged.contains(&hex),
+        "{logged}"
+    );
 }

@@ -27,17 +27,29 @@ criteria = "safe-to-deploy"
 version = "2.13.2"
 criteria = "safe-to-run"
 
+[[exemptions.block-buffer]]
+version = "0.12.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.bytes]]
 version = "1.12.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.cfg-if]]
 version = "1.0.5"
-criteria = "safe-to-run"
+criteria = "safe-to-deploy"
 
 [[exemptions.chacha20]]
 version = "0.10.2"
 criteria = "safe-to-run"
+
+[[exemptions.crypto-common]]
+version = "0.2.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.digest]]
+version = "0.11.3"
+criteria = "safe-to-deploy"
 
 [[exemptions.equivalent]]
 version = "1.0.3"
@@ -89,6 +101,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.httpdate]]
 version = "1.0.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.hybrid-array]]
+version = "0.4.15"
 criteria = "safe-to-deploy"
 
 [[exemptions.hyper]]
@@ -195,6 +211,10 @@ criteria = "safe-to-deploy"
 version = "1.1.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.sha2]]
+version = "0.11.3"
+criteria = "safe-to-deploy"
+
 [[exemptions.signal-hook-registry]]
 version = "1.4.8"
 criteria = "safe-to-deploy"
@@ -209,6 +229,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.socket2]]
 version = "0.6.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.subtle]]
+version = "2.6.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.syn]]
@@ -261,6 +285,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.tower-service]]
 version = "0.3.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.typenum]]
+version = "1.20.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.unarray]]

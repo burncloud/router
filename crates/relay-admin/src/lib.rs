@@ -135,7 +135,7 @@ impl From<KeyId> for KeyIdWire {
 }
 macro_rules! error_codes {
     ($($name:ident => $status:literal, $msg:literal;)*) => {
-        /// 与 `FundingRejection` 同名的变体一一对应。`Storage` 是存储失败。枚举不封闭，后续层可以再加变体。
+        /// 与 `FundingRejection` 同名的变体一一对应。`Storage` 是存储失败。`Unauthorized` 是没有有效运营凭证（401）。枚举不封闭，后续层可以再加变体。
         #[non_exhaustive]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
         #[serde(rename_all = "snake_case")]
@@ -160,6 +160,7 @@ macro_rules! error_codes {
             #[error("amount changed")] AmountChanged,
             #[error("missing price")] MissingPrice,
             #[error("zero price")] ZeroPrice,
+            #[error("unauthorized")] Unauthorized,
         }
         impl ErrorCode {
             /// 业务拒绝是 4xx，存储失败是 5xx。
@@ -174,6 +175,7 @@ macro_rules! error_codes {
                     Self::InsufficientBalance | Self::LimitExceeded | Self::CurrencyMismatch
                         | Self::SettlementExceedsHold | Self::Unbalanced | Self::MissingPrice | Self::ZeroPrice => 422,
                     Self::Storage => 500,
+                    Self::Unauthorized => 401,
                 }
             }
         }
