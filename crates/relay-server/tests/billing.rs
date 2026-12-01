@@ -67,7 +67,11 @@ impl SchemaGuard {
         {
             let schema = self.schema.as_ref().expect("active schema");
             assert!(ok(schema_exists(&mut admin, schema).await));
-            ok(drop_schema(&mut admin, schema).await);
+            ok(if take_fail_drop(schema) {
+                Err(sqlx::Error::Protocol(String::from("injected drop failure")))
+            } else {
+                drop_schema(&mut admin, schema).await
+            });
             assert!(!ok(schema_exists(&mut admin, schema).await));
         }
         self.schema = None;
@@ -124,9 +128,6 @@ fn take_fail_drop(schema: &SchemaName) -> bool {
 }
 
 async fn drop_schema(admin: &mut PgConnection, schema: &SchemaName) -> sqlx::Result<()> {
-    if take_fail_drop(schema) {
-        return Err(sqlx::Error::Protocol(String::from("injected drop failure")));
-    }
     let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", schema.0);
     sqlx::query(sqlx::AssertSqlSafe(sql)).execute(admin).await?;
     Ok(())
