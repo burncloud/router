@@ -48,8 +48,9 @@ async fn listen(config: Config) -> Result<(), MainError> {
     let bound = Bound::bind(config.listen())
         .await
         .map_err(MainError::Serve)?;
+    let admin = config.admin().cloned();
     bound
-        .serve(async move {
+        .serve(admin, async move {
             #[cfg(unix)]
             tokio::select! {
                 _ = terminate.recv() => {}
