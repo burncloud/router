@@ -22,6 +22,13 @@ cargo run --locked --manifest-path baseline/tool/Cargo.toml -- compare A.json B.
 
 旧夹具 `crates/traffic/router/tests/common.rs` 不入库。`baseline-tool` 每次从 Cargo 按上面那个 rev 检出的源码里复制到 `harness/old/common.rs`（已被 `.gitignore` 忽略），`harness/src/main.rs` 用 `#[path]` 引用它。
 
+### 检查规则
+
+- 仓库根与 CI 的工作区检查（`cargo fmt --all --check` 等）只覆盖根 workspace（`crates/*`），不覆盖 `baseline/harness` 和 `baseline/tool`。
+- `harness/src/main.rs` 用 `#[path = "../old/common.rs"]` 引用未入库的旧夹具且不使用 `#[rustfmt::skip]`，因此在干净检出下直接执行 `cargo fmt --manifest-path baseline/harness/Cargo.toml --check`（以及独立 `check`/`clippy`/`build`）预期会因缺少 `baseline/harness/old/common.rs` 而失败，不作为干净检出的独立检查项。
+- 如需本地检查 `baseline/harness`，须先用 `baseline-tool`（`run-twice` 或 `perf`）按钉死 rev 复制生成 `baseline/harness/old/common.rs`，再执行 `cargo fmt --manifest-path baseline/harness/Cargo.toml --check`；`baseline/harness/old/` 保持被 `.gitignore` 忽略，不入库。
+- `baseline/tool` 不依赖未入库夹具，可直接单独执行 `cargo fmt --manifest-path baseline/tool/Cargo.toml --check`、`clippy` 和 `test`。
+
 录制结果不入库：`baseline/results/` 整个目录被忽略。`compared` 段是确定的：本机三轮录制、搬运后用 `run-twice` 重跑，得到的都是同样的 1104 行；下面的表格和「实测的旧行为」就是那次录制的结论。原始日志 `results/*.router.log` 每次重跑都会变（request_id、延迟）。
 
 ## 怎么搭的（与完整部署的差异如实列出）
