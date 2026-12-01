@@ -14,26 +14,76 @@ pub struct Route {
     pub method: &'static str,
     pub path: &'static str,
 }
-#[rustfmt::skip]
 mod paths {
     use super::Route;
-    pub const OPEN_ACCOUNT: Route = Route { method: "POST", path: "/admin/v1/accounts" };
-    pub const CREDIT: Route = Route { method: "POST", path: "/admin/v1/credits" };
-    pub const ISSUE_KEY: Route = Route { method: "POST", path: "/admin/v1/keys" };
-    pub const REVOKE_KEY: Route = Route { method: "POST", path: "/admin/v1/keys/revoke" };
-    pub const DISABLE_KEY: Route = Route { method: "POST", path: "/admin/v1/keys/disable" };
-    pub const BALANCE: Route = Route { method: "POST", path: "/admin/v1/balances" };
-    pub const USAGE: Route = Route { method: "POST", path: "/admin/v1/usage" };
-    pub const LIST_HOLDS: Route = Route { method: "POST", path: "/admin/v1/holds" };
-    pub const SETTLE_HOLD: Route = Route { method: "POST", path: "/admin/v1/holds/settle" };
-    pub const RELEASE_HOLD: Route = Route { method: "POST", path: "/admin/v1/holds/release" };
-    pub const LEDGER: Route = Route { method: "POST", path: "/admin/v1/ledger" };
-    pub const EXPORT_LEDGER: Route = Route { method: "POST", path: "/admin/v1/ledger/export" };
-    pub const START_UPSTREAM_CHECK: Route = Route { method: "POST", path: "/admin/v1/upstream-checks" };
-    pub const LOOKUP_UPSTREAM_CHECK: Route = Route { method: "POST", path: "/admin/v1/upstream-checks/lookup" };
-    pub const LIST_PRICE_REVIEWS: Route = Route { method: "POST", path: "/admin/v1/price-reviews" };
-    pub const CONFIRM_PRICE_REVIEW: Route = Route { method: "POST", path: "/admin/v1/price-reviews/confirm" };
-    pub const REJECT_PRICE_REVIEW: Route = Route { method: "POST", path: "/admin/v1/price-reviews/reject" };
+    pub const OPEN_ACCOUNT: Route = Route {
+        method: "POST",
+        path: "/admin/v1/accounts",
+    };
+    pub const CREDIT: Route = Route {
+        method: "POST",
+        path: "/admin/v1/credits",
+    };
+    pub const ISSUE_KEY: Route = Route {
+        method: "POST",
+        path: "/admin/v1/keys",
+    };
+    pub const REVOKE_KEY: Route = Route {
+        method: "POST",
+        path: "/admin/v1/keys/revoke",
+    };
+    pub const DISABLE_KEY: Route = Route {
+        method: "POST",
+        path: "/admin/v1/keys/disable",
+    };
+    pub const BALANCE: Route = Route {
+        method: "POST",
+        path: "/admin/v1/balances",
+    };
+    pub const USAGE: Route = Route {
+        method: "POST",
+        path: "/admin/v1/usage",
+    };
+    pub const LIST_HOLDS: Route = Route {
+        method: "POST",
+        path: "/admin/v1/holds",
+    };
+    pub const SETTLE_HOLD: Route = Route {
+        method: "POST",
+        path: "/admin/v1/holds/settle",
+    };
+    pub const RELEASE_HOLD: Route = Route {
+        method: "POST",
+        path: "/admin/v1/holds/release",
+    };
+    pub const LEDGER: Route = Route {
+        method: "POST",
+        path: "/admin/v1/ledger",
+    };
+    pub const EXPORT_LEDGER: Route = Route {
+        method: "POST",
+        path: "/admin/v1/ledger/export",
+    };
+    pub const START_UPSTREAM_CHECK: Route = Route {
+        method: "POST",
+        path: "/admin/v1/upstream-checks",
+    };
+    pub const LOOKUP_UPSTREAM_CHECK: Route = Route {
+        method: "POST",
+        path: "/admin/v1/upstream-checks/lookup",
+    };
+    pub const LIST_PRICE_REVIEWS: Route = Route {
+        method: "POST",
+        path: "/admin/v1/price-reviews",
+    };
+    pub const CONFIRM_PRICE_REVIEW: Route = Route {
+        method: "POST",
+        path: "/admin/v1/price-reviews/confirm",
+    };
+    pub const REJECT_PRICE_REVIEW: Route = Route {
+        method: "POST",
+        path: "/admin/v1/price-reviews/reject",
+    };
 }
 /// `POST /admin/v1/balances`。运营代查余额。
 pub use paths::BALANCE;
