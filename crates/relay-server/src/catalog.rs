@@ -8,10 +8,8 @@ use supply::ports::Catalog;
 /// 目录拒绝了这个模型，或读不出目录。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RouteError<E> {
-    /// 目录里没有这个模型，或这个模型已下架。
     #[error("unknown model")]
     UnknownModel,
-    /// 读取目录失败。没有查到渠道，不能按任何默认渠道继续。
     #[error("catalog storage failure")]
     Storage(E),
 }
