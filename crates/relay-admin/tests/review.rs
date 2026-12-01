@@ -1,16 +1,15 @@
 mod common;
-#[rustfmt::skip]
 mod cases {
     use super::common;
     use billing::model::{Direction, EntryRef, LedgerAccount};
     use kernel::model::{CreditId, UnixMillis};
     use relay_admin::{
-        AccountWire, EntryRefWire, ExportFormat, ExportLedgerRequest,
-        ExportLedgerResponse, LedgerAccountWire, LedgerDirection, LedgerLine,
-        LedgerQuery, LedgerResponse, LookupUpstreamCheck, MoneyWire, PriceReview,
-        PriceReviewAction, PriceReviewList, StartUpstreamCheck, UpstreamCheck,
-        CONFIRM_PRICE_REVIEW, EXPORT_LEDGER, LEDGER, LIST_PRICE_REVIEWS, LOOKUP_UPSTREAM_CHECK,
-        REJECT_PRICE_REVIEW, START_UPSTREAM_CHECK, CurrencyCode,
+        AccountWire, CurrencyCode, EntryRefWire, ExportFormat, ExportLedgerRequest,
+        ExportLedgerResponse, LedgerAccountWire, LedgerDirection, LedgerLine, LedgerQuery,
+        LedgerResponse, LookupUpstreamCheck, MoneyWire, PriceReview, PriceReviewAction,
+        PriceReviewList, StartUpstreamCheck, UpstreamCheck, CONFIRM_PRICE_REVIEW, EXPORT_LEDGER,
+        LEDGER, LIST_PRICE_REVIEWS, LOOKUP_UPSTREAM_CHECK, REJECT_PRICE_REVIEW,
+        START_UPSTREAM_CHECK,
     };
 
     fn line() -> LedgerLine {
@@ -19,7 +18,10 @@ mod cases {
             account: LedgerAccountWire::Available(AccountWire("a".to_owned())),
             key_id: None,
             direction: LedgerDirection::Credit,
-            amount: MoneyWire { currency: CurrencyCode::Cny, minor_units: 8 },
+            amount: MoneyWire {
+                currency: CurrencyCode::Cny,
+                minor_units: 8,
+            },
             at: 3,
         }
     }
@@ -32,21 +34,33 @@ mod cases {
         assert_ne!(CONFIRM_PRICE_REVIEW.path, REJECT_PRICE_REVIEW.path);
         assert!(CONFIRM_PRICE_REVIEW.path.ends_with("/confirm"));
         assert!(REJECT_PRICE_REVIEW.path.ends_with("/reject"));
-        for route in [LEDGER, EXPORT_LEDGER, START_UPSTREAM_CHECK, LOOKUP_UPSTREAM_CHECK, LIST_PRICE_REVIEWS] {
+        for route in [
+            LEDGER,
+            EXPORT_LEDGER,
+            START_UPSTREAM_CHECK,
+            LOOKUP_UPSTREAM_CHECK,
+            LIST_PRICE_REVIEWS,
+        ] {
             assert_eq!(route.method, "POST");
             assert!(route.path.starts_with("/admin/v1/"));
         }
         common::lock::<LedgerQuery>(r#"{"account":"a","since":1,"until":2}"#);
         common::lock::<LedgerLine>(LINE);
         common::lock::<LedgerResponse>(&format!(r#"{{"entries":[{LINE}]}}"#));
-        common::lock::<ExportLedgerRequest>(r#"{"account":"a","since":1,"until":2,"format":"json"}"#);
+        common::lock::<ExportLedgerRequest>(
+            r#"{"account":"a","since":1,"until":2,"format":"json"}"#,
+        );
         common::lock::<ExportLedgerResponse>(&format!(r#"{{"format":"json","entries":[{LINE}]}}"#));
-        common::rejects::<ExportLedgerRequest>(r#"{"account":"a","since":1,"until":2,"format":"pdf"}"#);
+        common::rejects::<ExportLedgerRequest>(
+            r#"{"account":"a","since":1,"until":2,"format":"pdf"}"#,
+        );
         common::rejects::<ExportFormat>(r#""csv""#);
         common::lock::<StartUpstreamCheck>("{}");
         common::reject_extra::<StartUpstreamCheck>("{}");
         common::lock::<LookupUpstreamCheck>(r#"{"id":"run"}"#);
-        common::lock::<UpstreamCheck>(r#"{"id":"run","state":"has_difference","items":[{"id":"d","state":"no_difference"}]}"#);
+        common::lock::<UpstreamCheck>(
+            r#"{"id":"run","state":"has_difference","items":[{"id":"d","state":"no_difference"}]}"#,
+        );
         common::lock::<PriceReviewList>(r#"{"items":[{"id":"p","state":"pending"}]}"#);
         common::lock::<PriceReviewAction>(r#"{"id":"p"}"#);
         common::reject_extra::<LedgerQuery>(r#"{"account":"a","since":1,"until":2}"#);
