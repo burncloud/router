@@ -70,6 +70,7 @@ fn commands_and_error_codes_match_next() {
         (ErrorCode::Overflow, 422, "overflow"),
         (ErrorCode::AccountUnavailable, 404, "account_unavailable"),
         (ErrorCode::Storage, 500, "storage"),
+        (ErrorCode::Unauthorized, 401, "unauthorized"),
     ];
     for (code, status, name) in rows {
         assert_eq!(code.status(), status);

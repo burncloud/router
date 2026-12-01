@@ -71,7 +71,7 @@ async fn http_and_shutdown() {
     let addr = bound.local_addr();
     let task = tokio::spawn(async move {
         bound
-            .serve(async move {
+            .serve(None, async move {
                 drop(rx.await);
             })
             .await
@@ -208,4 +208,179 @@ async fn exhausted_fds_do_not_panic() {
     drop(held);
     let raw = exchange(addr, GET).await;
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+}
+fn secret() -> String {
+    use std::hash::BuildHasher;
+    let a = std::hash::RandomState::new().hash_one(1_u8);
+    let b = std::hash::RandomState::new().hash_one(2_u8);
+    format!("adm-{a:016x}{b:016x}")
+}
+fn sha256_hex(token: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(token.as_bytes());
+    digest.iter().fold(String::new(), |mut hex, byte| {
+        use std::fmt::Write;
+        write!(hex, "{byte:02x}").unwrap();
+        hex
+    })
+}
+struct AdminFiles {
+    _hash: TempFile,
+    config: TempFile,
+}
+fn admin_files(hash_body: &str) -> AdminFiles {
+    let hash = TempFile::write("hash", hash_body);
+    let name = hash.0.file_name().unwrap().to_str().unwrap().to_owned();
+    let body = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential_sha256_file = \"{name}\"\n"
+    );
+    AdminFiles {
+        _hash: hash,
+        config: TempFile::write("admin", &body),
+    }
+}
+fn admin_request(path: &str, authorization: Option<&str>) -> String {
+    let header = authorization.map_or(String::new(), |value| format!("Authorization:{value}\r\n"));
+    format!(
+        "POST {path} HTTP/1.1\r\nHost:h\r\n{header}Content-Length:0\r\nConnection:close\r\n\r\n"
+    )
+}
+async fn assert_unauthorized(addr: SocketAddr, path: &str, authorization: Option<&str>) {
+    let raw = exchange(addr, &admin_request(path, authorization)).await;
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 401"), "{raw}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("www-authenticate: bearer"),
+        "{raw}"
+    );
+    let parsed: relay_admin::ErrorBody = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed.code, relay_admin::ErrorCode::Unauthorized);
+}
+#[test]
+fn admin_config_holds_only_hash() {
+    let token = secret();
+    let hex = sha256_hex(&token);
+    let files = admin_files(&format!("{}\n", hex.to_ascii_uppercase()));
+    let config = Config::load(&files.config.0).unwrap();
+    let credential = config.admin().unwrap();
+    assert!(credential.accepts(token.as_bytes()));
+    assert!(!credential.accepts(b"sk-customer"));
+    let shown = format!("{config:?}");
+    assert!(!shown.contains(&hex) && !shown.contains(&token), "{shown}");
+    assert!(load("[server]\nlisten = \"127.0.0.1:0\"\n")
+        .unwrap()
+        .admin()
+        .is_none());
+    let inline = format!("[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential = \"{token}\"\n");
+    let rejected = load(&inline).unwrap_err().to_string();
+    assert!(rejected.contains("credential"), "{rejected}");
+    let plus = format!("+{}", &hex[1..]);
+    for bad in [&hex[..63], "zz", &format!("{hex}00"), &token, &plus] {
+        let shown = Config::load(&admin_files(bad).config.0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            shown.contains("64 hex digits") && !shown.contains(bad),
+            "{shown}"
+        );
+    }
+    let missing = "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential_sha256_file = \"/nonexistent/relay.sha256\"\n";
+    assert!(load(missing)
+        .unwrap_err()
+        .to_string()
+        .contains("relay.sha256"));
+}
+#[tokio::test]
+async fn admin_requires_operator_credential() {
+    let token = secret();
+    let config = Config::load(&admin_files(&sha256_hex(&token)).config.0).unwrap();
+    for admin in [config.admin().cloned(), None] {
+        let configured = admin.is_some();
+        let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = bound.local_addr();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(bound.serve(admin, async move { drop(rx.await) }));
+        let good = format!("Bearer {token}");
+        let wrong = format!("Bearer {}", secret());
+        let basic = format!("Basic {token}");
+        let customer = "Bearer sk-customer-0123456789abcdef";
+        for path in [
+            relay_admin::ISSUE_KEY.path,
+            relay_admin::CREDIT.path,
+            "/admin",
+            "/admin/x",
+        ] {
+            for auth in [
+                None,
+                Some(wrong.as_str()),
+                Some(customer),
+                Some(basic.as_str()),
+            ] {
+                assert_unauthorized(addr, path, auth).await;
+            }
+            if configured {
+                let raw = exchange(addr, &admin_request(path, Some(&good))).await;
+                assert!(raw.starts_with("HTTP/1.1 404"), "{raw}");
+            } else {
+                assert_unauthorized(addr, path, Some(&good)).await;
+            }
+        }
+        assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
+        tx.send(()).unwrap();
+        assert!(tokio::time::timeout(LIMIT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok());
+    }
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn credential_not_in_process_output() {
+    use std::io::Read;
+    use std::process::Stdio;
+    let token = secret();
+    let hex = sha256_hex(&token);
+    let files = admin_files(&hex);
+    let mut command = Command::new(EXE);
+    command
+        .arg(&files.config.0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = Reap(Some(command.spawn().unwrap()));
+    let mut stderr = child.0.as_mut().unwrap().stderr.take().unwrap();
+    let mut stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
+    let mut first = Vec::new();
+    let mut byte = [0_u8; 1];
+    while first.last() != Some(&b'\n') && stdout.read(&mut byte).unwrap() == 1 {
+        first.push(byte[0]);
+    }
+    let line = String::from_utf8(first).unwrap();
+    let addr: SocketAddr = line
+        .trim()
+        .strip_prefix("listening on ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let good = format!("Bearer {token}");
+    let ok = exchange(addr, &admin_request("/admin/v1/keys", Some(&good))).await;
+    assert!(ok.starts_with("HTTP/1.1 404"), "{ok}");
+    assert_unauthorized(addr, "/admin/v1/keys", Some(&format!("Bearer {token}x"))).await;
+    let pid = child.0.as_ref().unwrap().id().to_string();
+    assert!(Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(wait_exit(&mut child).await.code(), Some(0));
+    let mut logged = line;
+    stdout.read_to_string(&mut logged).unwrap();
+    stderr.read_to_string(&mut logged).unwrap();
+    assert!(
+        !logged.contains(&token) && !logged.contains(&hex),
+        "{logged}"
+    );
 }
