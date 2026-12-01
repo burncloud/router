@@ -1,4 +1,4 @@
-//! 按模型在目录里查渠道。`Routes` 包装 next 的 [`Catalog`]，按模型原文精确匹配。`listen` 与 `Bound::serve` 不装配本模块，只注册 `/healthz`。
+//! 按模型在目录里查渠道。`Routes` 包装 next 的 [`Catalog`]，按模型原文精确匹配。函数 `listen` 先 `Bound::bind` 再调用 `Bound::serve`，本身不注册路由；唯一路由 `/healthz` 由 `Bound::serve` 注册；两者均不装配本模块。
 
 use kernel::model::ModelId;
 use supply::errors::{CatalogError, CatalogRejection};
