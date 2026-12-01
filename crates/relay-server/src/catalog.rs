@@ -1,4 +1,4 @@
-//! 按模型在目录里查渠道。网关服务启动时用它装配 next 的 [`Catalog`]，请求进来时按模型原文精确匹配。
+//! 按模型在目录里查渠道。`Routes` 包装 next 的 [`Catalog`]，按模型原文精确匹配。`listen` 与 `Bound::serve` 不装配本模块，只注册 `/healthz`。
 
 use kernel::model::ModelId;
 use supply::errors::{CatalogError, CatalogRejection};
@@ -14,8 +14,7 @@ pub enum RouteError<E> {
     Storage(E),
 }
 
-/// 网关服务启动时装配的模型目录。生产用 `supply-postgres` 的 `PostgresCatalog`，
-/// 测试用内存替身。
+/// 包装一个 [`Catalog`] 的模型目录。
 #[derive(Debug, Clone)]
 pub struct Routes<C> {
     catalog: C,

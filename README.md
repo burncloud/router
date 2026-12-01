@@ -20,7 +20,7 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 
 运营管理接口鉴权：可选的 `[admin]` 里 `credential_sha256_file = "<路径>"` 引用一个文件，内容是运营凭证 SHA-256 的 64 位十六进制（大小写均可，首尾空白忽略），相对路径按配置文件所在目录解析。配置和进程里只有哈希，没有明文；`[admin]` 拒绝未知字段，不能内联凭证。路径是 `/admin` 或以 `/admin/` 开头的请求必须带 `Authorization: Bearer <运营凭证>`，服务端算 SHA-256 后用常量时间与配置的哈希比较。没带、格式不对、凭证错误、带的是客户 API key，或者没配 `[admin]`，都返回 401、`www-authenticate: Bearer`，正文 `{"code":"unauthorized"}`（`relay_admin::ErrorCode::Unauthorized`）。通过鉴权后目前没有处理器，返回 404。服务不记录请求头，凭证和哈希都不进日志。哈希文件读不到或内容不合法时启动失败，错误里只有文件路径。生成哈希：`printf %s "$TOKEN" | sha256sum | cut -d' ' -f1 > admin.sha256`。
 
-模型目录：`relay_server::catalog::Routes::new` 装配一个 next 的 `Catalog`，生产用 `supply-postgres` 的 `PostgresCatalog`，也可以用任何实现。`resolve` 按模型原文精确匹配到一个渠道，不做前缀、别名或大小写回退。目录里没有这个模型或已下架时返回 `RouteError::UnknownModel`，读目录失败时返回 `RouteError::Storage`，都不回退到别的渠道。
+模型目录：`relay_server::catalog::Routes` 包装一个 next 的 `Catalog`（通过 `Routes::new` 构造）。`resolve` 按模型原文精确匹配到一个渠道，不做前缀、别名或大小写回退；目录里没有这个模型或已下架时返回 `RouteError::UnknownModel`，读目录失败时返回 `RouteError::Storage`，都不回退到别的渠道。`listen` 与 `Bound::serve` 不装配目录，只注册 `/healthz`。
 
 计费装配：`relay_server::billing::connect` 连接 Postgres、执行 billing 的迁移，返回 billing 的 `PostgresWallet`，网关服务用它做冻结、结算、释放和开户入账。连接串由调用方传入，不写进配置文件。只收 USD；结算超过冻结额时由网关按冻结额封顶。Postgres 测试需要 `DATABASE_URL`，本机没有时跳过，CI 通过 `postgres: true` 提供。
 
