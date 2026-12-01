@@ -19,6 +19,9 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 `relay-server <配置文件>` 启动。参数个数不对时向 stderr 打印用法，退出码 2。不读环境变量。配置是 TOML，`[server]` 里的 `listen = "127.0.0.1:8080"`，以及下面说的可选 `[admin]`。`listen` 必填，是套接字地址，允许端口 0。顶层、`[server]` 和 `[admin]` 都拒绝未知字段。缺字段、地址不合法或文件读不到时，进程把错误打到 stderr 并以非 0 退出。绑定成功后向 stdout 打印 `listening on <实际地址>`（端口 0 时是系统分配的端口）。`GET /healthz` 返回 200，`content-type: text/plain; charset=utf-8`，正文 `ok`。收到 Ctrl-C 或 SIGTERM 后不再接受新连接，处理完已在进行的请求，退出码 0。
 
 运营管理接口鉴权：可选的 `[admin]` 里 `credential_sha256_file = "<路径>"` 引用一个文件，内容是运营凭证 SHA-256 的 64 位十六进制（大小写均可，首尾空白忽略），相对路径按配置文件所在目录解析。配置和进程里只有哈希，没有明文；`[admin]` 拒绝未知字段，不能内联凭证。路径是 `/admin` 或以 `/admin/` 开头的请求必须带 `Authorization: Bearer <运营凭证>`，服务端算 SHA-256 后用常量时间与配置的哈希比较。没带、格式不对、凭证错误、带的是客户 API key，或者没配 `[admin]`，都返回 401、`www-authenticate: Bearer`，正文 `{"code":"unauthorized"}`（`relay_admin::ErrorCode::Unauthorized`）。通过鉴权后目前没有处理器，返回 404。服务不记录请求头，凭证和哈希都不进日志。哈希文件读不到或内容不合法时启动失败，错误里只有文件路径。生成哈希：`printf %s "$TOKEN" | sha256sum | cut -d' ' -f1 > admin.sha256`。
+
+模型目录：`relay_server::catalog::Routes::new` 装配一个 next 的 `Catalog`，生产用 `supply-postgres` 的 `PostgresCatalog`，也可以用任何实现。`resolve` 按模型原文精确匹配到一个渠道，不做前缀、别名或大小写回退。目录里没有这个模型或已下架时返回 `RouteError::UnknownModel`，读目录失败时返回 `RouteError::Storage`，都不回退到别的渠道。
+
 ## relay-openai
 
 `OpenAiChat::new` 接收允许的模型和各自的最大输出 token 数。模型名按原样精确匹配，区分大小写，不做前缀或别名回退。
