@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,7 +13,6 @@ use axum::routing::get;
 use axum::Router;
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use toml::de::Error as TomlError;
 mod admin;
 pub use admin::AdminCredential;
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,17 +32,18 @@ impl Config {
     }
     /// # Errors
     /// 文件或其引用的凭证哈希文件读不到，TOML 不合法，或哈希文件不是 64 位十六进制。
+    /// 解析错误只给出出错位置，不回显配置值。
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        let parsed: ConfigFile = toml::from_str(&text).map_err(|mut source| {
-            source.set_input(None);
-            ConfigError::Parse {
-                path: path.to_path_buf(),
-                source,
-            }
+        let parsed: ConfigFile = toml::from_str(&text).map_err(|error| {
+            let path = path.to_path_buf();
+            let Some((line, column)) = position(&text, error.span()) else {
+                return ConfigError::Parse { path };
+            };
+            ConfigError::ParseAt { path, line, column }
         })?;
         let admin = parsed
             .admin
@@ -58,10 +59,22 @@ impl Config {
 pub enum ConfigError {
     #[error("failed to read config {path}: {source}")]
     Read { path: PathBuf, source: io::Error },
-    #[error("failed to parse config {path}: {source}")]
-    Parse { path: PathBuf, source: TomlError },
+    #[error("failed to parse config {path}")]
+    Parse { path: PathBuf },
+    #[error("failed to parse config {path} at line {line} column {column}")]
+    ParseAt {
+        path: PathBuf,
+        line: u32,
+        column: u32,
+    },
     #[error("admin credential hash file {path} must contain 64 hex digits")]
     Credential { path: PathBuf },
+}
+fn position(text: &str, span: Option<Range<usize>>) -> Option<(u32, u32)> {
+    let before = text.get(..span?.start)?;
+    let line = before.matches('\n').count() + 1;
+    let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+    Some((u32::try_from(line).ok()?, u32::try_from(column).ok()?))
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

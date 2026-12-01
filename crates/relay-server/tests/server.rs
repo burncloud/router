@@ -49,14 +49,25 @@ async fn exchange(addr: SocketAddr, request: &str) -> String {
 fn config_file() {
     let config = load("[server]\nlisten = \"127.0.0.1:8080\"\n").unwrap();
     assert_eq!(config.listen(), SocketAddr::from(([127, 0, 0, 1], 8080)));
-    let top = load("not_a_field = 1\n[server]\nlisten = \"127.0.0.1:8080\"\n").unwrap_err();
-    assert!(top.to_string().contains("not_a_field"), "{top}");
-    let nested = load("[server]\nlisten = \"127.0.0.1:8080\"\nnot_a_field = 1\n").unwrap_err();
-    assert!(nested.to_string().contains("not_a_field"), "{nested}");
-    let absent = load("[server]\n").unwrap_err();
-    assert!(absent.to_string().contains("listen"), "{absent}");
-    let bad_addr = load("[server]\nlisten = \"not-an-address\"\n").unwrap_err();
-    assert!(bad_addr.to_string().contains("listen"), "{bad_addr}");
+    let top = load("not_a_field = 1\n[server]\nlisten = \"127.0.0.1:8080\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(top.contains("failed to parse config"), "{top}");
+    assert!(!top.contains("not_a_field"), "{top}");
+    let nested = load("[server]\nlisten = \"127.0.0.1:8080\"\nnot_a_field = 1\n")
+        .unwrap_err()
+        .to_string();
+    assert!(nested.contains("failed to parse config"), "{nested}");
+    assert!(!nested.contains("not_a_field"), "{nested}");
+    let absent = load("[server]\n").unwrap_err().to_string();
+    assert!(absent.contains("failed to parse config"), "{absent}");
+    assert!(!absent.contains("listen"), "{absent}");
+    let bad_addr = load("[server]\nlisten = \"not-an-address\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(bad_addr.contains("failed to parse config"), "{bad_addr}");
+    assert!(bad_addr.contains("line 2 column "), "{bad_addr}");
+    assert!(!bad_addr.contains("not-an-address"), "{bad_addr}");
     let path = std::env::temp_dir().join(format!("relay-absent-{}.toml", std::process::id()));
     let missing = Config::load(&path).unwrap_err();
     let shown = missing.to_string();
@@ -107,7 +118,8 @@ fn process_exits() {
     let output = run(&[bad_file.0.as_os_str()]);
     assert_ne!(output.status.code(), Some(0));
     let err = String::from_utf8(output.stderr).unwrap();
-    assert!(err.contains("not_a_field"), "{err}");
+    assert!(err.contains("failed to parse config"), "{err}");
+    assert!(!err.contains("not_a_field"), "{err}");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let body = format!("[server]\nlisten = \"127.0.0.1:{port}\"\n");
@@ -125,8 +137,33 @@ fn inline_credential_not_in_process_output() {
     assert_ne!(output.status.code(), Some(0));
     let mut shown = String::from_utf8(output.stderr).unwrap();
     shown.push_str(&String::from_utf8(output.stdout).unwrap());
-    assert!(shown.contains("credential"), "field name missing");
+    assert!(shown.contains("failed to parse config"), "{shown}");
     assert!(!shown.contains(&token), "credential leaked into output");
+}
+#[test]
+fn config_values_not_in_process_output() {
+    {
+        let token = secret();
+        let body = format!("admin = \"{token}\"\n[server]\nlisten = \"127.0.0.1:0\"\n");
+        let file = TempFile::write("admin-string", &body);
+        let output = run(&[file.0.as_os_str()]);
+        assert_ne!(output.status.code(), Some(0));
+        let mut shown = String::from_utf8(output.stderr).unwrap();
+        shown.push_str(&String::from_utf8(output.stdout).unwrap());
+        assert!(shown.contains("failed to parse config"), "{shown}");
+        assert!(!shown.contains(&token), "config value leaked into output");
+    }
+    {
+        let token = secret();
+        let body = format!("[server]\nlisten = \"{token}\"\n");
+        let file = TempFile::write("bad-listen", &body);
+        let output = run(&[file.0.as_os_str()]);
+        assert_ne!(output.status.code(), Some(0));
+        let mut shown = String::from_utf8(output.stderr).unwrap();
+        shown.push_str(&String::from_utf8(output.stdout).unwrap());
+        assert!(shown.contains("failed to parse config"), "{shown}");
+        assert!(!shown.contains(&token), "config value leaked into output");
+    }
 }
 #[cfg(unix)]
 struct Reap(Option<std::process::Child>);
@@ -287,7 +324,7 @@ fn admin_config_holds_only_hash() {
         .is_none());
     let inline = format!("[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential = \"{token}\"\n");
     let rejected = load(&inline).unwrap_err().to_string();
-    assert!(rejected.contains("credential"), "field name missing");
+    assert!(rejected.contains("failed to parse config"), "{rejected}");
     assert!(!rejected.contains(&token), "credential leaked into error");
     let plus = format!("+{}", &hex[1..]);
     for bad in [&hex[..63], "zz", &format!("{hex}00"), &token, &plus] {
