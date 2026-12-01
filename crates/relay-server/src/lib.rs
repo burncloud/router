@@ -7,6 +7,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ::billing::ports::Funding;
+use ::identity::ports::KeyLifecycle;
+
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
@@ -14,9 +17,10 @@ use axum::Router;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 mod admin;
-pub use admin::AdminCredential;
+pub use admin::{AdminCredential, AdminServices};
 pub mod billing;
 pub mod catalog;
+pub mod identity;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     listen: SocketAddr,
@@ -136,6 +140,31 @@ impl Bound {
     {
         let guard = from_fn_with_state(Arc::new(admin), admin::guard);
         let app = Router::new().route("/healthz", get(healthz)).layer(guard);
+        axum::serve(self.listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .map_err(ServeError::Serve)
+    }
+    /// 注册 `/healthz` 和 `/admin/v1/{accounts,credits,keys}` 并提供服务。
+    /// `/admin` 和 `/admin/` 下的请求要带 `Authorization: Bearer <运营凭证>`，否则 401。
+    ///
+    /// # Errors
+    /// `axum::serve` 失败时返回 `ServeError::Serve`。
+    pub async fn serve_admin<F, K, S>(
+        self,
+        admin: Option<AdminCredential>,
+        services: AdminServices<F, K>,
+        shutdown: S,
+    ) -> Result<(), ServeError>
+    where
+        F: Funding + Send + Sync + 'static,
+        K: KeyLifecycle + Send + Sync + 'static,
+        S: Future<Output = ()> + Send + 'static,
+    {
+        let guard = from_fn_with_state(Arc::new(admin), admin::guard);
+        let app = admin::routes(services)
+            .route("/healthz", get(healthz))
+            .layer(guard);
         axum::serve(self.listener, app)
             .with_graceful_shutdown(shutdown)
             .await
