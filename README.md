@@ -82,4 +82,6 @@ RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --no-deps --all-featur
 cargo vet --locked
 ```
 
+上述命令与 CI 只覆盖根 workspace（`crates/*`），不覆盖 `baseline/harness` 和 `baseline/tool`。`baseline/harness` 引用未入库的 `baseline/harness/old/common.rs`（由 `baseline-tool` 运行时复制），不在干净检出下单独执行 `cargo fmt --manifest-path baseline/harness/Cargo.toml --check`；检查规则见 `baseline/README.md`。
+
 CI 调用 [burncloud/ci](https://github.com/burncloud/ci) 的共享工作流 `rust.yml@latest`。`.github/`、`supply-chain/`、`rust-toolchain.toml` 和各 `Cargo.toml` 的 `lints` 是受保护路径，改动需要管理员在 pull request 里 bypass。
