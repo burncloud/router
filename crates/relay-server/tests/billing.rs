@@ -1,6 +1,7 @@
 #![deny(warnings)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use billing::errors::{FundingError, FundingRejection, WalletError};
@@ -34,6 +35,7 @@ fn database_url() -> Option<String> {
     }
 }
 
+#[derive(Clone)]
 struct SchemaName(String);
 
 impl SchemaName {
@@ -58,14 +60,17 @@ struct SchemaGuard {
 
 impl SchemaGuard {
     async fn cleanup(mut self) {
-        let schema = self.schema.take().expect("active schema");
         if let Some(pool) = self.pool.take() {
             pool.close().await;
         }
         let mut admin = ok(PgConnection::connect(&self.url).await);
-        assert!(ok(schema_exists(&mut admin, &schema).await));
-        ok(drop_schema(&mut admin, &schema).await);
-        assert!(!ok(schema_exists(&mut admin, &schema).await));
+        {
+            let schema = self.schema.as_ref().expect("active schema");
+            assert!(ok(schema_exists(&mut admin, schema).await));
+            ok(drop_schema(&mut admin, schema).await);
+            assert!(!ok(schema_exists(&mut admin, schema).await));
+        }
+        self.schema = None;
         ok(admin.close().await);
     }
 }
@@ -108,7 +113,20 @@ fn next_schema() -> SchemaName {
     ))
 }
 
+static FAIL_DROP_SCHEMA: Mutex<Option<String>> = Mutex::new(None);
+
+fn take_fail_drop(schema: &SchemaName) -> bool {
+    FAIL_DROP_SCHEMA
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take_if(|name| name == &schema.0)
+        .is_some()
+}
+
 async fn drop_schema(admin: &mut PgConnection, schema: &SchemaName) -> sqlx::Result<()> {
+    if take_fail_drop(schema) {
+        return Err(sqlx::Error::Protocol(String::from("injected drop failure")));
+    }
     let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", schema.0);
     sqlx::query(sqlx::AssertSqlSafe(sql)).execute(admin).await?;
     Ok(())
@@ -383,4 +401,21 @@ async fn the_service_connects_and_migrates_postgres() {
             .await,
         Err(WalletError::Storage(PostgresError::MissingBalance))
     ));
+}
+
+#[tokio::test]
+async fn drop_cleans_up_schema_when_cleanup_panics() {
+    let Some(url) = database_url() else { return };
+    let (guard, _) = schema_pool(&url).await;
+    let schema = guard.schema.as_ref().expect("active schema").clone();
+    *FAIL_DROP_SCHEMA
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(schema.0.clone());
+    let joined = tokio::spawn(guard.cleanup()).await;
+    let leftover = take_fail_drop(&schema);
+    assert!(joined.expect_err("cleanup should panic").is_panic());
+    assert!(!leftover);
+    let mut admin = ok(PgConnection::connect(&url).await);
+    assert!(!ok(schema_exists(&mut admin, &schema).await));
+    ok(admin.close().await);
 }
