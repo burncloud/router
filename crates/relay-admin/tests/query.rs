@@ -66,7 +66,7 @@ mod cases {
         common::rejects::<QuoteWire>(r#"{"priced":{"currency":"USD","minor_units":1,"z":1}}"#);
     }
     #[test]
-    fn converts_and_errors() {
+    fn requests_convert_to_domain_values() {
         let (account, currency) = BalanceRequest {
             account: AccountWire("a".to_owned()),
             currency: CurrencyCode::Cny,
@@ -95,10 +95,16 @@ mod cases {
             .to_key(),
             KeyId("k".to_owned())
         );
+    }
+    #[test]
+    fn hold_wire_and_pending_hold_roundtrip() {
         let pending = PendingHold::from(hold());
         assert_eq!(pending.hold, HoldId("h".to_owned()));
         assert_eq!(pending.request, RequestId("r".to_owned()));
         assert_eq!(HoldWire::from(pending.clone()).created_at, 7);
+    }
+    #[test]
+    fn suspended_settle_unfinished_converts() {
         let suspended = Suspended::from(SuspendedWire::SettleUnfinished {
             hold: hold(),
             amount: MoneyWire {
@@ -109,6 +115,9 @@ mod cases {
         assert!(
             matches!(suspended, Suspended::SettleUnfinished { amount, .. } if amount.minor_units == 2)
         );
+    }
+    #[test]
+    fn quote_wire_priced_converts_to_reconcile_quote() {
         assert_eq!(
             ReconcileQuote::from(QuoteWire::Priced(MoneyWire {
                 currency: CurrencyCode::Usd,
@@ -119,6 +128,9 @@ mod cases {
                 minor_units: 3
             })
         );
+    }
+    #[test]
+    fn hold_requests_convert_to_settle_and_release() {
         let (pending, quote) = SettleHoldRequest {
             hold: hold(),
             quote: QuoteWire::Missing,
@@ -132,6 +144,9 @@ mod cases {
             ReleaseHoldRequest { hold: hold() }.to_release().key,
             KeyId("k".to_owned())
         );
+    }
+    #[test]
+    fn balance_response_from_money() {
         assert_eq!(
             BalanceResponse::from(Money {
                 currency: Currency::Usd,
@@ -141,6 +156,9 @@ mod cases {
             .minor_units,
             0
         );
+    }
+    #[test]
+    fn error_code_status_name_and_json_roundtrip() {
         let rows = [
             (ErrorCode::UnknownKey, 404, "unknown_key"),
             (ErrorCode::AlreadyInactive, 409, "already_inactive"),
@@ -169,6 +187,9 @@ mod cases {
             assert!(status < 500);
             common::roundtrip(&ErrorBody { code }, &format!(r#"{{"code":"{name}"}}"#));
         }
+    }
+    #[test]
+    fn error_code_from_billing_wallet_and_reconcile_errors() {
         assert_eq!(
             ErrorCode::from(BillingRejection::HoldMismatch),
             ErrorCode::HoldMismatch
