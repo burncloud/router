@@ -6,7 +6,6 @@
 //!
 //! 用法：`old-relay-baseline <out.json> <raw.log>`，需要环境变量 `OLD_COMMIT`（40 位 SHA）。
 
-#[rustfmt::skip]
 #[path = "../old/common.rs"]
 #[allow(
     unused_imports,
