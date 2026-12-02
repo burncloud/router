@@ -105,7 +105,10 @@ impl Funding for MemoryAdmin {
         amount: Money,
     ) -> impl Future<Output = Result<Credited, FundingError<Self::Error>>> {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.accounts.contains(&(account.0.clone(), amount.currency)) {
+        if !state
+            .accounts
+            .contains(&(account.0.clone(), amount.currency))
+        {
             return std::future::ready(Err(FundingError::Rejected(FundingRejection::NotOpened)));
         }
         let key = (account.0.clone(), credit.0.clone());
@@ -231,7 +234,12 @@ async fn open_credit_and_issue_key_succeed_without_leaking_credentials() -> Test
     let server = Server::start(&token, Arc::clone(&backend)).await?;
     let secrets = [token.as_str()];
 
-    let out = run_cli(&["open-account", "alice", "USD"], Some(&server.url), Some(&token)).await?;
+    let out = run_cli(
+        &["open-account", "alice", "USD"],
+        Some(&server.url),
+        Some(&token),
+    )
+    .await?;
     assert!(out.status.success());
     let (stdout, _) = check_redacted(&out, &secrets)?;
     let opened: OpenAccountResponse = serde_json::from_str(stdout.trim())?;
@@ -275,10 +283,11 @@ async fn open_credit_and_issue_key_succeed_without_leaking_credentials() -> Test
     assert_eq!(issued.plaintext, "sk-live-1");
     assert_eq!(issued.prefix, "sk-live-1");
 
-    let state = backend.0.lock().unwrap_or_else(PoisonError::into_inner);
-    let key = ("alice".to_owned(), "d1".to_owned());
-    let recorded = state.credits.get(&key).copied();
-    drop(state);
+    let recorded = {
+        let state = backend.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = ("alice".to_owned(), "d1".to_owned());
+        state.credits.get(&key).copied()
+    };
     assert_eq!(
         recorded,
         Some(Money {
@@ -306,7 +315,12 @@ async fn rejects_cli_token_flag_bad_auth_and_invalid_inputs() -> TestResult {
     assert_eq!(out.status.code(), Some(1));
     check_redacted(&out, &secrets)?;
 
-    let out = run_cli(&["open-account", "a", "USD"], Some(&server.url), Some(&wrong)).await?;
+    let out = run_cli(
+        &["open-account", "a", "USD"],
+        Some(&server.url),
+        Some(&wrong),
+    )
+    .await?;
     assert_eq!(out.status.code(), Some(1));
     let (_, stderr) = check_redacted(&out, &secrets)?;
     assert!(stderr.contains("401") && stderr.contains("unauthorized"));
