@@ -20,3 +20,5 @@ jobs:
     uses: burncloud/ci/.github/workflows/rust.yml@latest
     with:
       postgres: true
+      run-proptest: true
+      run-mutants: true
