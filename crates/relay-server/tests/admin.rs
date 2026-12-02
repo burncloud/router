@@ -438,7 +438,7 @@ async fn rejects_bad_auth_invalid_body_and_storage_errors() -> TestResult {
         let configured = admin.is_some();
         let services =
             AdminServices::new(Arc::clone(&stub), Arc::clone(&stub)).with_wallet(Arc::clone(&stub));
-        let server = Server::start(admin, services).await?;
+        let server = Server::start(admin, services.clone()).await?;
         let client = Client {
             addr: server.addr,
             auth: auth.clone(),

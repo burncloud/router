@@ -187,7 +187,7 @@ impl<F, K> Clone for AdminServices<F, K> {
         Self {
             funding: Arc::clone(&self.funding),
             keys: Arc::clone(&self.keys),
-            holds: self.holds.clone(),
+            holds: self.holds.as_ref().map(|h| AssertUnwindSafe(h.0.clone())),
         }
     }
 }
