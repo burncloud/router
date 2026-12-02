@@ -348,37 +348,60 @@ impl KeyLifecycle for FailingBackend {
     }
 }
 
-type WErr = WalletError<FakeError>;
+type WOut<T> = Result<T, WalletError<FakeError>>;
+
+fn w_err<T>() -> std::future::Ready<WOut<T>> {
+    std::future::ready(Err(WalletError::Storage(FakeError)))
+}
 
 impl Wallet for FailingBackend {
     type Error = FakeError;
-    async fn balance(&self, _: &AccountId, _: Currency) -> Result<Money, WErr> {
-        Err(WalletError::Storage(FakeError))
+    fn balance(&self, _: &AccountId, _: Currency) -> impl Future<Output = WOut<Money>> + Send {
+        w_err()
     }
-    async fn hold(
+    fn hold(
         &self,
         _: &AccountId,
         _: &RequestId,
         _: &KeyId,
         _: Option<KeyCap>,
         _: Money,
-    ) -> Result<HoldId, WErr> {
-        Err(WalletError::Storage(FakeError))
+    ) -> impl Future<Output = WOut<HoldId>> + Send {
+        w_err()
     }
-    async fn settle(&self, _: &AccountId, _: &RequestId, _: &HoldId, _: Money) -> Result<(), WErr> {
-        Err(WalletError::Storage(FakeError))
+    fn settle(
+        &self,
+        _: &AccountId,
+        _: &RequestId,
+        _: &HoldId,
+        _: Money,
+    ) -> impl Future<Output = WOut<()>> + Send {
+        w_err()
     }
-    async fn release(&self, _: &AccountId, _: &RequestId, _: &HoldId) -> Result<(), WErr> {
-        Err(WalletError::Storage(FakeError))
+    fn release(
+        &self,
+        _: &AccountId,
+        _: &RequestId,
+        _: &HoldId,
+    ) -> impl Future<Output = WOut<()>> + Send {
+        w_err()
     }
-    async fn held(&self, _: &AccountId, _: &RequestId) -> Result<Money, WErr> {
-        Err(WalletError::Storage(FakeError))
+    fn held(&self, _: &AccountId, _: &RequestId) -> impl Future<Output = WOut<Money>> + Send {
+        w_err()
     }
-    async fn spent(&self, _: &KeyId, _: Currency, _: UnixMillis) -> Result<Money, WErr> {
-        Err(WalletError::Storage(FakeError))
+    fn spent(
+        &self,
+        _: &KeyId,
+        _: Currency,
+        _: UnixMillis,
+    ) -> impl Future<Output = WOut<Money>> + Send {
+        w_err()
     }
-    async fn open_holds_created_before(&self, _: UnixMillis) -> Result<Vec<PendingHold>, WErr> {
-        Err(WalletError::Storage(FakeError))
+    fn open_holds_created_before(
+        &self,
+        _: UnixMillis,
+    ) -> impl Future<Output = WOut<Vec<PendingHold>>> + Send {
+        w_err()
     }
 }
 
@@ -813,7 +836,7 @@ async fn check_hold_rejections(
 
     let unknown = sample_hold("missing-hold", "req-missing");
     let mut wrong_id = hold_1.clone();
-    wrong_id.hold_id = "wrong-hold".to_owned();
+    "wrong-hold".clone_into(&mut wrong_id.hold_id);
     let p = QuoteWire::Priced;
     settle_err(client, &unknown, p(usd_wire(10)), E::HoldNotFound).await?;
     release_err(client, &unknown, E::HoldNotFound).await?;
@@ -875,7 +898,7 @@ async fn check_hold_settle_and_release(
     let resp = client.ok(RELEASE_HOLD.path, &rel_2).await?;
     let released: ReleaseHoldResponse = serde_json::from_str(&resp)?;
     assert_eq!(released.hold_id, hold_2.hold_id);
-    assert!(list_holds(client).await?.is_empty());
+    assert_eq!(list_holds(client).await?, Vec::<HoldWire>::new());
     let bal = wallet
         .balance(&alice, Currency::Usd)
         .await
@@ -952,7 +975,7 @@ async fn run_holds_flow(
     client.ok(CREDIT.path, &dep).await?;
     let issued_body = client.ok(ISSUE_KEY.path, r#"{"account":"alice"}"#).await?;
     let issued: IssuedBody = serde_json::from_str(&issued_body)?;
-    assert!(list_holds(client).await?.is_empty());
+    assert_eq!(list_holds(client).await?, Vec::<HoldWire>::new());
 
     let alice = AccountId("alice".to_owned());
     let key = KeyId(issued.key_id.clone());
