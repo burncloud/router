@@ -146,6 +146,8 @@ impl Bound {
             .map_err(ServeError::Serve)
     }
     /// 注册 `/healthz` 和 `/admin/v1/{accounts,credits,keys}` 并提供服务。
+    /// 装配 `AdminServices::with_wallet` 时同时注册 `/admin/v1/holds`、`/admin/v1/holds/settle`、
+    /// `/admin/v1/holds/release`。
     /// `/admin` 和 `/admin/` 下的请求要带 `Authorization: Bearer <运营凭证>`，否则 401。
     ///
     /// # Errors

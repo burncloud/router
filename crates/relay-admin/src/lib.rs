@@ -363,8 +363,8 @@ mod ops;
 mod review;
 pub use ops::model::{
     BalanceRequest, BalanceResponse, HoldWire, KeyStateRequest, KeyStateResponse, ListHoldsRequest,
-    ListHoldsResponse, QuoteWire, ReleaseHoldRequest, SettleHoldRequest, SuspendedWire,
-    UsageRequest, UsageResponse,
+    ListHoldsResponse, QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse, SettleHoldRequest,
+    SettleHoldResponse, SuspendedWire, UsageRequest, UsageResponse,
 };
 pub use review::model::{
     DifferenceItem, DifferenceState, EntryRefWire, ExportFormat, ExportLedgerRequest,

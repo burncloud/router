@@ -6,9 +6,10 @@ mod cases {
     use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
     use relay_admin::{
         AccountWire, BalanceRequest, BalanceResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
-        KeyIdWire, KeyStateRequest, ListHoldsRequest, MoneyWire, QuoteWire, ReleaseHoldRequest,
-        SettleHoldRequest, SuspendedWire, UsageRequest, UsageResponse, BALANCE, DISABLE_KEY,
-        LIST_HOLDS, RELEASE_HOLD, REVOKE_KEY, SETTLE_HOLD, USAGE,
+        KeyIdWire, KeyStateRequest, ListHoldsRequest, ListHoldsResponse, MoneyWire, QuoteWire,
+        ReleaseHoldRequest, ReleaseHoldResponse, SettleHoldRequest, SettleHoldResponse,
+        SuspendedWire, UsageRequest, UsageResponse, BALANCE, DISABLE_KEY, LIST_HOLDS, RELEASE_HOLD,
+        REVOKE_KEY, SETTLE_HOLD, USAGE,
     };
     use runtime::errors::ReconcileError;
     use runtime::model::{ReconcileQuote, Suspended};
@@ -58,12 +59,25 @@ mod cases {
         common::roundtrip(&QuoteWire::Missing, r#""missing""#);
         common::lock::<QuoteWire>(r#"{"priced":{"currency":"USD","minor_units":3}}"#);
         common::lock::<ListHoldsRequest>("{}");
+        common::lock::<ListHoldsResponse>(&format!(
+            r#"{{"holds":[{{"usage_unreadable":{HOLD}}}]}}"#
+        ));
         common::lock::<SettleHoldRequest>(&format!(r#"{{"hold":{HOLD},"quote":"zero"}}"#));
+        common::lock::<SettleHoldResponse>(
+            r#"{"hold_id":"h","amount":{"currency":"USD","minor_units":2}}"#,
+        );
         common::lock::<ReleaseHoldRequest>(&format!(r#"{{"hold":{HOLD}}}"#));
+        common::lock::<ReleaseHoldResponse>(r#"{"hold_id":"h"}"#);
         common::reject_extra::<ListHoldsRequest>("{}");
         common::reject_extra::<BalanceRequest>(r#"{"account":"a","currency":"USD"}"#);
         common::reject_extra::<UsageRequest>(r#"{"key_id":"k","currency":"USD","since":1}"#);
         common::rejects::<QuoteWire>(r#"{"priced":{"currency":"USD","minor_units":1,"z":1}}"#);
+        common::rejects::<SettleHoldResponse>(
+            r#"{"hold_id":"h","amount":{"currency":"USD","minor_units":1.5}}"#,
+        );
+        common::rejects::<SettleHoldResponse>(
+            r#"{"hold_id":"h","amount":{"currency":"USD","minor_units":-1}}"#,
+        );
     }
     #[test]
     fn requests_convert_to_domain_values() {
@@ -102,6 +116,27 @@ mod cases {
         assert_eq!(pending.hold, HoldId("h".to_owned()));
         assert_eq!(pending.request, RequestId("r".to_owned()));
         assert_eq!(HoldWire::from(pending.clone()).created_at, 7);
+    }
+    #[test]
+    fn suspended_hold_accessor_returns_inner_hold_for_each_variant() {
+        let mut h1 = hold();
+        h1.hold_id = "h1".to_owned();
+        let mut h2 = hold();
+        h2.hold_id = "h2".to_owned();
+        let mut h3 = hold();
+        h3.hold_id = "h3".to_owned();
+        let u = SuspendedWire::UsageUnreadable(h1.clone());
+        let s = SuspendedWire::SettleUnfinished {
+            hold: h2.clone(),
+            amount: MoneyWire {
+                currency: CurrencyCode::Usd,
+                minor_units: 2,
+            },
+        };
+        let r = SuspendedWire::ReleaseUnfinished(h3.clone());
+        assert_eq!(u.hold(), &h1);
+        assert_eq!(s.hold(), &h2);
+        assert_eq!(r.hold(), &h3);
     }
     #[test]
     fn suspended_settle_unfinished_converts() {
