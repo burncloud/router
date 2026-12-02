@@ -1023,6 +1023,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "relay-cli"
+version = "0.6.0"
+dependencies = [
+ "billing 0.6.0",
+ "httparse",
+ "identity 0.7.0",
+ "kernel 0.5.0",
+ "kernel 0.7.0",
+ "relay-admin",
+ "relay-server",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "relay-gateway"
 version = "0.6.0"
 dependencies = [
