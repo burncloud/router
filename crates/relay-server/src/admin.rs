@@ -1,6 +1,7 @@
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -179,7 +180,7 @@ struct HoldEndpoints {
 pub struct AdminServices<F, K> {
     funding: Arc<F>,
     keys: Arc<K>,
-    holds: Option<HoldEndpoints>,
+    holds: Option<AssertUnwindSafe<HoldEndpoints>>,
 }
 impl<F, K> Clone for AdminServices<F, K> {
     fn clone(&self) -> Self {
@@ -220,10 +221,10 @@ impl<F, K> AdminServices<F, K> {
         W: Wallet + Send + Sync + 'static,
         L: Write + Send + 'static,
     {
-        self.holds = Some(HoldEndpoints {
+        self.holds = Some(AssertUnwindSafe(HoldEndpoints {
             ops: Arc::new(WalletHolds(wallet)),
             log: Arc::new(Mutex::new(Box::new(log))),
-        });
+        }));
         self
     }
 }
@@ -232,7 +233,7 @@ where
     F: Funding + Send + Sync + 'static,
     K: KeyLifecycle + Send + Sync + 'static,
 {
-    let holds = services.holds.take();
+    let holds = services.holds.take().map(|inner| inner.0);
     let router = Router::new()
         .route(OPEN_ACCOUNT.path, post(open_account::<F, K>))
         .route(CREDIT.path, post(credit::<F, K>))

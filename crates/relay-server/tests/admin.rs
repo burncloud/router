@@ -348,41 +348,37 @@ impl KeyLifecycle for FailingBackend {
     }
 }
 
-type WRes<T> = std::future::Ready<Result<T, WalletError<FakeError>>>;
-
-fn w_err<T>() -> WRes<T> {
-    std::future::ready(Err(WalletError::Storage(FakeError)))
-}
+type WErr = WalletError<FakeError>;
 
 impl Wallet for FailingBackend {
     type Error = FakeError;
-    fn balance(&self, _: &AccountId, _: Currency) -> WRes<Money> {
-        w_err()
+    async fn balance(&self, _: &AccountId, _: Currency) -> Result<Money, WErr> {
+        Err(WalletError::Storage(FakeError))
     }
-    fn hold(
+    async fn hold(
         &self,
         _: &AccountId,
         _: &RequestId,
         _: &KeyId,
         _: Option<KeyCap>,
         _: Money,
-    ) -> WRes<HoldId> {
-        w_err()
+    ) -> Result<HoldId, WErr> {
+        Err(WalletError::Storage(FakeError))
     }
-    fn settle(&self, _: &AccountId, _: &RequestId, _: &HoldId, _: Money) -> WRes<()> {
-        w_err()
+    async fn settle(&self, _: &AccountId, _: &RequestId, _: &HoldId, _: Money) -> Result<(), WErr> {
+        Err(WalletError::Storage(FakeError))
     }
-    fn release(&self, _: &AccountId, _: &RequestId, _: &HoldId) -> WRes<()> {
-        w_err()
+    async fn release(&self, _: &AccountId, _: &RequestId, _: &HoldId) -> Result<(), WErr> {
+        Err(WalletError::Storage(FakeError))
     }
-    fn held(&self, _: &AccountId, _: &RequestId) -> WRes<Money> {
-        w_err()
+    async fn held(&self, _: &AccountId, _: &RequestId) -> Result<Money, WErr> {
+        Err(WalletError::Storage(FakeError))
     }
-    fn spent(&self, _: &KeyId, _: Currency, _: UnixMillis) -> WRes<Money> {
-        w_err()
+    async fn spent(&self, _: &KeyId, _: Currency, _: UnixMillis) -> Result<Money, WErr> {
+        Err(WalletError::Storage(FakeError))
     }
-    fn open_holds_created_before(&self, _: UnixMillis) -> WRes<Vec<PendingHold>> {
-        w_err()
+    async fn open_holds_created_before(&self, _: UnixMillis) -> Result<Vec<PendingHold>, WErr> {
+        Err(WalletError::Storage(FakeError))
     }
 }
 
@@ -440,8 +436,8 @@ async fn rejects_bad_auth_invalid_body_and_storage_errors() -> TestResult {
     );
     for admin in [Some(load_admin(&token)?), None] {
         let configured = admin.is_some();
-        let services = AdminServices::new(Arc::clone(&stub), Arc::clone(&stub))
-            .with_wallet(Arc::clone(&stub));
+        let services =
+            AdminServices::new(Arc::clone(&stub), Arc::clone(&stub)).with_wallet(Arc::clone(&stub));
         let server = Server::start(admin, services).await?;
         let client = Client {
             addr: server.addr,
@@ -647,7 +643,7 @@ impl Write for SharedLog {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status")]
 enum AuditOutcome {
     Ok,
@@ -904,38 +900,38 @@ fn check_audit_records(
         assert!(!raw.contains(item), "credential leaked to hold audit log");
     }
     let (id1, id2) = (hold_1.hold_id.as_str(), hold_2.hold_id.as_str());
-    let (s, r, ok) = ("settle", "release", AuditOutcome::Ok);
-    let (m, w) = ("missing-hold", "wrong-hold");
-    let u = |n| Some(usd_wire(n));
-    let c = |n| Some(cny_wire(n));
+    let (st, rl, ok) = ("settle", "release", AuditOutcome::Ok);
+    let (miss, bad) = ("missing-hold", "wrong-hold");
+    let usd = |units| Some(usd_wire(units));
+    let cny = |units| Some(cny_wire(units));
     let rej = |code| AuditOutcome::Rejected { code };
     let rows = [
-        (m, "req-missing", s, u(10), rej(E::HoldNotFound)),
-        (m, "req-missing", r, None, rej(E::HoldNotFound)),
-        (w, "req-1", s, u(60), rej(E::HoldMismatch)),
-        (w, "req-1", r, None, rej(E::HoldMismatch)),
-        (id1, "req-1", s, u(101), rej(E::SettlementExceedsHold)),
-        (id1, "req-1", s, c(10), rej(E::CurrencyMismatch)),
-        (id1, "req-1", s, None, rej(E::MissingPrice)),
-        (id1, "req-1", s, None, rej(E::ZeroPrice)),
-        (id1, "req-1", s, None, rej(E::ZeroPrice)),
-        (id1, "req-1", s, u(60), ok),
-        (id1, "req-1", s, u(60), rej(E::AlreadySettled)),
-        (id1, "req-1", r, None, rej(E::AlreadySettled)),
-        (id2, "req-2", r, None, ok),
-        (id2, "req-2", r, None, rej(E::AlreadyReleased)),
-        (id2, "req-2", s, u(10), rej(E::AlreadyReleased)),
+        (miss, "req-missing", st, usd(10), rej(E::HoldNotFound)),
+        (miss, "req-missing", rl, None, rej(E::HoldNotFound)),
+        (bad, "req-1", st, usd(60), rej(E::HoldMismatch)),
+        (bad, "req-1", rl, None, rej(E::HoldMismatch)),
+        (id1, "req-1", st, usd(101), rej(E::SettlementExceedsHold)),
+        (id1, "req-1", st, cny(10), rej(E::CurrencyMismatch)),
+        (id1, "req-1", st, None, rej(E::MissingPrice)),
+        (id1, "req-1", st, None, rej(E::ZeroPrice)),
+        (id1, "req-1", st, None, rej(E::ZeroPrice)),
+        (id1, "req-1", st, usd(60), ok),
+        (id1, "req-1", st, usd(60), rej(E::AlreadySettled)),
+        (id1, "req-1", rl, None, rej(E::AlreadySettled)),
+        (id2, "req-2", rl, None, ok),
+        (id2, "req-2", rl, None, rej(E::AlreadyReleased)),
+        (id2, "req-2", st, usd(10), rej(E::AlreadyReleased)),
     ];
     let expected: Vec<AuditLine> = rows
         .into_iter()
-        .map(|(h, req, a, amt, o)| AuditLine {
+        .map(|(hold_id, req, act, amt, outcome)| AuditLine {
             event: "admin_hold_action".to_owned(),
-            hold_id: h.to_owned(),
+            hold_id: hold_id.to_owned(),
             account: "alice".to_owned(),
             request_id: req.to_owned(),
-            action: a.to_owned(),
+            action: act.to_owned(),
             amount: amt,
-            outcome: o,
+            outcome,
         })
         .collect();
     assert_eq!(log.lines()?, expected);
