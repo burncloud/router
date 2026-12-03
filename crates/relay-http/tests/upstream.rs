@@ -1,0 +1,550 @@
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use relay_http::{
+    ConfigError, HttpUpstream, ResponseBody, StreamError, UpstreamError, UpstreamKey, UpstreamUrl,
+};
+use router::ports::{ByteStream, Upstream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct CapturedRequest {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl CapturedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> CapturedRequest {
+    let mut buf = Vec::new();
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let mut temp = [0_u8; 1024];
+        let read = stream.read(&mut temp).await.unwrap();
+        assert!(
+            read > 0,
+            "unexpected EOF while reading HTTP request headers"
+        );
+        buf.extend_from_slice(&temp[..read]);
+    };
+
+    let head = std::str::from_utf8(&buf[..header_end - 4]).unwrap();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap();
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap().to_owned();
+    let target = parts.next().unwrap().to_owned();
+    let version = parts.next().unwrap();
+    assert_eq!(version, "HTTP/1.1");
+
+    let mut headers = Vec::new();
+    let mut content_length = 0_usize;
+    for line in lines {
+        let (name, value) = line.split_once(':').unwrap();
+        let trimmed = value.trim().to_owned();
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = trimmed.parse().unwrap();
+        }
+        headers.push((name.to_ascii_lowercase(), trimmed));
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let mut temp = vec![0_u8; content_length - body.len()];
+        let read = stream.read(&mut temp).await.unwrap();
+        assert!(read > 0, "unexpected EOF while reading HTTP request body");
+        body.extend_from_slice(&temp[..read]);
+    }
+
+    CapturedRequest {
+        method,
+        target,
+        headers,
+        body,
+    }
+}
+
+async fn read_all_chunks(body: &mut ResponseBody) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(chunk) = timeout(TEST_TIMEOUT, body.next_chunk()).await.unwrap() {
+        out.extend_from_slice(&chunk.unwrap());
+    }
+    out
+}
+
+fn format_chunk(data: &[u8]) -> Vec<u8> {
+    let mut frame = format!("{:x}\r\n", data.len()).into_bytes();
+    frame.extend_from_slice(data);
+    frame.extend_from_slice(b"\r\n");
+    frame
+}
+
+fn make_upstream(addr: std::net::SocketAddr, path: &str, secret: &str) -> HttpUpstream {
+    let url = UpstreamUrl::parse(&format!("http://{addr}{path}")).unwrap();
+    let key = UpstreamKey::new(secret).unwrap();
+    HttpUpstream::new(url, key)
+}
+
+#[tokio::test]
+async fn non_streaming_reads_full_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expected_body = br#"{"id":"chatcmpl-1","choices":[{"message":{"content":"hello"}}]}"#;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let captured = read_http_request(&mut stream).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            expected_body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&expected_body[..20]).await.unwrap();
+        stream.flush().await.unwrap();
+        stream.write_all(&expected_body[20..]).await.unwrap();
+        stream.flush().await.unwrap();
+        captured
+    });
+
+    let upstream = make_upstream(addr, "/v1/chat/completions", "sk-non-stream-key");
+    let request_body = br#"{"model":"gpt-4o","stream":false}"#.to_vec();
+    let mut reply = timeout(TEST_TIMEOUT, upstream.call(request_body.clone(), false))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(reply.status, 200);
+    assert!(format!("{:?}", reply.body).contains("ResponseBody"));
+    let actual = read_all_chunks(&mut reply.body).await;
+    assert_eq!(actual, expected_body);
+
+    let captured = timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+    assert_eq!(captured.method, "POST");
+    assert_eq!(captured.target, "/v1/chat/completions");
+    assert_eq!(captured.header("accept"), Some("application/json"));
+    assert_eq!(captured.header("content-type"), Some("application/json"));
+    assert_eq!(
+        captured.header("authorization"),
+        Some("Bearer sk-non-stream-key")
+    );
+    assert_eq!(captured.body, request_body);
+}
+
+#[tokio::test]
+async fn non_streaming_empty_body_returns_none_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+    });
+
+    let upstream = make_upstream(addr, "/empty", "sk-empty-body");
+    let mut reply = timeout(TEST_TIMEOUT, upstream.call(Vec::new(), false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    assert!(timeout(TEST_TIMEOUT, reply.body.next_chunk())
+        .await
+        .unwrap()
+        .is_none());
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn streaming_delivers_each_chunk_before_next_arrives() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (gate1_tx, gate1_rx) = oneshot::channel::<()>();
+    let (gate2_tx, gate2_rx) = oneshot::channel::<()>();
+    let chunk1 = b"data: {\"part\":1}\n\n";
+    let chunk2 = b"data: {\"part\":2}\n\n";
+    let chunk3 = b"data: [DONE]\n\n";
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let captured = read_http_request(&mut stream).await;
+        assert_eq!(captured.header("accept"), Some("text/event-stream"));
+        assert_eq!(
+            captured.header("authorization"),
+            Some("Bearer sk-stream-key")
+        );
+
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        stream.write_all(&format_chunk(chunk1)).await.unwrap();
+        stream.flush().await.unwrap();
+
+        gate1_rx.await.unwrap();
+        stream.write_all(&format_chunk(chunk2)).await.unwrap();
+        stream.flush().await.unwrap();
+
+        gate2_rx.await.unwrap();
+        stream.write_all(&format_chunk(chunk3)).await.unwrap();
+        stream
+            .write_all(b"0\r\nX-Trailer: done\r\n\r\n")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+    });
+
+    let upstream = make_upstream(addr, "/v1/chat/completions", "sk-stream-key");
+    let mut reply = timeout(
+        TEST_TIMEOUT,
+        upstream.call(br#"{"model":"gpt-4o","stream":true}"#.to_vec(), true),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(reply.status, 200);
+
+    let first = timeout(TEST_TIMEOUT, reply.body.next_chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, chunk1);
+    gate1_tx.send(()).unwrap();
+
+    let second = timeout(TEST_TIMEOUT, reply.body.next_chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second, chunk2);
+    gate2_tx.send(()).unwrap();
+
+    let third = timeout(TEST_TIMEOUT, reply.body.next_chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(third, chunk3);
+
+    assert!(timeout(TEST_TIMEOUT, reply.body.next_chunk())
+        .await
+        .unwrap()
+        .is_none());
+
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn non_2xx_status_is_returned_without_error() {
+    for (status_code, reason, payload) in [
+        (
+            401_u16,
+            "Unauthorized",
+            br#"{"error":"bad key"}"#.as_slice(),
+        ),
+        (
+            429_u16,
+            "Too Many Requests",
+            br#"{"error":"rate limited"}"#.as_slice(),
+        ),
+        (502_u16, "Bad Gateway", b"upstream unavailable".as_slice()),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 {status_code} {reason}\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(payload).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let upstream = make_upstream(addr, "/v1/chat/completions", "sk-non-2xx");
+        let mut reply = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), false))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(reply.status, status_code);
+        let body = read_all_chunks(&mut reply.body).await;
+        assert_eq!(body, payload);
+        timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn connection_refused_returns_connect_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let secret = "sk-refused-secret-999";
+    let upstream = make_upstream(addr, "/v1/chat/completions", secret);
+    let err = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), false))
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert!(matches!(err, UpstreamError::Connect(_)), "{err:?}");
+    assert!(!format!("{err:?}").contains(secret));
+    assert!(!format!("{err}").contains(secret));
+}
+
+#[tokio::test]
+async fn server_closing_before_headers_returns_response_head_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = Arc::clone(&hits);
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        server_hits.fetch_add(1, Ordering::SeqCst);
+        let _ = read_http_request(&mut stream).await;
+        drop(stream);
+    });
+
+    let secret = "sk-head-drop-secret-888";
+    let upstream = make_upstream(addr, "/v1/chat/completions", secret);
+    let err = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), false))
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert!(matches!(err, UpstreamError::ResponseHead(_)), "{err:?}");
+    assert!(!format!("{err:?}").contains(secret));
+    assert!(!format!("{err}").contains(secret));
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn mid_stream_disconnect_returns_stream_error_for_chunked() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (gate_tx, gate_rx) = oneshot::channel::<()>();
+    let partial = b"data: partial\n\n";
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await
+            .unwrap();
+        stream.write_all(&format_chunk(partial)).await.unwrap();
+        stream.flush().await.unwrap();
+        gate_rx.await.unwrap();
+        drop(stream);
+    });
+
+    let upstream = make_upstream(addr, "/v1/chat/completions", "sk-chunked-drop");
+    let mut reply = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), true))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(reply.status, 200);
+    let first = timeout(TEST_TIMEOUT, reply.body.next_chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, partial);
+    gate_tx.send(()).unwrap();
+
+    let broken = timeout(TEST_TIMEOUT, reply.body.next_chunk())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(broken, Err(StreamError::Read(_))), "{broken:?}");
+
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn mid_body_disconnect_returns_stream_error_for_content_length() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let partial = b"0123456789";
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n")
+            .await
+            .unwrap();
+        stream.write_all(partial).await.unwrap();
+        stream.flush().await.unwrap();
+        drop(stream);
+    });
+
+    let upstream = make_upstream(addr, "/v1/chat/completions", "sk-cl-drop");
+    let mut reply = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), false))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(reply.status, 200);
+    let mut got = Vec::new();
+    let stream_err = loop {
+        match timeout(TEST_TIMEOUT, reply.body.next_chunk())
+            .await
+            .unwrap()
+        {
+            Some(Ok(chunk)) => got.extend_from_slice(&chunk),
+            Some(Err(err)) => break err,
+            None => panic!("expected StreamError::Read on truncated body, got EOF"),
+        }
+    };
+    assert_eq!(got, partial);
+    assert!(matches!(stream_err, StreamError::Read(_)), "{stream_err:?}");
+
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn request_body_path_query_and_auth_header_sent_verbatim() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let raw_body =
+        b" { \"model\" : \"gpt-4o\", \"msg\": \"\xE4\xB8\xAD\xE6\x96\x87\" } \n".to_vec();
+    let secret = "sk-raw_Key.123+/=";
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let captured = read_http_request(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        captured
+    });
+
+    let upstream = make_upstream(addr, "/v1/chat/completions?api-version=2026-01", secret);
+    let mut reply = timeout(TEST_TIMEOUT, upstream.call(raw_body.clone(), false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(read_all_chunks(&mut reply.body).await, b"ok");
+
+    let captured = timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+    assert_eq!(captured.method, "POST");
+    assert_eq!(captured.target, "/v1/chat/completions?api-version=2026-01");
+    assert_eq!(captured.header("host"), Some(addr.to_string().as_str()));
+    assert_eq!(
+        captured.header("authorization"),
+        Some("Bearer sk-raw_Key.123+/=")
+    );
+    assert_eq!(captured.header("content-type"), Some("application/json"));
+    assert_eq!(
+        captured.header("content-length"),
+        Some(raw_body.len().to_string().as_str())
+    );
+    assert_eq!(captured.body, raw_body);
+}
+
+#[tokio::test]
+async fn sequential_calls_succeed_when_upstream_closes_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for reply_bytes in [b"first".as_slice(), b"second".as_slice()] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                reply_bytes.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(reply_bytes).await.unwrap();
+            stream.flush().await.unwrap();
+            drop(stream);
+        }
+    });
+
+    let upstream = make_upstream(addr, "/v1/chat/completions", "sk-seq-key");
+    for expected in [b"first".as_slice(), b"second".as_slice()] {
+        let mut reply = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(read_all_chunks(&mut reply.body).await, expected);
+    }
+
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+}
+
+#[test]
+fn key_is_redacted_in_debug_output_and_traits_match_contract() {
+    fn assert_upstream_contract<T>()
+    where
+        T: Upstream<
+                Error: Error + Send + Sync + 'static,
+                Body: ByteStream<Error: Error + Send + Sync + 'static> + Send + 'static,
+            > + Send
+            + Sync
+            + 'static,
+    {
+    }
+
+    assert_upstream_contract::<HttpUpstream>();
+
+    let secret = "sk-never-appear-in-debug-777";
+    let url = UpstreamUrl::parse("http://127.0.0.1:18080/v1/chat/completions").unwrap();
+    let key = UpstreamKey::new(secret).unwrap();
+    assert_eq!(format!("{key:?}"), "UpstreamKey(..)");
+    assert!(!format!("{key:?}").contains(secret));
+
+    let upstream = HttpUpstream::new(url.clone(), key);
+    let debug = format!("{upstream:?}");
+    assert!(debug.contains("HttpUpstream"));
+    assert!(debug.contains("UpstreamKey(..)"));
+    assert!(debug.contains(url.as_str()));
+    assert!(!debug.contains(secret));
+
+    assert_eq!(
+        UpstreamUrl::parse("https://api.example.com/v1"),
+        Err(ConfigError::UnsupportedScheme)
+    );
+}

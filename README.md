@@ -9,6 +9,7 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 | crate | 内容 |
 | --- | --- |
 | `crates/relay-gateway` | 请求编排，实现 next 的 `runtime::ports::Gateway`：鉴权、限流、冻结、调用上游、边读边转发、结算。只依赖 next 的契约，没有 IO，执行器由调用方注入 |
+| `crates/relay-http` | 上游 HTTP 调用，实现 next 的 `router::ports::Upstream` 与 `ByteStream`：原样 `POST` 请求体并按块读回响应，不整体缓冲 |
 | `crates/relay-openai` | OpenAI chat completions 协议的纯逻辑，实现 next 的 `router::ports::Adapter` 和 `UsageMeter`。没有 IO |
 | `crates/relay-server` | 可执行的网关服务：加载配置、监听端口、`GET /healthz`、优雅退出。IO 只在这个 crate |
 | `crates/relay-admin` | 运营管理接口的 HTTP 契约：路径、请求与响应类型、错误码。不接路由 |

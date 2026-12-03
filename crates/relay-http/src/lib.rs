@@ -1,0 +1,344 @@
+#![forbid(unsafe_code)]
+#![deny(warnings)]
+//! 上游 HTTP 调用：实现 next 的 [`router::ports::Upstream`] 与 [`router::ports::ByteStream`]。
+//!
+//! 将请求体原样 `POST` 到配置的上游地址，返回状态码与按块拉取的响应体流，不整体缓冲响应体，也不做超时控制、自动重试或渠道切换。
+
+use core::fmt;
+
+use bytes::Bytes;
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use http::uri::Scheme;
+use http::{HeaderValue, Method, Request, Uri};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use router::model::UpstreamReply;
+use router::ports::{ByteStream, Upstream};
+
+/// 构造 [`UpstreamUrl`] 或 [`UpstreamKey`] 时的校验错误。
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    #[error("invalid upstream url")]
+    InvalidUrl,
+    #[error("unsupported upstream url scheme; only http is supported")]
+    UnsupportedScheme,
+    #[error("upstream url must not contain userinfo")]
+    UserInfoNotAllowed,
+    #[error("upstream url port must not be zero")]
+    ZeroPort,
+    #[error("invalid upstream api key")]
+    InvalidKey,
+}
+
+/// 收到上游响应头之前发生的传输或协议错误。
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum UpstreamError {
+    #[error("failed to connect to upstream: {0}")]
+    Connect(#[source] hyper_util::client::legacy::Error),
+    #[error("failed to receive upstream response head: {0}")]
+    ResponseHead(#[source] hyper_util::client::legacy::Error),
+}
+
+/// 读取上游响应体过程中发生的传输或协议错误。
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum StreamError {
+    #[error("upstream response body interrupted: {0}")]
+    Read(#[source] hyper::Error),
+}
+
+/// 经构造期校验的上游目标 URL。
+///
+/// 当前仅接受 `http://`，且拒绝缺失主机、用户信息、0 端口与片段；`POST` 请求将直接发往该地址，保留其路径与查询串。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UpstreamUrl {
+    uri: Uri,
+    text: String,
+}
+
+impl UpstreamUrl {
+    /// 解析并校验上游目标 URL。
+    ///
+    /// # Errors
+    ///
+    /// URL 语法非法或缺失主机返回 [`ConfigError::InvalidUrl`]，协议不是 `http` 返回
+    /// [`ConfigError::UnsupportedScheme`]，含用户信息返回 [`ConfigError::UserInfoNotAllowed`]，
+    /// 端口为 0 返回 [`ConfigError::ZeroPort`]。
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        if raw.contains('#') {
+            return Err(ConfigError::InvalidUrl);
+        }
+        let uri: Uri = raw.parse().map_err(|_| ConfigError::InvalidUrl)?;
+        let Some(scheme) = uri.scheme() else {
+            return Err(ConfigError::InvalidUrl);
+        };
+        if scheme != &Scheme::HTTP {
+            return Err(ConfigError::UnsupportedScheme);
+        }
+        let Some(authority) = uri.authority() else {
+            return Err(ConfigError::InvalidUrl);
+        };
+        if authority.as_str().contains('@') {
+            return Err(ConfigError::UserInfoNotAllowed);
+        }
+        let host = authority.host();
+        if host.is_empty() {
+            return Err(ConfigError::InvalidUrl);
+        }
+        match authority.as_str().strip_prefix(host) {
+            Some("") => {}
+            Some(rest) => {
+                let port_str = rest.strip_prefix(':').ok_or(ConfigError::InvalidUrl)?;
+                if !port_str.as_bytes().iter().all(u8::is_ascii_digit) {
+                    return Err(ConfigError::InvalidUrl);
+                }
+                let port: u16 = port_str.parse().map_err(|_| ConfigError::InvalidUrl)?;
+                if port == 0 {
+                    return Err(ConfigError::ZeroPort);
+                }
+            }
+            None => return Err(ConfigError::InvalidUrl),
+        }
+        let text = uri.to_string();
+        Ok(Self { uri, text })
+    }
+
+    /// 返回校验通过的 URL 文本。
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+/// 上游鉴权密钥。`Debug` 脱敏，不输出明文，也不实现 `Display`。
+#[derive(Clone)]
+pub struct UpstreamKey {
+    header: HeaderValue,
+}
+
+impl UpstreamKey {
+    /// 构造上游鉴权密钥。仅接受非空可见 `ASCII` 字符串，发送时写入 `Authorization: Bearer <key>`。
+    ///
+    /// # Errors
+    ///
+    /// 密钥为空或包含空白、控制字符或非 `ASCII` 字符时返回 [`ConfigError::InvalidKey`]。
+    pub fn new(raw: &str) -> Result<Self, ConfigError> {
+        if raw.is_empty() || !raw.as_bytes().iter().all(u8::is_ascii_graphic) {
+            return Err(ConfigError::InvalidKey);
+        }
+        let mut header =
+            HeaderValue::from_str(&format!("Bearer {raw}")).map_err(|_| ConfigError::InvalidKey)?;
+        header.set_sensitive(true);
+        Ok(Self { header })
+    }
+}
+
+impl fmt::Debug for UpstreamKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UpstreamKey(..)")
+    }
+}
+
+/// 按块读取上游响应体的流，实现 next 的 [`ByteStream`]。
+pub struct ResponseBody {
+    inner: Incoming,
+}
+
+impl fmt::Debug for ResponseBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponseBody").finish_non_exhaustive()
+    }
+}
+
+impl ByteStream for ResponseBody {
+    type Error = StreamError;
+
+    async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, Self::Error>> {
+        loop {
+            match self.inner.frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Some(Ok(data.into()));
+                    }
+                }
+                Some(Err(source)) => return Some(Err(StreamError::Read(source))),
+                None => return None,
+            }
+        }
+    }
+}
+
+/// 基于 `hyper` HTTP/1.1 的上游客户端，实现 next 的 [`Upstream`]。
+///
+/// 每次 [`Upstream::call`] 把请求体原样 `POST` 到配置的上游地址，收到响应头即返回状态码与 [`ResponseBody`]，不做整体缓冲与自动重试。
+#[derive(Clone)]
+pub struct HttpUpstream {
+    url: UpstreamUrl,
+    key: UpstreamKey,
+    client: Client<HttpConnector, Full<Bytes>>,
+}
+
+impl HttpUpstream {
+    /// 使用已校验的上游地址与密钥创建客户端。
+    #[must_use]
+    pub fn new(url: UpstreamUrl, key: UpstreamKey) -> Self {
+        let client = Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(0)
+            .retry_canceled_requests(false)
+            .build_http();
+        Self { url, key, client }
+    }
+
+    /// 返回配置的上游目标 URL。
+    #[must_use]
+    pub const fn url(&self) -> &UpstreamUrl {
+        &self.url
+    }
+}
+
+impl fmt::Debug for HttpUpstream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpUpstream")
+            .field("url", &self.url)
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Upstream for HttpUpstream {
+    type Error = UpstreamError;
+    type Body = ResponseBody;
+
+    async fn call(
+        &self,
+        body: Vec<u8>,
+        streaming: bool,
+    ) -> Result<UpstreamReply<Self::Body>, Self::Error> {
+        let accept = if streaming {
+            HeaderValue::from_static("text/event-stream")
+        } else {
+            HeaderValue::from_static("application/json")
+        };
+        let mut request = Request::new(Full::new(Bytes::from(body)));
+        *request.method_mut() = Method::POST;
+        *request.uri_mut() = self.url.uri.clone();
+        let headers = request.headers_mut();
+        headers.insert(AUTHORIZATION, self.key.header.clone());
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT, accept);
+
+        let response = self.client.request(request).await.map_err(|source| {
+            if source.is_connect() {
+                UpstreamError::Connect(source)
+            } else {
+                UpstreamError::ResponseHead(source)
+            }
+        })?;
+        Ok(UpstreamReply {
+            status: response.status().as_u16(),
+            body: ResponseBody {
+                inner: response.into_body(),
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConfigError, HttpUpstream, UpstreamKey, UpstreamUrl};
+
+    #[test]
+    fn key_header_is_marked_sensitive() {
+        let key = UpstreamKey::new("sk-sensitive-test").unwrap();
+        assert!(key.header.is_sensitive());
+        assert_eq!(key.header.as_bytes(), b"Bearer sk-sensitive-test");
+        assert_eq!(format!("{key:?}"), "UpstreamKey(..)");
+    }
+
+    #[test]
+    fn upstream_url_and_key_reject_invalid_inputs() {
+        for bad_url in [
+            "",
+            "not-a-url",
+            "/relative/path",
+            "http:no-authority",
+            "http:///no-host",
+            "http://:8080/no-host",
+            "http://127.0.0.1:8080/v1#frag",
+            "http://127.0.0.1:8080/bad path",
+            "http://127.0.0.1:99999/v1",
+            "http://127.0.0.1:+80/v1",
+            "http://127.0.0.1:abc/v1",
+            "http://127.0.0.1:/v1",
+        ] {
+            assert_eq!(
+                UpstreamUrl::parse(bad_url),
+                Err(ConfigError::InvalidUrl),
+                "{bad_url}"
+            );
+        }
+        assert_eq!(
+            UpstreamUrl::parse("https://api.example.com/v1/chat/completions"),
+            Err(ConfigError::UnsupportedScheme)
+        );
+        assert_eq!(
+            UpstreamUrl::parse("ftp://127.0.0.1:8080/v1"),
+            Err(ConfigError::UnsupportedScheme)
+        );
+        for userinfo_url in [
+            "http://@127.0.0.1:8080/v1",
+            "http://user@127.0.0.1:8080/v1",
+            "http://:pass@127.0.0.1:8080/v1",
+            "http://user:pass@127.0.0.1:8080/v1",
+        ] {
+            assert_eq!(
+                UpstreamUrl::parse(userinfo_url),
+                Err(ConfigError::UserInfoNotAllowed),
+                "{userinfo_url}"
+            );
+        }
+        assert_eq!(
+            UpstreamUrl::parse("http://127.0.0.1:0/v1"),
+            Err(ConfigError::ZeroPort)
+        );
+
+        let url = UpstreamUrl::parse("http://127.0.0.1:8080/v1/chat/completions?v=1").unwrap();
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:8080/v1/chat/completions?v=1"
+        );
+        let root_url = UpstreamUrl::parse("http://127.0.0.1:8080").unwrap();
+        assert_eq!(root_url.as_str(), "http://127.0.0.1:8080/");
+        let default_port = UpstreamUrl::parse("http://example.com/v1").unwrap();
+        assert_eq!(default_port.as_str(), "http://example.com/v1");
+        let ipv6_url = UpstreamUrl::parse("http://[::1]:8080/v1").unwrap();
+        assert_eq!(ipv6_url.as_str(), "http://[::1]:8080/v1");
+        let ipv6_default = UpstreamUrl::parse("http://[::1]/v1").unwrap();
+        assert_eq!(ipv6_default.as_str(), "http://[::1]/v1");
+
+        for bad in [
+            "",
+            "sk space",
+            "sk\ttab",
+            "sk\nline",
+            "sk\rret",
+            "sk\x7f",
+            "sk-密钥",
+        ] {
+            assert_eq!(UpstreamKey::new(bad).unwrap_err(), ConfigError::InvalidKey);
+        }
+
+        let key = UpstreamKey::new("sk-top-secret-key").unwrap();
+        let upstream = HttpUpstream::new(url.clone(), key);
+        assert_eq!(upstream.url(), &url);
+        let debug = format!("{upstream:?}");
+        assert!(debug.contains("UpstreamKey(..)"));
+        assert!(debug.contains(url.as_str()));
+        assert!(!debug.contains("sk-top-secret-key"));
+    }
+}

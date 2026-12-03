@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/relay-gateway", "crates/relay-openai", "crates/relay-server", "crates/relay-admin", "crates/relay-cli"]
+members = ["crates/relay-gateway", "crates/relay-http", "crates/relay-openai", "crates/relay-server", "crates/relay-admin", "crates/relay-cli"]
 
 [workspace.package]
 version = "0.6.0"
