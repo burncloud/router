@@ -385,3 +385,210 @@ impl CliError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::io::{self, Read, Write};
+    use std::net::{Shutdown, TcpListener};
+    use std::thread;
+    use std::time::Duration;
+
+    use relay_admin::{
+        AccountWire, CurrencyCode, OpenAccountRequest, OpenAccountResponse, OpenedOutcome,
+        OPEN_ACCOUNT,
+    };
+
+    use super::{
+        decode_chunked, parse_authority, parse_currency, parse_response, post_json, AdminToken,
+        BaseUrl, CliError,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+    fn serve_once_and_post(raw_response: Vec<u8>) -> TestResult<Result<String, CliError>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let base = BaseUrl::parse(&format!("http://{addr}"))?;
+        let token = AdminToken::parse("tok-test")?;
+        let req = OpenAccountRequest {
+            account: AccountWire("alice".to_owned()),
+            currency: CurrencyCode::Usd,
+        };
+        let expected_body = serde_json::to_vec(&req)?.len();
+        let server = thread::spawn(move || -> io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            let limit = Some(Duration::from_secs(5));
+            stream.set_read_timeout(limit)?;
+            stream.set_write_timeout(limit)?;
+            let mut req_buf = Vec::new();
+            let mut chunk = [0_u8; 512];
+            loop {
+                let n = stream.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if req_buf.len() >= pos + 4 + expected_body {
+                        break;
+                    }
+                }
+            }
+            drop(stream.write_all(&raw_response));
+            drop(stream.flush());
+            drop(stream.shutdown(Shutdown::Write));
+            Ok(())
+        });
+        let result = post_json::<_, OpenAccountResponse>(&base, &token, OPEN_ACCOUNT, &req);
+        let join_res = server.join().map_err(|_| "server thread panicked")?;
+        join_res?;
+        Ok(result)
+    }
+
+    #[test]
+    fn admin_token_parse_rejects_empty_and_control_bytes() {
+        assert!(matches!(AdminToken::parse(""), Err(CliError::InvalidToken)));
+        assert!(matches!(
+            AdminToken::parse(" \t\r\n "),
+            Err(CliError::InvalidToken)
+        ));
+        for bad in ["tok\nnext", "tok\rnext", "tok\0next"] {
+            assert!(matches!(
+                AdminToken::parse(bad),
+                Err(CliError::InvalidToken)
+            ));
+        }
+        let parsed = AdminToken::parse("  tok-ok \n");
+        assert!(matches!(parsed, Ok(ref t) if t.0 == "tok-ok"));
+        if let Ok(token) = parsed {
+            assert_eq!(format!("{token:?}"), "AdminToken(..)");
+        }
+    }
+
+    #[test]
+    fn base_url_parse_rejects_invalid_chars_queries_and_userinfo() {
+        for bad in [
+            "http://127.0.0.1:8080/a b",
+            "http://127.0.0.1:8080/a\x1fb",
+            "http://127.0.0.1:8080/a\x7fb",
+            "http://127.0.0.1:8080/v1?x=1",
+            "http://127.0.0.1:8080/v1#frag",
+            "http://",
+            "http:///v1",
+            "http://user@127.0.0.1:8080",
+            "http://user:pass@127.0.0.1:8080/v1",
+            "http://:8080",
+            "http://127.0.0.1:0",
+        ] {
+            assert!(
+                matches!(BaseUrl::parse(bad), Err(CliError::InvalidUrl)),
+                "expected InvalidUrl for {bad:?}"
+            );
+        }
+        let parsed = BaseUrl::parse("http://127.0.0.1:8080/v1/~ok!/");
+        assert!(matches!(
+            parsed,
+            Ok(ref u)
+                if u.connect == "127.0.0.1:8080"
+                    && u.host_header == "127.0.0.1:8080"
+                    && u.prefix == "/v1/~ok!"
+        ));
+    }
+
+    #[test]
+    fn parse_authority_handles_ipv6_default_port_and_empty_hosts() {
+        assert_eq!(parse_authority("[::1]"), Some(("[::1]:80".to_owned(), 80)));
+        assert_eq!(
+            parse_authority("[::1]:8080"),
+            Some(("[::1]:8080".to_owned(), 8080))
+        );
+        assert_eq!(parse_authority("[]"), None);
+        assert_eq!(parse_authority("[]:8080"), None);
+        assert_eq!(parse_authority(""), None);
+        assert_eq!(parse_authority(":8080"), None);
+        assert_eq!(
+            parse_authority("127.0.0.1"),
+            Some(("127.0.0.1:80".to_owned(), 80))
+        );
+        assert_eq!(
+            parse_authority("127.0.0.1:9000"),
+            Some(("127.0.0.1:9000".to_owned(), 9000))
+        );
+    }
+
+    #[test]
+    fn parse_currency_accepts_usd_and_cny_only() {
+        assert!(matches!(parse_currency("USD"), Ok(CurrencyCode::Usd)));
+        assert!(matches!(parse_currency("CNY"), Ok(CurrencyCode::Cny)));
+        assert!(matches!(
+            parse_currency("EUR"),
+            Err(CliError::InvalidArg("currency"))
+        ));
+    }
+
+    #[test]
+    fn post_json_enforces_exact_one_mib_response_limit() -> TestResult {
+        const ONE_MIB: usize = 1_048_576;
+        let head = b"HTTP/1.1 200 OK\r\n\r\n";
+        let body = br#"{"outcome":"created"}"#;
+
+        let mut exact = Vec::with_capacity(ONE_MIB);
+        exact.extend_from_slice(head);
+        exact.resize(ONE_MIB - body.len(), b' ');
+        exact.extend_from_slice(body);
+        assert_eq!(exact.len(), ONE_MIB);
+        let ok_res = serve_once_and_post(exact)?;
+        assert_eq!(ok_res?, r#"{"outcome":"created"}"#);
+
+        let mut over = Vec::with_capacity(ONE_MIB + 1);
+        over.extend_from_slice(head);
+        over.extend_from_slice(body);
+        over.resize(ONE_MIB + 1, b' ');
+        assert_eq!(over.len(), ONE_MIB + 1);
+        let err_res = serve_once_and_post(over)?;
+        assert!(matches!(err_res, Err(CliError::InvalidResponse)));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_response_only_decodes_chunked_transfer_encoding() -> TestResult {
+        let non_chunked_te =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n\r\n{\"outcome\":\"created\"}";
+        let resp: OpenAccountResponse = parse_response(non_chunked_te)?;
+        assert_eq!(resp.outcome, OpenedOutcome::Created);
+
+        let unrelated_header =
+            b"HTTP/1.1 200 OK\r\nX-Note: chunked\r\n\r\n{\"outcome\":\"created\"}";
+        let resp: OpenAccountResponse = parse_response(unrelated_header)?;
+        assert_eq!(resp.outcome, OpenedOutcome::Created);
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n15\r\n{\"outcome\":\"created\"}\r\n0\r\n\r\n";
+        let resp: OpenAccountResponse = parse_response(chunked)?;
+        assert_eq!(resp.outcome, OpenedOutcome::Created);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_chunked_parses_chunks_and_rejects_malformed_framing() -> TestResult {
+        assert_eq!(decode_chunked(b"0\r\n\r\n")?, b"");
+        assert_eq!(decode_chunked(b"5\r\nhello\r\n0\r\n\r\n")?, b"hello");
+        assert_eq!(
+            decode_chunked(b"3;ext=1\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n")?,
+            b"abcdefg"
+        );
+        assert!(matches!(
+            decode_chunked(b"5\r\nhelloXX0\r\n\r\n"),
+            Err(CliError::InvalidResponse)
+        ));
+        assert!(matches!(
+            decode_chunked(b"5\r\nhel"),
+            Err(CliError::InvalidResponse)
+        ));
+        assert!(matches!(
+            decode_chunked(b"no-crlf"),
+            Err(CliError::InvalidResponse)
+        ));
+        Ok(())
+    }
+}
