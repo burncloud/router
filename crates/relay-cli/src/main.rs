@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
-//! 运营管理最小 CLI：直接调管理接口完成开户、充值、发 key。
+//! 运营管理最小 CLI：直接调管理接口完成开户、充值、发 key 与列出/结算/释放挂起冻结。
 //!
 //! 管理凭证只从 `--token-file` 或环境变量 `RELAY_ADMIN_TOKEN` 读取，不接受命令行参数，也不输出到标准输出或错误输出。
 
@@ -16,8 +16,10 @@ use std::time::Duration;
 
 use relay_admin::{
     AccountWire, CreditIdWire, CreditRequest, CreditResponse, CurrencyCode, ErrorBody, ErrorCode,
-    IssueKeyRequest, IssueKeyResponse, MoneyWire, OpenAccountRequest, OpenAccountResponse, Route,
-    CREDIT, ISSUE_KEY, OPEN_ACCOUNT,
+    HoldWire, IssueKeyRequest, IssueKeyResponse, ListHoldsRequest, ListHoldsResponse, MoneyWire,
+    OpenAccountRequest, OpenAccountResponse, QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse,
+    Route, SettleHoldRequest, SettleHoldResponse, CREDIT, ISSUE_KEY, LIST_HOLDS, OPEN_ACCOUNT,
+    RELEASE_HOLD, SETTLE_HOLD,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -28,7 +30,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const USAGE: &str = "usage: relay-cli [--url <http://host[:port]>] [--token-file <path>] \
     <open-account <account> <USD|CNY> | credit <account> <credit_id> <USD|CNY> <minor_units> \
-    | issue-key <account>>";
+    | issue-key <account> | list-holds | settle-hold <hold_id> <USD|CNY> <minor_units> \
+    | release-hold <hold_id>>";
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -47,11 +50,22 @@ fn run() -> Result<(), CliError> {
     writeln!(stdout, "{output}").map_err(CliError::Write)?;
     stdout.flush().map_err(CliError::Write)
 }
+#[derive(Debug, PartialEq, Eq)]
 struct NonEmpty(String);
 impl NonEmpty {
     fn parse(raw: &str, field: &'static str) -> Result<Self, CliError> {
         if raw.is_empty() {
             return Err(CliError::InvalidArg(field));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+struct HoldIdArg(String);
+impl HoldIdArg {
+    fn parse(raw: &str) -> Result<Self, CliError> {
+        if raw.is_empty() || !raw.as_bytes().iter().all(u8::is_ascii_graphic) {
+            return Err(CliError::InvalidArg("hold_id"));
         }
         Ok(Self(raw.to_owned()))
     }
@@ -119,6 +133,7 @@ fn parse_authority(authority: &str) -> Option<(String, u16)> {
     };
     (!host.is_empty() && !host.contains(':')).then(|| (format!("{host}:{port}"), port))
 }
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
     OpenAccount {
         account: NonEmpty,
@@ -132,6 +147,15 @@ enum Command {
     },
     IssueKey {
         account: NonEmpty,
+    },
+    ListHolds,
+    SettleHold {
+        hold_id: HoldIdArg,
+        currency: CurrencyCode,
+        minor_units: NonZeroU64,
+    },
+    ReleaseHold {
+        hold_id: HoldIdArg,
     },
 }
 struct Options {
@@ -157,27 +181,39 @@ fn parse_args() -> Result<Options, CliError> {
         }
     }
     let slices: Vec<&str> = positional.iter().map(String::as_str).collect();
-    let command = match slices.as_slice() {
-        ["open-account", account, currency] => Command::OpenAccount {
-            account: NonEmpty::parse(account, "account")?,
-            currency: parse_currency(currency)?,
-        },
-        ["credit", account, credit_id, currency, minor_units] => Command::Credit {
-            account: NonEmpty::parse(account, "account")?,
-            credit_id: NonEmpty::parse(credit_id, "credit_id")?,
-            currency: parse_currency(currency)?,
-            minor_units: parse_minor_units(minor_units)?,
-        },
-        ["issue-key", account] => Command::IssueKey {
-            account: NonEmpty::parse(account, "account")?,
-        },
-        _ => return Err(CliError::Usage),
-    };
+    let command = parse_command(&slices)?;
     Ok(Options {
         url,
         token_file,
         command,
     })
+}
+fn parse_command(slices: &[&str]) -> Result<Command, CliError> {
+    match slices {
+        ["open-account", account, currency] => Ok(Command::OpenAccount {
+            account: NonEmpty::parse(account, "account")?,
+            currency: parse_currency(currency)?,
+        }),
+        ["credit", account, credit_id, currency, minor_units] => Ok(Command::Credit {
+            account: NonEmpty::parse(account, "account")?,
+            credit_id: NonEmpty::parse(credit_id, "credit_id")?,
+            currency: parse_currency(currency)?,
+            minor_units: parse_minor_units(minor_units)?,
+        }),
+        ["issue-key", account] => Ok(Command::IssueKey {
+            account: NonEmpty::parse(account, "account")?,
+        }),
+        ["list-holds"] => Ok(Command::ListHolds),
+        ["settle-hold", hold_id, currency, minor_units] => Ok(Command::SettleHold {
+            hold_id: HoldIdArg::parse(hold_id)?,
+            currency: parse_currency(currency)?,
+            minor_units: parse_minor_units(minor_units)?,
+        }),
+        ["release-hold", hold_id] => Ok(Command::ReleaseHold {
+            hold_id: HoldIdArg::parse(hold_id)?,
+        }),
+        _ => Err(CliError::Usage),
+    }
 }
 fn parse_currency(raw: &str) -> Result<CurrencyCode, CliError> {
     match raw {
@@ -246,14 +282,56 @@ fn execute(base: &BaseUrl, token: &AdminToken, command: Command) -> Result<Strin
             };
             post_json::<_, IssueKeyResponse>(base, token, ISSUE_KEY, &req)
         }
+        Command::ListHolds => {
+            post_json::<_, ListHoldsResponse>(base, token, LIST_HOLDS, &ListHoldsRequest {})
+        }
+        Command::SettleHold {
+            hold_id,
+            currency,
+            minor_units,
+        } => {
+            let hold = find_hold(base, token, &hold_id)?;
+            let req = SettleHoldRequest {
+                hold,
+                quote: QuoteWire::Priced(MoneyWire {
+                    currency,
+                    minor_units: minor_units.get(),
+                }),
+            };
+            post_json::<_, SettleHoldResponse>(base, token, SETTLE_HOLD, &req)
+        }
+        Command::ReleaseHold { hold_id } => {
+            let hold = find_hold(base, token, &hold_id)?;
+            let req = ReleaseHoldRequest { hold };
+            post_json::<_, ReleaseHoldResponse>(base, token, RELEASE_HOLD, &req)
+        }
     }
 }
-fn post_json<Req: Serialize, Resp: DeserializeOwned + Serialize>(
+fn find_hold(
+    base: &BaseUrl,
+    token: &AdminToken,
+    hold_id: &HoldIdArg,
+) -> Result<HoldWire, CliError> {
+    let listed: ListHoldsResponse = send_json(base, token, LIST_HOLDS, &ListHoldsRequest {})?;
+    let mut matches = listed
+        .holds
+        .into_iter()
+        .map(|item| item.hold().clone())
+        .filter(|hold| hold.hold_id == hold_id.0);
+    let Some(first) = matches.next() else {
+        return Err(CliError::HoldNotFound);
+    };
+    if matches.next().is_some() {
+        return Err(CliError::AmbiguousHold);
+    }
+    Ok(first)
+}
+fn send_json<Req: Serialize, Resp: DeserializeOwned>(
     base: &BaseUrl,
     token: &AdminToken,
     route: Route,
     body: &Req,
-) -> Result<String, CliError> {
+) -> Result<Resp, CliError> {
     let payload = serde_json::to_vec(body).map_err(CliError::Json)?;
     let mut stream = TcpStream::connect(&base.connect).map_err(CliError::Io)?;
     let timeout = Some(IO_TIMEOUT);
@@ -279,7 +357,15 @@ fn post_json<Req: Serialize, Resp: DeserializeOwned + Serialize>(
     if read_len > MAX_RESPONSE_BYTES {
         return Err(CliError::InvalidResponse);
     }
-    let response: Resp = parse_response(&raw)?;
+    parse_response(&raw)
+}
+fn post_json<Req: Serialize, Resp: DeserializeOwned + Serialize>(
+    base: &BaseUrl,
+    token: &AdminToken,
+    route: Route,
+    body: &Req,
+) -> Result<String, CliError> {
+    let response: Resp = send_json(base, token, route, body)?;
     serde_json::to_string(&response).map_err(CliError::Json)
 }
 fn parse_response<Resp: DeserializeOwned>(raw: &[u8]) -> Result<Resp, CliError> {
@@ -360,6 +446,10 @@ enum CliError {
     Json(serde_json::Error),
     #[error("invalid HTTP response from server")]
     InvalidResponse,
+    #[error("hold not found")]
+    HoldNotFound,
+    #[error("multiple open holds matched hold_id")]
+    AmbiguousHold,
     #[error("server returned HTTP {status}: {code}")]
     Remote { status: u16, code: ErrorCode },
     #[error("server returned HTTP {0}")]
@@ -379,6 +469,8 @@ impl CliError {
             | Self::Io(_)
             | Self::Json(_)
             | Self::InvalidResponse
+            | Self::HoldNotFound
+            | Self::AmbiguousHold
             | Self::Remote { .. }
             | Self::Status(_)
             | Self::Write(_) => ExitCode::FAILURE,
@@ -391,17 +483,20 @@ mod tests {
     use std::error::Error;
     use std::io::{self, Read, Write};
     use std::net::{Shutdown, TcpListener};
+    use std::num::NonZeroU64;
+    use std::process::ExitCode;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use relay_admin::{
-        AccountWire, CurrencyCode, OpenAccountRequest, OpenAccountResponse, OpenedOutcome,
-        OPEN_ACCOUNT,
+        AccountWire, CurrencyCode, ErrorCode, HoldWire, KeyIdWire, ListHoldsResponse, MoneyWire,
+        OpenAccountRequest, OpenAccountResponse, OpenedOutcome, QuoteWire, ReleaseHoldRequest,
+        ReleaseHoldResponse, SettleHoldRequest, SettleHoldResponse, SuspendedWire, OPEN_ACCOUNT,
     };
 
     use super::{
-        decode_chunked, parse_authority, parse_currency, parse_response, post_json, AdminToken,
-        BaseUrl, CliError,
+        decode_chunked, execute, parse_authority, parse_command, parse_currency, parse_response,
+        post_json, AdminToken, BaseUrl, CliError, Command, HoldIdArg, NonEmpty,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -606,6 +701,318 @@ mod tests {
             decode_chunked(b"no-crlf"),
             Err(CliError::InvalidResponse)
         ));
+        Ok(())
+    }
+
+    type RawReq = (String, Vec<u8>);
+
+    const fn money(currency: CurrencyCode, minor_units: u64) -> MoneyWire {
+        MoneyWire {
+            currency,
+            minor_units,
+        }
+    }
+
+    fn http_json(status: u16, body: &str) -> Vec<u8> {
+        let len = body.len();
+        format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n{body}")
+            .into_bytes()
+    }
+
+    fn sample_hold(hold_id: &str, request_id: &str, minor_units: u64) -> HoldWire {
+        HoldWire {
+            hold_id: hold_id.to_owned(),
+            account: AccountWire("alice".to_owned()),
+            request_id: request_id.to_owned(),
+            key_id: KeyIdWire("key-1".to_owned()),
+            amount: money(CurrencyCode::Usd, minor_units),
+            created_at: 1_700_000_000_000,
+        }
+    }
+
+    fn serve_seq(
+        prefix: &str,
+        token_raw: &str,
+        resps: Vec<Vec<u8>>,
+        cmd: Command,
+    ) -> TestResult<(Result<String, CliError>, Vec<RawReq>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let base = BaseUrl::parse(&format!("http://{}{prefix}", listener.local_addr()?))?;
+        let token = AdminToken::parse(token_raw)?;
+        let server = thread::spawn(move || -> io::Result<Vec<RawReq>> {
+            let limit = Duration::from_secs(5);
+            let mut captured = Vec::with_capacity(resps.len());
+            for response in resps {
+                let start = Instant::now();
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            if start.elapsed() >= limit {
+                                return Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(limit))?;
+                stream.set_write_timeout(Some(limit))?;
+                let (mut buf, mut chunk) = (Vec::new(), [0_u8; 512]);
+                let req = loop {
+                    let n = stream.read(&mut chunk)?;
+                    if n == 0 {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break (head, buf[pos + 4..pos + 4 + len].to_vec());
+                    }
+                };
+                captured.push(req);
+                drop(stream.write_all(&response));
+                drop(stream.flush());
+                drop(stream.shutdown(Shutdown::Write));
+            }
+            Ok(captured)
+        });
+        let result = execute(&base, &token, cmd);
+        let captured = server.join().map_err(|_| "server thread panicked")??;
+        Ok((result, captured))
+    }
+
+    fn settle_cmd(id: &str, currency: CurrencyCode, units: u64) -> TestResult<Command> {
+        let minor_units = NonZeroU64::new(units).ok_or("nonzero")?;
+        Ok(Command::SettleHold {
+            hold_id: HoldIdArg(id.to_owned()),
+            currency,
+            minor_units,
+        })
+    }
+
+    fn release_cmd(id: &str) -> Command {
+        Command::ReleaseHold {
+            hold_id: HoldIdArg(id.to_owned()),
+        }
+    }
+
+    #[test]
+    fn parse_hold_id_accepts_ascii_graphic_and_rejects_invalid() {
+        for ok in [
+            "h-1",
+            "hold_01",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "!~",
+        ] {
+            assert_eq!(HoldIdArg::parse(ok).ok(), Some(HoldIdArg(ok.to_owned())));
+        }
+        let bads = [
+            "", " ", " \t", "h 1", "h\t1", "h\n1", "h\r1", "h\0x", "h\x1f1", "h\x7f1", "冻结",
+        ];
+        for bad in bads {
+            let res = HoldIdArg::parse(bad);
+            assert!(matches!(res, Err(CliError::InvalidArg("hold_id"))));
+        }
+    }
+
+    #[test]
+    fn parse_command_handles_all_subcommands_missing_and_invalid_args() -> TestResult {
+        let (s, r) = ("settle-hold", "release-hold");
+        let ne = |v: &str| NonEmpty(v.to_owned());
+        let sixty = NonZeroU64::new(60).ok_or("nonzero")?;
+        let open = Command::OpenAccount {
+            account: ne("a"),
+            currency: CurrencyCode::Usd,
+        };
+        let cred = Command::Credit {
+            account: ne("a"),
+            credit_id: ne("c"),
+            currency: CurrencyCode::Cny,
+            minor_units: sixty,
+        };
+        assert_eq!(parse_command(&["open-account", "a", "USD"])?, open);
+        assert_eq!(parse_command(&["credit", "a", "c", "CNY", "60"])?, cred);
+        let ik = Command::IssueKey { account: ne("a") };
+        assert_eq!(parse_command(&["issue-key", "a"])?, ik);
+        assert_eq!(parse_command(&["list-holds"])?, Command::ListHolds);
+        let s1 = settle_cmd("h-1", CurrencyCode::Usd, 60)?;
+        let s2 = settle_cmd("h-2", CurrencyCode::Cny, 1)?;
+        assert_eq!(parse_command(&[s, "h-1", "USD", "60"])?, s1);
+        assert_eq!(parse_command(&[s, "h-2", "CNY", "1"])?, s2);
+        assert_eq!(parse_command(&[r, "h-3"])?, release_cmd("h-3"));
+        let bad_usage: [&[&str]; 9] = [
+            &[],
+            &["unknown"],
+            &["list-holds", "2026"],
+            &[s],
+            &[s, "h-1"],
+            &[s, "h-1", "USD"],
+            &[s, "h-1", "USD", "60", "x"],
+            &[r],
+            &[r, "h-1", "x"],
+        ];
+        for bad in bad_usage {
+            assert!(
+                matches!(parse_command(bad), Err(CliError::Usage)),
+                "{bad:?}"
+            );
+        }
+        let bad_args: [(&[&str], &str); 9] = [
+            (&[s, "", "USD", "60"], "hold_id"),
+            (&[s, "h 1", "USD", "60"], "hold_id"),
+            (&[s, "h-1", "EUR", "60"], "currency"),
+            (&[s, "h-1", "USD", "0"], "minor_units"),
+            (&[s, "h-1", "USD", "-5"], "minor_units"),
+            (&[s, "h-1", "USD", "1.5"], "minor_units"),
+            (&[s, "h-1", "USD", "abc"], "minor_units"),
+            (&[r, ""], "hold_id"),
+            (&[r, "h\n1"], "hold_id"),
+        ];
+        for (args, field) in bad_args {
+            assert!(matches!(parse_command(args), Err(CliError::InvalidArg(f)) if f == field));
+        }
+        let inv = CliError::InvalidArg("hold_id");
+        assert_eq!(
+            (CliError::Usage.exit_code(), inv.exit_code()),
+            (ExitCode::from(2), ExitCode::from(2))
+        );
+        assert_eq!(CliError::HoldNotFound.exit_code(), ExitCode::FAILURE);
+        assert_eq!(CliError::HoldNotFound.to_string(), "hold not found");
+        assert_eq!(CliError::AmbiguousHold.exit_code(), ExitCode::FAILURE);
+        let amb = CliError::AmbiguousHold.to_string();
+        assert_eq!(amb, "multiple open holds matched hold_id");
+        Ok(())
+    }
+
+    #[test]
+    fn execute_hold_commands_verify_paths_headers_and_request_bodies() -> TestResult {
+        let h1 = sample_hold("h-1", "req-1", 100);
+        let h2 = sample_hold("h-2", "req-2", 80);
+        let h3 = sample_hold("h-3", "req-3", 50);
+        let cny42 = money(CurrencyCode::Cny, 42);
+        let list_json = serde_json::to_string(&ListHoldsResponse {
+            holds: vec![
+                SuspendedWire::UsageUnreadable(h1),
+                SuspendedWire::SettleUnfinished {
+                    hold: h2.clone(),
+                    amount: money(CurrencyCode::Usd, 40),
+                },
+                SuspendedWire::ReleaseUnfinished(h3.clone()),
+            ],
+        })?;
+        let check = |req: &RawReq, path: &str| {
+            assert!(req.0.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
+            assert!(req.0.contains("\r\nAuthorization: Bearer tok-h\r\n"));
+            assert!(req.0.contains("\r\nContent-Type: application/json\r\n"));
+        };
+        let ops = |resps, cmd| serve_seq("/ops", "tok-h", resps, cmd);
+        let l200 = || http_json(200, &list_json);
+
+        let (out, calls) = ops(vec![l200()], Command::ListHolds)?;
+        assert_eq!((out?, calls.len()), (list_json.clone(), 1));
+        assert_eq!(calls[0].1, b"{}");
+        check(&calls[0], "/ops/admin/v1/holds");
+
+        let s_resp = SettleHoldResponse {
+            hold_id: "h-2".to_owned(),
+            amount: cny42,
+        };
+        let s_json = serde_json::to_string(&s_resp)?;
+        let s_cmd = settle_cmd("h-2", CurrencyCode::Cny, 42)?;
+        let (out, calls) = ops(vec![l200(), http_json(200, &s_json)], s_cmd)?;
+        assert_eq!((out?, calls.len()), (s_json, 2));
+        assert_eq!(calls[0].1, b"{}");
+        check(&calls[0], "/ops/admin/v1/holds");
+        check(&calls[1], "/ops/admin/v1/holds/settle");
+        let sent_s: SettleHoldRequest = serde_json::from_slice(&calls[1].1)?;
+        let want_s = SettleHoldRequest {
+            hold: h2,
+            quote: QuoteWire::Priced(cny42),
+        };
+        assert_eq!(sent_s, want_s);
+
+        let r_json = serde_json::to_string(&ReleaseHoldResponse {
+            hold_id: "h-3".to_owned(),
+        })?;
+        let (out, calls) = ops(vec![l200(), http_json(200, &r_json)], release_cmd("h-3"))?;
+        assert_eq!((out?, calls.len()), (r_json, 2));
+        assert_eq!(calls[0].1, b"{}");
+        check(&calls[0], "/ops/admin/v1/holds");
+        check(&calls[1], "/ops/admin/v1/holds/release");
+        let sent_r: ReleaseHoldRequest = serde_json::from_slice(&calls[1].1)?;
+        assert_eq!(sent_r, ReleaseHoldRequest { hold: h3 });
+        Ok(())
+    }
+
+    #[test]
+    fn execute_hold_commands_handle_not_found_ambiguous_and_server_errors() -> TestResult {
+        use relay_admin::ErrorBody;
+        let h1 = sample_hold("h-1", "req-1", 100);
+        let one = serde_json::to_string(&ListHoldsResponse {
+            holds: vec![SuspendedWire::UsageUnreadable(h1.clone())],
+        })?;
+        let dup = serde_json::to_string(&ListHoldsResponse {
+            holds: vec![
+                SuspendedWire::UsageUnreadable(h1.clone()),
+                SuspendedWire::ReleaseUnfinished(h1),
+            ],
+        })?;
+        let run = |resps, cmd| serve_seq("", "tok", resps, cmd);
+        let s = || settle_cmd("h-1", CurrencyCode::Usd, 10);
+
+        let (o, c) = run(
+            vec![http_json(200, &one)],
+            settle_cmd("x", CurrencyCode::Usd, 10)?,
+        )?;
+        assert!(matches!(o, Err(CliError::HoldNotFound)) && c.len() == 1);
+        let (o, c) = run(vec![http_json(200, r#"{"holds":[]}"#)], release_cmd("x"))?;
+        assert!(matches!(o, Err(CliError::HoldNotFound)) && c.len() == 1);
+        let (o, c) = run(vec![http_json(200, &dup)], release_cmd("h-1"))?;
+        assert!(matches!(o, Err(CliError::AmbiguousHold)) && c.len() == 1);
+
+        let raw_502 = b"HTTP/1.1 502 Bad\r\nContent-Length: 3\r\n\r\nbad".to_vec();
+        let err_502 = run(vec![raw_502], Command::ListHolds)?.0;
+        assert!(matches!(err_502, Err(CliError::Status(502))));
+        let bad = vec![http_json(200, r#"{"unexpected":1}"#)];
+        let err_bad = run(bad, Command::ListHolds)?.0;
+        assert!(matches!(err_bad, Err(CliError::InvalidResponse)));
+
+        let cases = [
+            (false, Command::ListHolds, ErrorCode::Unauthorized),
+            (false, Command::ListHolds, ErrorCode::Storage),
+            (false, s()?, ErrorCode::Unauthorized),
+            (false, release_cmd("h-1"), ErrorCode::Storage),
+            (true, s()?, ErrorCode::SettlementExceedsHold),
+            (true, s()?, ErrorCode::AlreadySettled),
+            (true, s()?, ErrorCode::CurrencyMismatch),
+            (true, release_cmd("h-1"), ErrorCode::AlreadyReleased),
+        ];
+        for (with_list, cmd, expected) in cases {
+            let body = serde_json::to_string(&ErrorBody { code: expected })?;
+            let err_resp = http_json(expected.status(), &body);
+            let resps = if with_list {
+                vec![http_json(200, &one), err_resp]
+            } else {
+                vec![err_resp]
+            };
+            let want = resps.len();
+            let (outcome, calls) = run(resps, cmd)?;
+            assert!(
+                matches!(outcome, Err(CliError::Remote { status, code }) if status == expected.status() && code == expected)
+            );
+            assert_eq!(calls.len(), want);
+        }
         Ok(())
     }
 }

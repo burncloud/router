@@ -6,6 +6,7 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::future::Future;
 use std::hash::BuildHasher;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -14,19 +15,29 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use billing::errors::{FundingError, FundingRejection};
-use billing::model::{Credited, Opened};
-use billing::ports::Funding;
+use billing::model::{Credited, Direction, Entry, EntryRef, LedgerAccount, Opened};
+use billing::ports::{Funding, Wallet};
+use billing_domain::{check_ledger, AccountFunds, CurrencyFunds, InvariantViolation};
+use billing_memory::{ManualClock, MemoryWallet, WalletContract};
+use billing_postgres::PostgresWallet;
 use identity::errors::{KeyLifecycleError, KeyLifecycleRejection};
 use identity::model::{IssuedKey, KeyPlaintext, KeyPrefix};
 use identity::ports::KeyLifecycle;
 use identity_kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
-use kernel::model::{AccountId, CreditId, Currency, Money};
+use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::ports::Clock;
 use relay_admin::{
-    CreditResponse, CreditedOutcome, IssueKeyResponse, OpenAccountResponse, OpenedOutcome,
+    AccountWire, CreditResponse, CreditedOutcome, CurrencyCode, HoldWire, IssueKeyResponse,
+    KeyIdWire, ListHoldsResponse, MoneyWire, OpenAccountResponse, OpenedOutcome,
+    ReleaseHoldResponse, SettleHoldResponse,
 };
+use relay_server::identity::from_pool;
 use relay_server::{AdminCredential, AdminServices, Bound, Config, ServeError};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use sqlx::postgres::{PgPoolOptions, PgRow};
+use sqlx::{Connection, PgConnection, PgPool, Row};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -54,14 +65,17 @@ fn secret() -> String {
     let b = std::hash::RandomState::new().hash_one(2_u8);
     format!("adm-{a:016x}{b:016x}")
 }
-fn load_admin(token: &str) -> TestResult<AdminCredential> {
+fn sha256_hex(token: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(token.as_bytes()) {
         hex.push(char::from(HEX[usize::from(byte >> 4)]));
         hex.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    let hash = TempFile::write("hash", &hex)?;
+    hex
+}
+fn load_admin(token: &str) -> TestResult<AdminCredential> {
+    let hash = TempFile::write("hash", &sha256_hex(token))?;
     let file_name = hash.0.file_name().ok_or("missing name")?;
     let name = file_name.to_str().ok_or("utf8")?;
     let body = format!(
@@ -167,17 +181,24 @@ struct Server {
     task: JoinHandle<Result<(), ServeError>>,
 }
 impl Server {
-    async fn start(token: &str, admin: Arc<MemoryAdmin>) -> TestResult<Self> {
+    async fn start_services<F, K>(token: &str, services: AdminServices<F, K>) -> TestResult<Self>
+    where
+        F: Funding + Send + Sync + 'static,
+        K: KeyLifecycle + Send + Sync + 'static,
+    {
         let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let url = format!("http://{}", bound.local_addr());
         let (tx, rx) = oneshot::channel::<()>();
         let shutdown = async move {
             drop(rx.await);
         };
-        let services = AdminServices::new(Arc::clone(&admin), admin);
         let cred = Some(load_admin(token)?);
         let task = tokio::spawn(bound.serve_admin(cred, services, shutdown));
         Ok(Self { url, tx, task })
+    }
+    async fn start(token: &str, admin: Arc<MemoryAdmin>) -> TestResult<Self> {
+        let services = AdminServices::new(Arc::clone(&admin), admin);
+        Self::start_services(token, services).await
     }
     async fn stop(self) -> TestResult {
         self.tx.send(()).map_err(|()| "shutdown dropped")?;
@@ -337,4 +358,472 @@ async fn rejects_cli_token_flag_bad_auth_and_invalid_inputs() -> TestResult {
         check_redacted(&out, &secrets)?;
     }
     server.stop().await
+}
+#[derive(Clone, Default)]
+struct SharedLog(Arc<Mutex<Vec<u8>>>);
+impl Write for SharedLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+const fn usd_wire(minor_units: u64) -> MoneyWire {
+    MoneyWire {
+        currency: CurrencyCode::Usd,
+        minor_units,
+    }
+}
+fn hold_wire(id: &str, req: &str, key: &str, units: u64, created_at: u64) -> HoldWire {
+    HoldWire {
+        hold_id: id.to_owned(),
+        account: AccountWire("alice".to_owned()),
+        request_id: req.to_owned(),
+        key_id: KeyIdWire(key.to_owned()),
+        amount: usd_wire(units),
+        created_at,
+    }
+}
+struct Cli<'a> {
+    url: Option<&'a str>,
+    token: Option<&'a str>,
+    secrets: &'a [&'a str],
+}
+impl<'a> Cli<'a> {
+    const fn new(url: Option<&'a str>, token: Option<&'a str>, secrets: &'a [&'a str]) -> Self {
+        Self {
+            url,
+            token,
+            secrets,
+        }
+    }
+    const fn env(url: &'a str, token: &'a str, secrets: &'a [&'a str]) -> Self {
+        Self::new(Some(url), Some(token), secrets)
+    }
+    async fn ok<T: DeserializeOwned>(&self, args: &[&str]) -> TestResult<T> {
+        let out = run_cli(args, self.url, self.token).await?;
+        assert!(out.status.success(), "{args:?}");
+        let (stdout, _) = check_redacted(&out, self.secrets)?;
+        Ok(serde_json::from_str(stdout.trim())?)
+    }
+    async fn err(&self, args: &[&str], code: i32, needles: &[&str]) -> TestResult {
+        let out = run_cli(args, self.url, self.token).await?;
+        assert_eq!(out.status.code(), Some(code), "{args:?}");
+        let (_, stderr) = check_redacted(&out, self.secrets)?;
+        for n in needles {
+            assert!(stderr.contains(n), "missing {n:?} in {stderr:?}");
+        }
+        Ok(())
+    }
+    async fn list(&self) -> TestResult<Vec<HoldWire>> {
+        let resp: ListHoldsResponse = self.ok(&["list-holds"]).await?;
+        Ok(resp.holds.into_iter().map(|s| s.hold().clone()).collect())
+    }
+}
+fn check_audit(log: &SharedLog, secrets: &[&str], h1: &str, h2: &str) -> TestResult {
+    let raw = {
+        let guard = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8(guard.clone())?
+    };
+    for s in secrets {
+        assert!(!raw.contains(s), "credential leaked to audit log");
+    }
+    let got: Vec<serde_json::Value> = raw
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let st = |c, n, out| {
+        serde_json::json!({
+            "event": "admin_hold_action", "hold_id": h1, "account": "alice",
+            "request_id": "req-1", "action": "settle",
+            "amount": {"currency": c, "minor_units": n}, "outcome": out,
+        })
+    };
+    let rel = serde_json::json!({
+        "event": "admin_hold_action", "hold_id": h2, "account": "alice",
+        "request_id": "req-2", "action": "release", "outcome": {"status": "ok"},
+    });
+    let r = |c| serde_json::json!({"status": "rejected", "code": c});
+    let want = vec![
+        st("USD", 101, r("settlement_exceeds_hold")),
+        st("CNY", 10, r("currency_mismatch")),
+        st("USD", 60, serde_json::json!({"status": "ok"})),
+        rel,
+    ];
+    assert_eq!(got, want);
+    Ok(())
+}
+async fn seed_holds<W: Wallet>(
+    cli: &Cli<'_>,
+    wallet: &W,
+    mut set_now: impl FnMut(u64),
+) -> TestResult<(IssuedOutput, HoldWire, HoldWire)>
+where
+    W::Error: std::fmt::Debug,
+{
+    let _: OpenAccountResponse = cli.ok(&["open-account", "alice", "USD"]).await?;
+    let _: CreditResponse = cli
+        .ok(&["credit", "alice", "dep-cli", "USD", "500"])
+        .await?;
+    let issued: IssuedOutput = cli.ok(&["issue-key", "alice"]).await?;
+    let (alice, key) = (AccountId("alice".to_owned()), KeyId(issued.key_id.clone()));
+    let usd = |minor_units| Money {
+        currency: Currency::Usd,
+        minor_units,
+    };
+    let h1_id = wallet
+        .hold(&alice, &RequestId("req-1".to_owned()), &key, None, usd(100))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    set_now(1_700_000_000_001);
+    let h2_id = wallet
+        .hold(&alice, &RequestId("req-2".to_owned()), &key, None, usd(80))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    set_now(1_731_536_000_000);
+    let h1 = hold_wire(&h1_id.0, "req-1", &issued.key_id, 100, 1_700_000_000_000);
+    let h2 = hold_wire(&h2_id.0, "req-2", &issued.key_id, 80, 1_700_000_000_001);
+    Ok((issued, h1, h2))
+}
+async fn run_holds_flow<W, S, C, Fut>(
+    url: &str,
+    token: &str,
+    wallet: &W,
+    set_now: S,
+    mut check_inv: C,
+    log: &SharedLog,
+) -> TestResult
+where
+    W: Wallet,
+    W::Error: std::fmt::Debug,
+    S: FnMut(u64),
+    C: FnMut() -> Fut,
+    Fut: Future<Output = TestResult>,
+{
+    let (hash, token_file) = (
+        sha256_hex(token),
+        TempFile::write("tok", &format!("{token}\n"))?,
+    );
+    let tok_path = token_file.0.to_str().ok_or("utf8 path")?;
+    let base_sec = [token, hash.as_str()];
+    let setup = Cli::env(url, token, &base_sec);
+    assert_eq!(setup.list().await?, Vec::<HoldWire>::new());
+    let (issued, h1, h2) = seed_holds(&setup, wallet, set_now).await?;
+    let secrets = [token, hash.as_str(), issued.plaintext.as_str()];
+    let (cli, flags) = (
+        Cli::env(url, token, &secrets),
+        Cli::new(None, None, &secrets),
+    );
+    let alice = AccountId("alice".to_owned());
+    let (st, rl) = ("settle-hold", "release-hold");
+
+    assert_eq!(cli.list().await?, vec![h1.clone(), h2.clone()]);
+    let file_list = ["--url", url, "--token-file", tok_path, "list-holds"];
+    assert_eq!(
+        flags.ok::<ListHoldsResponse>(&file_list).await?.holds.len(),
+        2
+    );
+    check_inv().await?;
+
+    let cust = Cli::env(url, &issued.plaintext, &secrets);
+    cust.err(&["list-holds"], 1, &["401", "unauthorized"])
+        .await?;
+    cli.err(
+        &[st, &h1.hold_id, "USD", "101"],
+        1,
+        &["422", "settlement exceeds hold"],
+    )
+    .await?;
+    cli.err(
+        &[st, &h1.hold_id, "CNY", "10"],
+        1,
+        &["422", "currency mismatch"],
+    )
+    .await?;
+    check_inv().await?;
+
+    let settled: SettleHoldResponse = cli.ok(&[st, &h1.hold_id, "USD", "60"]).await?;
+    assert_eq!(
+        (settled.hold_id.as_str(), settled.amount),
+        (h1.hold_id.as_str(), usd_wire(60))
+    );
+    assert_eq!(cli.list().await?, vec![h2.clone()]);
+    let bal = wallet
+        .balance(&alice, Currency::Usd)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(bal.minor_units, 360);
+    check_inv().await?;
+    cli.err(&[st, &h1.hold_id, "USD", "60"], 1, &["hold not found"])
+        .await?;
+
+    let rel_args = ["--url", url, "--token-file", tok_path, rl, &h2.hold_id];
+    let rel: ReleaseHoldResponse = flags.ok(&rel_args).await?;
+    assert_eq!(rel.hold_id, h2.hold_id);
+    assert_eq!(cli.list().await?, Vec::<HoldWire>::new());
+    let bal = wallet
+        .balance(&alice, Currency::Usd)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(bal.minor_units, 440);
+    check_inv().await?;
+    cli.err(&[rl, &h2.hold_id], 1, &["hold not found"]).await?;
+    check_inv().await?;
+    check_audit(log, &secrets, &h1.hold_id, &h2.hold_id)
+}
+#[tokio::test]
+async fn cli_lists_settles_and_releases_holds_with_audit_log() -> TestResult {
+    let token = secret();
+    let clock = ManualClock::new(UnixMillis(1_700_000_000_000));
+    let wallet = Arc::new(MemoryWallet::new(clock));
+    let keys = Arc::new(MemoryAdmin::default());
+    keys.0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .accounts
+        .push(("alice".to_owned(), Currency::Usd));
+    let log = SharedLog::default();
+    let svc = AdminServices::new(Arc::clone(&wallet), keys)
+        .with_wallet_log(Arc::clone(&wallet), log.clone());
+    let server = Server::start_services(&token, svc).await?;
+    let check_mem = || {
+        let w = Arc::clone(&wallet);
+        async move {
+            let funds = vec![w.funds(Currency::Usd).map_err(|e| format!("{e:?}"))?];
+            let res = check_ledger(&w.entries(), &funds, &w.account_funds());
+            assert_eq!(res, Ok::<(), InvariantViolation>(()));
+            Ok(())
+        }
+    };
+    let tick = |ts| wallet.set_now(UnixMillis(ts));
+    let run = run_holds_flow(&server.url, &token, &*wallet, tick, check_mem, &log).await;
+    server.stop().await?;
+    run
+}
+#[tokio::test]
+async fn cli_holds_reject_bad_auth_missing_args_and_invalid_inputs() -> TestResult {
+    let (token, wrong) = (secret(), secret());
+    let wallet = Arc::new(MemoryWallet::default());
+    let svc = AdminServices::new(Arc::clone(&wallet), Arc::new(MemoryAdmin::default()))
+        .with_wallet(wallet);
+    let server = Server::start_services(&token, svc).await?;
+    let secrets = [token.as_str(), wrong.as_str()];
+    let (cli, bad_auth) = (
+        Cli::env(&server.url, &token, &secrets),
+        Cli::env(&server.url, &wrong, &secrets),
+    );
+    let (no_tok, no_env) = (
+        Cli::new(Some(&server.url), None, &secrets),
+        Cli::new(None, None, &secrets),
+    );
+    let (st, rl) = ("settle-hold", "release-hold");
+    for args in [&["list-holds"][..], &[st, "h-1", "USD", "10"], &[rl, "h-1"]] {
+        let mut flag = vec!["--url", &server.url, "--token", &token];
+        flag.extend_from_slice(args);
+        no_env.err(&flag, 2, &[]).await?;
+        no_tok.err(args, 1, &[]).await?;
+        bad_auth.err(args, 1, &["401", "unauthorized"]).await?;
+    }
+    let bads: [&[&str]; 15] = [
+        &["list-holds", "2026"],
+        &["list-holds", "--cutoff", "1"],
+        &[st],
+        &[st, "h-1"],
+        &[st, "h-1", "USD"],
+        &[st, "", "USD", "10"],
+        &[st, "h 1", "USD", "10"],
+        &[st, "h-1", "EUR", "10"],
+        &[st, "h-1", "USD", "0"],
+        &[st, "h-1", "USD", "-5"],
+        &[st, "h-1", "USD", "1.5"],
+        &[rl],
+        &[rl, ""],
+        &[rl, "h\n1"],
+        &[rl, "h-1", "extra"],
+    ];
+    for bad in bads {
+        cli.err(bad, 2, &[]).await?;
+    }
+    server.stop().await
+}
+fn database_url() -> Option<String> {
+    match std::env::var("DATABASE_URL") {
+        Ok(url) if !url.is_empty() => Some(url),
+        _ => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "DATABASE_URL is required in CI"
+            );
+            None
+        }
+    }
+}
+struct TestClock(Arc<AtomicU64>);
+impl Clock for TestClock {
+    fn now(&self) -> UnixMillis {
+        UnixMillis(self.0.load(Ordering::SeqCst))
+    }
+}
+struct SchemaGuard {
+    url: String,
+    schema: String,
+    pool: PgPool,
+}
+impl SchemaGuard {
+    async fn cleanup(self) -> TestResult {
+        self.pool.close().await;
+        let mut admin = PgConnection::connect(&self.url).await?;
+        let drop_sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema);
+        sqlx::query(sqlx::AssertSqlSafe(drop_sql))
+            .execute(&mut admin)
+            .await?;
+        admin.close().await?;
+        Ok(())
+    }
+}
+async fn schema_pool(url: &str, prefix: &str) -> TestResult<SchemaGuard> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let schema = format!("{prefix}_{}_{seq:x}", std::process::id());
+    let mut admin = PgConnection::connect(url).await?;
+    let create_sql = format!("CREATE SCHEMA {schema}");
+    sqlx::query(sqlx::AssertSqlSafe(create_sql))
+        .execute(&mut admin)
+        .await?;
+    admin.close().await?;
+    let path = format!("SET search_path TO {schema}");
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |conn, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query(sqlx::AssertSqlSafe(path))
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await?;
+    Ok(SchemaGuard {
+        url: url.to_owned(),
+        schema,
+        pool,
+    })
+}
+fn pg_currency(code: &str) -> TestResult<Currency> {
+    match code {
+        "usd" => Ok(Currency::Usd),
+        "cny" => Ok(Currency::Cny),
+        other => Err(format!("unexpected currency {other:?}").into()),
+    }
+}
+fn ucol(row: &PgRow, name: &str) -> TestResult<u64> {
+    Ok(u64::try_from(row.get::<i64, _>(name))?)
+}
+fn decode_entry(r: &PgRow) -> TestResult<Entry> {
+    let kind: String = r.get("account_kind");
+    let account = match (kind.as_str(), r.get::<Option<String>, _>("account_id")) {
+        ("available", Some(id)) => LedgerAccount::Available(AccountId(id)),
+        ("held", Some(id)) => LedgerAccount::Held(AccountId(id)),
+        ("revenue", None) => LedgerAccount::Revenue,
+        ("funding", None) => LedgerAccount::Funding,
+        other => return Err(format!("unexpected account {other:?}").into()),
+    };
+    let reference = match r.get::<String, _>("reference_kind").as_str() {
+        "request" => EntryRef::Request(RequestId(r.get("reference"))),
+        "credit" => EntryRef::Credit(CreditId(r.get("reference"))),
+        other => return Err(format!("unexpected ref {other:?}").into()),
+    };
+    let direction = match r.get::<String, _>("direction").as_str() {
+        "debit" => Direction::Debit,
+        "credit" => Direction::Credit,
+        other => return Err(format!("unexpected dir {other:?}").into()),
+    };
+    let currency = pg_currency(&r.get::<String, _>("currency"))?;
+    let amount = Money {
+        currency,
+        minor_units: ucol(r, "amount")?,
+    };
+    let key = r.get::<Option<String>, _>("entry_key").map(KeyId);
+    Ok(Entry {
+        reference,
+        account,
+        key,
+        direction,
+        amount,
+        at: UnixMillis(ucol(r, "at")?),
+    })
+}
+async fn assert_pg_ledger(pool: &PgPool) -> TestResult {
+    let acc_q = "SELECT account, currency, available, held FROM balances ORDER BY account COLLATE \"C\", currency";
+    let acc_rows = sqlx::query(acc_q).fetch_all(pool).await?;
+    let accounts = acc_rows
+        .iter()
+        .map(|r| {
+            let currency = pg_currency(&r.get::<String, _>("currency"))?;
+            Ok(AccountFunds {
+                account: AccountId(r.get("account")),
+                currency,
+                available: ucol(r, "available")?,
+                held: ucol(r, "held")?,
+            })
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    let ent_q = "SELECT reference, reference_kind, account_kind, account_id, entry_key, direction, currency, amount, at FROM entries ORDER BY id";
+    let ent_rows = sqlx::query(ent_q).fetch_all(pool).await?;
+    let entries = ent_rows
+        .iter()
+        .map(decode_entry)
+        .collect::<TestResult<Vec<_>>>()?;
+    let usd_acc = accounts.iter().filter(|a| a.currency == Currency::Usd);
+    let rev: i128 = entries
+        .iter()
+        .filter(|e| e.account == LedgerAccount::Revenue && e.amount.currency == Currency::Usd)
+        .fold(0, |acc, e| {
+            let amt = i128::from(e.amount.minor_units);
+            if e.direction == Direction::Credit {
+                acc + amt
+            } else {
+                acc - amt
+            }
+        });
+    let funds = vec![CurrencyFunds {
+        currency: Currency::Usd,
+        available: usd_acc.clone().map(|a| a.available).sum(),
+        held: usd_acc.map(|a| a.held).sum(),
+        revenue: u64::try_from(rev)?,
+    }];
+    let res = check_ledger(&entries, &funds, &accounts);
+    assert_eq!(res, Ok::<(), InvariantViolation>(()));
+    Ok(())
+}
+#[tokio::test]
+async fn postgres_e2e_cli_list_settle_release_holds_and_check_ledger() -> TestResult {
+    let Some(db_url) = database_url() else {
+        return Ok(());
+    };
+    let billing = schema_pool(&db_url, "clihb").await?;
+    let identity = schema_pool(&db_url, "clihi").await?;
+    PostgresWallet::<TestClock>::migrate(&billing.pool).await?;
+    let now = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let clock = TestClock(Arc::clone(&now));
+    let wallet = Arc::new(PostgresWallet::new(billing.pool.clone(), clock));
+    let keys = Arc::new(from_pool(identity.pool.clone(), Arc::clone(&wallet)).await?);
+    let (token, log) = (secret(), SharedLog::default());
+    let svc = AdminServices::new(Arc::clone(&wallet), keys)
+        .with_wallet_log(Arc::clone(&wallet), log.clone());
+    let server = Server::start_services(&token, svc).await?;
+    let tick = |ts| now.store(ts, Ordering::SeqCst);
+    let check_pg = || assert_pg_ledger(&billing.pool);
+    let run = run_holds_flow(&server.url, &token, &*wallet, tick, check_pg, &log).await;
+    server.stop().await?;
+    identity.cleanup().await?;
+    billing.cleanup().await?;
+    run
 }
