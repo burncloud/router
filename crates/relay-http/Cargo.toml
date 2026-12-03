@@ -13,7 +13,7 @@ http = "=1.5.0"
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.0", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["client-legacy", "http1", "tokio"] }
-router = { git = "https://github.com/burncloud/next", rev = "1ade95505162592830fd274d185e11c4ef7f8bd1", version = "=0.5.0" }
+router = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
 thiserror = "=2.0.21"
 
 [dev-dependencies]
