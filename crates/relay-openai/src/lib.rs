@@ -53,4 +53,9 @@ mod manifest {
             assert!(bans.contains(&needle), "{name}");
         }
     }
+
+    #[test]
+    fn max_buffer_bytes_is_sixteen_mib() {
+        assert_eq!(crate::MAX_BUFFER_BYTES, 16_777_216);
+    }
 }

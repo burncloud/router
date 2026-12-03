@@ -1099,6 +1099,77 @@ fn lost_release_acknowledgements_count_as_released() {
     gateway.services().wallet.check_books();
 }
 
+#[test]
+fn first_attempt_already_released_reports_fault() {
+    let gateway = stack();
+    *lock(&gateway.services().wallet.release_rejection) = Some(BillingRejection::AlreadyReleased);
+    run(&gateway, Script::Reply(200, vec![chunk("a"), Step::Break]));
+    assert_eq!(calls(&gateway), (0, 1));
+    assert_eq!(gateway.services().threads.sleeps(), []);
+    one_hold(&gateway, HoldState::Open);
+    let [Event::Fault(fault)] = &gateway.services().report.events()[..] else {
+        panic!("expected one fault");
+    };
+    assert_eq!(fault.stage, Stage::Release);
+    assert_eq!(fault.request, Some(RequestId("gen-1".into())));
+    assert_eq!(fault.account, Some(AccountId(ACCOUNT.into())));
+    assert_eq!(fault.attempts, 1);
+    assert_eq!(fault.detail, "AlreadyReleased");
+    gateway.services().wallet.check_books();
+}
+
+#[test]
+fn retry_unexpected_rejection_reports_fault() {
+    let cases = [
+        (
+            Script::Reply(200, vec![chunk("usage:1,0,1"), chunk("done")]),
+            (1, 0),
+            (2, 0),
+            Stage::Settle,
+        ),
+        (
+            Script::Reply(200, vec![chunk("a"), Step::Break]),
+            (0, 1),
+            (0, 2),
+            Stage::Release,
+        ),
+    ];
+    for (script, (settle_faults, release_faults), expected_calls, stage) in cases {
+        let gateway = stack();
+        gateway
+            .services()
+            .wallet
+            .foreign_hold_id
+            .store(true, Ordering::SeqCst);
+        gateway
+            .services()
+            .wallet
+            .settle_faults
+            .store(settle_faults, Ordering::SeqCst);
+        gateway
+            .services()
+            .wallet
+            .release_faults
+            .store(release_faults, Ordering::SeqCst);
+        run(&gateway, script);
+        assert_eq!(calls(&gateway), expected_calls);
+        assert_eq!(
+            gateway.services().threads.sleeps(),
+            [Duration::from_millis(7)]
+        );
+        one_hold(&gateway, HoldState::Open);
+        let [Event::Fault(fault)] = &gateway.services().report.events()[..] else {
+            panic!("expected one fault");
+        };
+        assert_eq!(fault.stage, stage);
+        assert_eq!(fault.request, Some(RequestId("gen-1".into())));
+        assert_eq!(fault.account, Some(AccountId(ACCOUNT.into())));
+        assert_eq!(fault.attempts, 2);
+        assert_eq!(fault.detail, "HoldMismatch");
+        gateway.services().wallet.check_books();
+    }
+}
+
 fn ended_calls(gateway: &RelayGateway<Stack>) -> usize {
     gateway
         .services()
