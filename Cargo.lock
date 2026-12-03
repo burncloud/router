@@ -1088,6 +1088,7 @@ dependencies = [
  "sqlx",
  "subtle",
  "supply",
+ "supply-postgres",
  "thiserror",
  "tokio",
  "toml",
@@ -1439,6 +1440,17 @@ version = "0.7.0"
 source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
 dependencies = [
  "kernel",
+]
+
+[[package]]
+name = "supply-postgres"
+version = "0.1.0"
+source = "git+https://github.com/burncloud/supply?rev=0faf90982eb31c275849e6ebb081008a0d3de877#0faf90982eb31c275849e6ebb081008a0d3de877"
+dependencies = [
+ "kernel",
+ "sqlx",
+ "supply",
+ "thiserror",
 ]
 
 [[package]]
