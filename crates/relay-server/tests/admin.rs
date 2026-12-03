@@ -21,8 +21,8 @@ use billing_postgres::PostgresWallet;
 use identity::errors::KeyLifecycleError;
 use identity::model::{IssuedKey, Principal};
 use identity::ports::{ApiKeys, KeyLifecycle};
-use identity_kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
 use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
 use kernel::ports::Clock;
 use relay_admin::{
     AccountWire, CreditResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire, IssueKeyResponse,

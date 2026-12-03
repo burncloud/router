@@ -43,10 +43,7 @@ impl<C> WalletAccounts<C> {
 impl<C: Clock + Send + Sync> Accounts for WalletAccounts<C> {
     type Error = AccountCheckError;
 
-    async fn can_issue(
-        &self,
-        account: &identity_kernel::model::AccountId,
-    ) -> Result<bool, Self::Error> {
+    async fn can_issue(&self, account: &AccountId) -> Result<bool, Self::Error> {
         let account = AccountId(account.0.clone());
         match self.wallet.balance(&account, Currency::Usd).await {
             Ok(_balance) => Ok(true),
