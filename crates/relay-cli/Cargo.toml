@@ -15,13 +15,12 @@ serde_json = "=1.0.154"
 thiserror = "=2.0.21"
 
 [dev-dependencies]
-billing = { git = "https://github.com/burncloud/next", rev = "1ade95505162592830fd274d185e11c4ef7f8bd1", version = "=0.6.0" }
-billing-domain = { git = "https://github.com/burncloud/billing", rev = "ba0587a248c86224cd5da55c2eafa56436c9769c", version = "=0.5.0" }
-billing-memory = { git = "https://github.com/burncloud/billing", rev = "ba0587a248c86224cd5da55c2eafa56436c9769c", version = "=0.5.0" }
-billing-postgres = { git = "https://github.com/burncloud/billing", rev = "ba0587a248c86224cd5da55c2eafa56436c9769c", version = "=0.5.0" }
+billing = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
+billing-domain = { git = "https://github.com/burncloud/billing", rev = "f7a50cf634ce53a2e9913bfe192158fe7ac8d396", version = "=0.5.0" }
+billing-memory = { git = "https://github.com/burncloud/billing", rev = "f7a50cf634ce53a2e9913bfe192158fe7ac8d396", version = "=0.5.0" }
+billing-postgres = { git = "https://github.com/burncloud/billing", rev = "f7a50cf634ce53a2e9913bfe192158fe7ac8d396", version = "=0.5.0" }
 identity = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
-identity-kernel = { package = "kernel", git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
-kernel = { git = "https://github.com/burncloud/next", rev = "1ade95505162592830fd274d185e11c4ef7f8bd1", version = "=0.5.0" }
+kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
 relay-server = { path = "../relay-server", version = "=0.6.0" }
 sha2 = { version = "=0.11.3", default-features = false }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }

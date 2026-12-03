@@ -313,7 +313,7 @@ where
     let Some(request) = decode::<IssueKeyRequest>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let account = identity_kernel::model::AccountId::from(request);
+    let account = AccountId::from(request);
     match services.keys.issue(&account).await {
         Ok(issued) => {
             let body = IssueKeyResponse::from(issued);

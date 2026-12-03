@@ -83,47 +83,39 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "billing"
-version = "0.6.0"
-source = "git+https://github.com/burncloud/next?rev=1ade95505162592830fd274d185e11c4ef7f8bd1#1ade95505162592830fd274d185e11c4ef7f8bd1"
-dependencies = [
- "kernel 0.5.0",
-]
-
-[[package]]
-name = "billing"
 version = "0.7.0"
 source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
 dependencies = [
- "kernel 0.7.0",
+ "kernel",
 ]
 
 [[package]]
 name = "billing-domain"
 version = "0.5.0"
-source = "git+https://github.com/burncloud/billing?rev=ba0587a248c86224cd5da55c2eafa56436c9769c#ba0587a248c86224cd5da55c2eafa56436c9769c"
+source = "git+https://github.com/burncloud/billing?rev=f7a50cf634ce53a2e9913bfe192158fe7ac8d396#f7a50cf634ce53a2e9913bfe192158fe7ac8d396"
 dependencies = [
- "billing 0.6.0",
- "kernel 0.5.0",
+ "billing",
+ "kernel",
 ]
 
 [[package]]
 name = "billing-memory"
 version = "0.5.0"
-source = "git+https://github.com/burncloud/billing?rev=ba0587a248c86224cd5da55c2eafa56436c9769c#ba0587a248c86224cd5da55c2eafa56436c9769c"
+source = "git+https://github.com/burncloud/billing?rev=f7a50cf634ce53a2e9913bfe192158fe7ac8d396#f7a50cf634ce53a2e9913bfe192158fe7ac8d396"
 dependencies = [
- "billing 0.6.0",
+ "billing",
  "billing-domain",
- "kernel 0.5.0",
+ "kernel",
 ]
 
 [[package]]
 name = "billing-postgres"
 version = "0.5.0"
-source = "git+https://github.com/burncloud/billing?rev=ba0587a248c86224cd5da55c2eafa56436c9769c#ba0587a248c86224cd5da55c2eafa56436c9769c"
+source = "git+https://github.com/burncloud/billing?rev=f7a50cf634ce53a2e9913bfe192158fe7ac8d396#f7a50cf634ce53a2e9913bfe192158fe7ac8d396"
 dependencies = [
- "billing 0.6.0",
+ "billing",
  "billing-domain",
- "kernel 0.5.0",
+ "kernel",
  "sqlx",
  "thiserror",
 ]
@@ -675,18 +667,10 @@ dependencies = [
 
 [[package]]
 name = "identity"
-version = "0.5.0"
-source = "git+https://github.com/burncloud/next?rev=1ade95505162592830fd274d185e11c4ef7f8bd1#1ade95505162592830fd274d185e11c4ef7f8bd1"
-dependencies = [
- "kernel 0.5.0",
-]
-
-[[package]]
-name = "identity"
 version = "0.7.0"
 source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
 dependencies = [
- "kernel 0.7.0",
+ "kernel",
 ]
 
 [[package]]
@@ -695,8 +679,8 @@ version = "0.2.0"
 source = "git+https://github.com/burncloud/identity?rev=74e25838def7a23e679b75756cd3d6062940bf10#74e25838def7a23e679b75756cd3d6062940bf10"
 dependencies = [
  "getrandom",
- "identity 0.7.0",
- "kernel 0.7.0",
+ "identity",
+ "kernel",
  "sha2",
  "sqlx",
  "subtle",
@@ -750,11 +734,6 @@ dependencies = [
  "futures-util",
  "wasm-bindgen",
 ]
-
-[[package]]
-name = "kernel"
-version = "0.5.0"
-source = "git+https://github.com/burncloud/next?rev=1ade95505162592830fd274d185e11c4ef7f8bd1#1ade95505162592830fd274d185e11c4ef7f8bd1"
 
 [[package]]
 name = "kernel"
@@ -1020,10 +999,10 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 name = "relay-admin"
 version = "0.6.0"
 dependencies = [
- "billing 0.7.0",
- "identity 0.7.0",
- "kernel 0.7.0",
- "runtime 0.7.0",
+ "billing",
+ "identity",
+ "kernel",
+ "runtime",
  "serde",
  "serde_json",
  "thiserror",
@@ -1033,14 +1012,13 @@ dependencies = [
 name = "relay-cli"
 version = "0.6.0"
 dependencies = [
- "billing 0.6.0",
+ "billing",
  "billing-domain",
  "billing-memory",
  "billing-postgres",
  "httparse",
- "identity 0.7.0",
- "kernel 0.5.0",
- "kernel 0.7.0",
+ "identity",
+ "kernel",
  "relay-admin",
  "relay-server",
  "serde",
@@ -1055,12 +1033,12 @@ dependencies = [
 name = "relay-gateway"
 version = "0.6.0"
 dependencies = [
- "billing 0.6.0",
- "identity 0.5.0",
- "kernel 0.5.0",
+ "billing",
+ "identity",
+ "kernel",
  "proptest",
- "router 0.5.0",
- "runtime 0.5.0",
+ "router",
+ "runtime",
  "thiserror",
 ]
 
@@ -1073,7 +1051,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "router 0.5.0",
+ "router",
  "thiserror",
  "tokio",
 ]
@@ -1082,10 +1060,10 @@ dependencies = [
 name = "relay-openai"
 version = "0.6.0"
 dependencies = [
- "billing 0.6.0",
- "kernel 0.5.0",
+ "billing",
+ "kernel",
  "proptest",
- "router 0.5.0",
+ "router",
  "serde",
  "serde_json",
  "thiserror",
@@ -1096,14 +1074,13 @@ name = "relay-server"
 version = "0.6.0"
 dependencies = [
  "axum",
- "billing 0.6.0",
+ "billing",
  "billing-domain",
  "billing-memory",
  "billing-postgres",
- "identity 0.7.0",
+ "identity",
  "identity-postgres",
- "kernel 0.5.0",
- "kernel 0.7.0",
+ "kernel",
  "relay-admin",
  "serde",
  "serde_json",
@@ -1118,29 +1095,10 @@ dependencies = [
 
 [[package]]
 name = "router"
-version = "0.5.0"
-source = "git+https://github.com/burncloud/next?rev=1ade95505162592830fd274d185e11c4ef7f8bd1#1ade95505162592830fd274d185e11c4ef7f8bd1"
-dependencies = [
- "billing 0.6.0",
-]
-
-[[package]]
-name = "router"
 version = "0.7.0"
 source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
 dependencies = [
- "billing 0.7.0",
-]
-
-[[package]]
-name = "runtime"
-version = "0.5.0"
-source = "git+https://github.com/burncloud/next?rev=1ade95505162592830fd274d185e11c4ef7f8bd1#1ade95505162592830fd274d185e11c4ef7f8bd1"
-dependencies = [
- "billing 0.6.0",
- "identity 0.5.0",
- "kernel 0.5.0",
- "router 0.5.0",
+ "billing",
 ]
 
 [[package]]
@@ -1148,10 +1106,10 @@ name = "runtime"
 version = "0.7.0"
 source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
 dependencies = [
- "billing 0.7.0",
- "identity 0.7.0",
- "kernel 0.7.0",
- "router 0.7.0",
+ "billing",
+ "identity",
+ "kernel",
+ "router",
 ]
 
 [[package]]
@@ -1477,10 +1435,10 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "supply"
-version = "0.5.0"
-source = "git+https://github.com/burncloud/next?rev=1ade95505162592830fd274d185e11c4ef7f8bd1#1ade95505162592830fd274d185e11c4ef7f8bd1"
+version = "0.7.0"
+source = "git+https://github.com/burncloud/next?rev=a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286#a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286"
 dependencies = [
- "kernel 0.5.0",
+ "kernel",
 ]
 
 [[package]]
