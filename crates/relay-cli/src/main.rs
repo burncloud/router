@@ -392,7 +392,7 @@ mod tests {
     use std::io::{self, Read, Write};
     use std::net::{Shutdown, TcpListener};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use relay_admin::{
         AccountWire, CurrencyCode, OpenAccountRequest, OpenAccountResponse, OpenedOutcome,
@@ -408,6 +408,7 @@ mod tests {
 
     fn serve_once_and_post(raw_response: Vec<u8>) -> TestResult<Result<String, CliError>> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let base = BaseUrl::parse(&format!("http://{addr}"))?;
         let token = AdminToken::parse("tok-test")?;
@@ -417,10 +418,26 @@ mod tests {
         };
         let expected_body = serde_json::to_vec(&req)?.len();
         let server = thread::spawn(move || -> io::Result<()> {
-            let (mut stream, _) = listener.accept()?;
-            let limit = Some(Duration::from_secs(5));
-            stream.set_read_timeout(limit)?;
-            stream.set_write_timeout(limit)?;
+            let limit = Duration::from_secs(5);
+            let start = Instant::now();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if start.elapsed() >= limit {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out waiting for client connection",
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(limit))?;
+            stream.set_write_timeout(Some(limit))?;
             let mut req_buf = Vec::new();
             let mut chunk = [0_u8; 512];
             loop {
