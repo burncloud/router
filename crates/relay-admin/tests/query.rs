@@ -6,10 +6,10 @@ mod cases {
     use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
     use relay_admin::{
         AccountWire, BalanceRequest, BalanceResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
-        KeyIdWire, KeyStateRequest, ListHoldsRequest, ListHoldsResponse, MoneyWire, QuoteWire,
-        ReleaseHoldRequest, ReleaseHoldResponse, SettleHoldRequest, SettleHoldResponse,
-        SuspendedWire, UsageRequest, UsageResponse, BALANCE, DISABLE_KEY, LIST_HOLDS, RELEASE_HOLD,
-        REVOKE_KEY, SETTLE_HOLD, USAGE,
+        KeyIdWire, KeyStateRequest, KeyStateResponse, ListHoldsRequest, ListHoldsResponse,
+        MoneyWire, QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse, Route, SettleHoldRequest,
+        SettleHoldResponse, SuspendedWire, UsageRequest, UsageResponse, BALANCE, DISABLE_KEY,
+        LIST_HOLDS, RELEASE_HOLD, REVOKE_KEY, SETTLE_HOLD, USAGE,
     };
     use runtime::errors::ReconcileError;
     use runtime::model::{ReconcileQuote, Suspended};
@@ -29,25 +29,43 @@ mod cases {
     const HOLD: &str = r#"{"hold_id":"h","account":"a","request_id":"r","key_id":"k","amount":{"currency":"USD","minor_units":4},"created_at":7}"#;
     #[test]
     fn paths_and_json() {
-        for route in [
-            REVOKE_KEY,
-            DISABLE_KEY,
-            BALANCE,
-            USAGE,
-            LIST_HOLDS,
-            SETTLE_HOLD,
-            RELEASE_HOLD,
+        for (route, expected_path) in [
+            (REVOKE_KEY, "/admin/v1/keys/revoke"),
+            (DISABLE_KEY, "/admin/v1/keys/disable"),
+            (BALANCE, "/admin/v1/balances"),
+            (USAGE, "/admin/v1/usage"),
+            (LIST_HOLDS, "/admin/v1/holds"),
+            (SETTLE_HOLD, "/admin/v1/holds/settle"),
+            (RELEASE_HOLD, "/admin/v1/holds/release"),
         ] {
-            assert_eq!(route.method, "POST");
-            assert!(route.path.starts_with("/admin/v1/"));
+            assert_eq!(
+                route,
+                Route {
+                    method: "POST",
+                    path: expected_path,
+                }
+            );
         }
-        assert_ne!(REVOKE_KEY.path, DISABLE_KEY.path);
         common::lock::<KeyStateRequest>(r#"{"key_id":"k"}"#);
+        common::roundtrip(
+            &KeyStateResponse {
+                key_id: KeyIdWire::from(KeyId("k".to_owned())),
+            },
+            r#"{"key_id":"k"}"#,
+        );
+        common::lock::<KeyStateResponse>(r#"{"key_id":"k"}"#);
         common::lock::<BalanceRequest>(r#"{"account":"a","currency":"CNY"}"#);
         common::lock::<BalanceResponse>(r#"{"amount":{"currency":"USD","minor_units":1}}"#);
         common::lock::<UsageRequest>(r#"{"key_id":"k","currency":"USD","since":5}"#);
         common::lock::<UsageRequest>(
             r#"{"key_id":"k","currency":"USD","since":5,"account":"a","until":9}"#,
+        );
+        common::roundtrip(
+            &UsageResponse::from(Money {
+                currency: Currency::Cny,
+                minor_units: 2,
+            }),
+            r#"{"amount":{"currency":"CNY","minor_units":2}}"#,
         );
         common::lock::<UsageResponse>(r#"{"amount":{"currency":"CNY","minor_units":2}}"#);
         common::lock::<HoldWire>(HOLD);
@@ -56,12 +74,40 @@ mod cases {
             r#"{{"settle_unfinished":{{"hold":{HOLD},"amount":{{"currency":"USD","minor_units":2}}}}}}"#
         ));
         common::lock::<SuspendedWire>(&format!(r#"{{"release_unfinished":{HOLD}}}"#));
+        common::rejects::<SuspendedWire>(&format!(
+            r#"{{"settle_unfinished":{{"hold":{HOLD},"amount":{{"currency":"USD","minor_units":2}},"extra":1}}}}"#
+        ));
+        common::rejects::<SuspendedWire>(
+            r#"{"settle_unfinished":{"hold":{"hold_id":"h","account":"a","request_id":"r","key_id":"k","amount":{"currency":"USD","minor_units":4},"created_at":7,"extra":1},"amount":{"currency":"USD","minor_units":2}}}"#,
+        );
+        common::rejects::<SuspendedWire>(&format!(
+            r#"{{"settle_unfinished":{{"hold":{HOLD},"amount":{{"currency":"USD","minor_units":2,"extra":1}}}}}}"#
+        ));
         common::roundtrip(&QuoteWire::Missing, r#""missing""#);
+        common::roundtrip(&QuoteWire::Zero, r#""zero""#);
         common::lock::<QuoteWire>(r#"{"priced":{"currency":"USD","minor_units":3}}"#);
         common::lock::<ListHoldsRequest>("{}");
-        common::lock::<ListHoldsResponse>(&format!(
-            r#"{{"holds":[{{"usage_unreadable":{HOLD}}}]}}"#
-        ));
+        common::lock::<ListHoldsResponse>(r#"{"holds":[]}"#);
+        let multi_holds = format!(
+            r#"{{"holds":[{{"usage_unreadable":{HOLD}}},{{"settle_unfinished":{{"hold":{HOLD},"amount":{{"currency":"USD","minor_units":2}}}}}},{{"release_unfinished":{HOLD}}}]}}"#
+        );
+        common::roundtrip(
+            &ListHoldsResponse {
+                holds: vec![
+                    SuspendedWire::UsageUnreadable(hold()),
+                    SuspendedWire::SettleUnfinished {
+                        hold: hold(),
+                        amount: MoneyWire {
+                            currency: CurrencyCode::Usd,
+                            minor_units: 2,
+                        },
+                    },
+                    SuspendedWire::ReleaseUnfinished(hold()),
+                ],
+            },
+            &multi_holds,
+        );
+        common::lock::<ListHoldsResponse>(&multi_holds);
         common::lock::<SettleHoldRequest>(&format!(r#"{{"hold":{HOLD},"quote":"zero"}}"#));
         common::lock::<SettleHoldResponse>(
             r#"{"hold_id":"h","amount":{"currency":"USD","minor_units":2}}"#,
@@ -114,8 +160,18 @@ mod cases {
     fn hold_wire_and_pending_hold_roundtrip() {
         let pending = PendingHold::from(hold());
         assert_eq!(pending.hold, HoldId("h".to_owned()));
+        assert_eq!(pending.account, AccountId("a".to_owned()));
         assert_eq!(pending.request, RequestId("r".to_owned()));
-        assert_eq!(HoldWire::from(pending.clone()).created_at, 7);
+        assert_eq!(pending.key, KeyId("k".to_owned()));
+        assert_eq!(
+            pending.amount,
+            Money {
+                currency: Currency::Usd,
+                minor_units: 4,
+            }
+        );
+        assert_eq!(pending.created_at, UnixMillis(7));
+        assert_eq!(HoldWire::from(pending), hold());
     }
     #[test]
     fn suspended_hold_accessor_returns_inner_hold_for_each_variant() {
@@ -139,20 +195,40 @@ mod cases {
         assert_eq!(r.hold(), &h3);
     }
     #[test]
-    fn suspended_settle_unfinished_converts() {
-        let suspended = Suspended::from(SuspendedWire::SettleUnfinished {
-            hold: hold(),
-            amount: MoneyWire {
-                currency: CurrencyCode::Usd,
-                minor_units: 2,
-            },
-        });
-        assert!(
-            matches!(suspended, Suspended::SettleUnfinished { amount, .. } if amount.minor_units == 2)
+    fn suspended_converts_all_variants_to_wire() {
+        let pending = PendingHold::from(hold());
+        assert_eq!(
+            SuspendedWire::from(Suspended::UsageUnreadable(pending.clone())),
+            SuspendedWire::UsageUnreadable(hold())
+        );
+        assert_eq!(
+            SuspendedWire::from(Suspended::SettleUnfinished {
+                pending: pending.clone(),
+                amount: Money {
+                    currency: Currency::Usd,
+                    minor_units: 2,
+                },
+            }),
+            SuspendedWire::SettleUnfinished {
+                hold: hold(),
+                amount: MoneyWire {
+                    currency: CurrencyCode::Usd,
+                    minor_units: 2,
+                },
+            }
+        );
+        assert_eq!(
+            SuspendedWire::from(Suspended::ReleaseUnfinished(pending)),
+            SuspendedWire::ReleaseUnfinished(hold())
         );
     }
     #[test]
-    fn quote_wire_priced_converts_to_reconcile_quote() {
+    fn quote_wire_converts_all_variants_to_reconcile_quote() {
+        assert_eq!(
+            ReconcileQuote::from(QuoteWire::Missing),
+            ReconcileQuote::Missing
+        );
+        assert_eq!(ReconcileQuote::from(QuoteWire::Zero), ReconcileQuote::Zero);
         assert_eq!(
             ReconcileQuote::from(QuoteWire::Priced(MoneyWire {
                 currency: CurrencyCode::Usd,
@@ -181,15 +257,75 @@ mod cases {
         );
     }
     #[test]
-    fn balance_response_from_money() {
+    fn balance_response_distinguishes_zero_not_opened_and_storage_failure() {
+        let zero = Money {
+            currency: Currency::Usd,
+            minor_units: 0,
+        };
+        let zero_resp = BalanceResponse::from(zero);
         assert_eq!(
-            BalanceResponse::from(Money {
-                currency: Currency::Usd,
-                minor_units: 0
+            zero_resp,
+            BalanceResponse {
+                amount: MoneyWire {
+                    currency: CurrencyCode::Usd,
+                    minor_units: 0,
+                },
+            }
+        );
+        assert_eq!(
+            BalanceResponse::from_lookup::<&str>(Ok(Some(zero))),
+            Ok(zero_resp)
+        );
+        let cny = Money {
+            currency: Currency::Cny,
+            minor_units: 1_000_000_000,
+        };
+        assert_eq!(
+            BalanceResponse::from_lookup::<&str>(Ok(Some(cny))),
+            Ok(BalanceResponse {
+                amount: MoneyWire {
+                    currency: CurrencyCode::Cny,
+                    minor_units: 1_000_000_000,
+                },
             })
-            .amount
-            .minor_units,
-            0
+        );
+        let not_opened = BalanceResponse::from_lookup::<&str>(Ok(None));
+        assert_eq!(not_opened, Err(ErrorCode::NotOpened));
+        assert_eq!(ErrorCode::NotOpened.status(), 404);
+        let read_failed = BalanceResponse::from_lookup(Err(WalletError::Storage("db down")));
+        assert_eq!(read_failed, Err(ErrorCode::Storage));
+        assert_eq!(ErrorCode::Storage.status(), 500);
+        assert_ne!(not_opened, read_failed);
+        assert_eq!(
+            BalanceResponse::from_lookup(Err(WalletError::<&str>::Rejected(
+                BillingRejection::Overflow
+            ))),
+            Err(ErrorCode::Overflow)
+        );
+        assert_eq!(
+            BalanceResponse::from_wallet_balance::<&str>(Ok(zero), |_| true),
+            Ok(zero_resp)
+        );
+        assert_eq!(
+            BalanceResponse::from_wallet_balance(Err(WalletError::Storage("missing")), |e| {
+                *e == "missing"
+            }),
+            Err(ErrorCode::NotOpened)
+        );
+        assert_eq!(
+            BalanceResponse::from_wallet_balance(Err(WalletError::Storage("io")), |e| {
+                *e == "missing"
+            }),
+            Err(ErrorCode::Storage)
+        );
+        assert_eq!(
+            BalanceResponse::from_wallet_balance(
+                Err(WalletError::<&str>::Rejected(
+                    BillingRejection::CurrencyMismatch
+                )),
+                |_| true,
+            ),
+            Err(ErrorCode::CurrencyMismatch)
         );
     }
     #[test]
@@ -225,27 +361,71 @@ mod cases {
     }
     #[test]
     fn error_code_from_billing_wallet_and_reconcile_errors() {
-        assert_eq!(
-            ErrorCode::from(BillingRejection::HoldMismatch),
-            ErrorCode::HoldMismatch
-        );
-        assert_eq!(
-            ErrorCode::from(BillingRejection::Overflow),
-            ErrorCode::Overflow
-        );
+        for (rejection, code) in [
+            (
+                BillingRejection::InsufficientBalance,
+                ErrorCode::InsufficientBalance,
+            ),
+            (
+                BillingRejection::DuplicateRequest,
+                ErrorCode::DuplicateRequest,
+            ),
+            (BillingRejection::LimitExceeded, ErrorCode::LimitExceeded),
+            (
+                BillingRejection::CurrencyMismatch,
+                ErrorCode::CurrencyMismatch,
+            ),
+            (BillingRejection::HoldNotFound, ErrorCode::HoldNotFound),
+            (
+                BillingRejection::SettlementExceedsHold,
+                ErrorCode::SettlementExceedsHold,
+            ),
+            (BillingRejection::AlreadySettled, ErrorCode::AlreadySettled),
+            (
+                BillingRejection::AlreadyReleased,
+                ErrorCode::AlreadyReleased,
+            ),
+            (BillingRejection::Unbalanced, ErrorCode::Unbalanced),
+            (BillingRejection::Overflow, ErrorCode::Overflow),
+            (BillingRejection::HoldMismatch, ErrorCode::HoldMismatch),
+        ] {
+            assert_eq!(ErrorCode::from(rejection), code);
+            assert_eq!(
+                ErrorCode::from(WalletError::<&str>::Rejected(rejection)),
+                code
+            );
+            assert_eq!(
+                ErrorCode::from(ReconcileError::Wallet(WalletError::<&str>::Rejected(
+                    rejection
+                ))),
+                code
+            );
+        }
         assert_eq!(
             ErrorCode::from(WalletError::<&str>::Storage("x")),
             ErrorCode::Storage
         );
-        assert_eq!(
-            ErrorCode::from(ReconcileError::<&str>::MissingPrice),
-            ErrorCode::MissingPrice
-        );
-        assert_eq!(
-            ErrorCode::from(ReconcileError::Wallet(WalletError::<&str>::Rejected(
-                BillingRejection::CurrencyMismatch
-            ))),
-            ErrorCode::CurrencyMismatch
-        );
+        for (err, code) in [
+            (
+                ReconcileError::<&str>::NotSuspended,
+                ErrorCode::NotSuspended,
+            ),
+            (ReconcileError::<&str>::WrongAction, ErrorCode::WrongAction),
+            (
+                ReconcileError::<&str>::AmountChanged,
+                ErrorCode::AmountChanged,
+            ),
+            (
+                ReconcileError::<&str>::MissingPrice,
+                ErrorCode::MissingPrice,
+            ),
+            (ReconcileError::<&str>::ZeroPrice, ErrorCode::ZeroPrice),
+            (
+                ReconcileError::<&str>::Wallet(WalletError::Storage("x")),
+                ErrorCode::Storage,
+            ),
+        ] {
+            assert_eq!(ErrorCode::from(err), code);
+        }
     }
 }

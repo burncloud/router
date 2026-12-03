@@ -1,9 +1,9 @@
 pub mod model {
     use billing::model::{Direction, Entry, EntryRef, LedgerAccount};
-    use kernel::model::{CreditId, KeyId, RequestId, UnixMillis};
+    use kernel::model::{KeyId, RequestId, UnixMillis};
     use serde::{Deserialize, Serialize};
 
-    use crate::{AccountWire, KeyIdWire, MoneyWire};
+    use crate::{AccountWire, CreditIdWire, ErrorCode, KeyIdWire, MoneyWire};
 
     /// 账本方向，对齐 `Direction`。
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -39,13 +39,41 @@ pub mod model {
         pub amount: MoneyWire,
         pub at: u64,
     }
-    impl From<LedgerLine> for Entry {
-        fn from(value: LedgerLine) -> Self {
+    impl From<Entry> for LedgerLine {
+        fn from(value: Entry) -> Self {
             Self {
                 reference: match value.reference {
-                    EntryRefWire::Request(id) => EntryRef::Request(RequestId(id)),
-                    EntryRefWire::Credit(id) => EntryRef::Credit(CreditId(id)),
+                    EntryRef::Request(id) => EntryRefWire::Request(id.0),
+                    EntryRef::Credit(id) => EntryRefWire::Credit(id.0),
                 },
+                account: match value.account {
+                    LedgerAccount::Available(account) => {
+                        LedgerAccountWire::Available(account.into())
+                    }
+                    LedgerAccount::Held(account) => LedgerAccountWire::Held(account.into()),
+                    LedgerAccount::Revenue => LedgerAccountWire::Revenue,
+                    LedgerAccount::Funding => LedgerAccountWire::Funding,
+                },
+                key_id: value.key.map(KeyIdWire::from),
+                direction: match value.direction {
+                    Direction::Debit => LedgerDirection::Debit,
+                    Direction::Credit => LedgerDirection::Credit,
+                },
+                amount: value.amount.into(),
+                at: value.at.0,
+            }
+        }
+    }
+    impl TryFrom<LedgerLine> for Entry {
+        type Error = ErrorCode;
+
+        fn try_from(value: LedgerLine) -> Result<Self, Self::Error> {
+            let reference = match value.reference {
+                EntryRefWire::Request(id) => EntryRef::Request(RequestId(id)),
+                EntryRefWire::Credit(id) => EntryRef::Credit(CreditIdWire(id).to_credit()?),
+            };
+            Ok(Self {
+                reference,
                 account: match value.account {
                     LedgerAccountWire::Available(account) => {
                         LedgerAccount::Available(account.into())
@@ -61,7 +89,7 @@ pub mod model {
                 },
                 amount: value.amount.into(),
                 at: UnixMillis(value.at),
-            }
+            })
         }
     }
     /// 按账户和时间范围查账单。
