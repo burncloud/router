@@ -196,6 +196,17 @@ pub mod model {
         SettleUnfinished { hold: HoldWire, amount: MoneyWire },
         ReleaseUnfinished(HoldWire),
     }
+    impl SuspendedWire {
+        /// 取出挂起冻结的 `HoldWire`。
+        #[must_use]
+        pub const fn hold(&self) -> &HoldWire {
+            match self {
+                Self::UsageUnreadable(hold)
+                | Self::SettleUnfinished { hold, .. }
+                | Self::ReleaseUnfinished(hold) => hold,
+            }
+        }
+    }
     impl From<Suspended> for SuspendedWire {
         fn from(value: Suspended) -> Self {
             match value {
@@ -274,6 +285,13 @@ pub mod model {
             (self.hold.into(), self.quote.into())
         }
     }
+    /// 显式结算成功后的响应，回显 `HoldId` 与结算金额。
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SettleHoldResponse {
+        pub hold_id: String,
+        pub amount: MoneyWire,
+    }
     /// 显式释放，不扣费。必须带名单里的 `HoldId`。不因时间过去而释放。
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -286,5 +304,11 @@ pub mod model {
         pub fn to_release(self) -> PendingHold {
             self.hold.into()
         }
+    }
+    /// 显式释放成功后的响应，回显 `HoldId`。
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ReleaseHoldResponse {
+        pub hold_id: String,
     }
 }

@@ -25,7 +25,7 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 
 计费装配：`relay_server::billing::connect` 连接 Postgres、执行 billing 的迁移，返回 billing 的 `PostgresWallet`，网关服务用它做冻结、结算、释放和开户入账。连接串由调用方传入，不写进配置文件。只收 USD；结算超过冻结额时由网关按冻结额封顶。Postgres 测试需要 `DATABASE_URL`，本机没有时跳过，CI 通过 `postgres: true` 提供。
 
-管理接口与密钥装配：`relay_server::identity::connect` / `from_pool` 执行 `identity-postgres` 迁移并用 `WalletAccounts` 查 `PostgresWallet`（USD）判定账户是否已开户；`Bound::serve_admin` 在同一运营鉴权中间件之后注册 `POST /admin/v1/accounts`、`POST /admin/v1/credits`、`POST /admin/v1/keys`，分别接到 `Funding` 与 `KeyLifecycle`。`Bound::serve` 与 `relay-server <配置文件>` 保持不变。
+管理接口与密钥装配：`relay_server::identity::connect` / `from_pool` 执行 `identity-postgres` 迁移并用 `WalletAccounts` 查 `PostgresWallet`（USD）判定账户是否已开户；`Bound::serve_admin` 在同一运营鉴权中间件之后注册 `POST /admin/v1/accounts`、`POST /admin/v1/credits`、`POST /admin/v1/keys`，分别接到 `Funding` 与 `KeyLifecycle`。通过 `AdminServices::with_wallet` / `with_wallet_log` 装配 `Wallet` 后，同时注册 `POST /admin/v1/holds`、`/admin/v1/holds/settle`、`/admin/v1/holds/release` 列出挂起冻结并带 `HoldId` 显式结算或释放（不做自动过期），每次 settle/release 输出一条不含凭证的结构化 JSON 日志。`Bound::serve` 与 `relay-server <配置文件>` 保持不变。
 
 ## relay-openai
 

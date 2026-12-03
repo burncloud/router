@@ -4,32 +4,39 @@
 use std::error::Error;
 use std::future::Future;
 use std::hash::BuildHasher;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use billing::errors::FundingError;
-use billing::model::{Credited, Opened};
+use billing::errors::{FundingError, WalletError};
+use billing::model::{
+    Credited, Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, Opened, PendingHold,
+};
 use billing::ports::{Funding, Wallet};
+use billing_domain::{check_ledger, AccountFunds, CurrencyFunds, InvariantViolation};
 use billing_postgres::PostgresWallet;
 use identity::errors::KeyLifecycleError;
 use identity::model::{IssuedKey, Principal};
 use identity::ports::{ApiKeys, KeyLifecycle};
 use identity_kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
-use kernel::model::{AccountId, CreditId, Currency, Money};
+use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::ports::Clock;
 use relay_admin::{
-    CreditResponse, ErrorBody, ErrorCode, IssueKeyResponse, OpenAccountResponse, CREDIT, ISSUE_KEY,
-    OPEN_ACCOUNT,
+    AccountWire, CreditResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire, IssueKeyResponse,
+    KeyIdWire, ListHoldsResponse, MoneyWire, OpenAccountResponse, QuoteWire, ReleaseHoldRequest,
+    ReleaseHoldResponse, SettleHoldRequest, SettleHoldResponse, CREDIT, ISSUE_KEY, LIST_HOLDS,
+    OPEN_ACCOUNT, RELEASE_HOLD, SETTLE_HOLD,
 };
 use relay_server::billing::SystemClock;
 use relay_server::identity::{from_pool, KeyService};
 use relay_server::{AdminCredential, AdminServices, Bound, Config, ServeError};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::postgres::{PgPoolOptions, PgRow};
+use sqlx::{Connection, PgConnection, PgPool, Row};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -341,6 +348,89 @@ impl KeyLifecycle for FailingBackend {
     }
 }
 
+type WOut<T> = Result<T, WalletError<FakeError>>;
+
+fn w_err<T>() -> std::future::Ready<WOut<T>> {
+    std::future::ready(Err(WalletError::Storage(FakeError)))
+}
+
+impl Wallet for FailingBackend {
+    type Error = FakeError;
+    fn balance(&self, _: &AccountId, _: Currency) -> impl Future<Output = WOut<Money>> + Send {
+        w_err()
+    }
+    fn hold(
+        &self,
+        _: &AccountId,
+        _: &RequestId,
+        _: &KeyId,
+        _: Option<KeyCap>,
+        _: Money,
+    ) -> impl Future<Output = WOut<HoldId>> + Send {
+        w_err()
+    }
+    fn settle(
+        &self,
+        _: &AccountId,
+        _: &RequestId,
+        _: &HoldId,
+        _: Money,
+    ) -> impl Future<Output = WOut<()>> + Send {
+        w_err()
+    }
+    fn release(
+        &self,
+        _: &AccountId,
+        _: &RequestId,
+        _: &HoldId,
+    ) -> impl Future<Output = WOut<()>> + Send {
+        w_err()
+    }
+    fn held(&self, _: &AccountId, _: &RequestId) -> impl Future<Output = WOut<Money>> + Send {
+        w_err()
+    }
+    fn spent(
+        &self,
+        _: &KeyId,
+        _: Currency,
+        _: UnixMillis,
+    ) -> impl Future<Output = WOut<Money>> + Send {
+        w_err()
+    }
+    fn open_holds_created_before(
+        &self,
+        _: UnixMillis,
+    ) -> impl Future<Output = WOut<Vec<PendingHold>>> + Send {
+        w_err()
+    }
+}
+
+const fn usd_wire(minor_units: u64) -> MoneyWire {
+    MoneyWire {
+        currency: CurrencyCode::Usd,
+        minor_units,
+    }
+}
+
+fn sample_hold(hold_id: &str, request_id: &str) -> HoldWire {
+    HoldWire {
+        hold_id: hold_id.to_owned(),
+        account: AccountWire("alice".to_owned()),
+        request_id: request_id.to_owned(),
+        key_id: KeyIdWire("k1".to_owned()),
+        amount: usd_wire(100),
+        created_at: 10,
+    }
+}
+
+fn settle_body(hold: HoldWire, quote: QuoteWire) -> TestResult<String> {
+    Ok(serde_json::to_string(&SettleHoldRequest { hold, quote })?)
+}
+
+fn release_body(hold: HoldWire) -> TestResult<String> {
+    Ok(serde_json::to_string(&ReleaseHoldRequest { hold })?)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IssuedBody {
@@ -356,12 +446,22 @@ async fn rejects_bad_auth_invalid_body_and_storage_errors() -> TestResult {
     let wrong = format!("Bearer {}", secret());
     let stub = Arc::new(FailingBackend);
     let credit_ok = credit_json("a", "c1", 5);
+    let settle_ok = settle_body(sample_hold("h1", "r1"), QuoteWire::Priced(usd_wire(5)))?;
+    let release_ok = release_body(sample_hold("h1", "r1"))?;
+    let hold_json = serde_json::to_string(&sample_hold("h1", "r1"))?;
     let bad_float =
         r#"{"account":"a","credit_id":"c","amount":{"currency":"USD","minor_units":1.5}}"#;
+    let settle_float = format!(
+        r#"{{"hold":{hold_json},"quote":{{"priced":{{"currency":"USD","minor_units":1.5}}}}}}"#
+    );
+    let settle_neg = format!(
+        r#"{{"hold":{hold_json},"quote":{{"priced":{{"currency":"USD","minor_units":-1}}}}}}"#
+    );
     for admin in [Some(load_admin(&token)?), None] {
         let configured = admin.is_some();
-        let services = AdminServices::new(Arc::clone(&stub), Arc::clone(&stub));
-        let server = Server::start(admin, services).await?;
+        let services =
+            AdminServices::new(Arc::clone(&stub), Arc::clone(&stub)).with_wallet(Arc::clone(&stub));
+        let server = Server::start(admin, services.clone()).await?;
         let client = Client {
             addr: server.addr,
             auth: auth.clone(),
@@ -370,6 +470,9 @@ async fn rejects_bad_auth_invalid_body_and_storage_errors() -> TestResult {
             (OPEN_ACCOUNT.path, r#"{"account":"a","currency":"USD"}"#),
             (CREDIT.path, credit_ok.as_str()),
             (ISSUE_KEY.path, r#"{"account":"a"}"#),
+            (LIST_HOLDS.path, "{}"),
+            (SETTLE_HOLD.path, settle_ok.as_str()),
+            (RELEASE_HOLD.path, release_ok.as_str()),
         ] {
             for bad in [None, Some(wrong.as_str()), Some("Basic abc")] {
                 client.unauth(path, bad, body).await?;
@@ -388,6 +491,12 @@ async fn rejects_bad_auth_invalid_body_and_storage_errors() -> TestResult {
                     r#"{"account":"a","currency":"USD","x":1}"#,
                 ),
                 (CREDIT.path, bad_float),
+                (LIST_HOLDS.path, "{"),
+                (LIST_HOLDS.path, r#"{"cutoff":1}"#),
+                (SETTLE_HOLD.path, "{"),
+                (SETTLE_HOLD.path, settle_float.as_str()),
+                (SETTLE_HOLD.path, settle_neg.as_str()),
+                (RELEASE_HOLD.path, "{"),
             ] {
                 let (status, _, _) = client.send(path, Some(&auth), bad).await?;
                 assert_eq!(status, 400);
@@ -398,6 +507,12 @@ async fn rejects_bad_auth_invalid_body_and_storage_errors() -> TestResult {
             let zero = credit_json("a", "c1", 0);
             let code = ErrorCode::ZeroAmount;
             client.err(CREDIT.path, &zero, code).await?;
+            let missing = settle_body(sample_hold("h1", "r1"), QuoteWire::Missing)?;
+            let code = ErrorCode::MissingPrice;
+            client.err(SETTLE_HOLD.path, &missing, code).await?;
+            let zero_q = settle_body(sample_hold("h1", "r1"), QuoteWire::Zero)?;
+            let code = ErrorCode::ZeroPrice;
+            client.err(SETTLE_HOLD.path, &zero_q, code).await?;
         }
         server.stop().await?;
     }
@@ -494,6 +609,10 @@ async fn check_issue_and_auth(
         .await
         .map_err(|err| format!("{err:?}"))?;
     assert_eq!(after.minor_units, 500_000_000);
+    let (holds_status, _, _) = client
+        .send(LIST_HOLDS.path, Some(&client.auth), "{}")
+        .await?;
+    assert_eq!(holds_status, 404);
     Ok(())
 }
 
@@ -520,6 +639,414 @@ async fn open_credit_idempotency_and_issue_key_over_http() -> TestResult {
         Ok(()) => check_issue_and_auth(&client, &wallet, &keys).await,
         Err(error) => Err(error),
     };
+
+    server.stop().await?;
+    identity_guard.cleanup().await?;
+    billing_guard.cleanup().await?;
+    run
+}
+
+struct TestClock(Arc<AtomicU64>);
+impl Clock for TestClock {
+    fn now(&self) -> UnixMillis {
+        UnixMillis(self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[derive(Clone, Default)]
+struct SharedLog(Arc<Mutex<Vec<u8>>>);
+impl Write for SharedLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "status")]
+enum AuditOutcome {
+    Ok,
+    Rejected { code: ErrorCode },
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditLine {
+    event: String,
+    hold_id: String,
+    account: String,
+    request_id: String,
+    action: String,
+    amount: Option<MoneyWire>,
+    outcome: AuditOutcome,
+}
+
+impl SharedLog {
+    fn raw(&self) -> TestResult<String> {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(String::from_utf8(guard.clone())?)
+    }
+    fn lines(&self) -> TestResult<Vec<AuditLine>> {
+        self.raw()?
+            .lines()
+            .map(|l| Ok(serde_json::from_str(l)?))
+            .collect()
+    }
+}
+
+const fn cny_wire(minor_units: u64) -> MoneyWire {
+    MoneyWire {
+        currency: CurrencyCode::Cny,
+        minor_units,
+    }
+}
+
+fn parse_currency(code: &str) -> TestResult<Currency> {
+    match code {
+        "usd" => Ok(Currency::Usd),
+        "cny" => Ok(Currency::Cny),
+        other => Err(format!("unexpected currency {other:?}").into()),
+    }
+}
+
+fn unsigned_col(row: &PgRow, name: &str) -> TestResult<u64> {
+    Ok(u64::try_from(row.get::<i64, _>(name))?)
+}
+
+fn decode_entry(row: &PgRow) -> TestResult<Entry> {
+    let account = match (
+        row.get::<String, _>("account_kind").as_str(),
+        row.get::<Option<String>, _>("account_id"),
+    ) {
+        ("available", Some(id)) => LedgerAccount::Available(AccountId(id)),
+        ("held", Some(id)) => LedgerAccount::Held(AccountId(id)),
+        ("revenue", None) => LedgerAccount::Revenue,
+        ("funding", None) => LedgerAccount::Funding,
+        (other, id) => return Err(format!("unexpected account {other:?} {id:?}").into()),
+    };
+    let reference = match row.get::<String, _>("reference_kind").as_str() {
+        "request" => EntryRef::Request(RequestId(row.get("reference"))),
+        "credit" => EntryRef::Credit(CreditId(row.get("reference"))),
+        other => return Err(format!("unexpected reference kind {other:?}").into()),
+    };
+    let direction = match row.get::<String, _>("direction").as_str() {
+        "debit" => Direction::Debit,
+        "credit" => Direction::Credit,
+        other => return Err(format!("unexpected direction {other:?}").into()),
+    };
+    Ok(Entry {
+        reference,
+        account,
+        key: row.get::<Option<String>, _>("entry_key").map(KeyId),
+        direction,
+        amount: Money {
+            currency: parse_currency(&row.get::<String, _>("currency"))?,
+            minor_units: unsigned_col(row, "amount")?,
+        },
+        at: UnixMillis(unsigned_col(row, "at")?),
+    })
+}
+
+async fn assert_ledger(pool: &PgPool) -> TestResult {
+    let rev_sql = "SELECT COALESCE(SUM(CASE WHEN direction = 'credit' \
+        THEN amount ELSE -amount END), 0)::BIGINT \
+        FROM entries WHERE currency = 'usd' AND account_kind = 'revenue'";
+    let rev: i64 = sqlx::query_scalar(rev_sql).fetch_one(pool).await?;
+    let funds_sql = "SELECT COALESCE(SUM(available), 0)::BIGINT AS available, \
+        COALESCE(SUM(held), 0)::BIGINT AS held FROM balances WHERE currency = 'usd'";
+    let row = sqlx::query(funds_sql).fetch_one(pool).await?;
+    let funds = vec![CurrencyFunds {
+        currency: Currency::Usd,
+        available: unsigned_col(&row, "available")?,
+        held: unsigned_col(&row, "held")?,
+        revenue: u64::try_from(rev)?,
+    }];
+    let acc_sql = "SELECT account, currency, available, held \
+        FROM balances ORDER BY account COLLATE \"C\", currency";
+    let acc_rows = sqlx::query(acc_sql).fetch_all(pool).await?;
+    let accounts = acc_rows
+        .iter()
+        .map(|r| {
+            Ok(AccountFunds {
+                account: AccountId(r.get("account")),
+                currency: parse_currency(&r.get::<String, _>("currency"))?,
+                available: unsigned_col(r, "available")?,
+                held: unsigned_col(r, "held")?,
+            })
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    let ent_sql = "SELECT reference, reference_kind, account_kind, account_id, \
+        entry_key, direction, currency, amount, at FROM entries ORDER BY id";
+    let ent_rows = sqlx::query(ent_sql).fetch_all(pool).await?;
+    let entries = ent_rows
+        .iter()
+        .map(decode_entry)
+        .collect::<TestResult<Vec<_>>>()?;
+    assert_eq!(
+        check_ledger(&entries, &funds, &accounts),
+        Ok::<(), InvariantViolation>(())
+    );
+    Ok(())
+}
+
+async fn list_holds(client: &Client) -> TestResult<Vec<HoldWire>> {
+    let body = client.ok(LIST_HOLDS.path, "{}").await?;
+    let parsed: ListHoldsResponse = serde_json::from_str(&body)?;
+    Ok(parsed.holds.into_iter().map(|s| s.hold().clone()).collect())
+}
+
+async fn settle_err(client: &Client, hold: &HoldWire, q: QuoteWire, code: ErrorCode) -> TestResult {
+    let body = settle_body(hold.clone(), q)?;
+    client.err(SETTLE_HOLD.path, &body, code).await
+}
+
+async fn release_err(client: &Client, hold: &HoldWire, code: ErrorCode) -> TestResult {
+    let body = release_body(hold.clone())?;
+    client.err(RELEASE_HOLD.path, &body, code).await
+}
+
+async fn check_hold_rejections(
+    client: &Client,
+    pool: &PgPool,
+    hold_1: &HoldWire,
+    customer_token: &str,
+) -> TestResult {
+    use ErrorCode as E;
+    let customer = format!("Bearer {customer_token}");
+    let wrong = format!("Bearer {}", secret());
+    let settle_sample = settle_body(hold_1.clone(), QuoteWire::Priced(usd_wire(60)))?;
+    let release_sample = release_body(hold_1.clone())?;
+    for (path, req) in [
+        (LIST_HOLDS.path, "{}"),
+        (SETTLE_HOLD.path, settle_sample.as_str()),
+        (RELEASE_HOLD.path, release_sample.as_str()),
+    ] {
+        for bad in [None, Some(wrong.as_str()), Some(customer.as_str())] {
+            client.unauth(path, bad, req).await?;
+        }
+    }
+    let (cutoff_status, _, _) = client
+        .send(LIST_HOLDS.path, Some(&client.auth), r#"{"cutoff":1}"#)
+        .await?;
+    assert_eq!(cutoff_status, 400);
+
+    let unknown = sample_hold("missing-hold", "req-missing");
+    let mut wrong_id = hold_1.clone();
+    "wrong-hold".clone_into(&mut wrong_id.hold_id);
+    let p = QuoteWire::Priced;
+    settle_err(client, &unknown, p(usd_wire(10)), E::HoldNotFound).await?;
+    release_err(client, &unknown, E::HoldNotFound).await?;
+    settle_err(client, &wrong_id, p(usd_wire(60)), E::HoldMismatch).await?;
+    release_err(client, &wrong_id, E::HoldMismatch).await?;
+    settle_err(client, hold_1, p(usd_wire(101)), E::SettlementExceedsHold).await?;
+    settle_err(client, hold_1, p(cny_wire(10)), E::CurrencyMismatch).await?;
+    settle_err(client, hold_1, QuoteWire::Missing, E::MissingPrice).await?;
+    settle_err(client, hold_1, QuoteWire::Zero, E::ZeroPrice).await?;
+    settle_err(client, hold_1, p(usd_wire(0)), E::ZeroPrice).await?;
+
+    let hold_json = serde_json::to_string(hold_1)?;
+    for raw in [
+        format!(
+            r#"{{"hold":{hold_json},"quote":{{"priced":{{"currency":"USD","minor_units":1.5}}}}}}"#
+        ),
+        format!(
+            r#"{{"hold":{hold_json},"quote":{{"priced":{{"currency":"USD","minor_units":-5}}}}}}"#
+        ),
+    ] {
+        let (status, _, _) = client
+            .send(SETTLE_HOLD.path, Some(&client.auth), &raw)
+            .await?;
+        assert_eq!(status, 400);
+    }
+
+    assert_eq!(list_holds(client).await?.len(), 2);
+    assert_ledger(pool).await
+}
+
+async fn check_hold_settle_and_release(
+    client: &Client,
+    wallet: &PostgresWallet<TestClock>,
+    pool: &PgPool,
+    hold_1: &HoldWire,
+    hold_2: &HoldWire,
+) -> TestResult {
+    use ErrorCode as E;
+    let p = QuoteWire::Priced;
+    let body = settle_body(hold_1.clone(), p(usd_wire(60)))?;
+    let resp = client.ok(SETTLE_HOLD.path, &body).await?;
+    let settled: SettleHoldResponse = serde_json::from_str(&resp)?;
+    assert_eq!(settled.hold_id, hold_1.hold_id);
+    assert_eq!(settled.amount, usd_wire(60));
+    assert_eq!(list_holds(client).await?, vec![hold_2.clone()]);
+    let alice = AccountId("alice".to_owned());
+    let bal = wallet
+        .balance(&alice, Currency::Usd)
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    assert_eq!(bal.minor_units, 360);
+    assert_ledger(pool).await?;
+
+    settle_err(client, hold_1, p(usd_wire(60)), E::AlreadySettled).await?;
+    release_err(client, hold_1, E::AlreadySettled).await?;
+    assert_ledger(pool).await?;
+
+    let rel_2 = release_body(hold_2.clone())?;
+    let resp = client.ok(RELEASE_HOLD.path, &rel_2).await?;
+    let released: ReleaseHoldResponse = serde_json::from_str(&resp)?;
+    assert_eq!(released.hold_id, hold_2.hold_id);
+    assert_eq!(list_holds(client).await?, Vec::<HoldWire>::new());
+    let bal = wallet
+        .balance(&alice, Currency::Usd)
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    assert_eq!(bal.minor_units, 440);
+    assert_ledger(pool).await?;
+
+    release_err(client, hold_2, E::AlreadyReleased).await?;
+    settle_err(client, hold_2, p(usd_wire(10)), E::AlreadyReleased).await?;
+    assert_ledger(pool).await
+}
+
+fn check_audit_records(
+    log: &SharedLog,
+    hold_1: &HoldWire,
+    hold_2: &HoldWire,
+    secrets: &[&str],
+) -> TestResult {
+    use ErrorCode as E;
+    let raw = log.raw()?;
+    for item in secrets {
+        assert!(!raw.contains(item), "credential leaked to hold audit log");
+    }
+    let (id1, id2) = (hold_1.hold_id.as_str(), hold_2.hold_id.as_str());
+    let (st, rl, ok) = ("settle", "release", AuditOutcome::Ok);
+    let (miss, bad) = ("missing-hold", "wrong-hold");
+    let usd = |units| Some(usd_wire(units));
+    let cny = |units| Some(cny_wire(units));
+    let rej = |code| AuditOutcome::Rejected { code };
+    let rows = [
+        (miss, "req-missing", st, usd(10), rej(E::HoldNotFound)),
+        (miss, "req-missing", rl, None, rej(E::HoldNotFound)),
+        (bad, "req-1", st, usd(60), rej(E::HoldMismatch)),
+        (bad, "req-1", rl, None, rej(E::HoldMismatch)),
+        (id1, "req-1", st, usd(101), rej(E::SettlementExceedsHold)),
+        (id1, "req-1", st, cny(10), rej(E::CurrencyMismatch)),
+        (id1, "req-1", st, None, rej(E::MissingPrice)),
+        (id1, "req-1", st, None, rej(E::ZeroPrice)),
+        (id1, "req-1", st, None, rej(E::ZeroPrice)),
+        (id1, "req-1", st, usd(60), ok),
+        (id1, "req-1", st, usd(60), rej(E::AlreadySettled)),
+        (id1, "req-1", rl, None, rej(E::AlreadySettled)),
+        (id2, "req-2", rl, None, ok),
+        (id2, "req-2", rl, None, rej(E::AlreadyReleased)),
+        (id2, "req-2", st, usd(10), rej(E::AlreadyReleased)),
+    ];
+    let expected: Vec<AuditLine> = rows
+        .into_iter()
+        .map(|(hold_id, req, act, amt, outcome)| AuditLine {
+            event: "admin_hold_action".to_owned(),
+            hold_id: hold_id.to_owned(),
+            account: "alice".to_owned(),
+            request_id: req.to_owned(),
+            action: act.to_owned(),
+            amount: amt,
+            outcome,
+        })
+        .collect();
+    assert_eq!(log.lines()?, expected);
+    Ok(())
+}
+
+async fn run_holds_flow(
+    client: &Client,
+    wallet: &PostgresWallet<TestClock>,
+    pool: &PgPool,
+    now: &AtomicU64,
+    log: &SharedLog,
+    admin_token: &str,
+) -> TestResult {
+    let open = r#"{"account":"alice","currency":"USD"}"#;
+    client.ok(OPEN_ACCOUNT.path, open).await?;
+    let dep = credit_json("alice", "dep-h", 500);
+    client.ok(CREDIT.path, &dep).await?;
+    let issued_body = client.ok(ISSUE_KEY.path, r#"{"account":"alice"}"#).await?;
+    let issued: IssuedBody = serde_json::from_str(&issued_body)?;
+    assert_eq!(list_holds(client).await?, Vec::<HoldWire>::new());
+
+    let alice = AccountId("alice".to_owned());
+    let key = KeyId(issued.key_id.clone());
+    let usd = |n| Money {
+        currency: Currency::Usd,
+        minor_units: n,
+    };
+    let req_1 = RequestId("req-1".to_owned());
+    let h1_id = wallet
+        .hold(&alice, &req_1, &key, None, usd(100))
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    now.store(1_700_000_000_001, Ordering::SeqCst);
+    let req_2 = RequestId("req-2".to_owned());
+    let h2_id = wallet
+        .hold(&alice, &req_2, &key, None, usd(80))
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    now.store(1_731_536_000_000, Ordering::SeqCst);
+
+    let hold_1 = HoldWire {
+        hold_id: h1_id.0,
+        account: AccountWire("alice".to_owned()),
+        request_id: "req-1".to_owned(),
+        key_id: KeyIdWire(issued.key_id.clone()),
+        amount: usd_wire(100),
+        created_at: 1_700_000_000_000,
+    };
+    let hold_2 = HoldWire {
+        hold_id: h2_id.0,
+        account: AccountWire("alice".to_owned()),
+        request_id: "req-2".to_owned(),
+        key_id: KeyIdWire(issued.key_id),
+        amount: usd_wire(80),
+        created_at: 1_700_000_000_001,
+    };
+    let listed = list_holds(client).await?;
+    assert_eq!(listed, vec![hold_1.clone(), hold_2.clone()]);
+    assert_ledger(pool).await?;
+
+    check_hold_rejections(client, pool, &hold_1, &issued.plaintext).await?;
+    check_hold_settle_and_release(client, wallet, pool, &hold_1, &hold_2).await?;
+    let admin_hash = sha256_hex(admin_token);
+    let secrets = [admin_token, admin_hash.as_str(), issued.plaintext.as_str()];
+    check_audit_records(log, &hold_1, &hold_2, &secrets)
+}
+
+#[tokio::test]
+async fn list_settle_and_release_holds_over_http_with_ledger_conservation() -> TestResult {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let (billing_guard, billing_pool) = schema_pool(&url, "admhb").await?;
+    let (identity_guard, identity_pool) = schema_pool(&url, "admhi").await?;
+    PostgresWallet::<TestClock>::migrate(&billing_pool).await?;
+    let now = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let clock = TestClock(Arc::clone(&now));
+    let wallet = Arc::new(PostgresWallet::new(billing_pool.clone(), clock));
+    let key_service = from_pool(identity_pool, Arc::clone(&wallet)).await?;
+    let keys = Arc::new(key_service);
+    let token = secret();
+    let log = SharedLog::default();
+    let services = AdminServices::new(Arc::clone(&wallet), Arc::clone(&keys))
+        .with_wallet_log(Arc::clone(&wallet), log.clone());
+    let server = Server::start(Some(load_admin(&token)?), services).await?;
+    let client = Client {
+        addr: server.addr,
+        auth: format!("Bearer {token}"),
+    };
+
+    let run = run_holds_flow(&client, &wallet, &billing_pool, &now, &log, &token).await;
 
     server.stop().await?;
     identity_guard.cleanup().await?;
