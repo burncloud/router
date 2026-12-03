@@ -185,3 +185,17 @@ pub enum ServeError {
 fn healthz() -> std::future::Ready<(StatusCode, &'static str)> {
     std::future::ready((StatusCode::OK, "ok"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::position;
+
+    #[test]
+    fn position_counts_one_based_line_and_column() {
+        assert_eq!(position("abc", Some(0..1)), Some((1, 1)));
+        assert_eq!(position("abc\ndef", Some(6..7)), Some((2, 3)));
+        assert_eq!(position("abc\n\n", Some(5..5)), Some((3, 1)));
+        assert_eq!(position("a\n中文x", Some(8..9)), Some((2, 3)));
+        assert_eq!(position("abc", None), None);
+    }
+}

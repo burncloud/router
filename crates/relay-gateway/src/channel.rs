@@ -165,15 +165,27 @@ mod tests {
     use std::future::Future;
     use std::num::NonZeroUsize;
     use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
 
     use super::{channel, Closed, Message};
 
-    fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn poll_with<F: Future>(future: F, waker: &Waker) -> Poll<F::Output> {
         let mut future = pin!(future);
-        future
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
+        future.as_mut().poll(&mut Context::from_waker(waker))
+    }
+
+    fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
+        poll_with(future, Waker::noop())
     }
 
     fn bytes(byte: u8) -> Message {
@@ -198,5 +210,34 @@ mod tests {
         let (mut sender, receiver) = channel(NonZeroUsize::MIN);
         drop(receiver);
         assert_eq!(poll_once(sender.send(bytes(1))), Poll::Ready(Err(Closed)));
+    }
+
+    #[test]
+    fn wakes_waiting_peer_on_send_recv_and_drop() {
+        let rx_count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let tx_count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let rx_waker = Waker::from(Arc::clone(&rx_count));
+        let tx_waker = Waker::from(Arc::clone(&tx_count));
+
+        let (mut sender, mut receiver) = channel(NonZeroUsize::MIN);
+        assert_eq!(poll_with(receiver.recv(), &rx_waker), Poll::Pending);
+        assert_eq!(rx_count.0.load(Ordering::SeqCst), 0);
+        assert_eq!(poll_once(sender.send(bytes(1))), Poll::Ready(Ok(())));
+        assert_eq!(rx_count.0.load(Ordering::SeqCst), 1);
+
+        assert_eq!(poll_with(sender.send(bytes(2)), &tx_waker), Poll::Pending);
+        assert_eq!(tx_count.0.load(Ordering::SeqCst), 0);
+        assert_eq!(poll_once(receiver.recv()), Poll::Ready(Some(bytes(1))));
+        assert_eq!(tx_count.0.load(Ordering::SeqCst), 1);
+
+        assert_eq!(poll_with(receiver.recv(), &rx_waker), Poll::Pending);
+        drop(sender);
+        assert_eq!(rx_count.0.load(Ordering::SeqCst), 2);
+
+        let (mut sender, receiver) = channel(NonZeroUsize::MIN);
+        assert_eq!(poll_once(sender.send(bytes(3))), Poll::Ready(Ok(())));
+        assert_eq!(poll_with(sender.send(bytes(4)), &tx_waker), Poll::Pending);
+        drop(receiver);
+        assert_eq!(tx_count.0.load(Ordering::SeqCst), 2);
     }
 }

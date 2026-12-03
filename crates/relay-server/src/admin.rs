@@ -67,7 +67,7 @@ impl AdminCredential {
         }
         for (byte, [high, low]) in hash.iter_mut().zip(pairs) {
             let nibble = |digit: &u8| char::from(*digit).to_digit(16).ok_or_else(bad);
-            *byte = u8::try_from(nibble(high)? << 4 | nibble(low)?).map_err(|_| bad())?;
+            *byte = u8::try_from(nibble(high)? * 16 + nibble(low)?).map_err(|_| bad())?;
         }
         Ok(Self(hash))
     }
@@ -83,7 +83,7 @@ impl AdminCredential {
 }
 fn bearer(value: &[u8]) -> Option<&[u8]> {
     let space = value.iter().position(|byte| *byte == b' ')?;
-    let (scheme, rest) = (&value[..space], &value[space + 1..]);
+    let (scheme, rest) = value.split_at(space);
     if !scheme.eq_ignore_ascii_case(b"Bearer") {
         return None;
     }
@@ -528,13 +528,42 @@ fn error_response(code: ErrorCode) -> Response {
 }
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use ::billing::errors::{BillingRejection as R, WalletError};
     use ::billing::model::{HoldId, PendingHold};
 
     use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
     use relay_admin::{AccountWire, CurrencyCode, ErrorCode as C, KeyIdWire, MoneyWire, QuoteWire};
 
-    use super::{map_currency_code, map_pending_hold, map_wallet_error, resolve_quote};
+    use super::{
+        bearer, map_currency_code, map_pending_hold, map_wallet_error, resolve_quote,
+        AdminCredential,
+    };
+
+    struct TempHash(PathBuf);
+
+    impl TempHash {
+        fn write(body: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "relay-admin-unit-{}-{serial}.sha256",
+                std::process::id()
+            ));
+            let Ok(()) = std::fs::write(&path, body) else {
+                panic!("failed to write temp hash file");
+            };
+            Self(path)
+        }
+    }
+
+    impl Drop for TempHash {
+        fn drop(&mut self) {
+            drop(std::fs::remove_file(&self.0));
+        }
+    }
 
     #[test]
     fn maps_wallet_errors_quotes_and_holds() {
@@ -588,5 +617,50 @@ mod tests {
         assert_eq!(mapped.amount.currency, CurrencyCode::Cny);
         assert_eq!(mapped.amount.minor_units, 99);
         assert_eq!(mapped.created_at, 1234);
+    }
+
+    #[test]
+    fn load_decodes_hex_bytes_and_verifies_digest() {
+        let lower =
+            TempHash::write("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\n");
+        let Ok(cred) = AdminCredential::load(&lower.0) else {
+            panic!("valid digest should load");
+        };
+        assert!(cred.accepts(b"test"));
+        assert!(!cred.accepts(b"other"));
+        assert!(!cred.accepts(b""));
+        assert_eq!(cred.0[0], 0x9f);
+        assert_eq!(cred.0[1], 0x86);
+        assert_eq!(cred.0[31], 0x08);
+
+        let upper =
+            TempHash::write(" 9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08 ");
+        let Ok(upper_cred) = AdminCredential::load(&upper.0) else {
+            panic!("uppercase digest should load");
+        };
+        assert_eq!(upper_cred, cred);
+
+        for bad in [
+            "9f86d0",
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0",
+            "zz86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        ] {
+            let file = TempHash::write(bad);
+            assert!(AdminCredential::load(&file.0).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bearer_parses_scheme_and_skips_ascii_spaces() {
+        assert_eq!(bearer(b"Bearer tok"), Some(&b"tok"[..]));
+        assert_eq!(bearer(b"bearer   tok"), Some(&b"tok"[..]));
+        assert_eq!(bearer(b"BEARER tok "), Some(&b"tok "[..]));
+        assert_eq!(bearer(b"Bearer \ttok"), Some(&b"\ttok"[..]));
+        assert_eq!(bearer(b"Basic tok"), None);
+        assert_eq!(bearer(b"Bearer"), None);
+        assert_eq!(bearer(b"Bearer "), None);
+        assert_eq!(bearer(b"Bearer   "), None);
+        assert_eq!(bearer(b"Bearer\ttok"), None);
+        assert_eq!(bearer(b" Bearer tok"), None);
     }
 }

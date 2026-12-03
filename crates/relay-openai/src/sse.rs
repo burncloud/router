@@ -102,9 +102,6 @@ impl EventSplitter {
             }
             data.push(b'\n');
             data.extend_from_slice(value);
-        } else if value.len() > self.limit {
-            self.exceed();
-            return None;
         } else {
             self.data = Some(value.to_vec());
         }
@@ -261,5 +258,20 @@ mod tests {
         assert!(splitter.overflowed());
         assert!(splitter.data.is_none());
         assert_eq!(splitter.line, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn single_data_line_at_and_over_limit() {
+        let mut exact = EventSplitter::with_limit(8);
+        assert_eq!(exact.push(b"data:abc\n\n"), [b"abc".to_vec()]);
+        assert!(!exact.overflowed());
+
+        let mut bare = EventSplitter::with_limit(4);
+        assert_eq!(bare.push(b"data\n\n"), [Vec::<u8>::new()]);
+        assert!(!bare.overflowed());
+
+        let mut too_long = EventSplitter::with_limit(8);
+        assert_eq!(too_long.push(b"data:abcd\n\n"), Vec::<Vec<u8>>::new());
+        assert!(too_long.overflowed());
     }
 }
