@@ -4,7 +4,7 @@
 //! `/admin/v1/` 下的路径认运营凭证，不认客户 API key。本 crate 不鉴权、不接路由、不写处理器。
 use billing::errors::{FundingError, FundingRejection};
 use billing::model::{Credited, Opened};
-use identity::errors::KeyLifecycleRejection;
+use identity::errors::{KeyLifecycleError, KeyLifecycleRejection};
 use identity::model::{IssuedKey, KeyPlaintext};
 use kernel::model::{AccountId, CreditId, Currency, KeyId, Money};
 use serde::{Deserialize, Serialize};
@@ -135,11 +135,12 @@ impl From<CurrencyCode> for Currency {
         }
     }
 }
-/// 整数最小单位，不用浮点。0 可以表示余额；入账的 0 是 `ErrorCode::ZeroAmount`。
+/// 金额，使用 `10^-9` 纳单位的整数最小单位（1 主单位 = `1_000_000_000`，对齐 `kernel::model::MINOR_UNITS_PER_MAJOR`，不是美分或分），不用浮点。0 可以表示余额；入账的 0 是 `ErrorCode::ZeroAmount`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MoneyWire {
     pub currency: CurrencyCode,
+    /// 金额数量，单位为 `10^-9` 纳单位（1 主单位 = `1_000_000_000`）。
     pub minor_units: u64,
 }
 impl From<MoneyWire> for Money {
@@ -265,6 +266,14 @@ impl<E> From<FundingError<E>> for ErrorCode {
         }
     }
 }
+impl<E> From<KeyLifecycleError<E>> for ErrorCode {
+    fn from(error: KeyLifecycleError<E>) -> Self {
+        match error {
+            KeyLifecycleError::Rejected(rejection) => Self::from_issue(rejection),
+            KeyLifecycleError::Storage(_) => Self::Storage,
+        }
+    }
+}
 /// 错误正文只放错误码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -285,7 +294,7 @@ impl OpenAccountRequest {
         (self.account.into(), self.currency.into())
     }
 }
-/// 入账请求。金额是整数最小单位。同一 `CreditId` 同金额表示已入账，不同金额拒绝。入账和账本行只插入，不改已有行。币种用 `Currency`，不写死只收 `USD`。
+/// 入账请求。金额是 `10^-9` 纳单位的整数最小单位。同一 `CreditId` 同金额表示已入账，不同金额拒绝。入账和账本行只插入，不改已有行。币种用 `Currency`，不写死只收 `USD`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreditRequest {

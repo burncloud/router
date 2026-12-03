@@ -2,14 +2,19 @@ mod common;
 mod cases {
     use super::common;
     use billing::errors::{FundingError, FundingRejection};
-    use identity::errors::KeyLifecycleRejection;
+    use billing::model::{Credited, Opened};
+    use identity::errors::{KeyLifecycleError, KeyLifecycleRejection};
     use identity::model::{IssuedKey, KeyPlaintext, KeyPrefix};
-    use kernel::model::{AccountId, CreditId, Currency, KeyId};
+    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, MINOR_UNITS_PER_MAJOR};
     use relay_admin::{
         AccountWire, CreditIdWire, CreditRequest, CreditResponse, CurrencyCode, ErrorBody,
         ErrorCode, IssueKeyRequest, IssueKeyResponse, MoneyWire, OpenAccountRequest,
-        OpenAccountResponse, CREDIT, ISSUE_KEY, OPEN_ACCOUNT,
+        OpenAccountResponse, Route, BALANCE, CONFIRM_PRICE_REVIEW, CREDIT, DISABLE_KEY,
+        EXPORT_LEDGER, ISSUE_KEY, LEDGER, LIST_HOLDS, LIST_PRICE_REVIEWS, LOOKUP_UPSTREAM_CHECK,
+        OPEN_ACCOUNT, REJECT_PRICE_REVIEW, RELEASE_HOLD, REVOKE_KEY, SETTLE_HOLD,
+        START_UPSTREAM_CHECK, USAGE,
     };
+    use std::collections::BTreeSet;
     fn acc(name: &str) -> AccountWire {
         AccountWire(name.to_owned())
     }
@@ -27,13 +32,41 @@ mod cases {
         }
     }
     #[test]
-    fn paths_and_json_roundtrip() {
-        for route in [OPEN_ACCOUNT, CREDIT, ISSUE_KEY] {
-            assert_eq!(route.method, "POST");
-            assert!(route.path.starts_with("/admin/v1/"));
+    fn all_admin_routes_are_locked_and_unique() {
+        let all = [
+            (OPEN_ACCOUNT, "/admin/v1/accounts"),
+            (CREDIT, "/admin/v1/credits"),
+            (ISSUE_KEY, "/admin/v1/keys"),
+            (REVOKE_KEY, "/admin/v1/keys/revoke"),
+            (DISABLE_KEY, "/admin/v1/keys/disable"),
+            (BALANCE, "/admin/v1/balances"),
+            (USAGE, "/admin/v1/usage"),
+            (LIST_HOLDS, "/admin/v1/holds"),
+            (SETTLE_HOLD, "/admin/v1/holds/settle"),
+            (RELEASE_HOLD, "/admin/v1/holds/release"),
+            (LEDGER, "/admin/v1/ledger"),
+            (EXPORT_LEDGER, "/admin/v1/ledger/export"),
+            (START_UPSTREAM_CHECK, "/admin/v1/upstream-checks"),
+            (LOOKUP_UPSTREAM_CHECK, "/admin/v1/upstream-checks/lookup"),
+            (LIST_PRICE_REVIEWS, "/admin/v1/price-reviews"),
+            (CONFIRM_PRICE_REVIEW, "/admin/v1/price-reviews/confirm"),
+            (REJECT_PRICE_REVIEW, "/admin/v1/price-reviews/reject"),
+        ];
+        let mut seen = BTreeSet::new();
+        for (route, expected_path) in all {
+            assert_eq!(
+                route,
+                Route {
+                    method: "POST",
+                    path: expected_path,
+                }
+            );
+            assert!(seen.insert(route.path), "duplicate path: {}", route.path);
         }
-        assert_ne!(OPEN_ACCOUNT.path, CREDIT.path);
-        assert_ne!(CREDIT.path, ISSUE_KEY.path);
+        assert_eq!(seen.len(), 17);
+    }
+    #[test]
+    fn paths_and_json_roundtrip() {
         common::lock::<OpenAccountRequest>(r#"{"account":"a","currency":"USD"}"#);
         common::lock::<OpenAccountRequest>(r#"{"account":"a","currency":"CNY"}"#);
         common::lock::<CreditRequest>(
@@ -41,10 +74,20 @@ mod cases {
         );
         common::lock::<IssueKeyRequest>(r#"{"account":"a"}"#);
         common::lock::<MoneyWire>(r#"{"currency":"USD","minor_units":0}"#);
-        common::lock::<OpenAccountResponse>(r#"{"outcome":"created"}"#);
-        common::lock::<OpenAccountResponse>(r#"{"outcome":"already_open"}"#);
-        common::lock::<CreditResponse>(r#"{"outcome":"applied"}"#);
-        common::lock::<CreditResponse>(r#"{"outcome":"already_applied"}"#);
+        for (opened, json) in [
+            (Opened::Created, r#"{"outcome":"created"}"#),
+            (Opened::AlreadyOpen, r#"{"outcome":"already_open"}"#),
+        ] {
+            common::roundtrip(&OpenAccountResponse::from(opened), json);
+            common::reject_extra::<OpenAccountResponse>(json);
+        }
+        for (credited, json) in [
+            (Credited::Applied, r#"{"outcome":"applied"}"#),
+            (Credited::AlreadyApplied, r#"{"outcome":"already_applied"}"#),
+        ] {
+            common::roundtrip(&CreditResponse::from(credited), json);
+            common::reject_extra::<CreditResponse>(json);
+        }
         let issued = IssueKeyResponse::from(IssuedKey {
             key: KeyId("k".to_owned()),
             plaintext: KeyPlaintext("k".to_owned()),
@@ -52,6 +95,7 @@ mod cases {
         });
         common::roundtrip(&issued, r#"{"key_id":"k","plaintext":"k","prefix":"p"}"#);
         common::reject_extra::<IssueKeyResponse>(r#"{"key_id":"k","plaintext":"k","prefix":"p"}"#);
+        common::reject_extra::<ErrorBody>(r#"{"code":"storage"}"#);
         common::rejects::<OpenAccountRequest>(r#"{"account":"a","currency":"usd"}"#);
         common::rejects::<OpenAccountRequest>(r#"{"account":"a","currency":"EUR"}"#);
         for json in [
@@ -65,6 +109,46 @@ mod cases {
         }
     }
     #[test]
+    fn money_wire_preserves_nano_units() {
+        let one_usd = Money {
+            currency: Currency::Usd,
+            minor_units: MINOR_UNITS_PER_MAJOR,
+        };
+        let wire_usd = MoneyWire::from(one_usd);
+        assert_eq!(wire_usd, usd(1_000_000_000));
+        assert_eq!(Money::from(wire_usd), one_usd);
+        common::roundtrip(&wire_usd, r#"{"currency":"USD","minor_units":1000000000}"#);
+        let one_cny = Money {
+            currency: Currency::Cny,
+            minor_units: MINOR_UNITS_PER_MAJOR,
+        };
+        assert_eq!(Money::from(MoneyWire::from(one_cny)), one_cny);
+    }
+    #[test]
+    fn key_lifecycle_error_maps_to_error_code() {
+        for (rejection, code) in [
+            (
+                KeyLifecycleRejection::AccountUnavailable,
+                ErrorCode::AccountUnavailable,
+            ),
+            (KeyLifecycleRejection::UnknownKey, ErrorCode::UnknownKey),
+            (
+                KeyLifecycleRejection::AlreadyInactive,
+                ErrorCode::AlreadyInactive,
+            ),
+        ] {
+            assert_eq!(ErrorCode::from_issue(rejection), code);
+            assert_eq!(
+                ErrorCode::from(KeyLifecycleError::<&str>::Rejected(rejection)),
+                code
+            );
+        }
+        assert_eq!(
+            ErrorCode::from(KeyLifecycleError::<&str>::Storage("x")),
+            ErrorCode::Storage
+        );
+    }
+    #[test]
     fn commands_and_error_codes_match_next() {
         let (account_id, currency) = OpenAccountRequest {
             account: acc("a"),
@@ -73,6 +157,14 @@ mod cases {
         .into_parts();
         assert_eq!(account_id, AccountId("a".to_owned()));
         assert_eq!(currency, Currency::Cny);
+        assert_eq!(
+            CreditIdWire(String::new()).to_credit(),
+            Err(ErrorCode::EmptyCreditId)
+        );
+        assert_eq!(
+            CreditIdWire("c".to_owned()).to_credit(),
+            Ok(CreditId("c".to_owned()))
+        );
         let (account_id, credit_id, amount) = credit("c", 9).into_parts().expect("credit");
         assert_eq!(account_id, AccountId("a".to_owned()));
         assert_eq!(credit_id, CreditId("c".to_owned()));
@@ -129,18 +221,6 @@ mod cases {
         assert_eq!(
             ErrorCode::from(FundingError::<&str>::Storage("x")),
             ErrorCode::Storage
-        );
-        assert_eq!(
-            ErrorCode::from_issue(KeyLifecycleRejection::AccountUnavailable),
-            ErrorCode::AccountUnavailable
-        );
-        assert_eq!(
-            ErrorCode::from_issue(KeyLifecycleRejection::UnknownKey),
-            ErrorCode::UnknownKey
-        );
-        assert_eq!(
-            ErrorCode::from_issue(KeyLifecycleRejection::AlreadyInactive),
-            ErrorCode::AlreadyInactive
         );
     }
 }

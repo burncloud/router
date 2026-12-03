@@ -88,7 +88,9 @@ pub mod model {
     pub struct KeyStateResponse {
         pub key_id: KeyIdWire,
     }
-    /// 查余额。对齐 `Wallet::balance`。尚未开户用 `ErrorCode::NotOpened`，读失败用 `ErrorCode::Storage`，不把余额当成 0。
+    /// 查余额。查询参数对齐 `Wallet::balance`。HTTP 层对尚未开户返回 `ErrorCode::NotOpened`（404），读失败返回 `ErrorCode::Storage`（500），不把未开户或读失败当成 `0`。
+    ///
+    /// 注意：`billing::ports::Wallet::balance` 契约仅返回 `Result<Money, WalletError<E>>`（`BillingRejection` 不含 `NotOpened`，读不到余额时返回 `WalletError::Storage`），单靠该 trait 签名无法区分未开户与读失败；调用方需由存储层或具体 `Wallet::Error` 辨别后，经 [`BalanceResponse::from_lookup`] 或 [`BalanceResponse::from_wallet_balance`] 转换。
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct BalanceRequest {
@@ -107,6 +109,40 @@ pub mod model {
     #[serde(deny_unknown_fields)]
     pub struct BalanceResponse {
         pub amount: MoneyWire,
+    }
+    impl BalanceResponse {
+        /// 把已区分「未开户」的查余额结果转成响应或错误码。
+        ///
+        /// `Ok(Some(amount))`（含 `0`）转成 `Ok(BalanceResponse)`；`Ok(None)` 表示尚未开户，返回 `ErrorCode::NotOpened`（404），不把未开户当成 `0`；`Err(error)` 按 `WalletError` 映射，读失败返回 `ErrorCode::Storage`（500）。
+        ///
+        /// # Errors
+        /// 尚未开户返回 `ErrorCode::NotOpened`；存储失败返回 `ErrorCode::Storage`；其余钱包业务拒绝按 `ErrorCode::from` 映射。
+        pub fn from_lookup<E>(
+            result: Result<Option<Money>, WalletError<E>>,
+        ) -> Result<Self, ErrorCode> {
+            match result {
+                Ok(Some(amount)) => Ok(Self::from(amount)),
+                Ok(None) => Err(ErrorCode::NotOpened),
+                Err(error) => Err(ErrorCode::from(error)),
+            }
+        }
+        /// 把 `Wallet::balance` 的结果按调用方对具体存储错误的判定转成响应或错误码。
+        ///
+        /// 因 `Wallet::balance` 契约将未开户与读失败都归入 `WalletError::Storage(E)`，调用方可通过 `is_not_opened` 从具体 `E` 识别未开户并映射到 `ErrorCode::NotOpened`（404），其余存储错误保持 `ErrorCode::Storage`（500）。
+        ///
+        /// # Errors
+        /// `is_not_opened` 判定为未开户时返回 `ErrorCode::NotOpened`；其余存储失败返回 `ErrorCode::Storage`；`WalletError::Rejected` 按对应 `ErrorCode` 返回。
+        pub fn from_wallet_balance<E>(
+            result: Result<Money, WalletError<E>>,
+            is_not_opened: impl FnOnce(&E) -> bool,
+        ) -> Result<Self, ErrorCode> {
+            let lookup = match result {
+                Ok(amount) => Ok(Some(amount)),
+                Err(WalletError::Storage(error)) if is_not_opened(&error) => Ok(None),
+                Err(error) => Err(error),
+            };
+            Self::from_lookup(lookup)
+        }
     }
     impl From<Money> for BalanceResponse {
         fn from(amount: Money) -> Self {
@@ -190,7 +226,7 @@ pub mod model {
     }
     /// 挂起冻结的三种状态。列出时不结算、不释放，也不表示已经过期。
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
     pub enum SuspendedWire {
         UsageUnreadable(HoldWire),
         SettleUnfinished { hold: HoldWire, amount: MoneyWire },
@@ -219,19 +255,7 @@ pub mod model {
             }
         }
     }
-    impl From<SuspendedWire> for Suspended {
-        fn from(value: SuspendedWire) -> Self {
-            match value {
-                SuspendedWire::UsageUnreadable(hold) => Self::UsageUnreadable(hold.into()),
-                SuspendedWire::SettleUnfinished { hold, amount } => Self::SettleUnfinished {
-                    pending: hold.into(),
-                    amount: amount.into(),
-                },
-                SuspendedWire::ReleaseUnfinished(hold) => Self::ReleaseUnfinished(hold.into()),
-            }
-        }
-    }
-    /// 显式结算时的报价。没有价格或价格为 0 不能拿去结算。金额是整数最小单位。
+    /// 显式结算时的报价。没有价格或价格为 0 不能拿去结算。金额是 `10^-9` 纳单位的整数最小单位。
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum QuoteWire {
@@ -245,15 +269,6 @@ pub mod model {
                 QuoteWire::Missing => Self::Missing,
                 QuoteWire::Zero => Self::Zero,
                 QuoteWire::Priced(amount) => Self::Priced(amount.into()),
-            }
-        }
-    }
-    impl From<ReconcileQuote> for QuoteWire {
-        fn from(value: ReconcileQuote) -> Self {
-            match value {
-                ReconcileQuote::Missing => Self::Missing,
-                ReconcileQuote::Zero => Self::Zero,
-                ReconcileQuote::Priced(amount) => Self::Priced(amount.into()),
             }
         }
     }
