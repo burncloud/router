@@ -1,4 +1,4 @@
-//! 按模型在目录里查渠道。`Routes` 包装 next 的 [`Catalog`]，按模型原文精确匹配。`connect` / `from_pool` 装配真实的 `PostgresCatalog`（连接 Postgres 并执行 supply 迁移）。函数 `listen` 先 `Bound::bind` 再调用 `Bound::serve`，本身不注册路由；唯一路由 `/healthz` 由 `Bound::serve` 注册；两者目前均不调用本模块，模型请求路由属于 T-0006-1-5。
+//! 按模型在目录里查渠道。`Routes` 包装 next 的 [`Catalog`]，按模型原文精确匹配。`connect` / `from_pool` 装配真实的 `PostgresCatalog`（连接 Postgres 并执行 supply 迁移）。配置了 `[database]` 时进程启动会装配计费、密钥与目录并通过 `Bound::serve_chat` 在 `POST /v1/chat/completions` 上调用 `Routes::resolve`。
 
 use kernel::model::ModelId;
 use supply::errors::{CatalogError, CatalogRejection};

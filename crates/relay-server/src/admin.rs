@@ -81,7 +81,7 @@ impl AdminCredential {
         self.0.ct_eq(&digest).into()
     }
 }
-fn bearer(value: &[u8]) -> Option<&[u8]> {
+pub(crate) fn bearer(value: &[u8]) -> Option<&[u8]> {
     let space = value.iter().position(|byte| *byte == b' ')?;
     let (scheme, rest) = value.split_at(space);
     if !scheme.eq_ignore_ascii_case(b"Bearer") {
