@@ -1,5 +1,6 @@
 //! `OpenAI` `POST /v1/chat/completions` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
+use std::borrow::Cow;
 use std::future::{ready, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -22,6 +23,7 @@ use relay_http::HttpUpstream;
 use relay_openai::{OpenAiChat, PrepareError};
 use runtime::events::{SettlementCapped, UsageUnreadable};
 use runtime::{errors::Rejection, model::Reply};
+use serde::Serialize;
 
 use crate::catalog::{RouteError, Routes};
 use crate::{admin, billing::SystemClock, identity::KeyService, ModelConfig};
@@ -265,10 +267,10 @@ where
         .and_then(|v| admin::bearer(v.as_bytes()))
         .and_then(|t| std::str::from_utf8(t).ok())
     else {
-        return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated");
+        return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated", None);
     };
     let Ok(idem) = idempotency_header(&headers) else {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_idempotency_key");
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_idempotency_key", None);
     };
     let (routes, gateway) = &*state;
     if let Some(model) = request_model(&body) {
@@ -276,13 +278,13 @@ where
             Ok(_) => false,
             Err(RouteError::UnknownModel) => true,
             Err(RouteError::Storage(_)) => {
-                return err_resp(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable");
+                return err_resp(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable", None);
             }
         };
         if missing {
             match gateway.services().keys().authenticate(key).await {
-                Ok(None) => return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated"),
-                Ok(Some(_)) => return err_resp(StatusCode::NOT_FOUND, "model_not_found"),
+                Ok(None) => return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated", None),
+                Ok(Some(_)) => return err_resp(StatusCode::NOT_FOUND, "model_not_found", None),
                 Err(_) => {}
             }
         }
@@ -290,8 +292,8 @@ where
     match runtime::ports::Gateway::handle(gateway, key, idem, &body).await {
         Ok(reply) => reply_resp(reply),
         Err(error) => {
-            let (s, c) = error_mapping(&error);
-            err_resp(s, c)
+            let (s, c, p) = error_mapping(&error);
+            err_resp(s, c, p)
         }
     }
 }
@@ -314,8 +316,69 @@ fn reply_resp(reply: Reply<ReplyBody>) -> Response {
         (st, [(CONTENT_TYPE, "application/json")], body).into_response()
     }
 }
-fn err_resp(status: StatusCode, code: &'static str) -> Response {
-    let body = format!("{{\"code\":\"{code}\"}}");
+const FALLBACK_ERR: &str = r#"{"error":{"message":"internal server error","type":"server_error","param":null,"code":"internal_error"}}"#;
+#[derive(Serialize)]
+struct ErrorEnvelope<'a> {
+    error: ErrorBody<'a>,
+}
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    message: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    param: Option<&'static str>,
+    code: &'static str,
+}
+const fn error_type(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        401 => "authentication_error",
+        402 => "insufficient_quota",
+        429 => "rate_limit_error",
+        400 | 404 | 409 => "invalid_request_error",
+        _ => "server_error",
+    }
+}
+fn error_message(code: &str, param: Option<&str>) -> Cow<'static, str> {
+    if let Some(name) = param {
+        return Cow::Owned(format!("parameter `{name}` is not supported"));
+    }
+    Cow::Borrowed(match code {
+        "unauthenticated" => "authentication required",
+        "unknown_key" => "unknown api key",
+        "rate_limited" => "rate limit exceeded",
+        "insufficient_balance" => "insufficient balance",
+        "limit_exceeded" => "key limit exceeded",
+        "duplicate_request" => "duplicate request",
+        "currency_mismatch" => "account currency mismatch",
+        "invalid_idempotency_key" => "invalid idempotency key",
+        "model_not_found" => "model is not available",
+        "invalid_request_body" => "request body is not a valid chat completions request",
+        "unsupported_service_tier" => "only the default service tier is supported",
+        "max_tokens_exceeds_model_limit" => "requested max output tokens exceed the model limit",
+        "conflicting_max_tokens" => "max_completion_tokens and max_tokens must not both be set",
+        "prices_unavailable" => "pricing service is unavailable",
+        "price_error" => "request cannot be priced",
+        "unsupported_currency" => "unsupported currency",
+        "zero_price" => "model price is invalid",
+        "billing_error" => "billing rejected the request",
+        "identity_unavailable" => "identity service is unavailable",
+        "storage_unavailable" => "backend service is unavailable",
+        "upstream_error" => "upstream service error",
+        "catalog_unavailable" => "model catalog is unavailable",
+        _ => "internal server error",
+    })
+}
+fn err_resp(status: StatusCode, code: &'static str, param: Option<&'static str>) -> Response {
+    let message = error_message(code, param);
+    let payload = ErrorEnvelope {
+        error: ErrorBody {
+            message: &message,
+            kind: error_type(status),
+            param,
+            code,
+        },
+    };
+    let body = serde_json::to_string(&payload).unwrap_or_else(|_| FALLBACK_ERR.to_owned());
     let mut resp = (status, [(CONTENT_TYPE, "application/json")], body).into_response();
     if status == StatusCode::UNAUTHORIZED {
         let v = HeaderValue::from_static("Bearer");
@@ -323,28 +386,36 @@ fn err_resp(status: StatusCode, code: &'static str) -> Response {
     }
     resp
 }
-const fn error_mapping<E>(error: &GatewayError<PrepareError, E>) -> (StatusCode, &'static str) {
+const fn error_mapping<E>(
+    error: &GatewayError<PrepareError, E>,
+) -> (StatusCode, &'static str, Option<&'static str>) {
     use self::{GatewayError as G, PrepareError as P, Rejection as R, StatusCode as S};
     match error {
-        G::Rejected(R::Unauthenticated) => (S::UNAUTHORIZED, "unauthenticated"),
-        G::Rejected(R::UnknownKey) => (S::UNAUTHORIZED, "unknown_key"),
-        G::Rejected(R::RateLimited) => (S::TOO_MANY_REQUESTS, "rate_limited"),
-        G::Rejected(R::InsufficientBalance) => (S::PAYMENT_REQUIRED, "insufficient_balance"),
-        G::Rejected(R::LimitExceeded) => (S::PAYMENT_REQUIRED, "limit_exceeded"),
-        G::Rejected(R::DuplicateRequest) => (S::CONFLICT, "duplicate_request"),
-        G::Rejected(R::CurrencyMismatch) => (S::BAD_REQUEST, "currency_mismatch"),
-        G::InvalidIdempotencyKey => (S::BAD_REQUEST, "invalid_idempotency_key"),
-        G::Prepare(err @ P::ModelNotFound) => (S::NOT_FOUND, err.code()),
-        G::Prepare(err) => (S::BAD_REQUEST, err.code()),
-        G::PricesUnavailable => (S::SERVICE_UNAVAILABLE, "prices_unavailable"),
-        G::Price(_) => (S::BAD_REQUEST, "price_error"),
-        G::UnsupportedCurrency => (S::BAD_REQUEST, "unsupported_currency"),
-        G::ZeroPrice => (S::INTERNAL_SERVER_ERROR, "zero_price"),
-        G::Billing(_) => (S::INTERNAL_SERVER_ERROR, "billing_error"),
-        G::Identity => (S::SERVICE_UNAVAILABLE, "identity_unavailable"),
-        G::Storage => (S::SERVICE_UNAVAILABLE, "storage_unavailable"),
-        G::Upstream => (S::BAD_GATEWAY, "upstream_error"),
-        G::Internal => (S::INTERNAL_SERVER_ERROR, "internal_error"),
+        G::Rejected(R::Unauthenticated) => (S::UNAUTHORIZED, "unauthenticated", None),
+        G::Rejected(R::UnknownKey) => (S::UNAUTHORIZED, "unknown_key", None),
+        G::Rejected(R::RateLimited) => (S::TOO_MANY_REQUESTS, "rate_limited", None),
+        G::Rejected(R::InsufficientBalance) => (S::PAYMENT_REQUIRED, "insufficient_balance", None),
+        G::Rejected(R::LimitExceeded) => (S::PAYMENT_REQUIRED, "limit_exceeded", None),
+        G::Rejected(R::DuplicateRequest) => (S::CONFLICT, "duplicate_request", None),
+        G::Rejected(R::CurrencyMismatch) => (S::BAD_REQUEST, "currency_mismatch", None),
+        G::InvalidIdempotencyKey => (S::BAD_REQUEST, "invalid_idempotency_key", None),
+        G::Prepare(err @ P::ModelNotFound) => (S::NOT_FOUND, err.code(), None),
+        G::Prepare(err @ P::UnsupportedParameter(p)) => (S::BAD_REQUEST, err.code(), Some(*p)),
+        G::Prepare(
+            err @ (P::InvalidBody
+            | P::UnsupportedServiceTier
+            | P::MaxTokensExceedsModelLimit
+            | P::ConflictingMaxTokens),
+        ) => (S::BAD_REQUEST, err.code(), None),
+        G::PricesUnavailable => (S::SERVICE_UNAVAILABLE, "prices_unavailable", None),
+        G::Price(_) => (S::BAD_REQUEST, "price_error", None),
+        G::UnsupportedCurrency => (S::BAD_REQUEST, "unsupported_currency", None),
+        G::ZeroPrice => (S::INTERNAL_SERVER_ERROR, "zero_price", None),
+        G::Billing(_) => (S::INTERNAL_SERVER_ERROR, "billing_error", None),
+        G::Identity => (S::SERVICE_UNAVAILABLE, "identity_unavailable", None),
+        G::Storage => (S::SERVICE_UNAVAILABLE, "storage_unavailable", None),
+        G::Upstream => (S::BAD_GATEWAY, "upstream_error", None),
+        G::Internal => (S::INTERNAL_SERVER_ERROR, "internal_error", None),
     }
 }
 #[cfg(test)]
@@ -354,40 +425,167 @@ mod tests {
     use ::billing::model::{ModelUsage, TokenUsage};
     use ::billing::{errors::BillingRejection as B, ports::Pricing};
     use ::identity::{model::RequestsPerMinute, ports::RateLimiter};
-    use axum::http::{HeaderMap, HeaderValue};
+    use axum::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use kernel::model::{Currency, KeyId, ModelId, UnixMillis};
     use relay_gateway::{GatewayError as G, RequestIds, Spawn};
     use relay_openai::PrepareError as P;
     use runtime::errors::Rejection as R;
 
-    use super::{error_mapping, idempotency_header, request_model, AtomicRequestIds};
-    use super::{NoLimitReport, StaticPrices, TokioSpawn};
+    use super::{err_resp, error_mapping, error_type, idempotency_header, request_model};
+    use super::{AtomicRequestIds, NoLimitReport, StaticPrices, TokioSpawn};
 
-    fn c(err: &G<P, ()>, st: u16, code: &str) {
-        let (got, k) = error_mapping(err);
-        assert_eq!((got.as_u16(), k), (st, code));
+    const AUTH: &str = "authentication_error";
+    const QUOTA: &str = "insufficient_quota";
+    const RATE: &str = "rate_limit_error";
+    const INV: &str = "invalid_request_error";
+    const SRV: &str = "server_error";
+    const MSGS: [&str; 23] = [
+        "authentication required",
+        "unknown api key",
+        "rate limit exceeded",
+        "insufficient balance",
+        "key limit exceeded",
+        "duplicate request",
+        "account currency mismatch",
+        "invalid idempotency key",
+        "model is not available",
+        "request body is not a valid chat completions request",
+        "only the default service tier is supported",
+        "parameter `audio` is not supported",
+        "requested max output tokens exceed the model limit",
+        "max_completion_tokens and max_tokens must not both be set",
+        "pricing service is unavailable",
+        "request cannot be priced",
+        "unsupported currency",
+        "model price is invalid",
+        "billing rejected the request",
+        "identity service is unavailable",
+        "backend service is unavailable",
+        "upstream service error",
+        "internal server error",
+    ];
+    const fn expected(err: &G<P, &str>) -> (usize, u16, &'static str, &'static str) {
+        match err {
+            G::Rejected(R::Unauthenticated) => (0, 401, AUTH, "unauthenticated"),
+            G::Rejected(R::UnknownKey) => (1, 401, AUTH, "unknown_key"),
+            G::Rejected(R::RateLimited) => (2, 429, RATE, "rate_limited"),
+            G::Rejected(R::InsufficientBalance) => (3, 402, QUOTA, "insufficient_balance"),
+            G::Rejected(R::LimitExceeded) => (4, 402, QUOTA, "limit_exceeded"),
+            G::Rejected(R::DuplicateRequest) => (5, 409, INV, "duplicate_request"),
+            G::Rejected(R::CurrencyMismatch) => (6, 400, INV, "currency_mismatch"),
+            G::InvalidIdempotencyKey => (7, 400, INV, "invalid_idempotency_key"),
+            G::Prepare(P::ModelNotFound) => (8, 404, INV, "model_not_found"),
+            G::Prepare(P::InvalidBody) => (9, 400, INV, "invalid_request_body"),
+            G::Prepare(P::UnsupportedServiceTier) => (10, 400, INV, "unsupported_service_tier"),
+            G::Prepare(P::UnsupportedParameter(_)) => (11, 400, INV, "unsupported_parameter"),
+            G::Prepare(P::MaxTokensExceedsModelLimit) => {
+                (12, 400, INV, "max_tokens_exceeds_model_limit")
+            }
+            G::Prepare(P::ConflictingMaxTokens) => (13, 400, INV, "conflicting_max_tokens"),
+            G::PricesUnavailable => (14, 503, SRV, "prices_unavailable"),
+            G::Price(_) => (15, 400, INV, "price_error"),
+            G::UnsupportedCurrency => (16, 400, INV, "unsupported_currency"),
+            G::ZeroPrice => (17, 500, SRV, "zero_price"),
+            G::Billing(_) => (18, 500, SRV, "billing_error"),
+            G::Identity => (19, 503, SRV, "identity_unavailable"),
+            G::Storage => (20, 503, SRV, "storage_unavailable"),
+            G::Upstream => (21, 502, SRV, "upstream_error"),
+            G::Internal => (22, 500, SRV, "internal_error"),
+        }
+    }
+    async fn check_resp(
+        got: (StatusCode, &'static str, Option<&'static str>),
+        status: u16,
+        kind: &str,
+        code: &str,
+        param: Option<&str>,
+        msg: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!((got.0.as_u16(), got.1, got.2), (status, code, param));
+        let resp = err_resp(got.0, got.1, got.2);
+        assert_eq!(resp.status().as_u16(), status);
+        let ct = Some(&HeaderValue::from_static("application/json"));
+        assert_eq!(resp.headers().get(CONTENT_TYPE), ct);
+        let bearer = HeaderValue::from_static("Bearer");
+        assert_eq!(
+            resp.headers().get(WWW_AUTHENTICATE),
+            (status == 401).then_some(&bearer)
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await?;
+        let raw = std::str::from_utf8(&bytes)?;
+        let (mj, pj) = (serde_json::to_string(msg)?, serde_json::to_string(&param)?);
+        let exp = format!(
+            "{{\"error\":{{\"message\":{mj},\"type\":\"{kind}\",\"param\":{pj},\"code\":\"{code}\"}}}}"
+        );
+        assert_eq!(raw, exp);
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let want =
+            serde_json::json!({"error":{"message":msg,"type":kind,"param":param,"code":code}});
+        assert_eq!(parsed, want);
+        let leaks = ["sk-secret", "Authorization", "HoldMismatch", "rejected:"];
+        assert!(leaks.iter().all(|s| !raw.contains(s)), "leaked: {raw}");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn maps_all_errors_to_openai_bodies() -> Result<(), Box<dyn std::error::Error>> {
+        let table: [G<P, &str>; 23] = [
+            R::Unauthenticated.into(),
+            R::UnknownKey.into(),
+            R::RateLimited.into(),
+            R::InsufficientBalance.into(),
+            R::LimitExceeded.into(),
+            R::DuplicateRequest.into(),
+            R::CurrencyMismatch.into(),
+            G::InvalidIdempotencyKey,
+            G::Prepare(P::ModelNotFound),
+            G::Prepare(P::InvalidBody),
+            G::Prepare(P::UnsupportedServiceTier),
+            G::Prepare(P::UnsupportedParameter("audio")),
+            G::Prepare(P::MaxTokensExceedsModelLimit),
+            G::Prepare(P::ConflictingMaxTokens),
+            G::PricesUnavailable,
+            G::Price("sk-secret-price"),
+            G::UnsupportedCurrency,
+            G::ZeroPrice,
+            G::Billing(B::HoldMismatch),
+            G::Identity,
+            G::Storage,
+            G::Upstream,
+            G::Internal,
+        ];
+        let mut seen = [false; 23];
+        for err in &table {
+            let (idx, st, kind, code) = expected(err);
+            assert!(!seen[idx], "duplicate variant index {idx}");
+            seen[idx] = true;
+            let got = error_mapping(err);
+            if let G::Prepare(prep) = err {
+                assert_eq!(got.1, prep.code());
+            }
+            let param = (code == "unsupported_parameter").then_some("audio");
+            check_resp(got, st, kind, code, param, MSGS[idx]).await?;
+        }
+        assert_eq!(seen, [true; 23]);
+        assert_eq!(error_type(StatusCode::GATEWAY_TIMEOUT), SRV);
+        let cat = (StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable", None);
+        check_resp(
+            cat,
+            503,
+            SRV,
+            "catalog_unavailable",
+            None,
+            "model catalog is unavailable",
+        )
+        .await?;
+        let bad = P::UnsupportedParameter("bad\"param");
+        let got = error_mapping::<()>(&G::Prepare(bad));
+        let bmsg = "parameter `bad\"param` is not supported";
+        check_resp(got, 400, INV, bad.code(), Some("bad\"param"), bmsg).await?;
+        Ok(())
     }
     #[test]
     fn maps_errors_headers_and_models() -> Result<(), toml::de::Error> {
-        c(&R::Unauthenticated.into(), 401, "unauthenticated");
-        c(&R::UnknownKey.into(), 401, "unknown_key");
-        c(&R::RateLimited.into(), 429, "rate_limited");
-        c(&R::InsufficientBalance.into(), 402, "insufficient_balance");
-        c(&R::LimitExceeded.into(), 402, "limit_exceeded");
-        c(&R::DuplicateRequest.into(), 409, "duplicate_request");
-        c(&R::CurrencyMismatch.into(), 400, "currency_mismatch");
-        c(&G::InvalidIdempotencyKey, 400, "invalid_idempotency_key");
-        c(&G::Prepare(P::ModelNotFound), 404, "model_not_found");
-        c(&G::Prepare(P::InvalidBody), 400, "invalid_request_body");
-        c(&G::PricesUnavailable, 503, "prices_unavailable");
-        c(&G::Price(()), 400, "price_error");
-        c(&G::UnsupportedCurrency, 400, "unsupported_currency");
-        c(&G::ZeroPrice, 500, "zero_price");
-        c(&G::Billing(B::HoldMismatch), 500, "billing_error");
-        c(&G::Identity, 503, "identity_unavailable");
-        c(&G::Storage, 503, "storage_unavailable");
-        c(&G::Upstream, 502, "upstream_error");
-        c(&G::Internal, 500, "internal_error");
         let ok = br#"{"model":"gpt-4o","messages":[]}"#;
         assert_eq!(request_model(ok), Some(ModelId("gpt-4o".into())));
         for bad in [br#"{"model":""}"#.as_slice(), b"{}", b"{"] {
