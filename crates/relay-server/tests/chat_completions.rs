@@ -111,7 +111,7 @@ async fn check_err(
     assert!(!raw.contains(UP_KEY) && !raw.contains("sk-") && !raw.contains("Authorization"));
     let parsed: Value = serde_json::from_slice(&got)?;
     let msg = parsed["error"]["message"].as_str().ok_or("msg")?;
-    assert!(!msg.is_empty());
+    assert_ne!(msg, "");
     if let Some(name) = param {
         assert_eq!(msg, format!("parameter `{name}` is not supported"));
     }
