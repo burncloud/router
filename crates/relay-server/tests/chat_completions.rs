@@ -7,7 +7,7 @@ use std::{error::Error, fmt::Debug, net::SocketAddr, sync::Arc, time::Duration};
 use billing::ports::Wallet;
 use billing_postgres::PostgresWallet;
 use kernel::model::{AccountId, ChannelId, CreditId, Currency, ModelId, Money, UnixMillis};
-use relay_http::{HttpUpstream, UpstreamKey, UpstreamUrl};
+use relay_http::{HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
 use relay_server::chat::CHAT_COMPLETIONS_PATH as CHAT;
 use relay_server::chat::{ChatServices, NoLimitReport, StaticPrices};
 use relay_server::{billing::SystemClock, catalog, identity, Bound, ModelConfig};
@@ -243,7 +243,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let up_t = tokio::spawn(run_upstream(ln, Arc::clone(&hits), (g1r, g2r), dt));
         let mc = [ModelConfig { id: MODEL.into(), max_output_tokens: 4096, input_minor: 2, cached_minor: 1, output_minor: 10 }];
         let ad = relay_openai::OpenAiChat::new([mc[0].limit()])?;
-        let up = HttpUpstream::new(up_url, UpstreamKey::new(UP_KEY)?);
+        let up = HttpUpstream::new(up_url, UpstreamKey::new(UP_KEY)?, Timeouts::DEFAULT);
         let svc = ChatServices::new(keys, Arc::clone(&wallet), ad, up, StaticPrices::new(&mc), NoLimitReport, NoLimitReport);
         assert_eq!(format!("{svc:?}"), "ChatServices(..)");
         let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;

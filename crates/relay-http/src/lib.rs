@@ -2,9 +2,10 @@
 #![deny(warnings)]
 //! 上游 HTTP 调用：实现 next 的 [`router::ports::Upstream`] 与 [`router::ports::ByteStream`]。
 //!
-//! 将请求体原样 `POST` 到配置的上游地址，返回状态码与按块拉取的响应体流，不整体缓冲响应体，也不做超时控制、自动重试或渠道切换。
+//! 将请求体原样 `POST` 到配置的上游地址，返回状态码与按块拉取的响应体流，支持可配置的连接、首字节与读空闲超时，不整体缓冲响应体，也不做自动重试或渠道切换。
 
 use core::fmt;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
@@ -18,7 +19,14 @@ use hyper_util::rt::TokioExecutor;
 use router::model::UpstreamReply;
 use router::ports::{ByteStream, Upstream};
 
-/// 构造 [`UpstreamUrl`] 或 [`UpstreamKey`] 时的校验错误。
+/// 默认上游连接超时（10 秒）。
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 默认上游首字节超时（30 秒）。
+pub const DEFAULT_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 默认上游响应体读空闲超时（30 秒）。
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 构造 [`UpstreamUrl`]、[`UpstreamKey`] 或 [`Timeouts`] 时的校验错误。
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
@@ -32,9 +40,66 @@ pub enum ConfigError {
     ZeroPort,
     #[error("invalid upstream api key")]
     InvalidKey,
+    #[error("upstream timeout must be greater than zero")]
+    InvalidTimeout,
 }
 
-/// 收到上游响应头之前发生的传输或协议错误。
+/// 上游连接、首字节与响应体读空闲超时，三项均必须大于 0。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Timeouts {
+    connect: Duration,
+    first_byte: Duration,
+    idle: Duration,
+}
+
+impl Timeouts {
+    /// 默认超时配置：连接 10 秒、首字节 30 秒、读空闲 30 秒。
+    pub const DEFAULT: Self = Self {
+        connect: DEFAULT_CONNECT_TIMEOUT,
+        first_byte: DEFAULT_FIRST_BYTE_TIMEOUT,
+        idle: DEFAULT_IDLE_TIMEOUT,
+    };
+
+    /// # Errors
+    /// 任一项时长为 0 时返回 [`ConfigError::InvalidTimeout`]。
+    pub const fn new(
+        connect: Duration,
+        first_byte: Duration,
+        idle: Duration,
+    ) -> Result<Self, ConfigError> {
+        if connect.is_zero() || first_byte.is_zero() || idle.is_zero() {
+            return Err(ConfigError::InvalidTimeout);
+        }
+        Ok(Self {
+            connect,
+            first_byte,
+            idle,
+        })
+    }
+
+    #[must_use]
+    pub const fn connect(&self) -> Duration {
+        self.connect
+    }
+
+    #[must_use]
+    pub const fn first_byte(&self) -> Duration {
+        self.first_byte
+    }
+
+    #[must_use]
+    pub const fn idle(&self) -> Duration {
+        self.idle
+    }
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// 收到上游响应头之前发生的传输、协议或超时错误。
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum UpstreamError {
@@ -42,14 +107,18 @@ pub enum UpstreamError {
     Connect(#[source] hyper_util::client::legacy::Error),
     #[error("failed to receive upstream response head: {0}")]
     ResponseHead(#[source] hyper_util::client::legacy::Error),
+    #[error("timed out waiting for upstream response head")]
+    FirstByteTimeout,
 }
 
-/// 读取上游响应体过程中发生的传输或协议错误。
+/// 读取上游响应体过程中发生的传输、协议或超时错误。
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
     #[error("upstream response body interrupted: {0}")]
     Read(#[source] hyper::Error),
+    #[error("timed out waiting for upstream response body")]
+    IdleTimeout,
 }
 
 /// 经构造期校验的上游目标 URL。
@@ -146,7 +215,8 @@ impl fmt::Debug for UpstreamKey {
 
 /// 按块读取上游响应体的流，实现 next 的 [`ByteStream`]。
 pub struct ResponseBody {
-    inner: Incoming,
+    inner: Option<Incoming>,
+    idle_timeout: Duration,
 }
 
 impl fmt::Debug for ResponseBody {
@@ -160,14 +230,25 @@ impl ByteStream for ResponseBody {
 
     async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, Self::Error>> {
         loop {
-            match self.inner.frame().await {
-                Some(Ok(frame)) => {
+            let next = tokio::time::timeout(self.idle_timeout, self.inner.as_mut()?.frame()).await;
+            match next {
+                Ok(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data() {
                         return Some(Ok(data.into()));
                     }
                 }
-                Some(Err(source)) => return Some(Err(StreamError::Read(source))),
-                None => return None,
+                Ok(Some(Err(source))) => {
+                    self.inner = None;
+                    return Some(Err(StreamError::Read(source)));
+                }
+                Ok(None) => {
+                    self.inner = None;
+                    return None;
+                }
+                Err(_) => {
+                    self.inner = None;
+                    return Some(Err(StreamError::IdleTimeout));
+                }
             }
         }
     }
@@ -180,24 +261,38 @@ impl ByteStream for ResponseBody {
 pub struct HttpUpstream {
     url: UpstreamUrl,
     key: UpstreamKey,
+    timeouts: Timeouts,
     client: Client<HttpConnector, Full<Bytes>>,
 }
 
 impl HttpUpstream {
-    /// 使用已校验的上游地址与密钥创建客户端。
+    /// 使用已校验的上游地址、密钥与超时配置创建客户端。
     #[must_use]
-    pub fn new(url: UpstreamUrl, key: UpstreamKey) -> Self {
+    pub fn new(url: UpstreamUrl, key: UpstreamKey, timeouts: Timeouts) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_connect_timeout(Some(timeouts.connect));
         let client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(0)
             .retry_canceled_requests(false)
-            .build_http();
-        Self { url, key, client }
+            .build(connector);
+        Self {
+            url,
+            key,
+            timeouts,
+            client,
+        }
     }
 
     /// 返回配置的上游目标 URL。
     #[must_use]
     pub const fn url(&self) -> &UpstreamUrl {
         &self.url
+    }
+
+    /// 返回配置的超时参数。
+    #[must_use]
+    pub const fn timeouts(&self) -> Timeouts {
+        self.timeouts
     }
 }
 
@@ -206,6 +301,7 @@ impl fmt::Debug for HttpUpstream {
         f.debug_struct("HttpUpstream")
             .field("url", &self.url)
             .field("key", &self.key)
+            .field("timeouts", &self.timeouts)
             .finish_non_exhaustive()
     }
 }
@@ -232,17 +328,21 @@ impl Upstream for HttpUpstream {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT, accept);
 
-        let response = self.client.request(request).await.map_err(|source| {
-            if source.is_connect() {
-                UpstreamError::Connect(source)
-            } else {
-                UpstreamError::ResponseHead(source)
-            }
-        })?;
+        let response = tokio::time::timeout(self.timeouts.first_byte, self.client.request(request))
+            .await
+            .map_err(|_| UpstreamError::FirstByteTimeout)?
+            .map_err(|source| {
+                if source.is_connect() {
+                    UpstreamError::Connect(source)
+                } else {
+                    UpstreamError::ResponseHead(source)
+                }
+            })?;
         Ok(UpstreamReply {
             status: response.status().as_u16(),
             body: ResponseBody {
-                inner: response.into_body(),
+                inner: Some(response.into_body()),
+                idle_timeout: self.timeouts.idle,
             },
         })
     }
@@ -250,7 +350,12 @@ impl Upstream for HttpUpstream {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigError, HttpUpstream, UpstreamKey, UpstreamUrl};
+    use std::time::Duration;
+
+    use super::{
+        ConfigError, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl, DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_FIRST_BYTE_TIMEOUT, DEFAULT_IDLE_TIMEOUT,
+    };
 
     #[test]
     fn key_header_is_marked_sensitive() {
@@ -334,11 +439,49 @@ mod tests {
         }
 
         let key = UpstreamKey::new("sk-top-secret-key").unwrap();
-        let upstream = HttpUpstream::new(url.clone(), key);
+        let upstream = HttpUpstream::new(url.clone(), key, Timeouts::DEFAULT);
         assert_eq!(upstream.url(), &url);
+        assert_eq!(upstream.timeouts(), Timeouts::DEFAULT);
         let debug = format!("{upstream:?}");
         assert!(debug.contains("UpstreamKey(..)"));
         assert!(debug.contains(url.as_str()));
         assert!(!debug.contains("sk-top-secret-key"));
+    }
+
+    #[test]
+    fn timeouts_defaults_and_rejects_zero() {
+        let (ms, secs, zero) = (Duration::from_millis, Duration::from_secs, Duration::ZERO);
+        for (conn, first, idle) in [
+            (zero, ms(1), ms(1)),
+            (ms(1), zero, ms(1)),
+            (ms(1), ms(1), zero),
+        ] {
+            assert_eq!(
+                Timeouts::new(conn, first, idle),
+                Err(ConfigError::InvalidTimeout)
+            );
+        }
+        let def = Timeouts::default();
+        assert_eq!(def, Timeouts::DEFAULT);
+        assert_eq!(
+            (def.connect(), def.first_byte(), def.idle()),
+            (secs(10), secs(30), secs(30))
+        );
+        assert_eq!(
+            (
+                DEFAULT_CONNECT_TIMEOUT,
+                DEFAULT_FIRST_BYTE_TIMEOUT,
+                DEFAULT_IDLE_TIMEOUT,
+            ),
+            (secs(10), secs(30), secs(30))
+        );
+        let custom = Timeouts::new(ms(10), ms(20), ms(30)).unwrap();
+        assert_eq!(
+            (custom.connect(), custom.first_byte(), custom.idle()),
+            (ms(10), ms(20), ms(30))
+        );
+        let url = UpstreamUrl::parse("http://127.0.0.1:8080/v1").unwrap();
+        let key = UpstreamKey::new("sk-t").unwrap();
+        assert_eq!(HttpUpstream::new(url, key, custom).timeouts(), custom);
     }
 }
