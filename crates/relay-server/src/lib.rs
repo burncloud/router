@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ::billing::ports::Funding;
 use ::identity::ports::KeyLifecycle;
@@ -17,7 +18,10 @@ use axum::routing::get;
 use axum::Router;
 use kernel::model::ModelId;
 use relay_gateway::{RelayGateway, Services};
-use relay_http::{HttpUpstream, UpstreamKey, UpstreamUrl};
+use relay_http::{
+    HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl, DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_FIRST_BYTE_TIMEOUT, DEFAULT_IDLE_TIMEOUT,
+};
 use relay_openai::{ModelLimit, OpenAiChat};
 use serde::Deserialize;
 use supply::ports::Catalog;
@@ -58,6 +62,9 @@ impl DatabaseConfig {
 pub struct UpstreamConfig {
     url: String,
     key: String,
+    connect_timeout_ms: Option<u64>,
+    first_byte_timeout_ms: Option<u64>,
+    idle_timeout_ms: Option<u64>,
 }
 impl fmt::Debug for UpstreamConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -68,9 +75,24 @@ impl UpstreamConfig {
     /// 构造已校验的 [`HttpUpstream`]。
     ///
     /// # Errors
-    /// URL 或密钥不合法时返回 [`relay_http::ConfigError`]。
+    /// URL、密钥或超时配置不合法时返回 [`relay_http::ConfigError`]。
     pub fn client(&self) -> Result<HttpUpstream, relay_http::ConfigError> {
         let (url, key) = (UpstreamUrl::parse(&self.url)?, UpstreamKey::new(&self.key)?);
+        let (None, None, None) = (
+            self.connect_timeout_ms,
+            self.first_byte_timeout_ms,
+            self.idle_timeout_ms,
+        ) else {
+            let timeouts = Timeouts::new(
+                self.connect_timeout_ms
+                    .map_or(DEFAULT_CONNECT_TIMEOUT, Duration::from_millis),
+                self.first_byte_timeout_ms
+                    .map_or(DEFAULT_FIRST_BYTE_TIMEOUT, Duration::from_millis),
+                self.idle_timeout_ms
+                    .map_or(DEFAULT_IDLE_TIMEOUT, Duration::from_millis),
+            )?;
+            return Ok(HttpUpstream::with_timeouts(url, key, timeouts));
+        };
         Ok(HttpUpstream::new(url, key))
     }
 }
@@ -326,7 +348,11 @@ fn healthz() -> std::future::Ready<(StatusCode, &'static str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::position;
+    use std::time::Duration;
+
+    use relay_http::{ConfigError as HttpConfigError, Timeouts};
+
+    use super::{position, UpstreamConfig};
 
     #[test]
     fn position_counts_one_based_line_and_column() {
@@ -335,5 +361,36 @@ mod tests {
         assert_eq!(position("abc\n\n", Some(5..5)), Some((3, 1)));
         assert_eq!(position("a\n中文x", Some(8..9)), Some((2, 3)));
         assert_eq!(position("abc", None), None);
+    }
+
+    #[test]
+    fn upstream_config_timeouts() {
+        let ms = Duration::from_millis;
+        let base = "url = \"http://127.0.0.1:8080/v1\"\nkey = \"sk-cfg-secret\"\n";
+        let def: UpstreamConfig = toml::from_str(base).unwrap();
+        assert_eq!(def.client().unwrap().timeouts(), Timeouts::DEFAULT);
+        assert_eq!(format!("{def:?}"), "UpstreamConfig(..)");
+        let raw = format!(
+            "{base}connect_timeout_ms = 1500\nfirst_byte_timeout_ms = 2500\nidle_timeout_ms = 3500\n"
+        );
+        let cfg: UpstreamConfig = toml::from_str(&raw).unwrap();
+        let want = Timeouts::new(ms(1500), ms(2500), ms(3500)).unwrap();
+        assert_eq!(cfg.client().unwrap().timeouts(), want);
+        let keys = [
+            "connect_timeout_ms",
+            "first_byte_timeout_ms",
+            "idle_timeout_ms",
+        ];
+        for key in keys {
+            let zero: UpstreamConfig = toml::from_str(&format!("{base}{key} = 0\n")).unwrap();
+            assert_eq!(zero.client().unwrap_err(), HttpConfigError::InvalidTimeout);
+        }
+        for bad in [
+            "extra = 1",
+            "connect_timeout_ms = 1.5",
+            "idle_timeout_ms = -1",
+        ] {
+            assert!(toml::from_str::<UpstreamConfig>(&format!("{base}{bad}\n")).is_err());
+        }
     }
 }

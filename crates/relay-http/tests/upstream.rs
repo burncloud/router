@@ -3,10 +3,11 @@
 use std::error::Error;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use relay_http::{
-    ConfigError, HttpUpstream, ResponseBody, StreamError, UpstreamError, UpstreamKey, UpstreamUrl,
+    ConfigError, HttpUpstream, ResponseBody, StreamError, Timeouts, UpstreamError, UpstreamKey,
+    UpstreamUrl,
 };
 use router::ports::{ByteStream, Upstream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -96,6 +97,17 @@ fn format_chunk(data: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(data);
     frame.extend_from_slice(b"\r\n");
     frame
+}
+
+fn make_upstream_with(
+    addr: std::net::SocketAddr,
+    path: &str,
+    secret: &str,
+    timeouts: Timeouts,
+) -> HttpUpstream {
+    let url = UpstreamUrl::parse(&format!("http://{addr}{path}")).unwrap();
+    let key = UpstreamKey::new(secret).unwrap();
+    HttpUpstream::with_timeouts(url, key, timeouts)
 }
 
 fn make_upstream(addr: std::net::SocketAddr, path: &str, secret: &str) -> HttpUpstream {
@@ -547,4 +559,93 @@ fn key_is_redacted_in_debug_output_and_traits_match_contract() {
         UpstreamUrl::parse("https://api.example.com/v1"),
         Err(ConfigError::UnsupportedScheme)
     );
+}
+
+#[tokio::test]
+async fn connect_timeout_returns_connect_error_promptly() {
+    let secret = "sk-connect-timeout-secret";
+    let long = Duration::from_secs(4);
+    let timeouts = Timeouts::new(Duration::from_millis(80), long, long).unwrap();
+    let url = UpstreamUrl::parse("http://192.0.2.1:81/v1/chat/completions").unwrap();
+    let up = HttpUpstream::with_timeouts(url, UpstreamKey::new(secret).unwrap(), timeouts);
+    let started = Instant::now();
+    let err = timeout(TEST_TIMEOUT, up.call(b"{}".to_vec(), false))
+        .await
+        .unwrap()
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(matches!(err, UpstreamError::Connect(_)), "{err:?}");
+    assert!(elapsed < Duration::from_secs(2), "connect took {elapsed:?}");
+    assert!(!format!("{err:?}").contains(secret) && !format!("{err}").contains(secret));
+}
+
+#[tokio::test]
+async fn first_byte_timeout_returns_first_byte_timeout_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = Arc::clone(&hits);
+    let (tx, rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        server_hits.fetch_add(1, Ordering::SeqCst);
+        drop(rx.await);
+        drop(stream);
+    });
+    let secret = "sk-first-byte-secret";
+    let timeouts = Timeouts::new(TEST_TIMEOUT, Duration::from_millis(100), TEST_TIMEOUT).unwrap();
+    let up = make_upstream_with(addr, "/v1/chat/completions", secret, timeouts);
+    let err = timeout(TEST_TIMEOUT, up.call(b"{}".to_vec(), false))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, UpstreamError::FirstByteTimeout), "{err:?}");
+    assert_ne!(err.to_string(), "");
+    assert!(!format!("{err:?}").contains(secret) && !format!("{err}").contains(secret));
+    let _ = tx.send(());
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn idle_timeout_returns_error_and_stops_reading() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        stream.write_all(head).await.unwrap();
+        stream.write_all(&format_chunk(chunk)).await.unwrap();
+        stream.flush().await.unwrap();
+        drop(rx.await);
+        drop(stream);
+    });
+    let secret = "sk-idle-timeout-secret";
+    let timeouts = Timeouts::new(TEST_TIMEOUT, TEST_TIMEOUT, Duration::from_millis(100)).unwrap();
+    let up = make_upstream_with(addr, "/v1/chat/completions", secret, timeouts);
+    let mut reply = timeout(TEST_TIMEOUT, up.call(b"{}".to_vec(), true))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    let got = timeout(TEST_TIMEOUT, reply.body.next_chunk())
+        .await
+        .unwrap();
+    assert_eq!(got.unwrap().unwrap(), chunk);
+    let next = timeout(TEST_TIMEOUT, reply.body.next_chunk())
+        .await
+        .unwrap();
+    let err = next.unwrap().unwrap_err();
+    assert!(matches!(err, StreamError::IdleTimeout), "{err:?}");
+    assert_ne!(err.to_string(), "");
+    assert!(!format!("{err}").contains(secret));
+    assert!(timeout(TEST_TIMEOUT, reply.body.next_chunk())
+        .await
+        .unwrap()
+        .is_none());
+    let _ = tx.send(());
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
 }
