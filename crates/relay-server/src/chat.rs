@@ -239,17 +239,18 @@ where
     };
     let (routes, gateway) = &*state;
     if let Some(model) = request_model(&body) {
-        match routes.resolve(&model).await {
-            Ok(_) => {}
-            Err(RouteError::UnknownModel) => {
-                match gateway.services().keys().authenticate(key).await {
-                    Ok(None) => return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated"),
-                    Ok(Some(_)) => return err_resp(StatusCode::NOT_FOUND, "model_not_found"),
-                    Err(_) => {}
-                }
-            }
+        let missing = match routes.resolve(&model).await {
+            Ok(_) => false,
+            Err(RouteError::UnknownModel) => true,
             Err(RouteError::Storage(_)) => {
                 return err_resp(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable");
+            }
+        };
+        if missing {
+            match gateway.services().keys().authenticate(key).await {
+                Ok(None) => return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated"),
+                Ok(Some(_)) => return err_resp(StatusCode::NOT_FOUND, "model_not_found"),
+                Err(_) => {}
             }
         }
     }

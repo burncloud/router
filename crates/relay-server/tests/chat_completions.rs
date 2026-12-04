@@ -13,19 +13,18 @@ use std::{
     time::Duration,
 };
 
-use billing::{
-    model::ModelUsage,
-    ports::{Funding, Pricing, Wallet},
-};
-use billing_postgres::PostgresWallet;
-use identity::{
+use ::identity::{
     model::{Admission, RequestsPerMinute},
     ports::{KeyLifecycle, RateLimiter},
 };
+use billing::{
+    model::ModelUsage,
+    ports::{Pricing, Wallet},
+};
+use billing_postgres::PostgresWallet;
 use kernel::model::{AccountId, ChannelId, CreditId, Currency, KeyId, ModelId, Money, UnixMillis};
 use relay_gateway::{
-    Fault, MeterFailed, PriceSource, RelayGateway, Report, SettlementCapped, Shortfall,
-    UsageUnreadable, UsageUnreadableRatio,
+    Fault, MeterFailed, PriceSource, RelayGateway, Report, Shortfall, UsageUnreadableRatio,
 };
 use relay_http::{HttpUpstream, UpstreamKey, UpstreamUrl};
 use relay_openai::{ModelLimit, OpenAiChat};
@@ -35,6 +34,7 @@ use relay_server::{
     chat::{ChatServices, CHAT_COMPLETIONS_PATH as CHAT},
     identity, Bound,
 };
+use runtime::events::{SettlementCapped, UsageUnreadable};
 use serde_json::Value;
 use sqlx::{postgres::PgPoolOptions, Connection, PgConnection, PgPool};
 use supply_postgres::{CatalogRecord, ListingStatus};
@@ -260,7 +260,7 @@ async fn run_upstream(
         s.write_all(b"0\r\n\r\n").await?;
         s.flush().await?;
         if let Some(tx) = tx {
-            drop(tx.send(()));
+            let _ = tx.send(());
         }
     }
     Ok(())
@@ -294,7 +294,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
     let (is, ip) = pool_in(&url, "ci").await?;
     let run: Res = async {
         PostgresWallet::<SystemClock>::migrate(&bp).await?;
-        let w = Arc::new(PostgresWallet::new(bp.clone(), SystemClock));
+        let wallet = Arc::new(PostgresWallet::new(bp.clone(), SystemClock));
         let cat = catalog::from_pool(bp.clone()).await?;
         for (m, st) in [(MODEL, ListingStatus::Listed), ("qwen-old", ListingStatus::Delisted)] {
             cat.upsert(&CatalogRecord {
@@ -306,19 +306,19 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
             })
             .await?;
         }
-        let k = Arc::new(identity::from_pool(ip.clone(), Arc::clone(&w)).await?);
+        let keys = Arc::new(identity::from_pool(ip.clone(), Arc::clone(&wallet)).await?);
         let alice = AccountId("alice".into());
-        ok(w.open_account(&alice, Currency::Usd).await)?;
+        ok(wallet.open_account(&alice, Currency::Usd).await)?;
         let dep = Money { currency: Currency::Usd, minor_units: 10_000 };
-        ok(w.credit(&alice, &CreditId("d1".into()), dep).await)?;
-        let auth = format!("Authorization: Bearer {}\r\n", ok(k.issue(&alice).await)?.plaintext.0);
+        ok(wallet.credit(&alice, &CreditId("d1".into()), dep).await)?;
+        let auth = format!("Authorization: Bearer {}\r\n", ok(keys.issue(&alice).await)?.plaintext.0);
         let ln = TcpListener::bind("127.0.0.1:0").await?;
-        let u = UpstreamUrl::parse(&format!("http://{}{CHAT}", ln.local_addr()?))?;
+        let up_url = UpstreamUrl::parse(&format!("http://{}{CHAT}", ln.local_addr()?))?;
         let hits = Arc::new(AtomicUsize::new(0));
         let ((g1t, g1r), (g2t, g2r), (dt, dr)) = (oneshot::channel(), oneshot::channel(), oneshot::channel());
         let up_t = tokio::spawn(run_upstream(ln, Arc::clone(&hits), g1r, g2r, dt));
         let lim = ModelLimit { model: ModelId(MODEL.into()), max_output_tokens: 4096 };
-        let svc = ChatServices::new(k, Arc::clone(&w), OpenAiChat::new([lim])?, HttpUpstream::new(u, UpstreamKey::new(UP_KEY)?), Stub, Stub, Stub);
+        let svc = ChatServices::new(keys, Arc::clone(&wallet), OpenAiChat::new([lim])?, HttpUpstream::new(up_url, UpstreamKey::new(UP_KEY)?), Stub, Stub, Stub);
         assert_eq!(format!("{svc:?}"), "ChatServices(..)");
         let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let addr = bound.local_addr();
@@ -330,10 +330,10 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         check_rejections(addr, &auth, &ns, &hits).await?;
 
         let idem = format!("{auth}Idempotency-Key: req-ns\r\n");
-        let (st, h, b) = post(addr, CHAT, &idem, &ns).await?;
-        assert!(st == 200 && h.to_ascii_lowercase().contains("content-type: application/json"));
-        assert_eq!(serde_json::from_slice::<Value>(&b)?["id"], "chatcmpl-ns");
-        settled_bal(&bp, &w, 1, 10_000 - COST).await?;
+        let (st, head, body) = post(addr, CHAT, &idem, &ns).await?;
+        assert!(st == 200 && head.to_ascii_lowercase().contains("content-type: application/json"));
+        assert_eq!(serde_json::from_slice::<Value>(&body)?["id"], "chatcmpl-ns");
+        settled_bal(&bp, &wallet, 1, 10_000 - COST).await?;
         err_eq(addr, &idem, &ns, 409, "duplicate_request").await?;
 
         let mut s1 = timeout(LIM, TcpStream::connect(addr)).await??;
@@ -347,7 +347,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         assert!(sh.starts_with("http/1.1 200") && sh.contains("text/event-stream") && sh.contains("no-cache"));
         let sse = String::from_utf8(unchunk(&buf[sep + 4..])?)?;
         assert!(sse.contains("\"part1\"") && sse.ends_with("data: [DONE]\n\n"));
-        settled_bal(&bp, &w, 2, 10_000 - COST * 2).await?;
+        settled_bal(&bp, &wallet, 2, 10_000 - COST * 2).await?;
 
         let mut s2 = timeout(LIM, TcpStream::connect(addr)).await??;
         s2.write_all(wire(CHAT, &auth, &sr).as_bytes()).await?;
@@ -357,12 +357,12 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         tokio::time::sleep(Duration::from_millis(50)).await;
         g2t.send(()).map_err(|()| "g2")?;
         timeout(LIM, dr).await??;
-        settled_bal(&bp, &w, 3, 10_000 - COST * 3).await?;
+        settled_bal(&bp, &wallet, 3, 10_000 - COST * 3).await?;
         assert_eq!(hits.load(Ordering::SeqCst), 3);
 
         bp.close().await;
         err_eq(addr, &auth, &ns, 503, "catalog_unavailable").await?;
-        drop(stx.send(()));
+        let _ = stx.send(());
         timeout(LIM, srv).await???;
         timeout(LIM, up_t).await???;
         Ok(())
