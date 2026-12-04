@@ -99,13 +99,31 @@ async fn post(addr: SocketAddr, path: &str, h: &str, b: &str) -> Res<(u16, Strin
     };
     Ok((st, head, body))
 }
-async fn err_eq(addr: SocketAddr, h: &str, b: &str, want: u16, code: &str) -> Res {
+async fn check_err(
+    addr: SocketAddr,
+    h: &str,
+    b: &str,
+    want: (u16, &str, &str, Option<&str>),
+) -> Res {
+    let (status, kind, code, param) = want;
     let (st, head, got) = post(addr, CHAT, h, b).await?;
-    let exp = format!("{{\"code\":\"{code}\"}}").into_bytes();
-    assert_eq!((st, got), (want, exp));
+    let raw = std::str::from_utf8(&got)?;
+    assert!(!raw.contains(UP_KEY) && !raw.contains("sk-") && !raw.contains("Authorization"));
+    let parsed: Value = serde_json::from_slice(&got)?;
+    let msg = parsed["error"]["message"].as_str().ok_or("msg")?;
+    assert_ne!(msg, "");
+    if let Some(name) = param {
+        assert_eq!(msg, format!("parameter `{name}` is not supported"));
+    }
+    let exp = serde_json::json!({"error":{"message":msg,"type":kind,"param":param,"code":code}});
+    assert_eq!((st, parsed), (status, exp));
     let lo = head.to_ascii_lowercase();
-    assert!(want != 401 || lo.contains("www-authenticate: bearer"));
+    assert!(lo.contains("content-type: application/json"));
+    assert_eq!(lo.contains("www-authenticate: bearer"), status == 401);
     Ok(())
+}
+async fn err_eq(addr: SocketAddr, h: &str, b: &str, want: u16, kind: &str, code: &str) -> Res {
+    check_err(addr, h, b, (want, kind, code, None)).await
 }
 async fn settled_bal(pool: &PgPool, w: &PostgresWallet<SystemClock>, cnt: i64, bal: u64) -> Res {
     let q = "SELECT COUNT(*)::BIGINT FROM holds WHERE account = 'alice' AND state = 'settled'";
@@ -162,19 +180,32 @@ async fn run_upstream(ln: TcpListener, hits: Arc<AtomicUsize>, g: (Rx, Rx), done
     Ok(())
 }
 async fn check_rejections(addr: SocketAddr, auth: &str, ns: &str, hits: &AtomicUsize) -> Res {
-    err_eq(addr, "", ns, 401, "unauthenticated").await?;
+    let (au, inv, qt) = (
+        "authentication_error",
+        "invalid_request_error",
+        "insufficient_quota",
+    );
+    err_eq(addr, "", ns, 401, au, "unauthenticated").await?;
     let dup = format!("{auth}Idempotency-Key: a\r\nIdempotency-Key: b\r\n");
-    err_eq(addr, &dup, ns, 400, "invalid_idempotency_key").await?;
+    err_eq(addr, &dup, ns, 400, inv, "invalid_idempotency_key").await?;
     let (del, bad) = (
         r#"{"model":"qwen-old","messages":[]}"#,
         "Authorization: Bearer sk-bad\r\n",
     );
-    err_eq(addr, bad, del, 401, "unauthenticated").await?;
-    err_eq(addr, auth, del, 404, "model_not_found").await?;
+    err_eq(addr, bad, del, 401, au, "unauthenticated").await?;
+    err_eq(addr, auth, del, 404, inv, "model_not_found").await?;
     let wc = r#"{"model":"GPT-4o-mini","messages":[]}"#;
-    err_eq(addr, auth, wc, 404, "model_not_found").await?;
+    err_eq(addr, auth, wc, 404, inv, "model_not_found").await?;
+    let audio = format!(r#"{{"model":"{MODEL}","audio":{{}},"messages":[]}}"#);
+    check_err(
+        addr,
+        auth,
+        &audio,
+        (400, inv, "unsupported_parameter", Some("audio")),
+    )
+    .await?;
     let big = format!(r#"{{"model":"{MODEL}","max_tokens":2000,"messages":[]}}"#);
-    err_eq(addr, auth, &big, 402, "insufficient_balance").await?;
+    err_eq(addr, auth, &big, 402, qt, "insufficient_balance").await?;
     assert_eq!(post(addr, "/admin/v1/keys", auth, "{}").await?.0, 401);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     Ok(())
@@ -228,7 +259,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         assert!(st == 200 && head.to_ascii_lowercase().contains("content-type: application/json"));
         assert_eq!(serde_json::from_slice::<Value>(&body)?["id"], "chatcmpl-ns");
         settled_bal(&bp, &wallet, 1, 10_000 - COST).await?;
-        err_eq(addr, &idem, &ns, 409, "duplicate_request").await?;
+        err_eq(addr, &idem, &ns, 409, "invalid_request_error", "duplicate_request").await?;
         let mut s1 = timeout(LIM, TcpStream::connect(addr)).await??;
         s1.write_all(wire(CHAT, &auth, &sr).as_bytes()).await?;
         let mut buf = Vec::new();
@@ -252,7 +283,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         settled_bal(&bp, &wallet, 3, 10_000 - COST * 3).await?;
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         bp.close().await;
-        err_eq(addr, &auth, &ns, 503, "catalog_unavailable").await?;
+        err_eq(addr, &auth, &ns, 503, "server_error", "catalog_unavailable").await?;
         let _ = stx.send(());
         timeout(LIM, srv).await???;
         timeout(LIM, up_t).await???;
