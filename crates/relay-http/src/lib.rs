@@ -266,9 +266,15 @@ pub struct HttpUpstream {
 }
 
 impl HttpUpstream {
+    /// 使用已校验的上游地址与密钥创建客户端，采用默认超时 [`Timeouts::DEFAULT`]。
+    #[must_use]
+    pub fn new(url: UpstreamUrl, key: UpstreamKey) -> Self {
+        Self::with_timeouts(url, key, Timeouts::DEFAULT)
+    }
+
     /// 使用已校验的上游地址、密钥与超时配置创建客户端。
     #[must_use]
-    pub fn new(url: UpstreamUrl, key: UpstreamKey, timeouts: Timeouts) -> Self {
+    pub fn with_timeouts(url: UpstreamUrl, key: UpstreamKey, timeouts: Timeouts) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(timeouts.connect));
         let client = Client::builder(TokioExecutor::new())
@@ -439,7 +445,7 @@ mod tests {
         }
 
         let key = UpstreamKey::new("sk-top-secret-key").unwrap();
-        let upstream = HttpUpstream::new(url.clone(), key, Timeouts::DEFAULT);
+        let upstream = HttpUpstream::new(url.clone(), key);
         assert_eq!(upstream.url(), &url);
         assert_eq!(upstream.timeouts(), Timeouts::DEFAULT);
         let debug = format!("{upstream:?}");
@@ -482,6 +488,9 @@ mod tests {
         );
         let url = UpstreamUrl::parse("http://127.0.0.1:8080/v1").unwrap();
         let key = UpstreamKey::new("sk-t").unwrap();
-        assert_eq!(HttpUpstream::new(url, key, custom).timeouts(), custom);
+        assert_eq!(
+            HttpUpstream::with_timeouts(url, key, custom).timeouts(),
+            custom
+        );
     }
 }

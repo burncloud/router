@@ -78,15 +78,22 @@ impl UpstreamConfig {
     /// URL、密钥或超时配置不合法时返回 [`relay_http::ConfigError`]。
     pub fn client(&self) -> Result<HttpUpstream, relay_http::ConfigError> {
         let (url, key) = (UpstreamUrl::parse(&self.url)?, UpstreamKey::new(&self.key)?);
-        let timeouts = Timeouts::new(
-            self.connect_timeout_ms
-                .map_or(DEFAULT_CONNECT_TIMEOUT, Duration::from_millis),
-            self.first_byte_timeout_ms
-                .map_or(DEFAULT_FIRST_BYTE_TIMEOUT, Duration::from_millis),
-            self.idle_timeout_ms
-                .map_or(DEFAULT_IDLE_TIMEOUT, Duration::from_millis),
-        )?;
-        Ok(HttpUpstream::new(url, key, timeouts))
+        let (None, None, None) = (
+            self.connect_timeout_ms,
+            self.first_byte_timeout_ms,
+            self.idle_timeout_ms,
+        ) else {
+            let timeouts = Timeouts::new(
+                self.connect_timeout_ms
+                    .map_or(DEFAULT_CONNECT_TIMEOUT, Duration::from_millis),
+                self.first_byte_timeout_ms
+                    .map_or(DEFAULT_FIRST_BYTE_TIMEOUT, Duration::from_millis),
+                self.idle_timeout_ms
+                    .map_or(DEFAULT_IDLE_TIMEOUT, Duration::from_millis),
+            )?;
+            return Ok(HttpUpstream::with_timeouts(url, key, timeouts));
+        };
+        Ok(HttpUpstream::new(url, key))
     }
 }
 /// 模型最大输出与 USD 整数最小单位（`10^-9`）单价配置。

@@ -15,10 +15,10 @@ futures-util = { version = "=0.3.34", default-features = false }
 identity = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
 identity-postgres = { git = "https://github.com/burncloud/identity", rev = "74e25838def7a23e679b75756cd3d6062940bf10", version = "=0.2.0" }
 kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
-relay-admin = { path = "../relay-admin", version = "=0.7.0" }
-relay-gateway = { path = "../relay-gateway", version = "=0.7.0" }
-relay-http = { path = "../relay-http", version = "=0.7.0" }
-relay-openai = { path = "../relay-openai", version = "=0.7.0" }
+relay-admin = { path = "../relay-admin", version = "=0.6.0" }
+relay-gateway = { path = "../relay-gateway", version = "=0.6.0" }
+relay-http = { path = "../relay-http", version = "=0.6.0" }
+relay-openai = { path = "../relay-openai", version = "=0.6.0" }
 router = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
 runtime = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
 serde = { version = "=1.0.229", features = ["derive"] }

@@ -107,11 +107,13 @@ fn make_upstream_with(
 ) -> HttpUpstream {
     let url = UpstreamUrl::parse(&format!("http://{addr}{path}")).unwrap();
     let key = UpstreamKey::new(secret).unwrap();
-    HttpUpstream::new(url, key, timeouts)
+    HttpUpstream::with_timeouts(url, key, timeouts)
 }
 
 fn make_upstream(addr: std::net::SocketAddr, path: &str, secret: &str) -> HttpUpstream {
-    make_upstream_with(addr, path, secret, Timeouts::DEFAULT)
+    let url = UpstreamUrl::parse(&format!("http://{addr}{path}")).unwrap();
+    let key = UpstreamKey::new(secret).unwrap();
+    HttpUpstream::new(url, key)
 }
 
 #[tokio::test]
@@ -546,7 +548,7 @@ fn key_is_redacted_in_debug_output_and_traits_match_contract() {
     assert_eq!(format!("{key:?}"), "UpstreamKey(..)");
     assert!(!format!("{key:?}").contains(secret));
 
-    let upstream = HttpUpstream::new(url.clone(), key, Timeouts::DEFAULT);
+    let upstream = HttpUpstream::new(url.clone(), key);
     let debug = format!("{upstream:?}");
     assert!(debug.contains("HttpUpstream"));
     assert!(debug.contains("UpstreamKey(..)"));
@@ -565,7 +567,7 @@ async fn connect_timeout_returns_connect_error_promptly() {
     let long = Duration::from_secs(4);
     let timeouts = Timeouts::new(Duration::from_millis(80), long, long).unwrap();
     let url = UpstreamUrl::parse("http://192.0.2.1:81/v1/chat/completions").unwrap();
-    let up = HttpUpstream::new(url, UpstreamKey::new(secret).unwrap(), timeouts);
+    let up = HttpUpstream::with_timeouts(url, UpstreamKey::new(secret).unwrap(), timeouts);
     let started = Instant::now();
     let err = timeout(TEST_TIMEOUT, up.call(b"{}".to_vec(), false))
         .await
