@@ -11,7 +11,10 @@ use std::{
     time::Duration,
 };
 
-use ::identity::ports::{ApiKeys, RateLimiter};
+use ::identity::{
+    model::{KeyLimit, Principal},
+    ports::{ApiKeys, RateLimiter},
+};
 use axum::{
     body::{Body, Bytes},
     extract::State,
@@ -26,7 +29,7 @@ use axum::{
 use billing_postgres::PostgresWallet;
 use futures_util::stream;
 use kernel::{
-    model::{ModelId, RequestId},
+    model::{KeyId, ModelId, RequestId},
     ports::Clock,
 };
 use relay_gateway::{
@@ -87,9 +90,30 @@ impl RequestIds for AtomicRequestIds {
     }
 }
 
+/// 包装 [`KeyService`] 供 `RelayGateway` 鉴权与读取限额：`identity-postgres 0.2.0` 的 `limit` 恒返回 `Ok(None)`，此处将其视为无额外限额，若返回 `Some` 或 `Err` 则原样透传。
+pub struct ChatKeys(Arc<KeyService<SystemClock>>);
+impl fmt::Debug for ChatKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ChatKeys(..)")
+    }
+}
+impl ApiKeys for ChatKeys {
+    type Error = <KeyService<SystemClock> as ApiKeys>::Error;
+    async fn authenticate(&self, key: &str) -> Result<Option<Principal>, Self::Error> {
+        self.0.authenticate(key).await
+    }
+    async fn limit(&self, key: &KeyId) -> Result<Option<KeyLimit>, Self::Error> {
+        let none = KeyLimit {
+            spend: None,
+            requests_per_minute: None,
+        };
+        Ok(Some(self.0.limit(key).await?.unwrap_or(none)))
+    }
+}
+
 /// 接入 `POST /v1/chat/completions` 的服务集合，绑定真实密钥、钱包、协议适配与上游 HTTP 客户端。
 pub struct ChatServices<L, P, R> {
-    keys: Arc<KeyService<SystemClock>>,
+    keys: ChatKeys,
     limiter: L,
     adapter: OpenAiChat,
     upstream: HttpUpstream,
@@ -125,7 +149,7 @@ impl<L, P, R> ChatServices<L, P, R> {
             unreadable_threshold: UnreadableThreshold::DEFAULT,
         };
         Self {
-            keys,
+            keys: ChatKeys(keys),
             limiter,
             adapter,
             upstream,
@@ -145,7 +169,7 @@ where
     P: PriceSource + Send + Sync + 'static,
     R: Report + Send + Sync + 'static,
 {
-    type Keys = KeyService<SystemClock>;
+    type Keys = ChatKeys;
     type Limiter = L;
     type Adapter = OpenAiChat;
     type Upstream = HttpUpstream;
