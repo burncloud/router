@@ -5,6 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use relay_server::catalog::{self, CatalogConnectError, Routes};
 use relay_server::{Bound, Config, ConfigError, ServeError};
 use tokio::runtime::Builder;
 #[cfg(unix)]
@@ -45,6 +46,14 @@ async fn listen(config: Config) -> Result<(), MainError> {
     let mut interrupt = signal(SignalKind::interrupt()).map_err(MainError::Signal)?;
     #[cfg(windows)]
     let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
+    let _routes = match config.database() {
+        Some(database) => Some(Routes::new(
+            catalog::connect(database.url())
+                .await
+                .map_err(MainError::Catalog)?,
+        )),
+        None => None,
+    };
     let bound = Bound::bind(config.listen())
         .await
         .map_err(MainError::Serve)?;
@@ -68,6 +77,8 @@ enum MainError {
     Usage,
     #[error("{0}")]
     Config(ConfigError),
+    #[error("{0}")]
+    Catalog(CatalogConnectError),
     #[error("{0}")]
     Serve(ServeError),
     #[error("failed to install shutdown signal: {0}")]

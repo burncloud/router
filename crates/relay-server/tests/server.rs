@@ -472,3 +472,69 @@ async fn credential_not_in_process_output() {
         "{logged}"
     );
 }
+#[test]
+fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::error::Error>> {
+    let pw = secret();
+    let url = format!("postgres://user:{pw}@127.0.0.1:1/db");
+    let head = "[server]\nlisten = \"127.0.0.1:0\"\n[database]\n";
+    let valid = TempFile::write("db-ok", &format!("{head}url = \"{url}\"\n"));
+    let cfg = Config::load(&valid.0)?;
+    assert_eq!(
+        cfg.database().map(relay_server::DatabaseConfig::url),
+        Some(url.as_str())
+    );
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("DatabaseConfig(..)") && !dbg.contains(&pw));
+    for tail in [
+        "",
+        "url = \"\"\n",
+        "url = \"  \"\n",
+        "url = \"x\"\nextra = 1\n",
+    ] {
+        let Err(err) = load(&format!("{head}{tail}")) else {
+            return Err("expected parse error".into());
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("failed to parse config") && !msg.contains("extra"));
+    }
+    let out = run(&[valid.0.as_os_str()]);
+    assert_ne!(out.status.code(), Some(0));
+    let se = String::from_utf8(out.stderr)?;
+    let so = String::from_utf8(out.stdout)?;
+    assert!(se.contains("failed to connect catalog database"), "{se}");
+    assert!(!so.contains("listening on") && !se.contains(&pw));
+    Ok(())
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn std::error::Error>> {
+    use sqlx::Connection;
+    let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        let no_ci = std::env::var_os("CI").is_none();
+        assert!(no_ci, "DATABASE_URL is required in CI");
+        return Ok(());
+    };
+    let sc = format!("boot_{}", std::process::id());
+    let mut c = sqlx::PgConnection::connect(&url).await?;
+    let mk = sqlx::AssertSqlSafe(format!("CREATE SCHEMA {sc}"));
+    sqlx::query(mk).execute(&mut c).await?;
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let su = format!("{url}{sep}options=-c%20search_path%3D{sc}");
+    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{su}\"\n");
+    let cfg = TempFile::write("boot", &body);
+    let mut cmd = Command::new(EXE);
+    cmd.arg(&cfg.0);
+    let mut child = Reap::pipe(&mut cmd);
+    let raw = exchange(child.addr().await, GET).await;
+    let tbl = format!("{sc}._supply_sqlx_migrations");
+    let q = "SELECT to_regclass($1) IS NOT NULL";
+    let mig: bool = sqlx::query_scalar(q).bind(tbl).fetch_one(&mut c).await?;
+    let pid = child.0.as_ref().ok_or("child")?.id().to_string();
+    drop(Command::new("kill").args(["-TERM", &pid]).status());
+    let st = wait_exit(&mut child).await;
+    let rm = sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {sc} CASCADE"));
+    sqlx::query(rm).execute(&mut c).await?;
+    c.close().await?;
+    assert!(raw.starts_with("HTTP/1.1 200") && mig && st.code() == Some(0));
+    Ok(())
+}

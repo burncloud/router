@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
+use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -14,17 +15,39 @@ use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::Router;
+use relay_gateway::{RelayGateway, Services};
+use relay_openai::OpenAiChat;
 use serde::Deserialize;
+use supply::ports::Catalog;
 use tokio::net::TcpListener;
 mod admin;
 pub use admin::{AdminCredential, AdminServices};
 pub mod billing;
 pub mod catalog;
+pub mod chat;
 pub mod identity;
+/// 数据库连接配置。`Debug` 脱敏，不输出连接串。
+#[derive(Clone, PartialEq, Eq)]
+pub struct DatabaseConfig {
+    url: String,
+}
+impl fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DatabaseConfig(..)")
+    }
+}
+impl DatabaseConfig {
+    /// 返回数据库连接串。
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     listen: SocketAddr,
     admin: Option<AdminCredential>,
+    database: Option<DatabaseConfig>,
 }
 impl Config {
     #[must_use]
@@ -36,8 +59,13 @@ impl Config {
     pub const fn admin(&self) -> Option<&AdminCredential> {
         self.admin.as_ref()
     }
+    /// 没有 `[database]` 时是 `None`。
+    #[must_use]
+    pub const fn database(&self) -> Option<&DatabaseConfig> {
+        self.database.as_ref()
+    }
     /// # Errors
-    /// 文件或其引用的凭证哈希文件读不到，TOML 不合法，或哈希文件不是 64 位十六进制。
+    /// 文件或其引用的凭证哈希文件读不到，TOML 不合法，`[database].url` 为空，或哈希文件不是 64 位十六进制。
     /// 解析错误只给出出错位置，不回显配置值。
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -55,9 +83,19 @@ impl Config {
             .admin
             .map(|file| AdminCredential::load(&admin::resolve(path, &file.credential_sha256_file)))
             .transpose()?;
+        let database = match parsed.database {
+            Some(file) if file.url.trim().is_empty() => {
+                return Err(ConfigError::Parse {
+                    path: path.to_path_buf(),
+                });
+            }
+            Some(file) => Some(DatabaseConfig { url: file.url }),
+            None => None,
+        };
         Ok(Self {
             listen: parsed.server.listen,
             admin,
+            database,
         })
     }
 }
@@ -87,11 +125,17 @@ fn position(text: &str, span: Option<Range<usize>>) -> Option<(u32, u32)> {
 struct ConfigFile {
     server: ServerFile,
     admin: Option<AdminFile>,
+    database: Option<DatabaseFile>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdminFile {
     credential_sha256_file: PathBuf,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatabaseFile {
+    url: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -165,6 +209,33 @@ impl Bound {
     {
         let guard = from_fn_with_state(Arc::new(admin), admin::guard);
         let app = admin::routes(services)
+            .route("/healthz", get(healthz))
+            .layer(guard);
+        axum::serve(self.listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .map_err(ServeError::Serve)
+    }
+    /// 注册 `/healthz` 和 `POST /v1/chat/completions` 并提供服务。
+    /// 请求先经 [`catalog::Routes`] 校验模型，再交给 [`RelayGateway`] 执行鉴权、冻结、转发与结算。
+    /// `/admin` 和 `/admin/` 下的请求仍需带 `Authorization: Bearer <运营凭证>`，否则 401。
+    ///
+    /// # Errors
+    /// `axum::serve` 失败时返回 `ServeError::Serve`。
+    pub async fn serve_chat<C, S, F>(
+        self,
+        admin: Option<AdminCredential>,
+        routes: catalog::Routes<C>,
+        gateway: RelayGateway<S>,
+        shutdown: F,
+    ) -> Result<(), ServeError>
+    where
+        C: Catalog + Send + Sync + 'static,
+        S: Services<Adapter = OpenAiChat>,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let guard = from_fn_with_state(Arc::new(admin), admin::guard);
+        let app = chat::routes(routes, gateway)
             .route("/healthz", get(healthz))
             .layer(guard);
         axum::serve(self.listener, app)
