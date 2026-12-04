@@ -9,7 +9,7 @@ description = "运营管理最小 CLI：直接调管理接口开户、充值、�
 
 [dependencies]
 httparse = "=1.10.1"
-relay-admin = { path = "../relay-admin", version = "=0.6.0" }
+relay-admin = { path = "../relay-admin", version = "=0.7.0" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 thiserror = "=2.0.21"
@@ -21,7 +21,7 @@ billing-memory = { git = "https://github.com/burncloud/billing", rev = "f7a50cf6
 billing-postgres = { git = "https://github.com/burncloud/billing", rev = "f7a50cf634ce53a2e9913bfe192158fe7ac8d396", version = "=0.5.0" }
 identity = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
 kernel = { git = "https://github.com/burncloud/next", rev = "a80ed476a4dd9d3bd38ae99f1b6279b0f7dc0286", version = "=0.7.0" }
-relay-server = { path = "../relay-server", version = "=0.6.0" }
+relay-server = { path = "../relay-server", version = "=0.7.0" }
 sha2 = { version = "=0.11.3", default-features = false }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
