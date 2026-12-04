@@ -22,3 +22,54 @@ jobs:
       postgres: true
       run-proptest: true
       run-mutants: true
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: docker build -t relay-server:ci .
+
+      - name: Smoke test healthz
+        shell: bash
+        run: |
+          set -euo pipefail
+          cid=$(docker run -d -p 127.0.0.1:8080:8080 \
+            --health-interval=1s --health-timeout=2s --health-retries=3 \
+            relay-server:ci)
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              docker logs "$cid" 2>&1 || true
+              docker inspect -f '{{json .State}}' "$cid" || true
+            fi
+            docker rm -f "$cid" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          for ((i = 0; i < 30; i++)); do
+            logs=$(docker logs "$cid" 2>&1)
+            if [[ "$logs" == *"listening on "* ]]; then
+              break
+            fi
+            sleep 0.5
+          done
+          test "$(docker inspect -f '{{.Config.User}}' relay-server:ci)" = "65532:65532"
+          docker exec "$cid" sh -c 'test "$(id -u)" = "65532" && test ! -w /etc/relay-server && test ! -w /etc/relay-server/config.toml && test ! -w /usr/local/bin/relay-server'
+          resp=$(curl -sS --noproxy '*' --max-time 5 -w ':%{http_code}' http://127.0.0.1:8080/healthz)
+          test "$resp" = "ok:200"
+          for ((i = 0; i < 15; i++)); do
+            if [ "$(docker inspect -f '{{.State.Health.Status}}' "$cid")" = "healthy" ]; then
+              break
+            fi
+            sleep 1
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' "$cid")" = "healthy"
+          docker stop "$cid" >/dev/null
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$cid")" = "0"

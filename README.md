@@ -89,3 +89,14 @@ cargo vet --locked
 上述命令与 CI 只覆盖根 workspace（`crates/*`），不覆盖 `baseline/harness` 和 `baseline/tool`。`baseline/harness` 引用未入库的 `baseline/harness/old/common.rs`（由 `baseline-tool` 运行时复制），不在干净检出下单独执行 `cargo fmt --manifest-path baseline/harness/Cargo.toml --check`；检查规则见 `baseline/README.md`。
 
 CI 调用 [burncloud/ci](https://github.com/burncloud/ci) 的共享工作流 `rust.yml@latest`。`.github/`、`supply-chain/`、`rust-toolchain.toml` 和各 `Cargo.toml` 的 `lints` 是受保护路径，改动需要管理员在 pull request 里 bypass。
+
+## Docker
+
+根 `Dockerfile` 多阶段构建 `relay-server`，以非 root（`65532:65532`）运行，默认读取镜像内 `/etc/relay-server/config.toml`（来自 `docker/config.toml`，仅监听 `0.0.0.0:8080`）。镜像不含密钥，完整配置（含数据库与上游密钥）只在运行时挂载；本镜像默认只提供 `/healthz`。
+
+```bash
+docker build -t relay-server:local .
+docker run --rm -p 8080:8080 relay-server:local
+curl -i http://127.0.0.1:8080/healthz
+docker run --rm -p 8080:8080 -v /path/to/config.toml:/etc/relay-server/config.toml:ro relay-server:local
+```
