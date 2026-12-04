@@ -4,8 +4,12 @@ use std::env;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use relay_server::catalog::{self, CatalogConnectError, Routes};
+use relay_gateway::RelayGateway;
+use relay_openai::OpenAiChat;
+use relay_server::chat::{ChatServices, NoLimitReport, StaticPrices};
+use relay_server::{billing, catalog, identity, ModelConfig};
 use relay_server::{Bound, Config, ConfigError, ServeError};
 use tokio::runtime::Builder;
 #[cfg(unix)]
@@ -39,6 +43,9 @@ fn config_path() -> Result<PathBuf, MainError> {
     }
     Ok(PathBuf::from(path))
 }
+fn ie<E: std::error::Error + 'static>(err: E) -> MainError {
+    MainError::Init(Box::new(err))
+}
 async fn listen(config: Config) -> Result<(), MainError> {
     #[cfg(unix)]
     let mut terminate = signal(SignalKind::terminate()).map_err(MainError::Signal)?;
@@ -46,30 +53,37 @@ async fn listen(config: Config) -> Result<(), MainError> {
     let mut interrupt = signal(SignalKind::interrupt()).map_err(MainError::Signal)?;
     #[cfg(windows)]
     let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
-    let _routes = match config.database() {
-        Some(database) => Some(Routes::new(
-            catalog::connect(database.url())
-                .await
-                .map_err(MainError::Catalog)?,
-        )),
-        None => None,
+    let chat = if let Some((db, up)) = config.database().zip(config.upstream()) {
+        let wl = Arc::new(billing::connect(db.url()).await.map_err(ie)?);
+        let w2 = Arc::clone(&wl);
+        let ks = Arc::new(identity::connect(db.identity_url(), w2).await.map_err(ie)?);
+        let rt = catalog::Routes::new(catalog::connect(db.url()).await.map_err(ie)?);
+        let lim = config.models().iter().map(ModelConfig::limit);
+        let (ad, uc) = (OpenAiChat::new(lim).map_err(ie)?, up.client().map_err(ie)?);
+        let pr = StaticPrices::new(config.models());
+        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport);
+        Some((rt, RelayGateway::new(svc)))
+    } else {
+        None
     };
     let bound = Bound::bind(config.listen())
         .await
         .map_err(MainError::Serve)?;
     let admin = config.admin().cloned();
-    bound
-        .serve(admin, async move {
-            #[cfg(unix)]
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = interrupt.recv() => {}
-            }
-            #[cfg(windows)]
-            let _pressed = ctrl_c.recv().await;
-        })
-        .await
-        .map_err(MainError::Serve)
+    let shutdown = async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        #[cfg(windows)]
+        let _pressed = ctrl_c.recv().await;
+    };
+    match chat {
+        Some((r, g)) => bound.serve_chat(admin, r, g, shutdown).await,
+        None => bound.serve(admin, shutdown).await,
+    }
+    .map_err(MainError::Serve)
 }
 #[derive(Debug, thiserror::Error)]
 enum MainError {
@@ -78,7 +92,7 @@ enum MainError {
     #[error("{0}")]
     Config(ConfigError),
     #[error("{0}")]
-    Catalog(CatalogConnectError),
+    Init(Box<dyn std::error::Error>),
     #[error("{0}")]
     Serve(ServeError),
     #[error("failed to install shutdown signal: {0}")]

@@ -474,67 +474,85 @@ async fn credential_not_in_process_output() {
 }
 #[test]
 fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::error::Error>> {
-    let pw = secret();
+    let (pw, uk) = (secret(), secret());
     let url = format!("postgres://user:{pw}@127.0.0.1:1/db");
-    let head = "[server]\nlisten = \"127.0.0.1:0\"\n[database]\n";
-    let valid = TempFile::write("db-ok", &format!("{head}url = \"{url}\"\n"));
+    let id = format!("{url}?options=-c%20search_path%3Did");
+    let srv = "[server]\nlisten = \"127.0.0.1:0\"\n";
+    let base = load(srv)?;
+    assert!(base.database().is_none() && base.upstream().is_none() && base.models().is_empty());
+    let db = format!("[database]\nurl = \"{url}\"\nidentity_url = \"{id}\"\n");
+    let up = format!("[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"{uk}\"\n");
+    let md = "[[models]]\nid = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
+    let valid = TempFile::write("db-ok", &format!("{srv}{db}{up}{md}"));
     let cfg = Config::load(&valid.0)?;
-    assert_eq!(
-        cfg.database().map(relay_server::DatabaseConfig::url),
-        Some(url.as_str())
-    );
+    let ldb = cfg.database().ok_or("missing db")?;
+    assert!(ldb.url() == url && ldb.identity_url() == id);
+    assert!(cfg.upstream().is_some() && cfg.models().len() == 1);
     let dbg = format!("{cfg:?}");
-    assert!(dbg.contains("DatabaseConfig(..)") && !dbg.contains(&pw));
-    for tail in [
-        "",
-        "url = \"\"\n",
-        "url = \"  \"\n",
-        "url = \"x\"\nextra = 1\n",
+    assert!(dbg.contains("DatabaseConfig(..)") && dbg.contains("UpstreamConfig(..)"));
+    assert!(!dbg.contains(&pw) && !dbg.contains(&uk));
+    for bad in [
+        format!("{srv}{db}"),
+        format!("{srv}{md}"),
+        format!("{srv}{up}{md}"),
+        format!("{srv}{db}{up}"),
+        format!("{srv}[database]\nurl = \"\"\nidentity_url = \"x\"\n{up}{md}"),
+        format!("{srv}[database]\nurl = \"x\"\nidentity_url = \"  \"\n{up}{md}"),
+        format!("{srv}{db}extra = 1\n{up}{md}"),
+        format!("{srv}{db}[upstream]\nurl = \"https://x\"\nkey = \"{uk}\"\n{md}"),
+        format!("{srv}{db}[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"\"\n{md}"),
+        format!("{srv}{db}{up}[[models]]\nid = \"m\"\nmax_output_tokens = 0\ninput_minor = 1\ncached_minor = 0\noutput_minor = 1\n"),
     ] {
-        let Err(err) = load(&format!("{head}{tail}")) else {
-            return Err("expected parse error".into());
-        };
-        let msg = err.to_string();
+        let msg = load(&bad).err().ok_or("expected parse error")?.to_string();
         assert!(msg.contains("failed to parse config") && !msg.contains("extra"));
+        assert!(!msg.contains(&pw) && !msg.contains(&uk));
     }
     let out = run(&[valid.0.as_os_str()]);
-    assert_ne!(out.status.code(), Some(0));
     let se = String::from_utf8(out.stderr)?;
     let so = String::from_utf8(out.stdout)?;
-    assert!(se.contains("failed to connect catalog database"), "{se}");
-    assert!(!so.contains("listening on") && !se.contains(&pw));
+    assert!(out.status.code() != Some(0) && se.contains("failed to connect billing database"));
+    assert!(!so.contains("listening on") && !se.contains(&pw) && !se.contains(&uk));
     Ok(())
 }
 #[cfg(unix)]
 #[tokio::test]
 async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn std::error::Error>> {
-    use sqlx::Connection;
+    use sqlx::{AssertSqlSafe, Connection};
     let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
         let no_ci = std::env::var_os("CI").is_none();
         assert!(no_ci, "DATABASE_URL is required in CI");
         return Ok(());
     };
-    let sc = format!("boot_{}", std::process::id());
+    let pid = std::process::id();
+    let (sb, si) = (format!("boot_b_{pid}"), format!("boot_i_{pid}"));
     let mut c = sqlx::PgConnection::connect(&url).await?;
-    let mk = sqlx::AssertSqlSafe(format!("CREATE SCHEMA {sc}"));
-    sqlx::query(mk).execute(&mut c).await?;
+    for sc in [&sb, &si] {
+        let q = AssertSqlSafe(format!("CREATE SCHEMA {sc}"));
+        sqlx::query(q).execute(&mut c).await?;
+    }
     let sep = if url.contains('?') { '&' } else { '?' };
-    let su = format!("{url}{sep}options=-c%20search_path%3D{sc}");
-    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{su}\"\n");
+    let tail = "id = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
+    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n[upstream]\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n[[models]]\n{tail}");
     let cfg = TempFile::write("boot", &body);
     let mut cmd = Command::new(EXE);
     cmd.arg(&cfg.0);
     let mut child = Reap::pipe(&mut cmd);
-    let raw = exchange(child.addr().await, GET).await;
-    let tbl = format!("{sc}._supply_sqlx_migrations");
-    let q = "SELECT to_regclass($1) IS NOT NULL";
-    let mig: bool = sqlx::query_scalar(q).bind(tbl).fetch_one(&mut c).await?;
-    let pid = child.0.as_ref().ok_or("child")?.id().to_string();
-    drop(Command::new("kill").args(["-TERM", &pid]).status());
+    let addr = child.addr().await;
+    let raw = exchange(addr, GET).await;
+    let req = "POST /v1/chat/completions HTTP/1.1\r\nHost:h\r\nContent-Type:application/json\r\nContent-Length:2\r\nConnection:close\r\n\r\n{}";
+    let chat = exchange(addr, req).await;
+    let mq = format!("SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL");
+    let mig: bool = sqlx::query_scalar(AssertSqlSafe(mq))
+        .fetch_one(&mut c)
+        .await?;
+    let cpid = child.0.as_ref().ok_or("child")?.id().to_string();
+    drop(Command::new("kill").args(["-TERM", &cpid]).status());
     let st = wait_exit(&mut child).await;
-    let rm = sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {sc} CASCADE"));
-    sqlx::query(rm).execute(&mut c).await?;
+    let dq = AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {si}, {sb} CASCADE"));
+    sqlx::query(dq).execute(&mut c).await?;
     c.close().await?;
     assert!(raw.starts_with("HTTP/1.1 200") && mig && st.code() == Some(0));
+    let chat_ok = !chat.starts_with("HTTP/1.1 404") && chat.starts_with("HTTP/1.1 401");
+    assert!(chat_ok, "{chat}");
     Ok(())
 }

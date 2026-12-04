@@ -1,60 +1,88 @@
 //! `OpenAI` `POST /v1/chat/completions` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
+use std::future::{ready, Future};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
-    fmt,
-    future::Future,
-    num::{NonZeroU32, NonZeroUsize},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::Duration,
+    convert::Infallible, fmt, num::NonZeroU32, num::NonZeroUsize, sync::Arc, time::Duration,
 };
 
-use ::identity::{
-    model::{KeyLimit, Principal},
-    ports::{ApiKeys, RateLimiter},
-};
-use axum::{
-    body::{Body, Bytes},
-    extract::State,
-    http::{
-        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE},
-        HeaderMap, StatusCode,
-    },
-    response::{IntoResponse, Response},
-    routing::post,
-    Router,
-};
+use ::billing::{model::ModelUsage, ports::Pricing};
+use ::identity::model::{Admission, KeyLimit, Principal, RequestsPerMinute};
+use ::identity::ports::{ApiKeys, RateLimiter};
+use axum::body::{Body, Bytes};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{extract::State, routing::post, Router};
 use billing_postgres::PostgresWallet;
-use futures_util::stream;
-use kernel::{
-    model::{KeyId, ModelId, RequestId},
-    ports::Clock,
-};
-use relay_gateway::{
-    GatewayConfig, GatewayError, PriceSource, RelayGateway, ReplyBody, Report, RequestIds,
-    Services, Spawn, UnreadableThreshold,
-};
+use kernel::model::{Currency, KeyId, ModelId, Money, RequestId, UnixMillis};
+use relay_gateway::{Fault, GatewayConfig, GatewayError, MeterFailed, PriceSource, RelayGateway};
+use relay_gateway::{ReplyBody, Report, RequestIds, Services, Shortfall, Spawn};
 use relay_http::HttpUpstream;
 use relay_openai::{OpenAiChat, PrepareError};
-use router::ports::ByteStream;
-use runtime::{errors::Rejection, model::Reply, ports::Gateway};
-use serde::Deserialize;
-use supply::ports::Catalog;
+use runtime::events::{SettlementCapped, UsageUnreadable};
+use runtime::{errors::Rejection, model::Reply};
 
-use crate::{
-    admin,
-    billing::SystemClock,
-    catalog::{RouteError, Routes},
-    identity::KeyService,
-};
+use crate::catalog::{RouteError, Routes};
+use crate::{admin, billing::SystemClock, identity::KeyService, ModelConfig};
 
 /// `OpenAI` chat completions 接口路径。
 pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
-
 const IDEM: &str = "idempotency-key";
-
+/// 不施加本地限流且忽略网关事件回调的最小实现。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoLimitReport;
+impl RateLimiter for NoLimitReport {
+    type Error = Infallible;
+    fn admit(
+        &self,
+        _: &KeyId,
+        _: RequestsPerMinute,
+        _: UnixMillis,
+    ) -> impl Future<Output = Result<Admission, Infallible>> + Send {
+        ready(Ok(Admission::Allowed))
+    }
+}
+impl Report for NoLimitReport {
+    fn usage_unreadable(&self, _: &UsageUnreadable) {}
+    fn usage_unreadable_ratio(&self, _: &relay_gateway::UsageUnreadableRatio) {}
+    fn settlement_capped(&self, _: &SettlementCapped, _: Shortfall) {}
+    fn meter_failed(&self, _: &MeterFailed) {}
+    fn fault(&self, _: &Fault) {}
+}
+/// 基于配置表的 USD 整数最小单位（`10^-9`）内存价格源。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticPrices(Arc<[ModelConfig]>);
+impl StaticPrices {
+    /// 由模型单价配置构造价格源。
+    #[must_use]
+    pub fn new(models: &[ModelConfig]) -> Self {
+        Self(Arc::from(models))
+    }
+}
+impl Pricing for StaticPrices {
+    type Usage = ModelUsage;
+    type Error = &'static str;
+    fn price(&self, usage: &ModelUsage) -> Result<Money, Self::Error> {
+        let rate = self.0.iter().find(|m| m.id == usage.model.0);
+        let (rate, tok) = (rate.ok_or("unknown")?, usage.tokens);
+        let inp = tok.input_tokens.checked_mul(rate.input_minor);
+        let cac = tok.cached_input_tokens.checked_mul(rate.cached_minor);
+        let out = tok.output_tokens.checked_mul(rate.output_minor);
+        let minor_units = (|| inp?.checked_add(cac?)?.checked_add(out?))().ok_or("overflow")?;
+        Ok(Money {
+            currency: Currency::Usd,
+            minor_units,
+        })
+    }
+}
+impl PriceSource for StaticPrices {
+    type Prices = Self;
+    type Error = &'static str;
+    fn snapshot(&self) -> impl Future<Output = Result<Self, Self::Error>> + Send {
+        ready(Ok(self.clone()))
+    }
+}
 /// 基于 `tokio` 的后台任务执行器，使上游转发与结算脱离客户端连接生命周期。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioSpawn;
@@ -66,7 +94,6 @@ impl Spawn for TokioSpawn {
         tokio::time::sleep(duration)
     }
 }
-
 /// 进程内递增请求标识生成器，附带启动时间戳与进程号以避免重启后冲突。
 #[derive(Debug)]
 pub struct AtomicRequestIds(String, AtomicU64);
@@ -74,8 +101,11 @@ impl AtomicRequestIds {
     /// 创建请求标识生成器。
     #[must_use]
     pub fn new() -> Self {
-        let prefix = format!("req-{}-{}", SystemClock.now().0, std::process::id());
-        Self(prefix, AtomicU64::new(1))
+        let now = kernel::ports::Clock::now(&SystemClock).0;
+        Self(
+            format!("req-{now}-{}", std::process::id()),
+            AtomicU64::new(1),
+        )
     }
 }
 impl Default for AtomicRequestIds {
@@ -85,8 +115,11 @@ impl Default for AtomicRequestIds {
 }
 impl RequestIds for AtomicRequestIds {
     fn next_id(&self) -> RequestId {
-        let seq = self.1.fetch_add(1, Ordering::Relaxed);
-        RequestId(format!("{}-{seq}", self.0))
+        RequestId(format!(
+            "{}-{}",
+            self.0,
+            self.1.fetch_add(1, Ordering::Relaxed)
+        ))
     }
 }
 
@@ -119,8 +152,6 @@ pub struct ChatServices<L, P, R> {
     upstream: HttpUpstream,
     prices: P,
     wallet: Arc<PostgresWallet<SystemClock>>,
-    clock: SystemClock,
-    spawner: TokioSpawn,
     ids: AtomicRequestIds,
     report: R,
     config: GatewayConfig,
@@ -146,18 +177,17 @@ impl<L, P, R> ChatServices<L, P, R> {
             channel_capacity: NonZeroUsize::MIN.saturating_add(15),
             settle_attempts: NonZeroU32::MIN.saturating_add(2),
             retry_delay: Duration::from_millis(50),
-            unreadable_threshold: UnreadableThreshold::DEFAULT,
+            unreadable_threshold: relay_gateway::UnreadableThreshold::DEFAULT,
         };
+        let (keys, ids) = (ChatKeys(keys), AtomicRequestIds::new());
         Self {
-            keys: ChatKeys(keys),
+            keys,
             limiter,
             adapter,
             upstream,
             prices,
             wallet,
-            clock: SystemClock,
-            spawner: TokioSpawn,
-            ids: AtomicRequestIds::new(),
+            ids,
             report,
             config,
         }
@@ -179,76 +209,55 @@ where
     type Spawn = TokioSpawn;
     type Ids = AtomicRequestIds;
     type Report = R;
-    fn keys(&self) -> &Self::Keys {
-        &self.keys
-    }
-    fn limiter(&self) -> &Self::Limiter {
-        &self.limiter
-    }
-    fn adapter(&self) -> &Self::Adapter {
-        &self.adapter
-    }
-    fn upstream(&self) -> &Self::Upstream {
-        &self.upstream
-    }
-    fn prices(&self) -> &Self::Prices {
-        &self.prices
-    }
-    fn wallet(&self) -> &Self::Wallet {
-        &self.wallet
-    }
-    fn clock(&self) -> &Self::Clock {
-        &self.clock
-    }
-    fn spawner(&self) -> &Self::Spawn {
-        &self.spawner
-    }
-    fn ids(&self) -> &Self::Ids {
-        &self.ids
-    }
-    fn report(&self) -> &Self::Report {
-        &self.report
-    }
-    fn config(&self) -> &GatewayConfig {
-        &self.config
-    }
+    crate::chat::svc_ref!(self;
+        keys -> Self::Keys : &self.keys;
+        limiter -> Self::Limiter : &self.limiter;
+        adapter -> Self::Adapter : &self.adapter;
+        upstream -> Self::Upstream : &self.upstream;
+        prices -> Self::Prices : &self.prices;
+        wallet -> Self::Wallet : &self.wallet;
+        clock -> Self::Clock : &SystemClock;
+        spawner -> Self::Spawn : &TokioSpawn;
+        ids -> Self::Ids : &self.ids;
+        report -> Self::Report : &self.report;
+        config -> GatewayConfig : &self.config;
+    );
 }
-
-type Shared<C, S> = Arc<(Routes<C>, RelayGateway<S>)>;
+macro_rules! svc_ref {
+    ($s:ident; $($f:ident -> $t:ty : $e:expr;)*) => {
+        $(fn $f(&$s) -> &$t { $e })*
+    };
+}
+use svc_ref;
 pub(crate) fn routes<C, S>(routes: Routes<C>, gateway: RelayGateway<S>) -> Router
 where
-    C: Catalog + Send + Sync + 'static,
+    C: supply::ports::Catalog + Send + Sync + 'static,
     S: Services<Adapter = OpenAiChat>,
 {
     Router::new()
         .route(CHAT_COMPLETIONS_PATH, post(completions::<C, S>))
         .with_state(Arc::new((routes, gateway)))
 }
-#[derive(Deserialize)]
-struct ModelField {
-    model: String,
-}
 fn request_model(body: &[u8]) -> Option<ModelId> {
-    let parsed: ModelField = serde_json::from_slice(body).ok()?;
-    (!parsed.model.is_empty()).then_some(ModelId(parsed.model))
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let m = v.get("model")?.as_str()?;
+    (!m.is_empty()).then(|| ModelId(m.to_owned()))
 }
 fn idempotency_header(headers: &HeaderMap) -> Result<Option<&str>, ()> {
-    let mut values = headers.get_all(IDEM).iter();
-    let Some(first) = values.next() else {
-        return Ok(None);
-    };
-    if values.next().is_some() {
-        return Err(());
+    let mut it = headers.get_all(IDEM).iter();
+    match (it.next(), it.next()) {
+        (None, _) => Ok(None),
+        (Some(v), None) => v.to_str().map(Some).map_err(|_| ()),
+        (Some(_), Some(_)) => Err(()),
     }
-    first.to_str().map(Some).map_err(|_| ())
 }
 async fn completions<C, S>(
-    State(state): State<Shared<C, S>>,
+    State(state): State<Arc<(Routes<C>, RelayGateway<S>)>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response
 where
-    C: Catalog + Send + Sync + 'static,
+    C: supply::ports::Catalog + Send + Sync + 'static,
     S: Services<Adapter = OpenAiChat>,
 {
     let Some(key) = headers
@@ -278,37 +287,39 @@ where
             }
         }
     }
-    match gateway.handle(key, idem, &body).await {
+    match runtime::ports::Gateway::handle(gateway, key, idem, &body).await {
         Ok(reply) => reply_resp(reply),
         Err(error) => {
-            let (status, code) = error_mapping(&error);
-            err_resp(status, code)
+            let (s, c) = error_mapping(&error);
+            err_resp(s, c)
         }
     }
 }
 fn reply_resp(reply: Reply<ReplyBody>) -> Response {
-    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let body = Body::from_stream(stream::unfold(reply.body, |mut b| async move {
-        Some((b.next_chunk().await?.map(Bytes::from), b))
-    }));
+    let st = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let body = Body::from_stream(futures_util::stream::unfold(
+        reply.body,
+        |mut b| async move {
+            let chunk = router::ports::ByteStream::next_chunk(&mut b).await?;
+            Some((chunk.map(Bytes::from), b))
+        },
+    ));
     if reply.streaming {
         let h = [
             (CONTENT_TYPE, "text/event-stream"),
             (CACHE_CONTROL, "no-cache"),
         ];
-        (status, h, body).into_response()
+        (st, h, body).into_response()
     } else {
-        (status, [(CONTENT_TYPE, "application/json")], body).into_response()
+        (st, [(CONTENT_TYPE, "application/json")], body).into_response()
     }
 }
 fn err_resp(status: StatusCode, code: &'static str) -> Response {
     let body = format!("{{\"code\":\"{code}\"}}");
     let mut resp = (status, [(CONTENT_TYPE, "application/json")], body).into_response();
     if status == StatusCode::UNAUTHORIZED {
-        resp.headers_mut().insert(
-            WWW_AUTHENTICATE,
-            axum::http::HeaderValue::from_static("Bearer"),
-        );
+        let v = HeaderValue::from_static("Bearer");
+        resp.headers_mut().insert(WWW_AUTHENTICATE, v);
     }
     resp
 }
@@ -336,26 +347,28 @@ const fn error_mapping<E>(error: &GatewayError<PrepareError, E>) -> (StatusCode,
         G::Internal => (S::INTERNAL_SERVER_ERROR, "internal_error"),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use ::billing::errors::BillingRejection as B;
+    use ::billing::model::{ModelUsage, TokenUsage};
+    use ::billing::{errors::BillingRejection as B, ports::Pricing};
+    use ::identity::{model::RequestsPerMinute, ports::RateLimiter};
     use axum::http::{HeaderMap, HeaderValue};
-    use kernel::model::ModelId;
+    use kernel::model::{Currency, KeyId, ModelId, UnixMillis};
     use relay_gateway::{GatewayError as G, RequestIds, Spawn};
     use relay_openai::PrepareError as P;
     use runtime::errors::Rejection as R;
 
-    use super::{error_mapping, idempotency_header, request_model, AtomicRequestIds, TokioSpawn};
+    use super::{error_mapping, idempotency_header, request_model, AtomicRequestIds};
+    use super::{NoLimitReport, StaticPrices, TokioSpawn};
 
     fn c(err: &G<P, ()>, st: u16, code: &str) {
         let (got, k) = error_mapping(err);
         assert_eq!((got.as_u16(), k), (st, code));
     }
     #[test]
-    fn maps_errors_headers_and_models() {
+    fn maps_errors_headers_and_models() -> Result<(), toml::de::Error> {
         c(&R::Unauthenticated.into(), 401, "unauthenticated");
         c(&R::UnknownKey.into(), 401, "unknown_key");
         c(&R::RateLimited.into(), 429, "rate_limited");
@@ -388,11 +401,33 @@ mod tests {
         assert_eq!(idempotency_header(&h), Err(()));
         let ids = AtomicRequestIds::default();
         assert_ne!(ids.next_id(), ids.next_id());
+        let raw = "id='m'\nmax_output_tokens=8\ninput_minor=2\ncached_minor=1\noutput_minor=10";
+        let p = StaticPrices::new(&[toml::from_str(raw)?]);
+        let mk = |s: &str, input_tokens, cached_input_tokens, output_tokens| ModelUsage {
+            model: ModelId(s.into()),
+            tokens: TokenUsage {
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+            },
+        };
+        let got = p
+            .price(&mk("m", 10, 3, 7))
+            .map(|v| (v.currency, v.minor_units));
+        assert_eq!(got, Ok((Currency::Usd, 93)));
+        assert!(p.price(&mk("x", 1, 0, 0)).is_err());
+        assert!(p.price(&mk("m", u64::MAX, 0, 0)).is_err());
+        Ok(())
     }
     #[tokio::test]
     async fn tokio_spawn_sleeps() {
         let start = Instant::now();
         TokioSpawn.sleep(Duration::from_millis(20)).await;
         assert!(start.elapsed() >= Duration::from_millis(10));
+        let (k, rpm, t) = (KeyId("k".into()), RequestsPerMinute(1), UnixMillis(0));
+        assert_eq!(
+            NoLimitReport.admit(&k, rpm, t).await,
+            Ok(::identity::model::Admission::Allowed)
+        );
     }
 }
