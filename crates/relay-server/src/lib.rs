@@ -215,7 +215,7 @@ impl Config {
     pub fn channels(&self) -> &[ChannelUpstreamConfig] {
         &self.channels
     }
-    /// 已配置的模型上限与单价表；未启用 `[database]` 时为空。
+    /// 已配置的模型上限列表（运行时售价由数据库 pricing 表按渠道读取，不再使用静态单价字段）；未启用 `[database]` 时为空。
     #[must_use]
     pub fn models(&self) -> &[ModelConfig] {
         &self.models

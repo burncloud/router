@@ -1,6 +1,6 @@
 # burncloud/router
 
-BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/next) 0.5.0 的契约实现，计费走 [burncloud/billing](https://github.com/burncloud/billing) 0.4.0。
+BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/next) 0.9.0 的契约实现，计费走 [burncloud/billing](https://github.com/burncloud/billing) 0.5.0、定价走 [burncloud/pricing](https://github.com/burncloud/pricing) 0.2.0、目录走 [burncloud/supply](https://github.com/burncloud/supply) 0.1.0、身份走 [burncloud/identity](https://github.com/burncloud/identity) 0.2.0。
 
 ## 结构
 
@@ -22,7 +22,9 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 
 运营管理接口鉴权：可选的 `[admin]` 里 `credential_sha256_file = "<路径>"` 引用一个文件，内容是运营凭证 SHA-256 的 64 位十六进制（大小写均可，首尾空白忽略），相对路径按配置文件所在目录解析。配置和进程里只有哈希，没有明文；`[admin]` 拒绝未知字段，不能内联凭证。路径是 `/admin` 或以 `/admin/` 开头的请求必须带 `Authorization: Bearer <运营凭证>`，服务端算 SHA-256 后用常量时间与配置的哈希比较。没带、格式不对、凭证错误、带的是客户 API key，或者没配 `[admin]`，都返回 401、`www-authenticate: Bearer`，正文 `{"code":"unauthorized"}`（`relay_admin::ErrorCode::Unauthorized`）。通过鉴权后目前没有处理器，返回 404。服务不记录请求头，凭证和哈希都不进日志。哈希文件读不到或内容不合法时启动失败，错误里只有文件路径。生成哈希：`printf %s "$TOKEN" | sha256sum | cut -d' ' -f1 > admin.sha256`。
 
-模型目录：`relay_server::catalog::Routes` 包装一个 next 的 `Catalog`（通过 `Routes::new` 构造）。`resolve` 按模型原文精确匹配到一个渠道，不做前缀、别名或大小写回退；目录里没有这个模型或已下架时返回 `RouteError::UnknownModel`，读目录失败时返回 `RouteError::Storage`，都不回退到别的渠道。可选的 `[database]`（`url` 与独立 schema 的 `identity_url`，避免与 billing 冲突默认 `_sqlx_migrations`）须与单个固定 `[upstream]`（`url`、`key`，可选正整数毫秒 `connect_timeout_ms`、`first_byte_timeout_ms`、`idle_timeout_ms`，缺省 10000/30000/30000）及 `[[models]]`（`id`、`max_output_tokens`、`input_minor`、`cached_minor`、`output_minor`，USD `10^-9` 整数最小单位）成套配置（全部拒绝未知字段、`Debug` 脱敏、解析失败不回显值）；配置后进程 `listen` 依次通过 `billing::connect`、`identity::connect`、`catalog::connect` 装配真实服务并调用 `Bound::serve_chat` 注册 `POST /v1/chat/completions`（非流式完整 JSON、流式逐块 SSE 至 `[DONE]`，客户端断开后继续读完上游并结算）；未配置时仍走 `Bound::serve` 仅暴露 `/healthz`。
+模型目录与多渠道配置：`relay_server::catalog::Routes` 包装 next 的 `Catalog`（通过 `Routes::new` 构造），`resolve` 按模型原文精确匹配，不做前缀、别名或大小写回退。可选的 `[database]`（`url` 与独立 schema 的 `identity_url`，避免与 billing 冲突默认 `_sqlx_migrations`）须与 `[upstream]`（超时参数及向后兼容字段）、非空 `[[channels]]`（每渠道 `channel`、`url`、`key`，按渠道路由上游地址与密钥）及 `[[models]]`（`id`、`max_output_tokens` 等；其中 `input_minor`/`cached_minor`/`output_minor` 仅保留配置字段兼容，运行时售价一律从数据库 `pricing` 表按请求时刻 `at` 读取，不再读取静态单价）成套配置（全部拒绝未知字段、`Debug` 脱敏、解析失败不回显值）。配置后进程依次执行 `billing::connect`、`identity::connect_with_customers`、`catalog::connect_pair`、`pricing::connect` 装配真实服务（`Listings`、`CustomerTypes`、`PostgresPrices` 与 `HttpUpstream::from_channels`）并注册 `POST /v1/chat/completions`；未配置 `[database]` 时仅暴露 `/healthz`。
+
+升级说明（相对旧版单上游静态价配置为刻意破坏性变更）：升级已有 `[database]` 部署前必须完成三步——（1）在配置文件中补充非空 `[[channels]]`（否则启动在监听前按预期拒绝退出，不再回退 `default` 占位）；（2）在 `supply` 目录中为目标模型上架对应渠道及上游模型名（`Listings`）；（3）在 `pricing` 数据库售价表中写入各渠道生效中的 USD 售价快照（旧配置 `[[models]]` 中的静态单价不会自动迁移入库；无生效售价或 `input`/`output` 为 0 的渠道按 T-0045 规则拒绝，`cached_input` 允许为 0 并按 `input` 单价计费）。
 
 计费装配：`relay_server::billing::connect` 连接 Postgres、执行 billing 的迁移，返回 billing 的 `PostgresWallet`，网关服务用它做冻结、结算、释放和开户入账。只收 USD；结算超过冻结额时由网关按冻结额封顶。Postgres 测试需要 `DATABASE_URL`，本机没有时跳过，CI 通过 `postgres: true` 提供。
 
