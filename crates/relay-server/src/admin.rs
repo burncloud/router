@@ -7,7 +7,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ::billing::errors::{BillingRejection, FundingError, FundingRejection, WalletError};
-use ::billing::model::{Credited, HoldId, Opened, PendingHold};
+use ::billing::model::{
+    Credited, HoldId, Opened, PendingHold, PricingBasis, SellingPriceVersionId, TokenPrices,
+};
 use ::billing::ports::{Funding, Wallet};
 use ::identity::errors::KeyLifecycleError;
 use ::identity::ports::KeyLifecycle;
@@ -20,7 +22,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use kernel::model::{AccountId, CreditId, Currency, Money, RequestId, UnixMillis};
+use kernel::model::{
+    AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, RequestId, UnixMillis,
+};
 use relay_admin::{
     AccountWire, CreditRequest, CreditResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
     IssueKeyRequest, IssueKeyResponse, KeyIdWire, ListHoldsRequest, ListHoldsResponse, MoneyWire,
@@ -153,8 +157,9 @@ where
             let account = AccountId(hold.account.0.clone());
             let target = RequestId(hold.request_id.clone());
             let id = HoldId(hold.hold_id.clone());
+            let basis = admin_settle_basis(hold);
             self.0
-                .settle(&account, &target, &id, amount)
+                .settle(&account, &target, &id, amount, &basis)
                 .await
                 .map_err(|error| map_wallet_error(&error))
         })
@@ -485,8 +490,29 @@ const fn map_wallet_error<E>(error: &WalletError<E>) -> ErrorCode {
             BillingRejection::Unbalanced => ErrorCode::Unbalanced,
             BillingRejection::Overflow => ErrorCode::Overflow,
             BillingRejection::HoldMismatch => ErrorCode::HoldMismatch,
+            BillingRejection::UnsupportedCurrency => ErrorCode::UnsupportedCurrency,
         },
         WalletError::Storage(_) => ErrorCode::Storage,
+    }
+}
+fn admin_settle_basis(hold: &HoldWire) -> PricingBasis {
+    let zero_usd = Money {
+        currency: Currency::Usd,
+        minor_units: 0,
+    };
+    let prices = TokenPrices {
+        input: zero_usd,
+        cached_input: zero_usd,
+        output: zero_usd,
+    };
+    PricingBasis {
+        channel: ChannelId(String::from("admin")),
+        model: ModelId(String::from("admin")),
+        price: SellingPriceVersionId(String::from("admin")),
+        cost: prices,
+        selling: prices,
+        customer: CustomerType::Stable,
+        at: UnixMillis(hold.created_at),
     }
 }
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
@@ -538,8 +564,8 @@ mod tests {
     use relay_admin::{AccountWire, CurrencyCode, ErrorCode as C, KeyIdWire, MoneyWire, QuoteWire};
 
     use super::{
-        bearer, map_currency_code, map_pending_hold, map_wallet_error, resolve_quote,
-        AdminCredential,
+        admin_settle_basis, bearer, map_currency_code, map_pending_hold, map_wallet_error,
+        resolve_quote, AdminCredential,
     };
 
     struct TempHash(PathBuf);
@@ -579,6 +605,7 @@ mod tests {
             (R::Unbalanced, C::Unbalanced),
             (R::Overflow, C::Overflow),
             (R::HoldMismatch, C::HoldMismatch),
+            (R::UnsupportedCurrency, C::UnsupportedCurrency),
         ] {
             let err: WalletError<()> = WalletError::Rejected(rej);
             assert_eq!(map_wallet_error(&err), code);
@@ -617,6 +644,12 @@ mod tests {
         assert_eq!(mapped.amount.currency, CurrencyCode::Cny);
         assert_eq!(mapped.amount.minor_units, 99);
         assert_eq!(mapped.created_at, 1234);
+        let basis = admin_settle_basis(&mapped);
+        assert_eq!(basis.channel.0, "admin");
+        assert_eq!(basis.model.0, "admin");
+        assert_eq!(basis.price.0, "admin");
+        assert_eq!(basis.at, UnixMillis(1234));
+        assert_eq!(basis.selling.input.currency, Currency::Usd);
     }
 
     #[test]

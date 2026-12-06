@@ -5,12 +5,18 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use billing::errors::{FundingError, FundingRejection, WalletError};
-use billing::model::{Credited, Direction, Entry, EntryRef, LedgerAccount, Opened};
+use billing::model::{
+    Credited, Direction, Entry, EntryRef, LedgerAccount, Opened, PricingBasis,
+    SellingPriceVersionId, TokenPrices,
+};
 use billing::ports::Wallet;
 use billing_domain::{check_ledger, AccountFunds, CurrencyFunds, InvariantViolation};
 use billing_memory::ManualClock;
 use billing_postgres::{PostgresError, PostgresWallet};
-use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::model::{
+    AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
+    UnixMillis,
+};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use tokio::time::timeout;
@@ -302,6 +308,24 @@ fn entry(row: &sqlx::postgres::PgRow) -> Entry {
             minor_units: unsigned(row, "amount"),
         },
         at: UnixMillis(u64::try_from(at).expect("entry time")),
+        basis: None,
+    }
+}
+
+fn test_basis() -> PricingBasis {
+    let prices = TokenPrices {
+        input: usd(2),
+        cached_input: usd(1),
+        output: usd(10),
+    };
+    PricingBasis {
+        channel: ChannelId(String::from("ch-1")),
+        model: ModelId(String::from("gpt")),
+        price: SellingPriceVersionId(String::from("sv-1")),
+        cost: prices,
+        selling: prices,
+        customer: CustomerType::Stable,
+        at: UnixMillis(10),
     }
 }
 
@@ -325,7 +349,9 @@ async fn a_settled_hold_is_written_to_postgres() {
         .credit(&account, &CreditId(String::from("settle-credit")), usd(100))
         .await);
     let hold = ok(wallet.hold(&account, &request, &key, None, usd(30)).await);
-    ok(wallet.settle(&account, &request, &hold, usd(20)).await);
+    ok(wallet
+        .settle(&account, &request, &hold, usd(20), &test_basis())
+        .await);
     assert_eq!(ok(wallet.balance(&account, Currency::Usd).await), usd(80));
     assert_eq!(hold_state(&pool, &account, &request).await, "settled");
     assert_eq!(revenue(&pool).await, 20);

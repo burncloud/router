@@ -2,8 +2,10 @@ mod common;
 mod cases {
     use super::common;
     use billing::errors::{BillingRejection, WalletError};
-    use billing::model::{HoldId, PendingHold};
-    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+    use billing::model::{HoldId, PendingHold, PricingBasis, SellingPriceVersionId, TokenPrices};
+    use kernel::model::{
+        AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
+    };
     use relay_admin::{
         AccountWire, BalanceRequest, BalanceResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
         KeyIdWire, KeyStateRequest, KeyStateResponse, ListHoldsRequest, ListHoldsResponse,
@@ -197,8 +199,29 @@ mod cases {
     #[test]
     fn suspended_converts_all_variants_to_wire() {
         let pending = PendingHold::from(hold());
+        let usd = Money {
+            currency: Currency::Usd,
+            minor_units: 1,
+        };
+        let prices = TokenPrices {
+            input: usd,
+            cached_input: usd,
+            output: usd,
+        };
+        let basis = PricingBasis {
+            channel: ChannelId("ch".to_owned()),
+            model: ModelId("m".to_owned()),
+            price: SellingPriceVersionId("v1".to_owned()),
+            cost: prices,
+            selling: prices,
+            customer: CustomerType::Stable,
+            at: UnixMillis(7),
+        };
         assert_eq!(
-            SuspendedWire::from(Suspended::UsageUnreadable(pending.clone())),
+            SuspendedWire::from(Suspended::UsageUnreadable {
+                pending: pending.clone(),
+                basis: basis.clone(),
+            }),
             SuspendedWire::UsageUnreadable(hold())
         );
         assert_eq!(
@@ -208,6 +231,7 @@ mod cases {
                     currency: Currency::Usd,
                     minor_units: 2,
                 },
+                basis,
             }),
             SuspendedWire::SettleUnfinished {
                 hold: hold(),
@@ -388,6 +412,10 @@ mod cases {
             (BillingRejection::Unbalanced, ErrorCode::Unbalanced),
             (BillingRejection::Overflow, ErrorCode::Overflow),
             (BillingRejection::HoldMismatch, ErrorCode::HoldMismatch),
+            (
+                BillingRejection::UnsupportedCurrency,
+                ErrorCode::UnsupportedCurrency,
+            ),
         ] {
             assert_eq!(ErrorCode::from(rejection), code);
             assert_eq!(

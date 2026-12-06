@@ -14,6 +14,7 @@ use std::time::Duration;
 use billing::errors::{FundingError, WalletError};
 use billing::model::{
     Credited, Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, Opened, PendingHold,
+    PricingBasis,
 };
 use billing::ports::{Funding, Wallet};
 use billing_domain::{check_ledger, AccountFunds, CurrencyFunds, InvariantViolation};
@@ -375,6 +376,7 @@ impl Wallet for FailingBackend {
         _: &RequestId,
         _: &HoldId,
         _: Money,
+        _: &PricingBasis,
     ) -> impl Future<Output = WOut<()>> + Send {
         w_err()
     }
@@ -748,6 +750,7 @@ fn decode_entry(row: &PgRow) -> TestResult<Entry> {
             minor_units: unsigned_col(row, "amount")?,
         },
         at: UnixMillis(unsigned_col(row, "at")?),
+        basis: None,
     })
 }
 

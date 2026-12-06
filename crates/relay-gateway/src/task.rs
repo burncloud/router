@@ -3,10 +3,10 @@ use core::future::Future;
 use std::sync::Arc;
 
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::{HoldId, ModelUsage};
-use billing::ports::{Pricing, Wallet};
+use billing::model::{HoldId, ModelUsage, PricingBasis};
+use billing::ports::{Pricing, Quoted, Wallet};
 use identity::model::Principal;
-use kernel::model::{ModelId, Money, RequestId, UnixMillis};
+use kernel::model::{ChannelId, CustomerType, ModelId, Money, RequestId, UnixMillis};
 use kernel::ports::Clock;
 use router::ports::{Adapter, ByteStream, Upstream, UsageMeter};
 use runtime::events::{
@@ -27,6 +27,8 @@ pub(crate) struct Job<S: Services> {
     pub(crate) hold_id: HoldId,
     pub(crate) held: Money,
     pub(crate) model: ModelId,
+    pub(crate) channel: ChannelId,
+    pub(crate) at: UnixMillis,
     pub(crate) upstream_body: Vec<u8>,
     pub(crate) streaming: bool,
     pub(crate) meter: Meter<S>,
@@ -61,6 +63,8 @@ pub(crate) async fn relay<S: Services>(
         hold_id,
         held,
         model,
+        channel,
+        at,
         upstream_body,
         streaming,
         mut meter,
@@ -69,7 +73,11 @@ pub(crate) async fn relay<S: Services>(
     let mut forward = Forward {
         sender: Some(sender),
     };
-    let reply = match services.upstream().call(upstream_body, streaming).await {
+    let reply = match services
+        .upstream()
+        .call(&channel, upstream_body, streaming)
+        .await
+    {
         Ok(reply) => reply,
         Err(error) => {
             fault(services, Stage::Upstream, &principal, &request, 1, &error);
@@ -110,7 +118,11 @@ pub(crate) async fn relay<S: Services>(
     match meter.finish().ok() {
         Some(tokens) => {
             let actual = prices.price(&ModelUsage { model, tokens }).ok();
-            settle(services, &principal, &request, &hold_id, held, actual).await;
+            let basis = pricing_basis(prices.version(), CustomerType::Stable, at);
+            settle(
+                services, &principal, &request, &hold_id, held, actual, &basis,
+            )
+            .await;
             count(services, watch, false, services.clock().now());
         }
         None if ended => {
@@ -177,6 +189,22 @@ fn capped(held: Money, actual: Option<Money>) -> Option<(ActualCost, Shortfall)>
     }
 }
 
+fn pricing_basis(
+    version: &billing::model::SellingPriceVersion,
+    customer: CustomerType,
+    at: UnixMillis,
+) -> PricingBasis {
+    PricingBasis {
+        channel: version.channel.clone(),
+        model: version.model.clone(),
+        price: version.id.clone(),
+        cost: version.cost,
+        selling: version.selling,
+        customer,
+        at,
+    }
+}
+
 async fn settle<S: Services>(
     services: &S,
     principal: &Principal,
@@ -184,6 +212,7 @@ async fn settle<S: Services>(
     hold_id: &HoldId,
     held: Money,
     actual: Option<Money>,
+    basis: &PricingBasis,
 ) {
     let amount = match (actual, capped(held, actual)) {
         (_, Some((cost, shortfall))) => {
@@ -210,7 +239,7 @@ async fn settle<S: Services>(
         principal,
         request,
         BillingRejection::AlreadySettled,
-        || wallet.settle(&principal.account, request, hold_id, amount),
+        || wallet.settle(&principal.account, request, hold_id, amount, basis),
     )
     .await;
 }

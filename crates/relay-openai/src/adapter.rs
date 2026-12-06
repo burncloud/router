@@ -101,6 +101,14 @@ impl Adapter for OpenAiChat {
             meter: OpenAiMeter::new(streaming),
         })
     }
+
+    fn rewrite_model(
+        &self,
+        upstream_body: &[u8],
+        _upstream_model: &ModelId,
+    ) -> Result<Vec<u8>, PrepareError> {
+        Ok(upstream_body.to_vec())
+    }
 }
 
 fn present<'a>(request: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {

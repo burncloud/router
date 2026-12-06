@@ -758,6 +758,7 @@ fn decode_entry(r: &PgRow) -> TestResult<Entry> {
         direction,
         amount,
         at: UnixMillis(ucol(r, "at")?),
+        basis: None,
     })
 }
 async fn assert_pg_ledger(pool: &PgPool) -> TestResult {

@@ -89,6 +89,7 @@ pub mod model {
                 },
                 amount: value.amount.into(),
                 at: UnixMillis(value.at),
+                basis: None,
             })
         }
     }

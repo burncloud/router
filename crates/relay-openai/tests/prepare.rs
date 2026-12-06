@@ -364,3 +364,12 @@ fn pretty_printed_request_is_rewritten_compact_with_the_same_key_order() {
         expected.as_bytes()
     );
 }
+
+#[test]
+fn rewrite_model_placeholder_returns_body_unchanged() {
+    let body = br#"{"model":"gpt-4o-mini","messages":[]}"#;
+    let rewritten = chat()
+        .rewrite_model(body, &ModelId("upstream-gpt".to_owned()))
+        .unwrap();
+    assert_eq!(rewritten, body);
+}

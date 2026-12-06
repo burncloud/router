@@ -15,18 +15,23 @@ use std::time::Duration;
 
 use billing::errors::{BillingRejection, WalletError};
 use billing::model::{
-    Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, ModelUsage, PendingHold, TokenUsage,
+    Direction, DiscountVersionId, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, ModelUsage,
+    OfficialPriceVersionId, PendingHold, PricingBasis, SellingPriceVersion, SellingPriceVersionId,
+    TokenPrices, TokenUsage,
 };
-use billing::ports::{Pricing, Wallet};
+use billing::ports::{Pricing, Quoted, Wallet};
 use identity::model::{Admission, KeyLimit, Principal, RequestsPerMinute};
 use identity::ports::{ApiKeys, RateLimiter};
-use kernel::model::{AccountId, Currency, KeyId, ModelId, Money, RequestId, UnixMillis};
+use kernel::model::{
+    AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
+};
 use kernel::ports::Clock;
 use relay_gateway::{GatewayConfig, RelayGateway, Services, UnreadableThreshold};
-use router::model::{Prepared, UpstreamReply};
+use router::model::{NoResponse, Prepared, UpstreamReply};
 use router::ports::{Adapter, ByteStream, Upstream, UsageMeter};
 use runtime::events::{
-    Fault, MeterFailed, SettlementCapped, Shortfall, UsageUnreadable, UsageUnreadableRatio,
+    ChannelFailed, Fault, MeterFailed, SettlementCapped, Shortfall, UsageUnreadable,
+    UsageUnreadableRatio,
 };
 use runtime::ports::{PriceSource, Report, RequestIds, Spawn};
 
@@ -120,6 +125,7 @@ pub enum Event {
     Ratio(UsageUnreadableRatio),
     Capped(SettlementCapped, Shortfall),
     MeterFailed(MeterFailed),
+    ChannelFailed(ChannelFailed),
     Fault(Fault),
 }
 
@@ -149,6 +155,10 @@ impl Report for Recorder {
 
     fn meter_failed(&self, event: &MeterFailed) {
         lock(&self.events).push(Event::MeterFailed(event.clone()));
+    }
+
+    fn channel_failed(&self, event: &ChannelFailed) {
+        lock(&self.events).push(Event::ChannelFailed(event.clone()));
     }
 
     fn fault(&self, fault: &Fault) {
@@ -342,6 +352,14 @@ impl Adapter for ScriptAdapter {
             },
         })
     }
+
+    fn rewrite_model(
+        &self,
+        upstream_body: &[u8],
+        _upstream_model: &ModelId,
+    ) -> Result<Vec<u8>, Unsupported> {
+        Ok(upstream_body.to_vec())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,8 +435,13 @@ impl Upstream for ScriptUpstream {
     type Error = Unreachable;
     type Body = ScriptBody;
 
+    fn no_response(&self, _error: &Unreachable) -> NoResponse {
+        NoResponse::ConnectFailed
+    }
+
     fn call(
         &self,
+        _channel: &ChannelId,
         body: Vec<u8>,
         streaming: bool,
     ) -> impl Future<Output = Result<UpstreamReply<ScriptBody>, Unreachable>> + Send {
@@ -450,6 +473,63 @@ pub struct Rate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriceTable {
     rates: HashMap<ModelId, Rate>,
+    version: SellingPriceVersion,
+}
+
+pub fn sample_version(
+    channel: &ChannelId,
+    model: &ModelId,
+    rate: Rate,
+    at: UnixMillis,
+) -> SellingPriceVersion {
+    let prices = TokenPrices {
+        input: Money {
+            currency: rate.currency,
+            minor_units: rate.input,
+        },
+        cached_input: Money {
+            currency: rate.currency,
+            minor_units: rate.cached,
+        },
+        output: Money {
+            currency: rate.currency,
+            minor_units: rate.output,
+        },
+    };
+    SellingPriceVersion {
+        id: SellingPriceVersionId(format!("sv-{}-{}", channel.0, model.0)),
+        channel: channel.clone(),
+        model: model.clone(),
+        cost: prices,
+        selling: prices,
+        effective_at: at,
+        official: OfficialPriceVersionId(String::from("ov-1")),
+        discount: DiscountVersionId(String::from("dv-1")),
+    }
+}
+
+pub fn sample_basis() -> PricingBasis {
+    let version = sample_version(
+        &ChannelId(String::from("default")),
+        &ModelId(String::from("gpt")),
+        GPT,
+        UnixMillis(NOW),
+    );
+    PricingBasis {
+        channel: version.channel,
+        model: version.model,
+        price: version.id,
+        cost: version.cost,
+        selling: version.selling,
+        customer: CustomerType::Stable,
+        at: UnixMillis(NOW),
+    }
+}
+
+impl Quoted for PriceTable {
+    fn version(&self) -> &SellingPriceVersion {
+        &self.version
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -536,7 +616,15 @@ impl Default for Prices {
         .map(|(model, rate)| (ModelId(model.to_owned()), rate))
         .collect();
         Self {
-            table: PriceTable { rates },
+            table: PriceTable {
+                rates,
+                version: sample_version(
+                    &ChannelId(String::from("default")),
+                    &ModelId(String::from("gpt")),
+                    GPT,
+                    UnixMillis(NOW),
+                ),
+            },
             broken: AtomicBool::new(false),
             loads: AtomicUsize::new(0),
         }
@@ -547,12 +635,20 @@ impl PriceSource for Prices {
     type Prices = PriceTable;
     type Error = StoreDown;
 
-    fn snapshot(&self) -> impl Future<Output = Result<PriceTable, StoreDown>> + Send {
+    fn snapshot(
+        &self,
+        channel: &ChannelId,
+        model: &ModelId,
+        at: UnixMillis,
+    ) -> impl Future<Output = Result<PriceTable, StoreDown>> + Send {
         self.loads.fetch_add(1, Ordering::SeqCst);
         let result = if self.broken.load(Ordering::SeqCst) {
             Err(StoreDown)
         } else {
-            Ok(self.table.clone())
+            let mut table = self.table.clone();
+            let rate = table.rates.get(model).copied().unwrap_or(GPT);
+            table.version = sample_version(channel, model, rate, at);
+            Ok(table)
         };
         ready(result)
     }
@@ -676,6 +772,14 @@ impl LedgerWallet {
         assert_eq!(available + held + revenue, books.deposits);
     }
 
+    pub fn settled_bases(&self) -> Vec<PricingBasis> {
+        lock(&self.books)
+            .entries
+            .iter()
+            .filter_map(|entry| entry.basis.clone())
+            .collect()
+    }
+
     fn entry(
         books: &mut Books,
         request: &RequestId,
@@ -692,6 +796,27 @@ impl LedgerWallet {
             direction,
             amount: usd(amount),
             at: UnixMillis(at),
+            basis: None,
+        });
+    }
+
+    fn entry_with_basis(
+        books: &mut Books,
+        request: &RequestId,
+        account: LedgerAccount,
+        key: &KeyId,
+        direction: Direction,
+        amount: u64,
+        (at, basis): (u64, PricingBasis),
+    ) {
+        books.entries.push(Entry {
+            reference: EntryRef::Request(request.clone()),
+            account,
+            key: Some(key.clone()),
+            direction,
+            amount: usd(amount),
+            at: UnixMillis(at),
+            basis: Some(basis),
         });
     }
 }
@@ -821,6 +946,7 @@ impl Wallet for LedgerWallet {
         request: &RequestId,
         presented: &HoldId,
         amount: Money,
+        basis: &PricingBasis,
     ) -> impl Future<Output = Result<(), WalletError<StoreDown>>> + Send {
         self.settle_calls.fetch_add(1, Ordering::SeqCst);
         let at = self.clock.load(Ordering::SeqCst);
@@ -867,32 +993,32 @@ impl Wallet for LedgerWallet {
                     created_at,
                 ),
             );
-            Self::entry(
+            Self::entry_with_basis(
                 &mut books,
                 request,
                 LedgerAccount::Held(account.clone()),
                 &key,
                 Direction::Debit,
                 hold.amount.minor_units,
-                at,
+                (at, basis.clone()),
             );
-            Self::entry(
+            Self::entry_with_basis(
                 &mut books,
                 request,
                 LedgerAccount::Revenue,
                 &key,
                 Direction::Credit,
                 amount.minor_units,
-                at,
+                (at, basis.clone()),
             );
-            Self::entry(
+            Self::entry_with_basis(
                 &mut books,
                 request,
                 LedgerAccount::Available(account.clone()),
                 &key,
                 Direction::Credit,
                 refund,
-                at,
+                (at, basis.clone()),
             );
             if take_fault(&self.settle_lost_acks) {
                 return Err(WalletError::Storage(StoreDown));

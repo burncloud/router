@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kernel::model::ChannelId;
 use relay_http::{
     ConfigError, HttpUpstream, ResponseBody, StreamError, Timeouts, UpstreamError, UpstreamKey,
     UpstreamUrl,
 };
+use router::model::NoResponse;
 use router::ports::{ByteStream, Upstream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -116,6 +118,10 @@ fn make_upstream(addr: std::net::SocketAddr, path: &str, secret: &str) -> HttpUp
     HttpUpstream::new(url, key)
 }
 
+fn ch() -> ChannelId {
+    ChannelId(String::from("ch-default"))
+}
+
 #[tokio::test]
 async fn non_streaming_reads_full_body() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -139,10 +145,13 @@ async fn non_streaming_reads_full_body() {
 
     let upstream = make_upstream(addr, "/v1/chat/completions", "sk-non-stream-key");
     let request_body = br#"{"model":"gpt-4o","stream":false}"#.to_vec();
-    let mut reply = timeout(TEST_TIMEOUT, upstream.call(request_body.clone(), false))
-        .await
-        .unwrap()
-        .unwrap();
+    let mut reply = timeout(
+        TEST_TIMEOUT,
+        upstream.call(&ch(), request_body.clone(), false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 
     assert_eq!(reply.status, 200);
     assert!(format!("{:?}", reply.body).contains("ResponseBody"));
@@ -177,7 +186,7 @@ async fn non_streaming_empty_body_returns_none_immediately() {
     });
 
     let upstream = make_upstream(addr, "/empty", "sk-empty-body");
-    let mut reply = timeout(TEST_TIMEOUT, upstream.call(Vec::new(), false))
+    let mut reply = timeout(TEST_TIMEOUT, upstream.call(&ch(), Vec::new(), false))
         .await
         .unwrap()
         .unwrap();
@@ -233,7 +242,7 @@ async fn streaming_delivers_each_chunk_before_next_arrives() {
     let upstream = make_upstream(addr, "/v1/chat/completions", "sk-stream-key");
     let mut reply = timeout(
         TEST_TIMEOUT,
-        upstream.call(br#"{"model":"gpt-4o","stream":true}"#.to_vec(), true),
+        upstream.call(&ch(), br#"{"model":"gpt-4o","stream":true}"#.to_vec(), true),
     )
     .await
     .unwrap()
@@ -306,7 +315,7 @@ async fn non_2xx_status_is_returned_without_error() {
         });
 
         let upstream = make_upstream(addr, "/v1/chat/completions", "sk-non-2xx");
-        let mut reply = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), false))
+        let mut reply = timeout(TEST_TIMEOUT, upstream.call(&ch(), b"{}".to_vec(), false))
             .await
             .unwrap()
             .unwrap();
@@ -327,10 +336,11 @@ async fn connection_refused_returns_connect_error() {
 
     let secret = "sk-refused-secret-999";
     let upstream = make_upstream(addr, "/v1/chat/completions", secret);
-    let err = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), false))
+    let err = timeout(TEST_TIMEOUT, upstream.call(&ch(), b"{}".to_vec(), false))
         .await
         .unwrap()
         .unwrap_err();
+    assert_eq!(upstream.no_response(&err), NoResponse::ConnectFailed);
 
     assert!(matches!(err, UpstreamError::Connect(_)), "{err:?}");
     assert!(!format!("{err:?}").contains(secret));
@@ -353,10 +363,11 @@ async fn server_closing_before_headers_returns_response_head_error() {
 
     let secret = "sk-head-drop-secret-888";
     let upstream = make_upstream(addr, "/v1/chat/completions", secret);
-    let err = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), false))
+    let err = timeout(TEST_TIMEOUT, upstream.call(&ch(), b"{}".to_vec(), false))
         .await
         .unwrap()
         .unwrap_err();
+    assert_eq!(upstream.no_response(&err), NoResponse::ConnectFailed);
 
     assert!(matches!(err, UpstreamError::ResponseHead(_)), "{err:?}");
     assert!(!format!("{err:?}").contains(secret));
@@ -386,7 +397,7 @@ async fn mid_stream_disconnect_returns_stream_error_for_chunked() {
     });
 
     let upstream = make_upstream(addr, "/v1/chat/completions", "sk-chunked-drop");
-    let mut reply = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), true))
+    let mut reply = timeout(TEST_TIMEOUT, upstream.call(&ch(), b"{}".to_vec(), true))
         .await
         .unwrap()
         .unwrap();
@@ -428,7 +439,7 @@ async fn mid_body_disconnect_returns_stream_error_for_content_length() {
     });
 
     let upstream = make_upstream(addr, "/v1/chat/completions", "sk-cl-drop");
-    let mut reply = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), false))
+    let mut reply = timeout(TEST_TIMEOUT, upstream.call(&ch(), b"{}".to_vec(), false))
         .await
         .unwrap()
         .unwrap();
@@ -471,7 +482,7 @@ async fn request_body_path_query_and_auth_header_sent_verbatim() {
     });
 
     let upstream = make_upstream(addr, "/v1/chat/completions?api-version=2026-01", secret);
-    let mut reply = timeout(TEST_TIMEOUT, upstream.call(raw_body.clone(), false))
+    let mut reply = timeout(TEST_TIMEOUT, upstream.call(&ch(), raw_body.clone(), false))
         .await
         .unwrap()
         .unwrap();
@@ -516,7 +527,7 @@ async fn sequential_calls_succeed_when_upstream_closes_connections() {
 
     let upstream = make_upstream(addr, "/v1/chat/completions", "sk-seq-key");
     for expected in [b"first".as_slice(), b"second".as_slice()] {
-        let mut reply = timeout(TEST_TIMEOUT, upstream.call(b"{}".to_vec(), false))
+        let mut reply = timeout(TEST_TIMEOUT, upstream.call(&ch(), b"{}".to_vec(), false))
             .await
             .unwrap()
             .unwrap();
@@ -569,7 +580,7 @@ async fn connect_timeout_returns_connect_error_promptly() {
     let url = UpstreamUrl::parse("http://192.0.2.1:81/v1/chat/completions").unwrap();
     let up = HttpUpstream::with_timeouts(url, UpstreamKey::new(secret).unwrap(), timeouts);
     let started = Instant::now();
-    let err = timeout(TEST_TIMEOUT, up.call(b"{}".to_vec(), false))
+    let err = timeout(TEST_TIMEOUT, up.call(&ch(), b"{}".to_vec(), false))
         .await
         .unwrap()
         .unwrap_err();
@@ -595,11 +606,12 @@ async fn first_byte_timeout_returns_first_byte_timeout_error() {
     let secret = "sk-first-byte-secret";
     let timeouts = Timeouts::new(TEST_TIMEOUT, Duration::from_millis(100), TEST_TIMEOUT).unwrap();
     let up = make_upstream_with(addr, "/v1/chat/completions", secret, timeouts);
-    let err = timeout(TEST_TIMEOUT, up.call(b"{}".to_vec(), false))
+    let err = timeout(TEST_TIMEOUT, up.call(&ch(), b"{}".to_vec(), false))
         .await
         .unwrap()
         .unwrap_err();
     assert!(matches!(err, UpstreamError::FirstByteTimeout), "{err:?}");
+    assert_eq!(up.no_response(&err), NoResponse::TimedOut);
     assert_ne!(err.to_string(), "");
     assert!(!format!("{err:?}").contains(secret) && !format!("{err}").contains(secret));
     let _ = tx.send(());
@@ -626,7 +638,7 @@ async fn idle_timeout_returns_error_and_stops_reading() {
     let secret = "sk-idle-timeout-secret";
     let timeouts = Timeouts::new(TEST_TIMEOUT, TEST_TIMEOUT, Duration::from_millis(100)).unwrap();
     let up = make_upstream_with(addr, "/v1/chat/completions", secret, timeouts);
-    let mut reply = timeout(TEST_TIMEOUT, up.call(b"{}".to_vec(), true))
+    let mut reply = timeout(TEST_TIMEOUT, up.call(&ch(), b"{}".to_vec(), true))
         .await
         .unwrap()
         .unwrap();

@@ -358,7 +358,11 @@ fn client_storage(gateway: &RelayGateway<Stack>) -> Vec<Fault> {
     for event in gateway.services().report.events() {
         match event {
             Event::Fault(fault) => faults.push(fault),
-            Event::Unreadable(_) | Event::Ratio(_) | Event::Capped(..) | Event::MeterFailed(_) => {
+            Event::Unreadable(_)
+            | Event::Ratio(_)
+            | Event::Capped(..)
+            | Event::MeterFailed(_)
+            | Event::ChannelFailed(_) => {
                 panic!("unexpected report");
             }
         }
@@ -526,9 +530,11 @@ fn hold_storage_does_not_count_as_decided() {
         .into_iter()
         .filter_map(|event| match event {
             Event::Ratio(event) => Some((event.decided, event.unreadable)),
-            Event::Fault(_) | Event::Unreadable(_) | Event::Capped(..) | Event::MeterFailed(_) => {
-                None
-            }
+            Event::Fault(_)
+            | Event::Unreadable(_)
+            | Event::Capped(..)
+            | Event::MeterFailed(_)
+            | Event::ChannelFailed(_) => None,
         })
         .collect();
     assert_eq!(ratios, [(1, 1)]);
@@ -742,10 +748,29 @@ fn pending_hold_is_listed_with_the_hold_id() {
             &pending.request,
             &pending.hold,
             pending.amount,
+            &support::sample_basis(),
         )),
         Ok(())
     );
     settled(&gateway, HELD);
+}
+
+#[test]
+fn settle_passes_pricing_basis_from_snapshot_version() {
+    let gateway = stack();
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("usage:3,1,2"), chunk("done")],
+    ));
+    let mut reply = call(&gateway, Some("req-basis"), "gpt").unwrap();
+    let _body = drain(&mut reply.body);
+    gateway.services().threads.join();
+    let bases = gateway.services().wallet.settled_bases();
+    assert_eq!(bases.len(), 3);
+    let expected = support::sample_basis();
+    for basis in bases {
+        assert_eq!(basis, expected);
+    }
 }
 
 #[test]

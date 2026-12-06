@@ -7,7 +7,11 @@ use std::{
     convert::Infallible, fmt, num::NonZeroU32, num::NonZeroUsize, sync::Arc, time::Duration,
 };
 
-use ::billing::{model::ModelUsage, ports::Pricing};
+use ::billing::model::{
+    DiscountVersionId, ModelUsage, OfficialPriceVersionId, SellingPriceVersion,
+    SellingPriceVersionId, TokenPrices,
+};
+use ::billing::ports::{Pricing, Quoted};
 use ::identity::model::{Admission, KeyLimit, Principal, RequestsPerMinute};
 use ::identity::ports::{ApiKeys, RateLimiter};
 use axum::body::{Body, Bytes};
@@ -16,8 +20,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{extract::State, routing::post, Router};
 use billing_postgres::PostgresWallet;
-use kernel::model::{Currency, KeyId, ModelId, Money, RequestId, UnixMillis};
-use relay_gateway::{Fault, GatewayConfig, GatewayError, MeterFailed, PriceSource, RelayGateway};
+use kernel::model::{ChannelId, Currency, KeyId, ModelId, Money, RequestId, UnixMillis};
+use relay_gateway::{
+    ChannelFailed, Fault, GatewayConfig, GatewayError, MeterFailed, PriceSource, RelayGateway,
+};
 use relay_gateway::{ReplyBody, Report, RequestIds, Services, Shortfall, Spawn};
 use relay_http::HttpUpstream;
 use relay_openai::{OpenAiChat, PrepareError};
@@ -50,6 +56,7 @@ impl Report for NoLimitReport {
     fn usage_unreadable_ratio(&self, _: &relay_gateway::UsageUnreadableRatio) {}
     fn settlement_capped(&self, _: &SettlementCapped, _: Shortfall) {}
     fn meter_failed(&self, _: &MeterFailed) {}
+    fn channel_failed(&self, _: &ChannelFailed) {}
     fn fault(&self, _: &Fault) {}
 }
 /// 基于配置表的 USD 整数最小单位（`10^-9`）内存价格源。
@@ -78,11 +85,64 @@ impl Pricing for StaticPrices {
         })
     }
 }
-impl PriceSource for StaticPrices {
-    type Prices = Self;
+/// 由静态配置表构造的单次请求快照，附带占位的 [`SellingPriceVersion`]。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticSnapshot {
+    models: Arc<[ModelConfig]>,
+    version: SellingPriceVersion,
+}
+impl Pricing for StaticSnapshot {
+    type Usage = ModelUsage;
     type Error = &'static str;
-    fn snapshot(&self) -> impl Future<Output = Result<Self, Self::Error>> + Send {
-        ready(Ok(self.clone()))
+    fn price(&self, usage: &ModelUsage) -> Result<Money, Self::Error> {
+        StaticPrices(Arc::clone(&self.models)).price(usage)
+    }
+}
+impl Quoted for StaticSnapshot {
+    fn version(&self) -> &SellingPriceVersion {
+        &self.version
+    }
+}
+impl PriceSource for StaticPrices {
+    type Prices = StaticSnapshot;
+    type Error = &'static str;
+    fn snapshot(
+        &self,
+        channel: &ChannelId,
+        model: &ModelId,
+        at: UnixMillis,
+    ) -> impl Future<Output = Result<StaticSnapshot, Self::Error>> + Send {
+        let rate = self.0.iter().find(|m| m.id == model.0);
+        let usd = |minor_units| Money {
+            currency: Currency::Usd,
+            minor_units,
+        };
+        let prices = rate.map_or_else(
+            || TokenPrices {
+                input: usd(0),
+                cached_input: usd(0),
+                output: usd(0),
+            },
+            |r| TokenPrices {
+                input: usd(r.input_minor),
+                cached_input: usd(r.cached_minor),
+                output: usd(r.output_minor),
+            },
+        );
+        let version = SellingPriceVersion {
+            id: SellingPriceVersionId(String::from("static")),
+            channel: channel.clone(),
+            model: model.clone(),
+            cost: prices,
+            selling: prices,
+            effective_at: at,
+            official: OfficialPriceVersionId(String::from("static")),
+            discount: DiscountVersionId(String::from("static")),
+        };
+        ready(Ok(StaticSnapshot {
+            models: Arc::clone(&self.0),
+            version,
+        }))
     }
 }
 /// 基于 `tokio` 的后台任务执行器，使上游转发与结算脱离客户端连接生命周期。
@@ -422,13 +482,14 @@ const fn error_mapping<E>(
 mod tests {
     use std::time::{Duration, Instant};
 
+    use ::billing::errors::BillingRejection as B;
     use ::billing::model::{ModelUsage, TokenUsage};
-    use ::billing::{errors::BillingRejection as B, ports::Pricing};
+    use ::billing::ports::{Pricing, Quoted};
     use ::identity::{model::RequestsPerMinute, ports::RateLimiter};
     use axum::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
-    use kernel::model::{Currency, KeyId, ModelId, UnixMillis};
-    use relay_gateway::{GatewayError as G, RequestIds, Spawn};
+    use kernel::model::{ChannelId, Currency, KeyId, ModelId, UnixMillis};
+    use relay_gateway::{GatewayError as G, PriceSource, RequestIds, Spawn};
     use relay_openai::PrepareError as P;
     use runtime::errors::Rejection as R;
 
@@ -627,5 +688,32 @@ mod tests {
             NoLimitReport.admit(&k, rpm, t).await,
             Ok(::identity::model::Admission::Allowed)
         );
+        let raw = "id='m'\nmax_output_tokens=8\ninput_minor=2\ncached_minor=1\noutput_minor=10";
+        let cfg: crate::ModelConfig = toml::from_str(raw).unwrap();
+        let src = StaticPrices::new(&[cfg]);
+        let ch = ChannelId("ch-1".into());
+        let model = ModelId("m".into());
+        let snap = src.snapshot(&ch, &model, UnixMillis(42)).await.unwrap();
+        assert_eq!(snap.version().channel, ch);
+        assert_eq!(snap.version().model, model);
+        assert_eq!(snap.version().effective_at, UnixMillis(42));
+        assert_eq!(snap.version().selling.input.minor_units, 2);
+        assert_eq!(snap.version().selling.cached_input.minor_units, 1);
+        assert_eq!(snap.version().selling.output.minor_units, 10);
+        let usage = ModelUsage {
+            model,
+            tokens: TokenUsage {
+                input_tokens: 10,
+                cached_input_tokens: 3,
+                output_tokens: 7,
+            },
+        };
+        assert_eq!(snap.price(&usage).unwrap().minor_units, 93);
+        let missing = src
+            .snapshot(&ch, &ModelId("other".into()), UnixMillis(42))
+            .await
+            .unwrap();
+        assert_eq!(missing.version().selling.input.minor_units, 0);
+        assert!(missing.price(&usage).is_ok());
     }
 }

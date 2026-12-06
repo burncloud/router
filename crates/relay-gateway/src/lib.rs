@@ -13,7 +13,9 @@ pub use error::GatewayError;
 pub use gateway::{GatewayConfig, RelayGateway, Services, MAX_IDEMPOTENCY_KEY_LEN};
 pub use period::since;
 pub use ratio::{InvalidUnreadableThreshold, UnreadableThreshold};
-pub use runtime::events::{Fault, MeterFailed, Shortfall, Stage, UsageUnreadableRatio};
+pub use runtime::events::{
+    ChannelFailed, ChannelFailure, Fault, MeterFailed, Shortfall, Stage, UsageUnreadableRatio,
+};
 pub use runtime::ports::{PriceSource, Report, RequestIds, Spawn};
 
 #[cfg(test)]

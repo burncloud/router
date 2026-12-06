@@ -45,6 +45,7 @@ impl Catalog for Memory {
                 Some((_, Listing::Listed(channel))) => Ok(ModelRoute {
                     model: model.clone(),
                     channel: ChannelId((*channel).to_owned()),
+                    upstream_model: model.clone(),
                 }),
                 Some((_, Listing::Delisted)) | None => {
                     Err(CatalogError::Rejected(CatalogRejection::UnknownModel))
@@ -71,6 +72,7 @@ async fn listed_model_routes_to_its_channel() {
         ModelRoute {
             model: model("gpt-4o-mini"),
             channel: ChannelId(String::from("ch-openai")),
+            upstream_model: model("gpt-4o-mini"),
         }
     );
     let other = routes.resolve(&model("qwen-max")).await.unwrap();

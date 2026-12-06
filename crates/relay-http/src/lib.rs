@@ -16,7 +16,8 @@ use hyper::body::Incoming;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use router::model::UpstreamReply;
+use kernel::model::ChannelId;
+use router::model::{NoResponse, UpstreamReply};
 use router::ports::{ByteStream, Upstream};
 
 /// 默认上游连接超时（10 秒）。
@@ -316,8 +317,16 @@ impl Upstream for HttpUpstream {
     type Error = UpstreamError;
     type Body = ResponseBody;
 
+    fn no_response(&self, error: &Self::Error) -> NoResponse {
+        match error {
+            UpstreamError::FirstByteTimeout => NoResponse::TimedOut,
+            UpstreamError::Connect(_) | UpstreamError::ResponseHead(_) => NoResponse::ConnectFailed,
+        }
+    }
+
     async fn call(
         &self,
+        _channel: &ChannelId,
         body: Vec<u8>,
         streaming: bool,
     ) -> Result<UpstreamReply<Self::Body>, Self::Error> {
