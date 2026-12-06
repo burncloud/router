@@ -3,11 +3,12 @@
 use std::borrow::Cow;
 use std::future::{ready, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::convert::Infallible;
+use std::fmt;
 use std::io::Write;
-use std::sync::{Mutex, PoisonError};
-use std::{
-    convert::Infallible, fmt, num::NonZeroU32, num::NonZeroUsize, sync::Arc, time::Duration,
-};
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use ::billing::errors::{BillingRejection, WalletError};
 use ::billing::model::{
@@ -184,10 +185,10 @@ impl<W: Wallet + Send + Sync> Wallet for TrackedWallet<W> {
         cap: Option<KeyCap>,
         amt: Money,
     ) -> Result<HoldId, WalletError<Self::Error>> {
-        let inserted = self.active.insert(a.clone(), r.clone());
+        self.active.insert(a.clone(), r.clone());
         let mut guard = ActiveGuard {
             active: self.active.clone(),
-            key: inserted.then(|| (a.clone(), r.clone())),
+            key: Some((a.clone(), r.clone())),
         };
         let id = self.wallet.hold(a, r, k, cap, amt).await?;
         guard.key = None;
@@ -231,11 +232,7 @@ impl<W: Wallet + Send + Sync> Wallet for TrackedWallet<W> {
         }
         res
     }
-    async fn held(
-        &self,
-        a: &AccountId,
-        r: &RequestId,
-    ) -> Result<Money, WalletError<Self::Error>> {
+    async fn held(&self, a: &AccountId, r: &RequestId) -> Result<Money, WalletError<Self::Error>> {
         self.wallet.held(a, r).await
     }
     async fn spent(
@@ -1068,7 +1065,7 @@ mod tests {
             RequestId("r-hold".into()),
         );
         for req in [&r_unr, &r_set, &r_rel, &r_hold] {
-            assert!(active.insert(acct.clone(), req.clone()));
+            active.insert(acct.clone(), req.clone());
         }
         report.usage_unreadable(&UsageUnreadable {
             request: r_unr.clone(),
@@ -1081,6 +1078,9 @@ mod tests {
         report.usage_unreadable_ratio(&relay_gateway::UsageUnreadableRatio {
             decided: 10,
             unreadable: 2,
+            window: 60_000,
+            ratio_num: 1,
+            ratio_den: 10,
             at: UnixMillis(2),
         });
         report.settlement_capped(
@@ -1105,7 +1105,7 @@ mod tests {
         report.channel_failed(&ChannelFailed {
             request: r_hold.clone(),
             channel: ChannelId("ch".into()),
-            failure: router::model::ChannelFailure::Transport,
+            failure: runtime::events::ChannelFailure::ConnectFailed,
             at: UnixMillis(5),
         });
         for (stage, req) in [
@@ -1205,7 +1205,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!active.contains(&acct, &r1));
-        assert!(active.insert(acct.clone(), r1.clone()));
+        active.insert(acct.clone(), r1.clone());
         let dup_settle = tracked.settle(&acct, &r1, &h1, usd(20), &basis).await;
         assert!(dup_settle.is_err());
         assert!(!active.contains(&acct, &r1));
@@ -1213,7 +1213,7 @@ mod tests {
         assert!(active.contains(&acct, &r2));
         tracked.release(&acct, &r2, &h2).await.unwrap();
         assert!(!active.contains(&acct, &r2));
-        assert!(active.insert(acct.clone(), r2.clone()));
+        active.insert(acct.clone(), r2.clone());
         assert!(tracked.release(&acct, &r2, &h2).await.is_err());
         assert!(!active.contains(&acct, &r2));
     }

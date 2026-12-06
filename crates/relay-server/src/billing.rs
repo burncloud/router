@@ -1,15 +1,17 @@
 //! 计费装配：连接 Postgres、执行 billing 的迁移，把 `PostgresWallet` 交给网关服务做冻结、结算、释放和开户入账。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use billing::model::{PendingHold, PricingBasis};
+use billing::errors::{BillingRejection, WalletError};
+use billing::model::PendingHold;
+use billing::ports::Wallet;
 use billing_postgres::{
-    HoldScanner, HoldUsageLookup, PostgresError, PostgresWallet, ResolvedHoldUsage, ScanAlert,
-    ScanReport,
+    PostgresError, PostgresWallet, ReleaseIfUnreadable, ScanAlert, ScanReport, EXPIRE_AGE_MILLIS,
+    SETTLE_AGE_MILLIS,
 };
 use kernel::model::{AccountId, RequestId, UnixMillis};
 use kernel::ports::Clock;
@@ -17,26 +19,29 @@ use runtime::events::{Fault, HoldExpiredReleased, Stage};
 use runtime::ports::Report;
 use tokio::task::JoinHandle;
 
-/// 进程内正在执行上游转发的未结束冻结集合，避免管理接口或扫描器误释处理中的请求。
+/// 进程内正在执行上游转发的未结束冻结集合（按引用计数跟踪并发调用），避免管理接口或扫描器误释处理中的请求。
 #[derive(Debug, Clone, Default)]
-pub struct ActiveHolds(Arc<Mutex<HashSet<(AccountId, RequestId)>>>);
+pub struct ActiveHolds(Arc<Mutex<HashMap<(AccountId, RequestId), usize>>>);
 
 impl ActiveHolds {
-    /// 登记一笔已冻结并进入上游调用的请求；若此前未登记则返回 `true`。
-    #[must_use]
-    pub fn insert(&self, account: AccountId, request: RequestId) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((account, request))
+    /// 登记一笔进入冻结或上游调用的请求（同键并发登记时递增引用计数）。
+    pub fn insert(&self, account: AccountId, request: RequestId) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.entry((account, request)).or_insert(0);
+        *entry = entry.saturating_add(1);
     }
 
-    /// 移除一笔已结束或已转入挂起态的请求。
+    /// 递减一笔请求的活跃引用计数；归零后从活跃集合移除。
     pub fn remove(&self, account: &AccountId, request: &RequestId) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(account.clone(), request.clone()));
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (account.clone(), request.clone());
+        if let Some(count) = guard.get_mut(&key) {
+            if *count <= 1 {
+                guard.remove(&key);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 
     /// 判断请求是否仍在本进程处理中。
@@ -45,29 +50,7 @@ impl ActiveHolds {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(&(account.clone(), request.clone()))
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct InFlight;
-
-struct ActiveLookup(ActiveHolds);
-
-impl HoldUsageLookup for ActiveLookup {
-    type Error = InFlight;
-
-    fn lookup(
-        &self,
-        pending: &PendingHold,
-        _basis: Option<&PricingBasis>,
-    ) -> impl Future<Output = Result<Option<ResolvedHoldUsage>, InFlight>> + Send {
-        let out = if self.0.contains(&pending.account, &pending.request) {
-            Err(InFlight)
-        } else {
-            Ok(None)
-        };
-        std::future::ready(out)
+            .contains_key(&(account.clone(), request.clone()))
     }
 }
 
@@ -110,7 +93,7 @@ pub async fn connect(database_url: &str) -> Result<PostgresWallet<SystemClock>, 
     Ok(PostgresWallet::new(pool, SystemClock))
 }
 
-/// 执行一轮挂起冻结扫描（跳过 `active` 中处理中的请求）并将告警分发到 [`Report`]。
+/// 执行一轮挂起冻结扫描（在读取上下文与任何账本处置前跳过 `active` 中处理中的请求）并将告警分发到 [`Report`]。
 ///
 /// # Errors
 ///
@@ -121,15 +104,113 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
     now: UnixMillis,
     report: &R,
 ) -> Result<ScanReport, PostgresError> {
-    let scanner = HoldScanner::with_lookup(wallet, ActiveLookup(active.clone()));
-    let report_out = scanner.scan_once(now).await?;
-    for alert in &report_out.alerts {
+    let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
+    let holds = wallet
+        .open_holds_created_before(cutoff)
+        .await
+        .map_err(|err| match err {
+            WalletError::Storage(storage) => storage,
+            WalletError::Rejected(_) => PostgresError::UnknownEntry,
+        })?;
+    let mut out = ScanReport::default();
+    for pending in holds {
+        if active.contains(&pending.account, &pending.request) {
+            continue;
+        }
+        out.scanned += 1;
+        process_inactive_hold(wallet, now, pending, &mut out).await;
+    }
+    for alert in &out.alerts {
         dispatch_alert(alert, report);
     }
-    Ok(report_out)
+    Ok(out)
 }
 
-/// 在后台按固定周期（默认 `DEFAULT_SCAN_INTERVAL` = 10 分钟）驱动挂起冻结扫描，收到关闭信号后退出。
+async fn process_inactive_hold<C: Clock + Send + Sync>(
+    wallet: &PostgresWallet<C>,
+    now: UnixMillis,
+    pending: PendingHold,
+    out: &mut ScanReport,
+) {
+    let age = now.0.saturating_sub(pending.created_at.0);
+    let overdue_24h = age > EXPIRE_AGE_MILLIS;
+    let ctx = match wallet
+        .hold_settlement_context(&pending.account, &pending.request)
+        .await
+    {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            out.kept_pending += 1;
+            out.alerts.push(ScanAlert::LookupFailed {
+                pending,
+                detail: format!("{err:?}"),
+            });
+            return;
+        }
+    };
+    if let Some((amount, basis)) = ctx.and_then(|c| c.resolved_amount.map(|a| (a, c.basis))) {
+        match wallet
+            .settle(
+                &pending.account,
+                &pending.request,
+                &pending.hold,
+                amount,
+                &basis,
+            )
+            .await
+        {
+            Ok(()) => out.settled += 1,
+            Err(WalletError::Rejected(
+                BillingRejection::AlreadySettled | BillingRejection::AlreadyReleased,
+            )) => out.already_finalized += 1,
+            Err(WalletError::Rejected(BillingRejection::OverdraftLimitExceeded)) => {
+                out.kept_pending += 1;
+                out.alerts.push(ScanAlert::SettleOverdraftExceeded {
+                    pending,
+                    amount,
+                    overdue_24h,
+                });
+            }
+            Err(err) => {
+                out.kept_pending += 1;
+                out.alerts.push(ScanAlert::SettleFailed {
+                    pending,
+                    amount,
+                    detail: format!("{err:?}"),
+                    overdue_24h,
+                });
+            }
+        }
+        return;
+    }
+    if !overdue_24h {
+        out.kept_pending += 1;
+        return;
+    }
+    match wallet
+        .release_if_unreadable(&pending.account, &pending.request, &pending.hold)
+        .await
+    {
+        Ok(ReleaseIfUnreadable::Released) => {
+            out.released_expired += 1;
+            out.alerts.push(ScanAlert::ExpiredReleased {
+                pending,
+                released_at: now,
+            });
+        }
+        Ok(ReleaseIfUnreadable::AlreadyResolved) => out.kept_pending += 1,
+        Ok(ReleaseIfUnreadable::AlreadyFinalized) => out.already_finalized += 1,
+        Err(err) => {
+            out.kept_pending += 1;
+            out.alerts.push(ScanAlert::ReleaseFailed {
+                pending,
+                detail: format!("{err:?}"),
+            });
+        }
+    }
+}
+
+/// 在后台按固定周期（默认 `DEFAULT_SCAN_INTERVAL` = 10 分钟）驱动挂起冻结扫描，收到关闭信号后优先退出。
 #[must_use]
 pub fn spawn_hold_scanner<C, R, F>(
     wallet: Arc<PostgresWallet<C>>,
@@ -144,12 +225,15 @@ where
     R: Report + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
+    let period = interval.max(Duration::from_millis(1));
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(interval);
+        let mut tick = tokio::time::interval(period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut stop = pin!(shutdown);
         loop {
             tokio::select! {
+                biased;
+                () = &mut stop => break,
                 _ = tick.tick() => {
                     let now = clock.now();
                     if let Err(err) = scan_holds_once(&wallet, &active, now, &report).await {
@@ -162,7 +246,6 @@ where
                         });
                     }
                 }
-                () = &mut stop => break,
             }
         }
     })
@@ -185,7 +268,6 @@ fn dispatch_alert<R: Report>(alert: &ScanAlert, report: &R) {
             });
             return;
         }
-        ScanAlert::LookupFailed { detail, .. } if detail == "InFlight" => return,
         ScanAlert::SettleOverdraftExceeded {
             pending,
             amount,
@@ -265,13 +347,17 @@ mod tests {
     }
 
     #[test]
-    fn active_holds_and_dispatch_alert_cover_all_variants() {
+    fn active_holds_refcount_and_dispatch_alert_cover_all_variants() {
         let active = ActiveHolds::default();
         let (acct, req) = (AccountId("a".into()), RequestId("r".into()));
         assert!(!active.contains(&acct, &req));
-        assert!(active.insert(acct.clone(), req.clone()));
-        assert!(!active.insert(acct.clone(), req.clone()));
+        active.insert(acct.clone(), req.clone());
+        active.insert(acct.clone(), req.clone());
         assert!(active.contains(&acct, &req));
+        active.remove(&acct, &req);
+        assert!(active.contains(&acct, &req));
+        active.remove(&acct, &req);
+        assert!(!active.contains(&acct, &req));
         active.remove(&acct, &req);
         assert!(!active.contains(&acct, &req));
 
@@ -292,10 +378,6 @@ mod tests {
             ScanAlert::ExpiredReleased {
                 pending: pending.clone(),
                 released_at: UnixMillis(99),
-            },
-            ScanAlert::LookupFailed {
-                pending: pending.clone(),
-                detail: String::from("InFlight"),
             },
             ScanAlert::LookupFailed {
                 pending: pending.clone(),
@@ -321,7 +403,8 @@ mod tests {
         }
         let exp = sink.expired.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(exp.len(), 1);
-        assert_eq!((exp[0].hold.0.as_str(), exp[0].released_at), ("h-1", UnixMillis(99)));
+        assert_eq!(exp[0].hold.0, "h-1");
+        assert_eq!(exp[0].released_at, UnixMillis(99));
         let faults = sink.faults.lock().unwrap_or_else(PoisonError::into_inner);
         let got: Vec<(Stage, &str)> = faults
             .iter()
