@@ -114,9 +114,33 @@ async fn postgres_prices_snapshots_effective_version_and_ignores_candidates() ->
     let _again = from_pool(pool.clone()).await?;
     let ch = ChannelId(String::from("ch-qiniu"));
     let model = ModelId(String::from("gpt-4o-mini"));
-    let v1 = selling("sv-1", "ch-qiniu", "gpt-4o-mini", 100, 1_000_000, 0, 2_000_000);
-    let v2 = selling("sv-2", "ch-qiniu", "gpt-4o-mini", 200, 3_000_000, 1_000_000, 4_000_000);
-    let cand = selling("cand-1", "ch-qiniu", "cand-only", 50, 1_000_000, 0, 2_000_000);
+    let v1 = selling(
+        "sv-1",
+        "ch-qiniu",
+        "gpt-4o-mini",
+        100,
+        1_000_000,
+        0,
+        2_000_000,
+    );
+    let v2 = selling(
+        "sv-2",
+        "ch-qiniu",
+        "gpt-4o-mini",
+        200,
+        3_000_000,
+        1_000_000,
+        4_000_000,
+    );
+    let cand = selling(
+        "cand-1",
+        "ch-qiniu",
+        "cand-only",
+        50,
+        1_000_000,
+        0,
+        2_000_000,
+    );
     prices
         .store()
         .insert_selling(v1.clone())
@@ -137,7 +161,7 @@ async fn postgres_prices_snapshots_effective_version_and_ignores_candidates() ->
     assert!(matches!(cand_err, Err(SnapshotError::NoPrice)));
 
     let snap1 = prices.snapshot(&ch, &model, UnixMillis(150)).await?;
-    assert_eq!(snap1.version(), &v1);
+    assert_eq!(Quoted::version(&snap1), &v1);
 
     prices
         .store()
