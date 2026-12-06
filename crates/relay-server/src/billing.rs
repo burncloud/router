@@ -107,6 +107,13 @@ const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 A
 const MIN_LEASE_STEP: Duration = Duration::from_millis(10);
 static HOLDER_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn schema_lock_key(schema: &str) -> i64 {
+    let digest = Sha256::digest(schema.as_bytes());
+    let mut bytes = [0_u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(bytes)
+}
+
 fn short_hex(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
     let mut out = String::with_capacity(16);
@@ -173,6 +180,7 @@ pub struct InstanceLock {
     pool: sqlx::PgPool,
     holder: String,
     app_name: String,
+    xact_key: i64,
     ttl: Duration,
     op_timeout: Duration,
     guard: LeaseGuard,
@@ -188,15 +196,36 @@ async fn timed<T, F: Future<Output = Result<T, sqlx::Error>>>(
         .map_err(BillingError::Connect)
 }
 
-async fn cleanup_lease(pool: &sqlx::PgPool, holder: &str, limit: Duration) {
+async fn cleanup_lease(pool: &sqlx::PgPool, xact_key: i64, holder: &str, limit: Duration) {
     let deadline = tokio::time::Instant::now() + limit;
-    let q = sqlx::query(RELEASE_LEASE_SQL).bind(holder).execute(pool);
-    let _ = tokio::time::timeout_at(deadline, q).await;
+    let stmt_ms = (limit / 2)
+        .max(Duration::from_millis(25))
+        .as_millis()
+        .to_string();
+    let _ = tokio::time::timeout_at(deadline, async {
+        if let Ok(mut tx) = pool.begin().await {
+            let _ = sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                .bind(&stmt_ms)
+                .execute(&mut *tx)
+                .await;
+            let _ = sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(xact_key)
+                .execute(&mut *tx)
+                .await;
+            let _ = sqlx::query(RELEASE_LEASE_SQL)
+                .bind(holder)
+                .execute(&mut *tx)
+                .await;
+            let _ = tx.commit().await;
+        }
+    })
+    .await;
     let _ = tokio::time::timeout_at(deadline, pool.close()).await;
 }
 
 async fn acquire_lease_row(
     pool: &sqlx::PgPool,
+    xact_key: i64,
     holder: &str,
     ttl: Duration,
     op_timeout: Duration,
@@ -211,6 +240,13 @@ async fn acquire_lease_row(
         sqlx::query_scalar("SELECT set_config('statement_timeout', $1, true)")
             .bind(&stmt_ms)
             .fetch_one(&mut *tx),
+    )
+    .await?;
+    timed(
+        op_timeout,
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(xact_key)
+            .execute(&mut *tx),
     )
     .await?;
     let row: Option<String> = timed(
@@ -325,16 +361,17 @@ impl InstanceLock {
             .map_or(0, |d| d.as_nanos());
         let seq = HOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
         let holder = short_hex(&format!("{}-{nanos}-{seq}", std::process::id()));
+        let xact_key = schema_lock_key(&schema);
         let prefix = format!("bc-relay:{}:", short_hex(&schema));
         let app_name = format!("{prefix}{holder}");
-        match acquire_lease_row(&pool, &holder, ttl, op_timeout).await {
+        match acquire_lease_row(&pool, xact_key, &holder, ttl, op_timeout).await {
             Ok(true) => {}
             Ok(false) => {
                 let _ = tokio::time::timeout(op_timeout, pool.close()).await;
                 return Ok(None);
             }
             Err(err) => {
-                cleanup_lease(&pool, &holder, op_timeout).await;
+                cleanup_lease(&pool, xact_key, &holder, op_timeout).await;
                 return Err(err);
             }
         }
@@ -344,16 +381,17 @@ impl InstanceLock {
                 pool,
                 holder,
                 app_name,
+                xact_key,
                 ttl,
                 op_timeout,
                 guard: LeaseGuard::new(deadline),
             })),
             Ok(None) => {
-                cleanup_lease(&pool, &holder, op_timeout).await;
+                cleanup_lease(&pool, xact_key, &holder, op_timeout).await;
                 Ok(None)
             }
             Err(err) => {
-                cleanup_lease(&pool, &holder, op_timeout).await;
+                cleanup_lease(&pool, xact_key, &holder, op_timeout).await;
                 Err(err)
             }
         }
@@ -471,7 +509,7 @@ impl InstanceLock {
     /// 置本地围栏失效并在单一总截止时间（`op_timeout`）内删除租约行与关闭连接池，避免行锁阻塞停机。
     pub async fn release(self) {
         self.guard.invalidate();
-        cleanup_lease(&self.pool, &self.holder, self.op_timeout).await;
+        cleanup_lease(&self.pool, self.xact_key, &self.holder, self.op_timeout).await;
     }
 }
 
