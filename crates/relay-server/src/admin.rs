@@ -160,23 +160,24 @@ where
             let account = AccountId(hold.account.0.clone());
             let target = RequestId(hold.request_id.clone());
             let id = HoldId(hold.hold_id.clone());
-            match self.0.held(&account, &target).await {
-                Ok(held) if exceeds_held(amount, held) => {
-                    let mismatch = self
-                        .0
-                        .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
-                        .await
-                        .map_err(|error| map_wallet_error(&error))?
-                        .into_iter()
-                        .any(|h| h.account == account && h.request == target && h.hold != id);
-                    return Err(if mismatch {
-                        ErrorCode::HoldMismatch
-                    } else {
-                        ErrorCode::OverdraftLimitExceeded
-                    });
-                }
-                Ok(_) | Err(WalletError::Rejected(BillingRejection::HoldNotFound)) => {}
+            let over_limit = match self.0.held(&account, &target).await {
+                Ok(limit) => exceeds_held(amount, limit),
+                Err(WalletError::Rejected(BillingRejection::HoldNotFound)) => false,
                 Err(error) => return Err(map_wallet_error(&error)),
+            };
+            if over_limit {
+                let mismatch = self
+                    .0
+                    .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
+                    .await
+                    .map_err(|error| map_wallet_error(&error))?
+                    .into_iter()
+                    .any(|h| h.account == account && h.request == target && h.hold != id);
+                return Err(if mismatch {
+                    ErrorCode::HoldMismatch
+                } else {
+                    ErrorCode::OverdraftLimitExceeded
+                });
             }
             let basis = admin_settle_basis(hold);
             self.0
