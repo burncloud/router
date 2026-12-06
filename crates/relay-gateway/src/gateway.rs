@@ -218,7 +218,7 @@ impl<S: Services> RelayGateway<S> {
                 last_error = Some(GatewayError::UnsupportedCurrency);
                 continue;
             }
-            if quoted.minor_units == 0 {
+            if quoted.minor_units == 0 || has_zero_selling(prices.version()) {
                 self.fault(Stage::Prices, Some(principal), &"zero price");
                 last_error = Some(GatewayError::ZeroPrice);
                 continue;
@@ -252,6 +252,10 @@ fn all_usd(version: &SellingPriceVersion) -> bool {
     ]
     .iter()
     .all(|money| money.currency == Currency::Usd)
+}
+
+const fn has_zero_selling(version: &SellingPriceVersion) -> bool {
+    version.selling.input.minor_units == 0 || version.selling.output.minor_units == 0
 }
 
 fn valid_idempotency_key(key: &str) -> bool {
