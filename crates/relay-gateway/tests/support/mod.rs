@@ -788,7 +788,6 @@ impl LedgerWallet {
         direction: Direction,
         amount: u64,
         at: u64,
-        basis: Option<PricingBasis>,
     ) {
         books.entries.push(Entry {
             reference: EntryRef::Request(request.clone()),
@@ -797,7 +796,27 @@ impl LedgerWallet {
             direction,
             amount: usd(amount),
             at: UnixMillis(at),
-            basis,
+            basis: None,
+        });
+    }
+
+    fn entry_with_basis(
+        books: &mut Books,
+        request: &RequestId,
+        account: LedgerAccount,
+        key: &KeyId,
+        direction: Direction,
+        amount: u64,
+        (at, basis): (u64, PricingBasis),
+    ) {
+        books.entries.push(Entry {
+            reference: EntryRef::Request(request.clone()),
+            account,
+            key: Some(key.clone()),
+            direction,
+            amount: usd(amount),
+            at: UnixMillis(at),
+            basis: Some(basis),
         });
     }
 }
@@ -903,7 +922,6 @@ impl Wallet for LedgerWallet {
                 Direction::Debit,
                 amount.minor_units,
                 at,
-                None,
             );
             Self::entry(
                 &mut books,
@@ -913,7 +931,6 @@ impl Wallet for LedgerWallet {
                 Direction::Credit,
                 amount.minor_units,
                 at,
-                None,
             );
             if take_fault(&self.hold_lost_acks) {
                 return Err(WalletError::Storage(StoreDown));
@@ -976,35 +993,32 @@ impl Wallet for LedgerWallet {
                     created_at,
                 ),
             );
-            Self::entry(
+            Self::entry_with_basis(
                 &mut books,
                 request,
                 LedgerAccount::Held(account.clone()),
                 &key,
                 Direction::Debit,
                 hold.amount.minor_units,
-                at,
-                Some(basis.clone()),
+                (at, basis.clone()),
             );
-            Self::entry(
+            Self::entry_with_basis(
                 &mut books,
                 request,
                 LedgerAccount::Revenue,
                 &key,
                 Direction::Credit,
                 amount.minor_units,
-                at,
-                Some(basis.clone()),
+                (at, basis.clone()),
             );
-            Self::entry(
+            Self::entry_with_basis(
                 &mut books,
                 request,
                 LedgerAccount::Available(account.clone()),
                 &key,
                 Direction::Credit,
                 refund,
-                at,
-                Some(basis.clone()),
+                (at, basis.clone()),
             );
             if take_fault(&self.settle_lost_acks) {
                 return Err(WalletError::Storage(StoreDown));
@@ -1070,7 +1084,6 @@ impl Wallet for LedgerWallet {
                 Direction::Debit,
                 hold.amount.minor_units,
                 at,
-                None,
             );
             Self::entry(
                 &mut books,
@@ -1080,7 +1093,6 @@ impl Wallet for LedgerWallet {
                 Direction::Credit,
                 hold.amount.minor_units,
                 at,
-                None,
             );
             if take_fault(&self.release_lost_acks) {
                 return Err(WalletError::Storage(StoreDown));

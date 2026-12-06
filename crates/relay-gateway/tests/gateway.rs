@@ -766,7 +766,7 @@ fn settle_passes_pricing_basis_from_snapshot_version() {
     let _body = drain(&mut reply.body);
     gateway.services().threads.join();
     let bases = gateway.services().wallet.settled_bases();
-    assert!(!bases.is_empty());
+    assert_eq!(bases.len(), 3);
     let expected = support::sample_basis();
     for basis in bases {
         assert_eq!(basis, expected);
