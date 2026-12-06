@@ -301,7 +301,7 @@ impl ByteStream for ResponseBody {
 pub struct HttpUpstream {
     url: UpstreamUrl,
     key: UpstreamKey,
-    channels: Option<BTreeMap<ChannelId, ChannelEndpoint>>,
+    channels: Option<BTreeMap<String, ChannelEndpoint>>,
     timeouts: Timeouts,
     client: Client<HttpConnector, Full<Bytes>>,
 }
@@ -346,7 +346,7 @@ impl HttpUpstream {
             if channel.0.is_empty() {
                 return Err(ConfigError::EmptyChannel);
             }
-            if map.insert(channel, endpoint).is_some() {
+            if map.insert(channel.0, endpoint).is_some() {
                 return Err(ConfigError::DuplicateChannel);
             }
         }
@@ -375,14 +375,14 @@ impl HttpUpstream {
     pub fn has_channel(&self, channel: &ChannelId) -> bool {
         self.channels
             .as_ref()
-            .is_none_or(|map| map.contains_key(channel))
+            .is_none_or(|map| map.contains_key(&channel.0))
     }
 
     /// 查询 `channel` 对应的上游 URL；按渠道模式未登记时返回 `None`。
     #[must_use]
     pub fn channel_url(&self, channel: &ChannelId) -> Option<&UpstreamUrl> {
         match &self.channels {
-            Some(map) => map.get(channel).map(ChannelEndpoint::url),
+            Some(map) => map.get(&channel.0).map(ChannelEndpoint::url),
             None => Some(&self.url),
         }
     }
@@ -420,7 +420,7 @@ impl Upstream for HttpUpstream {
     ) -> Result<UpstreamReply<Self::Body>, Self::Error> {
         let (url, key) = match &self.channels {
             Some(map) => {
-                let endpoint = map.get(channel).ok_or(UpstreamError::UnknownChannel)?;
+                let endpoint = map.get(&channel.0).ok_or(UpstreamError::UnknownChannel)?;
                 (&endpoint.url, &endpoint.key)
             }
             None => (&self.url, &self.key),

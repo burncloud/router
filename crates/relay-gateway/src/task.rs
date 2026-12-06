@@ -86,7 +86,7 @@ pub(crate) async fn relay<S: Services>(
             &request,
             &hold_id,
             &mut forward,
-            &"rewrite_model failed",
+            String::from("\"rewrite_model failed\""),
         )
         .await;
         return;
@@ -105,7 +105,7 @@ pub(crate) async fn relay<S: Services>(
                 &request,
                 &hold_id,
                 &mut forward,
-                &error,
+                format!("{error:?}"),
             )
             .await;
             return;
@@ -216,9 +216,15 @@ async fn fail_before_head<S: Services>(
     request: &RequestId,
     hold_id: &HoldId,
     forward: &mut Forward,
-    detail: &dyn Debug,
+    detail: String,
 ) {
-    fault(services, Stage::Upstream, principal, request, 1, detail);
+    services.report().fault(&Fault {
+        stage: Stage::Upstream,
+        request: Some(request.clone()),
+        account: Some(principal.account.clone()),
+        attempts: 1,
+        detail,
+    });
     release(services, principal, request, hold_id).await;
     forward.send(Message::Failed).await;
     count(services, watch, false, services.clock().now());

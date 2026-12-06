@@ -671,8 +671,11 @@ fn from_channels_validates_inputs() {
     let url_a = UpstreamUrl::parse("http://127.0.0.1:8081/v1").unwrap();
     let ep_a = ChannelEndpoint::new(url_a, UpstreamKey::new("sk-a").unwrap());
     assert_eq!(
-        HttpUpstream::from_channels([(ChannelId(String::new()), ep_a.clone())], Timeouts::DEFAULT)
-            .unwrap_err(),
+        HttpUpstream::from_channels(
+            [(ChannelId(String::new()), ep_a.clone())],
+            Timeouts::DEFAULT
+        )
+        .unwrap_err(),
         ConfigError::EmptyChannel
     );
     assert_eq!(
@@ -735,10 +738,7 @@ async fn from_channels_routes_each_channel_to_its_url_and_key() {
     assert!(!up.has_channel(&ChannelId(String::from("ch-missing"))));
     assert_eq!(up.channel_url(&ChannelId(String::from("ch-a"))), Some(&u_a));
     assert_eq!(up.channel_url(&ChannelId(String::from("ch-b"))), Some(&u_b));
-    assert_eq!(
-        up.channel_url(&ChannelId(String::from("ch-missing"))),
-        None
-    );
+    assert_eq!(up.channel_url(&ChannelId(String::from("ch-missing"))), None);
     let dbg = format!("{up:?}");
     assert!(dbg.contains("ChannelEndpoint"));
     assert!(dbg.contains("UpstreamKey(..)"));
