@@ -398,6 +398,11 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         let del = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
         sqlx::query(del).execute(&mut *adm).await?;
         assert!(!lock1.renew().await);
+        lock1.release().await;
+        assert!(!guard1.is_valid());
+        let r_pre = RequestId("r-pre".into());
+        let pre_res = w1.hold(&acct, &r_pre, &key, None, one).await;
+        assert!(pre_res.is_err());
         let lock2 = ok(InstanceLock::try_acquire(&scoped, long_ttl).await)?.ok_or("lock2")?;
         let commit_res = sqlx::query("COMMIT").execute(&mut inflight).await;
         assert!(commit_res.is_err());
@@ -413,8 +418,6 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         drop(w1);
         drop(w2);
         lock2.release().await;
-        lock1.release().await;
-        assert!(!guard1.is_valid());
         let short_ttl = Duration::from_millis(600);
         let lock_lost =
             ok(InstanceLock::try_acquire(&scoped, short_ttl).await)?.ok_or("lock_lost")?;

@@ -455,12 +455,28 @@ impl InstanceLock {
     ) -> Result<PostgresWallet<SystemClock>, BillingError> {
         let opts = self.connect_options(database_url)?;
         let holder = self.holder.clone();
+        let guard_acq = self.guard.clone();
+        let guard_conn = self.guard.clone();
         let acquire_limit = self.op_timeout.max(Duration::from_millis(500));
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(acquire_limit)
+            .before_acquire(move |_conn, _meta| {
+                let guard = guard_acq.clone();
+                Box::pin(async move {
+                    if guard.is_valid() {
+                        Ok(true)
+                    } else {
+                        Err(sqlx::Error::Protocol(String::from("instance lease lost")))
+                    }
+                })
+            })
             .after_connect(move |conn, _meta| {
                 let holder = holder.clone();
+                let guard = guard_conn.clone();
                 Box::pin(async move {
+                    if !guard.is_valid() {
+                        return Err(sqlx::Error::Protocol(String::from("instance lease lost")));
+                    }
                     let held: bool = sqlx::query_scalar(CHECK_LEASE_SQL)
                         .bind(&holder)
                         .fetch_one(conn)
