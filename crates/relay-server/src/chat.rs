@@ -8,7 +8,7 @@ use std::future::{ready, Future};
 use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ::billing::errors::{BillingRejection, WalletError};
@@ -535,12 +535,17 @@ impl<L, P, R> ChatServices<L, P, R> {
     }
 }
 #[derive(Default)]
+struct TaskTable {
+    closed: bool,
+    handles: HashMap<u64, tokio::task::AbortHandle>,
+}
+#[derive(Default)]
 struct TaskState {
     next_id: AtomicU64,
-    handles: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    table: Mutex<TaskTable>,
     done: tokio::sync::Notify,
 }
-/// 追踪网关派生的后台转发与结算任务，支持优雅停机排空（`drain`）或在租约失效时立即中止（`abort_all`）。
+/// 追踪网关派生的后台转发与结算任务，支持优雅停机排空（`drain`）或在租约失效时原子关闭准入并中止（`abort_all`）。
 #[derive(Clone, Default)]
 pub struct ActiveTasks(Arc<TaskState>);
 impl fmt::Debug for ActiveTasks {
@@ -554,47 +559,40 @@ struct TaskGuard {
 }
 impl Drop for TaskGuard {
     fn drop(&mut self) {
-        let empty = {
-            let mut map = self
-                .state
-                .handles
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            map.remove(&self.id);
-            map.is_empty()
-        };
+        let mut tbl = self
+            .state
+            .table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        tbl.handles.remove(&self.id);
+        let empty = tbl.handles.is_empty();
+        drop(tbl);
         if empty {
             self.state.done.notify_waiters();
         }
     }
 }
 impl ActiveTasks {
+    fn lock(&self) -> MutexGuard<'_, TaskTable> {
+        self.0.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
     /// 等待全部已派生的网关后台任务结束。
     pub async fn drain(&self) {
         loop {
             let notified = self.0.done.notified();
-            let empty = self
-                .0
-                .handles
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty();
-            if empty {
+            if self.lock().handles.is_empty() {
                 return;
             }
             notified.await;
         }
     }
-    /// 立即中止所有仍在运行的后台转发与结算任务（用于单实例租约失效时阻止越权继续写入）。
+    /// 在任务表同一把锁下关闭后续任务准入并中止所有已登记任务（防止冻结后、派生前遇失锁仍启动上游转发）。
     pub fn abort_all(&self) {
-        let handles: Vec<_> = self
-            .0
-            .handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
+        let handles: Vec<_> = {
+            let mut tbl = self.lock();
+            tbl.closed = true;
+            tbl.handles.values().cloned().collect()
+        };
         for handle in handles {
             handle.abort();
         }
@@ -602,21 +600,20 @@ impl ActiveTasks {
 }
 impl Spawn for ActiveTasks {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, future: F) {
+        let mut tbl = self.lock();
+        if tbl.closed {
+            return;
+        }
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
         let guard = TaskGuard {
             state: Arc::clone(&self.0),
             id,
         };
-        let mut map = self
-            .0
-            .handles
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         let handle = tokio::spawn(async move {
             let _guard = guard;
             future.await;
         });
-        map.insert(id, handle.abort_handle());
+        tbl.handles.insert(id, handle.abort_handle());
     }
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(duration)
@@ -633,118 +630,168 @@ const fn is_terminal_hold_state<E>(err: &WalletError<E>) -> bool {
         )
     )
 }
-type PendingMap = HashMap<(AccountId, RequestId), (HoldId, Money, PricingBasis)>;
-/// 停机时未能落库的单笔已知结算摘要。
-pub type UnflushedSettlement = (AccountId, RequestId, HoldId, Money);
-/// 缓冲因数据库存储故障未能落库的已知结算金额与计价依据，在恢复落库前与 `ActiveHolds` 原子联动保持占位。
+type PendingKey = (AccountId, RequestId, HoldId);
+#[derive(Default)]
+struct PendingState {
+    entries: HashMap<PendingKey, (Money, PricingBasis)>,
+    rejected: Vec<UnflushedSettlement>,
+}
+/// 停机时未能落库或被永久拒绝的单笔已知结算摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnflushedSettlement {
+    /// 所属账户。
+    pub account: AccountId,
+    /// 请求标识。
+    pub request: RequestId,
+    /// 冻结令牌。
+    pub hold: HoldId,
+    /// 已确认结算金额。
+    pub amount: Money,
+    /// 未落库原因（如 `storage_unavailable` 或具体 `BillingRejection` 名称）。
+    pub reason: String,
+}
+/// 缓冲因数据库存储故障未能落库的已知结算金额与计价依据，按 `(account, request, hold)` 隔离并与 `ActiveHolds` 原子联动。
 #[derive(Clone, Default)]
-pub struct PendingSettlements(Arc<Mutex<PendingMap>>);
+pub struct PendingSettlements(Arc<Mutex<PendingState>>);
 impl fmt::Debug for PendingSettlements {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PendingSettlements(..)")
     }
 }
 impl PendingSettlements {
-    /// 返回当前尚未落库的待补结记录条数。
+    fn lock(&self) -> MutexGuard<'_, PendingState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// 返回当前等待重试补写的待落库记录条数。
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
+        self.lock().entries.len()
     }
-    /// 判断是否没有待落库记录。
+    /// 判断是否没有等待重试补写的记录。
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn record(
-        &self,
-        active: &ActiveHolds,
-        account: AccountId,
-        request: RequestId,
-        hold: HoldId,
-        amount: Money,
-        basis: PricingBasis,
-    ) {
-        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard
-            .insert((account.clone(), request.clone()), (hold, amount, basis))
-            .is_none()
-        {
-            active.insert(account, request);
+    fn record(&self, active: &ActiveHolds, key: PendingKey, amount: Money, basis: PricingBasis) {
+        let mut guard = self.lock();
+        let (a, r) = (key.0.clone(), key.1.clone());
+        if let std::collections::hash_map::Entry::Vacant(slot) = guard.entries.entry(key) {
+            slot.insert((amount, basis));
+            active.insert(a, r);
         }
     }
-    fn clear_matching(
-        &self,
-        active: &ActiveHolds,
-        account: &AccountId,
-        request: &RequestId,
-        hold: &HoldId,
-    ) {
-        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = (account.clone(), request.clone());
-        let matches_hold = guard.get(&key).is_some_and(|(h, _, _)| h == hold);
-        if matches_hold && guard.remove(&key).is_some() {
-            active.remove(account, request);
+    fn clear_matching(&self, active: &ActiveHolds, a: &AccountId, r: &RequestId, h: &HoldId) {
+        let mut guard = self.lock();
+        if guard.entries.remove(&(a.clone(), r.clone(), h.clone())).is_some() {
+            active.remove(a, r);
         }
     }
-    /// 返回当前尚未落库的全部记录摘要（用于停机时上报未落盘故障）。
+    fn record_rejected(&self, active: &ActiveHolds, key: &PendingKey, amt: Money, reason: String) {
+        let mut guard = self.lock();
+        if guard.entries.remove(key).is_some() {
+            active.remove(&key.0, &key.1);
+            guard.rejected.push(UnflushedSettlement {
+                account: key.0.clone(),
+                request: key.1.clone(),
+                hold: key.2.clone(),
+                amount: amt,
+                reason,
+            });
+        }
+    }
+    /// 返回当前尚未落库以及已因永久拒绝（如 `AlreadyReleased`）放弃重试的全部记录摘要。
     #[must_use]
     pub fn unflushed(&self) -> Vec<UnflushedSettlement> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|((a, r), (h, amt, _))| (a.clone(), r.clone(), h.clone(), *amt))
-            .collect()
+        let guard = self.lock();
+        let mut out = guard.rejected.clone();
+        out.extend(guard.entries.iter().map(|((a, r, h), (amt, _))| {
+            UnflushedSettlement {
+                account: a.clone(),
+                request: r.clone(),
+                hold: h.clone(),
+                amount: *amt,
+                reason: String::from("storage_unavailable"),
+            }
+        }));
+        out
     }
-    /// 将缓冲的待补结上下文逐笔补写回 Postgres；仅在落库或冻结已终态后才按匹配令牌原子释放 `ActiveHolds` 占位。
-    pub async fn flush<C: kernel::ports::Clock + Send + Sync>(
+    /// 将缓冲的待补结上下文逐笔补写回 Postgres；对 `AlreadyReleased` 等永久拒绝停止重试、记入失败清单并经 `report` 告警。
+    pub async fn flush<C: kernel::ports::Clock + Send + Sync, R: Report>(
         &self,
         wallet: &PostgresWallet<C>,
         active: &ActiveHolds,
+        lease: Option<&LeaseGuard>,
+        report: &R,
     ) {
+        if lease.is_some_and(|l| !l.is_valid()) {
+            return;
+        }
         let snapshot: Vec<_> = self
-            .0
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .entries
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        for ((a, r), (h, amt, basis)) in snapshot {
-            let res = wallet.record_hold_settlement(&a, &r, &h, amt, &basis).await;
-            let drop_entry = match &res {
-                Ok(_) => true,
-                Err(WalletError::Storage(_)) => false,
-                Err(WalletError::Rejected(_)) => true,
-            };
-            if drop_entry {
-                self.clear_matching(active, &a, &r, &h);
+        for ((a, r, h), (amt, basis)) in snapshot {
+            if lease.is_some_and(|l| !l.is_valid()) {
+                return;
+            }
+            match wallet.record_hold_settlement(&a, &r, &h, amt, &basis).await {
+                Ok(_)
+                | Err(WalletError::Rejected(
+                    BillingRejection::AlreadySettled | BillingRejection::HoldMismatch,
+                )) => self.clear_matching(active, &a, &r, &h),
+                Err(WalletError::Storage(_)) => {}
+                Err(WalletError::Rejected(rej)) => {
+                    let reason = format!("{rej:?}");
+                    let key = (a.clone(), r.clone(), h);
+                    self.record_rejected(active, &key, amt, reason.clone());
+                    report.fault(&Fault {
+                        stage: Stage::Settle,
+                        request: Some(r),
+                        account: Some(a),
+                        attempts: 1,
+                        detail: format!("pending settlement rejected: {reason}"),
+                    });
+                }
             }
         }
     }
-    /// 启动后台任务按 `interval` 补写待落库结算上下文，收到 `stop` 时做最后一次补写并返回所有仍未落库的记录。
+    /// 启动后台任务按 `interval` 补写待落库上下文；收到 `stop` 可中断进行中的补写并在 `shutdown_timeout` 内完成最终补写后返回未落库清单。
     #[must_use]
-    pub fn spawn_flusher<C: kernel::ports::Clock + Send + Sync + 'static>(
+    pub fn spawn_flusher<C, R>(
         &self,
         wallet: Arc<PostgresWallet<C>>,
         active: ActiveHolds,
-        interval: Duration,
+        lease: Option<LeaseGuard>,
+        report: R,
+        (interval, shutdown_timeout): (Duration, Duration),
         mut stop: tokio::sync::oneshot::Receiver<()>,
-    ) -> tokio::task::JoinHandle<Vec<UnflushedSettlement>> {
+    ) -> tokio::task::JoinHandle<Vec<UnflushedSettlement>>
+    where
+        C: kernel::ports::Clock + Send + Sync + 'static,
+        R: Report + Send + Sync + 'static,
+    {
         let pending = self.clone();
         let step = interval.max(Duration::from_millis(1));
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
-                    _ = &mut stop => {
-                        pending.flush(&wallet, &active).await;
-                        return pending.unflushed();
-                    }
-                    () = tokio::time::sleep(step) => {
-                        pending.flush(&wallet, &active).await;
-                    }
+                    _ = &mut stop => break,
+                    () = tokio::time::sleep(step) => tokio::select! {
+                        biased;
+                        _ = &mut stop => break,
+                        () = pending.flush(&wallet, &active, lease.as_ref(), &report) => {}
+                    },
                 }
             }
+            let _ = tokio::time::timeout(
+                shutdown_timeout,
+                pending.flush(&wallet, &active, lease.as_ref(), &report),
+            )
+            .await;
+            pending.unflushed()
         })
     }
 }
@@ -829,14 +876,8 @@ impl Wallet for PersistingWallet {
                 c
             }
             Err(WalletError::Storage(err)) => {
-                self.pending.record(
-                    &self.active,
-                    a.clone(),
-                    r.clone(),
-                    h.clone(),
-                    amt,
-                    b.clone(),
-                );
+                let key = (a.clone(), r.clone(), h.clone());
+                self.pending.record(&self.active, key, amt, b.clone());
                 return Err(WalletError::Storage(err));
             }
             Err(err) => {
@@ -1186,7 +1227,7 @@ const fn error_mapping<E>(
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
     use ::billing::errors::BillingRejection as B;
@@ -1648,5 +1689,12 @@ mod tests {
         });
         tasks.abort_all();
         tasks.drain().await;
+        let late = Arc::new(AtomicBool::new(false));
+        let late_flag = Arc::clone(&late);
+        tasks.spawn(async move {
+            late_flag.store(true, Ordering::SeqCst);
+        });
+        tasks.drain().await;
+        assert!(!late.load(Ordering::SeqCst));
     }
 }

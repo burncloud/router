@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::pin;
+use std::str::FromStr as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -96,6 +97,8 @@ pub async fn connect(database_url: &str) -> Result<PostgresWallet<SystemClock>, 
 
 const CREATE_LEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_instance_lease (id SMALLINT PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL)";
 const ACQUIRE_LEASE_SQL: &str = "INSERT INTO relay_instance_lease (id, holder, expires_at) VALUES (1, $1, clock_timestamp() + make_interval(secs => $2)) ON CONFLICT (id) DO UPDATE SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at WHERE relay_instance_lease.expires_at <= clock_timestamp() RETURNING holder";
+const CHECK_LEASE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM relay_instance_lease WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp())";
+const FENCE_BACKENDS_SQL: &str = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name LIKE $1 AND application_name <> $2";
 const RENEW_LEASE_SQL: &str = "UPDATE relay_instance_lease SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp()";
 const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 AND holder = $1";
 const MIN_LEASE_STEP: Duration = Duration::from_millis(10);
@@ -142,58 +145,77 @@ impl LeaseGuard {
     }
 }
 
-/// Postgres 有界租约单实例锁，通过 `relay_instance_lease` 截止时间与本地单调时钟围栏防止新旧实例重叠处置活跃冻结。
+/// Postgres 有界租约单实例锁：接管时先更新 `relay_instance_lease` 再通过 `pg_terminate_backend` 终止旧实例全部数据库会话，并配合 `connect_wallet` 的 `after_connect` 租约校验阻止失锁实例继续写入。
 #[derive(Debug)]
 pub struct InstanceLock {
     pool: sqlx::PgPool,
     holder: String,
+    app_name: String,
     ttl: Duration,
     op_timeout: Duration,
     guard: LeaseGuard,
+}
+
+async fn timed<T, F: Future<Output = Result<T, sqlx::Error>>>(
+    limit: Duration,
+    fut: F,
+) -> Result<T, BillingError> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .map_err(|_| BillingError::Connect(sqlx::Error::PoolTimedOut))?
+        .map_err(BillingError::Connect)
 }
 
 impl InstanceLock {
     /// 生产环境默认单实例租约时长（30 秒）。
     pub const DEFAULT_TTL: Duration = Duration::from_secs(30);
 
-    /// 按指定租约时长尝试获取单实例租约；若当前已有其他存活实例持有未过期租约则返回 `Ok(None)`。
+    /// 按指定租约时长尝试获取单实例租约并围栏终止旧实例数据库会话；若已有存活实例持锁则返回 `Ok(None)`。
     ///
     /// # Errors
     ///
-    /// 连接数据库、建表或执行租约语句失败/超时时返回 [`BillingError::Connect`]。
+    /// 连接数据库、建表、执行租约语句或终止旧实例会话失败/超时时返回 [`BillingError::Connect`]。
     pub async fn try_acquire(
         database_url: &str,
         ttl: Duration,
     ) -> Result<Option<Self>, BillingError> {
         let ttl = ttl.max(Duration::from_millis(60));
         let op_timeout = (ttl / 5).clamp(Duration::from_millis(50), Duration::from_secs(5));
-        let pool = tokio::time::timeout(op_timeout, sqlx::PgPool::connect(database_url))
-            .await
-            .map_err(|_| BillingError::Connect(sqlx::Error::PoolTimedOut))?
-            .map_err(BillingError::Connect)?;
-        tokio::time::timeout(op_timeout, sqlx::query(CREATE_LEASE_SQL).execute(&pool))
-            .await
-            .map_err(|_| BillingError::Connect(sqlx::Error::PoolTimedOut))?
-            .map_err(BillingError::Connect)?;
+        let pool = timed(op_timeout, sqlx::PgPool::connect(database_url)).await?;
+        timed(op_timeout, sqlx::query(CREATE_LEASE_SQL).execute(&pool)).await?;
+        let schema: String = timed(
+            op_timeout,
+            sqlx::query_scalar("SELECT current_schema()").fetch_one(&pool),
+        )
+        .await?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let holder = format!("relay-{}-{nanos}", std::process::id());
+        let app_name = format!("burncloud-relay:{schema}:{holder}");
         let deadline = Instant::now() + ttl.saturating_sub(op_timeout);
-        let row: Option<String> = tokio::time::timeout(
+        let row: Option<String> = timed(
             op_timeout,
             sqlx::query_scalar(ACQUIRE_LEASE_SQL)
                 .bind(&holder)
                 .bind(ttl.as_secs_f64())
                 .fetch_optional(&pool),
         )
-        .await
-        .map_err(|_| BillingError::Connect(sqlx::Error::PoolTimedOut))?
-        .map_err(BillingError::Connect)?;
+        .await?;
         if row.as_deref() == Some(holder.as_str()) {
+            let prefix = format!("burncloud-relay:{schema}:%");
+            let _: Vec<bool> = timed(
+                op_timeout,
+                sqlx::query_scalar(FENCE_BACKENDS_SQL)
+                    .bind(&prefix)
+                    .bind(&app_name)
+                    .fetch_all(&pool),
+            )
+            .await?;
             Ok(Some(Self {
                 pool,
                 holder,
+                app_name,
                 ttl,
                 op_timeout,
                 guard: LeaseGuard::new(deadline),
@@ -202,6 +224,45 @@ impl InstanceLock {
             pool.close().await;
             Ok(None)
         }
+    }
+
+    /// 构造受本实例租约围栏保护的 [`PostgresWallet`]：每条连接带专属 `application_name` 并在建连时校验租约仍归本实例持有。
+    ///
+    /// # Errors
+    ///
+    /// 连接字符串无效、建连校验失败或迁移失败时返回 [`BillingError`]。
+    pub async fn connect_wallet(
+        &self,
+        database_url: &str,
+    ) -> Result<PostgresWallet<SystemClock>, BillingError> {
+        let opts = sqlx::postgres::PgConnectOptions::from_str(database_url)
+            .map_err(BillingError::Connect)?
+            .application_name(&self.app_name);
+        let holder = self.holder.clone();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .after_connect(move |conn, _meta| {
+                let holder = holder.clone();
+                Box::pin(async move {
+                    let held: bool = sqlx::query_scalar(CHECK_LEASE_SQL)
+                        .bind(&holder)
+                        .fetch_one(conn)
+                        .await?;
+                    if held {
+                        Ok(())
+                    } else {
+                        Err(sqlx::Error::Protocol(String::from(
+                            "instance lease not held",
+                        )))
+                    }
+                })
+            })
+            .connect_with(opts)
+            .await
+            .map_err(BillingError::Connect)?;
+        PostgresWallet::<SystemClock>::migrate(&pool)
+            .await
+            .map_err(BillingError::Migrate)?;
+        Ok(PostgresWallet::new(pool, SystemClock))
     }
 
     /// 返回共享的本地租约有效性围栏句柄。
@@ -213,7 +274,7 @@ impl InstanceLock {
     /// 尝试续约一次（受 `op_timeout` 限制）；成功时更新本地单调截止时间。
     pub async fn renew(&self) -> bool {
         let next_deadline = Instant::now() + self.ttl.saturating_sub(self.op_timeout);
-        let res = tokio::time::timeout(
+        let res = timed(
             self.op_timeout,
             sqlx::query(RENEW_LEASE_SQL)
                 .bind(&self.holder)
@@ -222,7 +283,7 @@ impl InstanceLock {
         )
         .await;
         match res {
-            Ok(Ok(done)) if done.rows_affected() == 1 && Instant::now() < next_deadline => {
+            Ok(done) if done.rows_affected() == 1 && Instant::now() < next_deadline => {
                 self.guard.extend(next_deadline);
                 true
             }
@@ -230,7 +291,7 @@ impl InstanceLock {
         }
     }
 
-    /// 周期续约并在续约失败或超时时提前触发本地围栏与丢锁通知；收到 `stop` 可立即中断正在等待的续约并释放租约。
+    /// 周期续约并在续约失败或超时时提前触发本地围栏与丢锁通知；收到 `stop` 可立即中断正在等待的续约并在总时限内释放租约。
     #[must_use]
     pub fn watch(
         self,
@@ -240,45 +301,38 @@ impl InstanceLock {
         let step = (self.ttl / 3).max(MIN_LEASE_STEP);
         let handle = tokio::spawn(async move {
             loop {
-                tokio::select! {
+                let renewed = tokio::select! {
                     biased;
-                    _ = &mut stop => {
-                        self.release().await;
-                        return;
-                    }
-                    () = tokio::time::sleep(step) => {
-                        let renewed = tokio::select! {
-                            biased;
-                            _ = &mut stop => {
-                                self.release().await;
-                                return;
-                            }
-                            ok = self.renew() => ok,
-                        };
-                        if !renewed {
-                            self.guard.invalidate();
-                            let _ = lost_tx.send(());
-                            self.release().await;
-                            return;
-                        }
-                    }
+                    _ = &mut stop => break,
+                    () = tokio::time::sleep(step) => tokio::select! {
+                        biased;
+                        _ = &mut stop => break,
+                        ok = self.renew() => ok,
+                    },
+                };
+                if !renewed {
+                    self.guard.invalidate();
+                    let _ = lost_tx.send(());
+                    break;
                 }
             }
+            self.release().await;
         });
         (lost_rx, handle)
     }
 
-    /// 置本地围栏失效并在有界超时内主动删除本实例持有的租约行，随后关闭连接池。
+    /// 置本地围栏失效并在单一总截止时间（`op_timeout`）内删除租约行与关闭连接池，避免行锁阻塞停机。
     pub async fn release(self) {
         self.guard.invalidate();
-        let _ = tokio::time::timeout(
-            self.op_timeout,
+        let deadline = tokio::time::Instant::now() + self.op_timeout;
+        let _ = tokio::time::timeout_at(
+            deadline,
             sqlx::query(RELEASE_LEASE_SQL)
                 .bind(&self.holder)
                 .execute(&self.pool),
         )
         .await;
-        self.pool.close().await;
+        let _ = tokio::time::timeout_at(deadline, self.pool.close()).await;
     }
 }
 
