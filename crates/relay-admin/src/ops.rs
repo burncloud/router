@@ -248,7 +248,9 @@ pub mod model {
         fn from(value: Suspended) -> Self {
             match value {
                 Suspended::UsageUnreadable { pending, .. } => Self::UsageUnreadable(pending.into()),
-                Suspended::SettleUnfinished { pending, amount, .. } => Self::SettleUnfinished {
+                Suspended::SettleUnfinished {
+                    pending, amount, ..
+                } => Self::SettleUnfinished {
                     hold: pending.into(),
                     amount: amount.into(),
                 },

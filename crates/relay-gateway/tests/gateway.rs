@@ -752,10 +752,10 @@ fn pending_hold_is_listed_with_the_hold_id() {
 #[test]
 fn settle_passes_pricing_basis_from_snapshot_version() {
     let gateway = stack();
-    gateway
-        .services()
-        .upstream
-        .push(Script::Reply(200, vec![chunk("usage:3,1,2"), chunk("done")]));
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("usage:3,1,2"), chunk("done")],
+    ));
     let mut reply = call(&gateway, Some("req-basis"), "gpt").unwrap();
     let _body = drain(&mut reply.body);
     gateway.services().spawner.join();

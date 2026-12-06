@@ -216,8 +216,12 @@ impl<S: Services> Gateway for RelayGateway<S> {
             .prepare(body)
             .map_err(GatewayError::Prepare)?;
         let at = services.clock().now();
-        let channel = ChannelId(String::from("default"));
-        let prices = match services.prices().snapshot(&channel, &prepared.limit.model, at).await {
+        let target_channel = ChannelId(String::from("default"));
+        let prices = match services
+            .prices()
+            .snapshot(&target_channel, &prepared.limit.model, at)
+            .await
+        {
             Ok(prices) => prices,
             Err(error) => {
                 self.fault(Stage::Prices, Some(&principal), &error);
@@ -257,7 +261,7 @@ impl<S: Services> Gateway for RelayGateway<S> {
                 hold_id,
                 held,
                 model: prepared.limit.model,
-                channel,
+                channel: target_channel,
                 at,
                 upstream_body: prepared.upstream_body,
                 streaming,

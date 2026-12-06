@@ -145,10 +145,13 @@ async fn non_streaming_reads_full_body() {
 
     let upstream = make_upstream(addr, "/v1/chat/completions", "sk-non-stream-key");
     let request_body = br#"{"model":"gpt-4o","stream":false}"#.to_vec();
-    let mut reply = timeout(TEST_TIMEOUT, upstream.call(&ch(), request_body.clone(), false))
-        .await
-        .unwrap()
-        .unwrap();
+    let mut reply = timeout(
+        TEST_TIMEOUT,
+        upstream.call(&ch(), request_body.clone(), false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 
     assert_eq!(reply.status, 200);
     assert!(format!("{:?}", reply.body).contains("ResponseBody"));

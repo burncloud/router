@@ -73,7 +73,11 @@ pub(crate) async fn relay<S: Services>(
     let mut forward = Forward {
         sender: Some(sender),
     };
-    let reply = match services.upstream().call(&channel, upstream_body, streaming).await {
+    let reply = match services
+        .upstream()
+        .call(&channel, upstream_body, streaming)
+        .await
+    {
         Ok(reply) => reply,
         Err(error) => {
             fault(services, Stage::Upstream, &principal, &request, 1, &error);
@@ -115,7 +119,10 @@ pub(crate) async fn relay<S: Services>(
         Some(tokens) => {
             let actual = prices.price(&ModelUsage { model, tokens }).ok();
             let basis = pricing_basis(prices.version(), CustomerType::Stable, at);
-            settle(services, &principal, &request, &hold_id, held, actual, &basis).await;
+            settle(
+                services, &principal, &request, &hold_id, held, actual, &basis,
+            )
+            .await;
             count(services, watch, false, services.clock().now());
         }
         None if ended => {
