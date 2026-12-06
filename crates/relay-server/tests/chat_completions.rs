@@ -197,8 +197,7 @@ Content-Type: application/json\r\nContent-Length:";
         }
     }
     let pd = r#""prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0}"#;
-    let cd =
-        r#""completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}"#;
+    let cd = r#""completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}"#;
     for tokens in [150_u64, 10] {
         let (mut s, _) = ln.accept().await?;
         hits.fetch_add(1, Ordering::SeqCst);

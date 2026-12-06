@@ -1397,7 +1397,7 @@ mod tests {
     }
     #[tokio::test]
     async fn active_tasks_drain_waits_for_spawned_work() {
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, Ordering};
         let tasks = ActiveTasks::default();
         assert_eq!(format!("{tasks:?}"), "ActiveTasks(..)");
         tasks.drain().await;

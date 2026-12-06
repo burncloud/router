@@ -852,7 +852,7 @@ impl LedgerWallet {
         &self,
         books: &mut Books,
         ids: (&AccountId, &RequestId, &KeyId, HoldId),
-        details: (Money, Money, UnixMillis, UnixMillis, &PricingBasis),
+        details: (Money, Money, UnixMillis, u64, &PricingBasis),
     ) -> Result<(), WalletError<StoreDown>> {
         let (account, request, key, id) = ids;
         let (held, amount, created_at, at, basis) = details;
@@ -870,7 +870,11 @@ impl LedgerWallet {
             (avail, Direction::Debit, extra),
             (held_a.clone(), Direction::Credit, extra),
             (held_a, Direction::Debit, amount.minor_units),
-            (LedgerAccount::Revenue, Direction::Credit, amount.minor_units),
+            (
+                LedgerAccount::Revenue,
+                Direction::Credit,
+                amount.minor_units,
+            ),
         ];
         for (acct, dir, amt) in postings {
             Self::entry_with_basis(books, request, acct, key, dir, amt, (at, basis.clone()));
