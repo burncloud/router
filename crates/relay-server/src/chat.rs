@@ -1163,7 +1163,8 @@ mod tests {
         raw.credit(&a, &cid, usd(100)).await.unwrap();
         let bal = tracked.balance(&a, Currency::Usd).await.unwrap();
         assert_eq!(bal.minor_units, 100);
-        let (rf, r1, r2) = (RequestId("rf".into()), RequestId("r1".into()), RequestId("r2".into()));
+        let req = |s: &str| RequestId(s.into());
+        let (rf, r1, r2) = (req("rf"), req("r1"), req("r2"));
         assert!(tracked.hold(&a, &rf, &k, None, usd(500)).await.is_err());
         assert!(!active.contains(&a, &rf));
         let h1 = tracked.hold(&a, &r1, &k, None, usd(40)).await.unwrap();

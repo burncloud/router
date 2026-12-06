@@ -397,7 +397,8 @@ mod tests {
         let exp_out = HoldOutcome::Expired(pending.clone(), UnixMillis(99));
         record_outcome(&mut rep, exp_out);
         assert_eq!((rep.settled, rep.already_finalized), (1, 1));
-        assert_eq!((rep.kept_pending, rep.released_expired, rep.alerts.len()), (1, 1, 1));
+        assert_eq!((rep.kept_pending, rep.released_expired), (1, 1));
+        assert_eq!(rep.alerts.len(), 1);
         let sink = Sink::default();
         for alert in [
             ScanAlert::ExpiredReleased {
