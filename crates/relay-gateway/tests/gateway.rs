@@ -5,13 +5,14 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use billing::errors::BillingRejection;
-use billing::model::KeyCap;
+use billing::model::{KeyCap, SellingPriceVersionId};
 use billing::ports::Wallet;
 use identity::model::{KeyLimit, LimitPeriod, RequestsPerMinute, SpendLimit};
-use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::model::{AccountId, ChannelId, Currency, KeyId, ModelId, Money, RequestId, UnixMillis};
 use relay_gateway::{
-    since, BodyInterrupted, Fault, GatewayConfig, GatewayError, MeterFailed, RelayGateway,
-    ReplyBody, Services, Shortfall, Stage, UnreadableThreshold, MAX_IDEMPOTENCY_KEY_LEN,
+    has_zero_selling, since, BodyInterrupted, CandidateRoute, ChannelFailed, ChannelFailure, Fault,
+    GatewayConfig, GatewayError, MeterFailed, RelayGateway, ReplyBody, Services, Shortfall, Stage,
+    UnreadableThreshold, MAX_IDEMPOTENCY_KEY_LEN,
 };
 use router::ports::ByteStream;
 use runtime::errors::Rejection;
@@ -20,7 +21,8 @@ use runtime::model::Reply;
 use runtime::ports::Gateway;
 use support::{
     block_on, chunk, config, gpt_price, lock, stack, stack_with, Event, Hold, HoldState,
-    PriceError, Script, Stack, Step, Unsupported, ACCOUNT, BALANCE, KEY, KEY_ID, MAX_OUTPUT, NOW,
+    PriceError, Rate, Script, Stack, Step, Unsupported, ACCOUNT, BALANCE, KEY, KEY_ID, MAX_OUTPUT,
+    NOW,
 };
 
 type Outcome = Result<Reply<ReplyBody>, GatewayError<Unsupported, PriceError>>;
@@ -809,6 +811,389 @@ fn gateway_rewrites_model_before_calling_upstream_and_releases_on_error() {
             event,
             Event::Fault(fault) if fault.stage == Stage::Upstream
         )));
+}
+
+fn route(channel: &str, upstream_model: &str) -> CandidateRoute {
+    CandidateRoute {
+        channel: ChannelId(String::from(channel)),
+        upstream_model: ModelId(String::from(upstream_model)),
+    }
+}
+
+fn usd_rate(input: u64, cached: u64, output: u64) -> Rate {
+    Rate {
+        currency: Currency::Usd,
+        input,
+        cached,
+        output,
+    }
+}
+
+#[test]
+fn failover_holds_max_and_settles_with_actual_channel_snapshot() {
+    let gateway = stack();
+    *lock(&gateway.services().adapter.rewrite_prefix) = Some(String::from("m:"));
+    *lock(&gateway.services().routes) = Some(vec![
+        route("ch-a", "a/gpt"),
+        route("ch-b", "b/gpt"),
+        route("ch-c", "c/gpt"),
+    ]);
+    {
+        let mut map = lock(&gateway.services().prices.per_channel);
+        map.insert(ChannelId(String::from("ch-a")), Some(usd_rate(1, 0, 5)));
+        map.insert(ChannelId(String::from("ch-b")), Some(usd_rate(4, 2, 20)));
+        map.insert(ChannelId(String::from("ch-c")), Some(usd_rate(2, 1, 10)));
+    }
+    gateway.services().upstream.push(Script::Fail);
+    gateway
+        .services()
+        .upstream
+        .push(Script::Reply(502, vec![chunk("bad-gw")]));
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("usage:3,1,2"), chunk("done")],
+    ));
+    let mut reply = call(&gateway, Some("req-fo-1"), "gpt").unwrap();
+    let (chunks, interrupted) = drain(&mut reply.body);
+    gateway.services().threads.join();
+    assert_eq!(reply.status, 200);
+    assert!(!interrupted);
+    assert_eq!(chunks, [b"usage:3,1,2".to_vec(), b"done".to_vec()]);
+    assert_eq!(
+        *lock(&gateway.services().upstream.channels),
+        [
+            ChannelId(String::from("ch-a")),
+            ChannelId(String::from("ch-b")),
+            ChannelId(String::from("ch-c")),
+        ]
+    );
+    assert_eq!(
+        *lock(&gateway.services().upstream.bodies),
+        [
+            (b"up:m:a/gpt".to_vec(), false),
+            (b"up:m:b/gpt".to_vec(), false),
+            (b"up:m:c/gpt".to_vec(), false),
+        ]
+    );
+    let max_held = 3 * 4 + MAX_OUTPUT * 20;
+    let actual_cost = 3 * 2 + 1 + 2 * 10;
+    assert_eq!(holds(&gateway)[0].1.amount, usd(max_held));
+    assert_eq!(holds(&gateway)[0].1.state, HoldState::Settled(actual_cost));
+    assert_eq!(calls(&gateway), (1, 0));
+    let bases = gateway.services().wallet.settled_bases();
+    assert_eq!(bases.len(), 3);
+    assert_eq!(bases[0].channel, ChannelId(String::from("ch-c")));
+    assert_eq!(
+        bases[0].price,
+        SellingPriceVersionId(String::from("sv-ch-c-gpt"))
+    );
+    assert_eq!(bases[0].at, UnixMillis(NOW));
+    assert_eq!(
+        *lock(&gateway.services().prices.seen_at),
+        [
+            (ChannelId(String::from("ch-a")), UnixMillis(NOW)),
+            (ChannelId(String::from("ch-b")), UnixMillis(NOW)),
+            (ChannelId(String::from("ch-c")), UnixMillis(NOW)),
+        ]
+    );
+    assert_eq!(
+        gateway.services().report.events(),
+        [
+            Event::ChannelFailed(ChannelFailed {
+                request: RequestId(String::from("req-fo-1")),
+                channel: ChannelId(String::from("ch-a")),
+                failure: ChannelFailure::ConnectFailed,
+                at: UnixMillis(NOW),
+            }),
+            Event::ChannelFailed(ChannelFailed {
+                request: RequestId(String::from("req-fo-1")),
+                channel: ChannelId(String::from("ch-b")),
+                failure: ChannelFailure::ServerError,
+                at: UnixMillis(NOW),
+            }),
+        ]
+    );
+}
+
+#[test]
+fn failover_exhaustion_returns_last_retryable_or_upstream_error() {
+    let gw_429 = stack();
+    *lock(&gw_429.services().routes) = Some(vec![route("ch-1", "m1"), route("ch-2", "m2")]);
+    gw_429
+        .services()
+        .upstream
+        .push(Script::Reply(429, vec![chunk("rate-limited")]));
+    gw_429.services().upstream.push(Script::Timeout);
+    let mut reply = call(&gw_429, None, "gpt").unwrap();
+    let (chunks, _) = drain(&mut reply.body);
+    gw_429.services().threads.join();
+    assert_eq!(reply.status, 429);
+    assert_eq!(chunks, [b"rate-limited".to_vec()]);
+    released_without_charge(&gw_429);
+    assert_eq!(
+        gw_429.services().report.events(),
+        [
+            Event::ChannelFailed(ChannelFailed {
+                request: RequestId(String::from("gen-1")),
+                channel: ChannelId(String::from("ch-1")),
+                failure: ChannelFailure::RateLimited,
+                at: UnixMillis(NOW),
+            }),
+            Event::ChannelFailed(ChannelFailed {
+                request: RequestId(String::from("gen-1")),
+                channel: ChannelId(String::from("ch-2")),
+                failure: ChannelFailure::TimedOut,
+                at: UnixMillis(NOW),
+            }),
+        ]
+    );
+
+    let gw_5xx = stack();
+    *lock(&gw_5xx.services().routes) = Some(vec![route("ch-1", "m1"), route("ch-2", "m2")]);
+    gw_5xx
+        .services()
+        .upstream
+        .push(Script::Reply(500, vec![chunk("e500")]));
+    gw_5xx
+        .services()
+        .upstream
+        .push(Script::Reply(599, vec![chunk("e599")]));
+    let mut reply = call(&gw_5xx, None, "gpt").unwrap();
+    let (chunks, _) = drain(&mut reply.body);
+    gw_5xx.services().threads.join();
+    assert_eq!(reply.status, 599);
+    assert_eq!(chunks, [b"e599".to_vec()]);
+    released_without_charge(&gw_5xx);
+    assert_eq!(gw_5xx.services().report.events().len(), 2);
+
+    let gw_err = stack();
+    *lock(&gw_err.services().routes) = Some(vec![route("ch-1", "m1"), route("ch-2", "m2")]);
+    gw_err.services().upstream.push(Script::Fail);
+    gw_err.services().upstream.push(Script::Timeout);
+    assert_eq!(
+        call(&gw_err, None, "gpt").unwrap_err(),
+        GatewayError::Upstream
+    );
+    gw_err.services().threads.join();
+    released_without_charge(&gw_err);
+    let events = gw_err.services().report.events();
+    assert_eq!(events.len(), 3);
+    assert!(matches!(
+        &events[2],
+        Event::Fault(fault) if fault.stage == Stage::Upstream && fault.attempts == 2
+    ));
+}
+
+#[test]
+fn client_4xx_and_non_retryable_statuses_do_not_switch_channels() {
+    for status in [400_u16, 404, 499, 600] {
+        let gateway = stack();
+        *lock(&gateway.services().routes) = Some(vec![route("ch-1", "m1"), route("ch-2", "m2")]);
+        gateway
+            .services()
+            .upstream
+            .push(Script::Reply(status, vec![chunk("no-retry")]));
+        gateway.services().upstream.push(Script::Reply(
+            200,
+            vec![chunk("usage:1,0,1"), chunk("done")],
+        ));
+        let mut reply = call(&gateway, None, "gpt").unwrap();
+        let (chunks, _) = drain(&mut reply.body);
+        gateway.services().threads.join();
+        assert_eq!(reply.status, status);
+        assert_eq!(chunks, [b"no-retry".to_vec()]);
+        assert_eq!(gateway.services().upstream.calls(), 1);
+        released_without_charge(&gateway);
+        assert_eq!(gateway.services().report.events(), []);
+    }
+}
+
+#[test]
+fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
+    let gateway = stack();
+    *lock(&gateway.services().routes) = Some(vec![
+        route("ch-missing", "m0"),
+        route("ch-zero", "m1"),
+        route("ch-zero-in", "m1a"),
+        route("ch-zero-out", "m1b"),
+        route("ch-cny-cost", "m2"),
+        route("ch-unreg", "m3"),
+        route("ch-ok", "m4"),
+    ]);
+    {
+        let mut map = lock(&gateway.services().prices.per_channel);
+        map.insert(ChannelId(String::from("ch-missing")), None);
+        map.insert(ChannelId(String::from("ch-zero")), Some(usd_rate(0, 0, 0)));
+        map.insert(
+            ChannelId(String::from("ch-zero-in")),
+            Some(usd_rate(0, 0, 10)),
+        );
+        map.insert(
+            ChannelId(String::from("ch-zero-out")),
+            Some(usd_rate(5, 1, 0)),
+        );
+        map.insert(
+            ChannelId(String::from("ch-cny-cost")),
+            Some(usd_rate(5, 1, 20)),
+        );
+        map.insert(
+            ChannelId(String::from("ch-unreg")),
+            Some(usd_rate(500, 100, 5000)),
+        );
+        map.insert(ChannelId(String::from("ch-ok")), Some(usd_rate(2, 1, 10)));
+    }
+    lock(&gateway.services().prices.bad_cost_currency).push(ChannelId(String::from("ch-cny-cost")));
+    lock(&gateway.services().unregistered).push(ChannelId(String::from("ch-unreg")));
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("usage:3,1,2"), chunk("done")],
+    ));
+    let mut reply = call(&gateway, Some("req-filter"), "gpt").unwrap();
+    let _ = drain(&mut reply.body);
+    gateway.services().threads.join();
+    assert_eq!(reply.status, 200);
+    assert_eq!(holds(&gateway)[0].1.amount, usd(3 * 2 + MAX_OUTPUT * 10));
+    assert_eq!(
+        *lock(&gateway.services().upstream.channels),
+        [ChannelId(String::from("ch-ok"))]
+    );
+    assert_eq!(
+        gateway
+            .services()
+            .upstream
+            .no_response_calls
+            .load(Ordering::SeqCst),
+        0
+    );
+    let events = gateway.services().report.events();
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, Event::ChannelFailed(_))));
+    let price_faults = events
+        .iter()
+        .filter(|event| matches!(event, Event::Fault(f) if f.stage == Stage::Prices))
+        .count();
+    let upstream_faults = events
+        .iter()
+        .filter(|event| matches!(event, Event::Fault(f) if f.stage == Stage::Upstream))
+        .count();
+    assert_eq!(price_faults, 5);
+    assert_eq!(upstream_faults, 1);
+
+    let empty = stack();
+    *lock(&empty.services().routes) = Some(Vec::new());
+    assert_eq!(
+        call(&empty, Some("req-empty"), "gpt").unwrap_err(),
+        GatewayError::PricesUnavailable
+    );
+    assert_eq!(holds(&empty), []);
+}
+
+#[test]
+fn all_unregistered_channels_fail_without_holding() {
+    let only_unreg = stack();
+    *lock(&only_unreg.services().routes) = Some(vec![route("ch-unreg", "m3")]);
+    lock(&only_unreg.services().unregistered).push(ChannelId(String::from("ch-unreg")));
+    assert_eq!(
+        call(&only_unreg, Some("req-unreg"), "gpt").unwrap_err(),
+        GatewayError::Upstream
+    );
+    assert_eq!(holds(&only_unreg), []);
+    assert_eq!(
+        only_unreg
+            .services()
+            .upstream
+            .no_response_calls
+            .load(Ordering::SeqCst),
+        0
+    );
+}
+
+#[test]
+fn default_services_methods_use_default_channel() {
+    struct DefaultOnly(RelayGateway<Stack>);
+    impl Services for DefaultOnly {
+        type Keys = <Stack as Services>::Keys;
+        type Limiter = <Stack as Services>::Limiter;
+        type Adapter = <Stack as Services>::Adapter;
+        type Upstream = <Stack as Services>::Upstream;
+        type Prices = <Stack as Services>::Prices;
+        type Wallet = <Stack as Services>::Wallet;
+        type Clock = <Stack as Services>::Clock;
+        type Spawn = <Stack as Services>::Spawn;
+        type Ids = <Stack as Services>::Ids;
+        type Report = <Stack as Services>::Report;
+
+        fn keys(&self) -> &Self::Keys {
+            self.0.services().keys()
+        }
+        fn limiter(&self) -> &Self::Limiter {
+            self.0.services().limiter()
+        }
+        fn adapter(&self) -> &Self::Adapter {
+            self.0.services().adapter()
+        }
+        fn upstream(&self) -> &Self::Upstream {
+            self.0.services().upstream()
+        }
+        fn prices(&self) -> &Self::Prices {
+            self.0.services().prices()
+        }
+        fn wallet(&self) -> &Self::Wallet {
+            self.0.services().wallet()
+        }
+        fn clock(&self) -> &Self::Clock {
+            self.0.services().clock()
+        }
+        fn spawner(&self) -> &Self::Spawn {
+            self.0.services().spawner()
+        }
+        fn ids(&self) -> &Self::Ids {
+            self.0.services().ids()
+        }
+        fn report(&self) -> &Self::Report {
+            self.0.services().report()
+        }
+        fn config(&self) -> &GatewayConfig {
+            self.0.services().config()
+        }
+    }
+    let only = DefaultOnly(stack());
+    assert!(only.channel_registered(&ChannelId(String::from("any"))));
+    assert_eq!(
+        only.candidate_routes(&ModelId(String::from("gpt"))),
+        [route("default", "gpt")]
+    );
+}
+
+#[test]
+fn zero_cached_input_selling_price_is_allowed_and_billed_at_input_rate() {
+    let ch = ChannelId(String::from("ch-zero-cached"));
+    let model = ModelId(String::from("gpt"));
+    let ok_ver = support::sample_version(&ch, &model, usd_rate(5, 0, 10), UnixMillis(NOW));
+    assert!(!has_zero_selling(&ok_ver));
+    let zero_in = support::sample_version(&ch, &model, usd_rate(0, 0, 10), UnixMillis(NOW));
+    assert!(has_zero_selling(&zero_in));
+    let zero_out = support::sample_version(&ch, &model, usd_rate(5, 1, 0), UnixMillis(NOW));
+    assert!(has_zero_selling(&zero_out));
+
+    let gateway = stack();
+    *lock(&gateway.services().routes) = Some(vec![route("ch-zero-cached", "m/gpt")]);
+    lock(&gateway.services().prices.per_channel).insert(ch, Some(usd_rate(5, 0, 10)));
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("usage:3,2,4"), chunk("done")],
+    ));
+    let mut reply = call(&gateway, Some("req-zero-cached"), "gpt").unwrap();
+    let _ = drain(&mut reply.body);
+    gateway.services().threads.join();
+    assert_eq!(reply.status, 200);
+    assert_eq!(gateway.services().report.events(), []);
+    let expected_cost = 3 * 5 + 2 * 5 + 4 * 10;
+    assert_eq!(
+        holds(&gateway)[0].1.state,
+        HoldState::Settled(expected_cost)
+    );
 }
 
 #[test]

@@ -8,9 +8,11 @@ use billing::ports::{Pricing, Quoted, Wallet};
 use identity::model::Principal;
 use kernel::model::{ChannelId, CustomerType, ModelId, Money, RequestId, UnixMillis};
 use kernel::ports::Clock;
+use router::model::{NoResponse, UpstreamReply};
 use router::ports::{Adapter, ByteStream, Upstream, UsageMeter};
 use runtime::events::{
-    ActualCost, Fault, MeterFailed, SettlementCapped, Shortfall, Stage, UsageUnreadable,
+    ActualCost, ChannelFailed, ChannelFailure, Fault, MeterFailed, SettlementCapped, Shortfall,
+    Stage, UsageUnreadable,
 };
 use runtime::ports::{PriceSource, Report, Spawn};
 
@@ -20,6 +22,13 @@ use crate::ratio::Watch;
 
 type Meter<S> = <<S as Services>::Adapter as Adapter>::Meter;
 type Prices<S> = <<S as Services>::Prices as PriceSource>::Prices;
+type UpstreamBody<S> = <<S as Services>::Upstream as Upstream>::Body;
+
+pub(crate) struct PricedCandidate<S: Services> {
+    pub(crate) channel: ChannelId,
+    pub(crate) upstream_model: ModelId,
+    pub(crate) prices: Prices<S>,
+}
 
 pub(crate) struct Job<S: Services> {
     pub(crate) principal: Principal,
@@ -27,13 +36,11 @@ pub(crate) struct Job<S: Services> {
     pub(crate) hold_id: HoldId,
     pub(crate) held: Money,
     pub(crate) model: ModelId,
-    pub(crate) upstream_model: ModelId,
-    pub(crate) channel: ChannelId,
     pub(crate) at: UnixMillis,
     pub(crate) upstream_body: Vec<u8>,
     pub(crate) streaming: bool,
     pub(crate) meter: Meter<S>,
-    pub(crate) prices: Prices<S>,
+    pub(crate) candidates: Vec<PricedCandidate<S>>,
 }
 
 struct Forward {
@@ -64,50 +71,40 @@ pub(crate) async fn relay<S: Services>(
         hold_id,
         held,
         model,
-        upstream_model,
-        channel,
         at,
         upstream_body,
         streaming,
         mut meter,
-        prices,
+        candidates,
     } = job;
     let mut forward = Forward {
         sender: Some(sender),
     };
-    let Ok(rewritten) = services
-        .adapter()
-        .rewrite_model(&upstream_body, &upstream_model)
-    else {
-        fail_before_head(
-            services,
-            watch,
-            &principal,
-            &request,
-            &hold_id,
-            &mut forward,
-            String::from("\"rewrite_model failed\""),
-        )
-        .await;
-        return;
-    };
-    let reply = match services
-        .upstream()
-        .call(&channel, rewritten, streaming)
-        .await
+    let (reply, selected_prices) = match try_candidates(
+        services,
+        &principal,
+        &request,
+        &upstream_body,
+        streaming,
+        candidates,
+    )
+    .await
     {
-        Ok(reply) => reply,
-        Err(error) => {
-            fail_before_head(
-                services,
-                watch,
-                &principal,
-                &request,
-                &hold_id,
-                &mut forward,
-                format!("{error:?}"),
-            )
-            .await;
+        AttemptResult::Selected { reply, prices } => (reply, Some(prices)),
+        AttemptResult::ExhaustedRetryable(reply) => (reply, None),
+        AttemptResult::ExhaustedNoResponse { attempts, detail } => {
+            if let Some(detail) = detail {
+                services.report().fault(&Fault {
+                    stage: Stage::Upstream,
+                    request: Some(request.clone()),
+                    account: Some(principal.account.clone()),
+                    attempts,
+                    detail,
+                });
+            }
+            release(services, &principal, &request, &hold_id).await;
+            forward.send(Message::Failed).await;
+            count(services, watch, false, services.clock().now());
             return;
         }
     };
@@ -119,10 +116,10 @@ pub(crate) async fn relay<S: Services>(
     let mut body = reply.body;
     let (finished, meter_failed) = stream_body(&mut body, &mut meter, &mut forward, success).await;
     drop(forward);
-    if !success {
+    let Some(prices) = selected_prices.filter(|_| success) else {
         count(services, watch, false, services.clock().now());
         return;
-    }
+    };
     finish_success(
         services,
         watch,
@@ -133,6 +130,95 @@ pub(crate) async fn relay<S: Services>(
         (model, at, prices, meter, finished, meter_failed),
     )
     .await;
+}
+
+enum AttemptResult<S: Services> {
+    Selected {
+        reply: UpstreamReply<UpstreamBody<S>>,
+        prices: Prices<S>,
+    },
+    ExhaustedRetryable(UpstreamReply<UpstreamBody<S>>),
+    ExhaustedNoResponse {
+        attempts: u32,
+        detail: Option<String>,
+    },
+}
+
+async fn try_candidates<S: Services>(
+    services: &S,
+    principal: &Principal,
+    request: &RequestId,
+    upstream_body: &[u8],
+    streaming: bool,
+    candidates: Vec<PricedCandidate<S>>,
+) -> AttemptResult<S> {
+    let mut last_retryable: Option<UpstreamReply<UpstreamBody<S>>> = None;
+    let mut no_response_attempts: u32 = 0;
+    let mut last_no_response: Option<String> = None;
+    for candidate in candidates {
+        let Ok(rewritten) = services
+            .adapter()
+            .rewrite_model(upstream_body, &candidate.upstream_model)
+        else {
+            fault(
+                services,
+                Stage::Upstream,
+                principal,
+                request,
+                1,
+                &"rewrite_model failed",
+            );
+            continue;
+        };
+        match services
+            .upstream()
+            .call(&candidate.channel, rewritten, streaming)
+            .await
+        {
+            Ok(reply) if reply.status == 429 || (500..600).contains(&reply.status) => {
+                let failure = if reply.status == 429 {
+                    ChannelFailure::RateLimited
+                } else {
+                    ChannelFailure::ServerError
+                };
+                services.report().channel_failed(&ChannelFailed {
+                    request: request.clone(),
+                    channel: candidate.channel,
+                    failure,
+                    at: services.clock().now(),
+                });
+                last_retryable = Some(reply);
+            }
+            Ok(reply) => {
+                return AttemptResult::Selected {
+                    reply,
+                    prices: candidate.prices,
+                };
+            }
+            Err(error) => {
+                let failure = match services.upstream().no_response(&error) {
+                    NoResponse::ConnectFailed => ChannelFailure::ConnectFailed,
+                    NoResponse::TimedOut => ChannelFailure::TimedOut,
+                };
+                services.report().channel_failed(&ChannelFailed {
+                    request: request.clone(),
+                    channel: candidate.channel,
+                    failure,
+                    at: services.clock().now(),
+                });
+                no_response_attempts = no_response_attempts.saturating_add(1);
+                last_no_response = Some(format!("{error:?}"));
+            }
+        }
+    }
+    if let Some(reply) = last_retryable {
+        AttemptResult::ExhaustedRetryable(reply)
+    } else {
+        AttemptResult::ExhaustedNoResponse {
+            attempts: no_response_attempts,
+            detail: last_no_response,
+        }
+    }
 }
 
 async fn stream_body<B, M>(
@@ -207,27 +293,6 @@ async fn finish_success<S: Services>(
             count(services, watch, false, services.clock().now());
         }
     }
-}
-
-async fn fail_before_head<S: Services>(
-    services: &S,
-    watch: &Watch,
-    principal: &Principal,
-    request: &RequestId,
-    hold_id: &HoldId,
-    forward: &mut Forward,
-    detail: String,
-) {
-    services.report().fault(&Fault {
-        stage: Stage::Upstream,
-        request: Some(request.clone()),
-        account: Some(principal.account.clone()),
-        attempts: 1,
-        detail,
-    });
-    release(services, principal, request, hold_id).await;
-    forward.send(Message::Failed).await;
-    count(services, watch, false, services.clock().now());
 }
 
 fn count<S: Services>(services: &S, watch: &Watch, unreadable: bool, at: UnixMillis) {
