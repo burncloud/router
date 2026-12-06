@@ -449,8 +449,8 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         .await??;
         let t0 = std::time::Instant::now();
         let _ = s2_tx.send(());
-        timeout(Duration::from_millis(600), h2).await??;
-        assert!(t0.elapsed() < Duration::from_millis(500));
+        timeout(Duration::from_millis(800), h2).await??;
+        assert!(t0.elapsed() < Duration::from_millis(700));
         sqlx::query("ROLLBACK").execute(&mut locker).await?;
         locker.close().await?;
         Ok(())

@@ -521,6 +521,10 @@ impl InstanceLock {
                 .bind(&stmt_ms)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(self.xact_key)
+                .execute(&mut *tx)
+                .await?;
             let done = sqlx::query(RENEW_LEASE_SQL)
                 .bind(&self.holder)
                 .bind(self.ttl.as_secs_f64())
@@ -545,7 +549,7 @@ impl InstanceLock {
         }
     }
 
-    /// 周期续约并在续约失败或超时时提前触发本地围栏与丢锁通知；收到 `stop` 可立即中断正在等待的续约并在总时限内释放租约。
+    /// 周期续约并在续约失败或超时时提前触发本地围栏与丢锁通知；收到 `stop` 可立即中断正在等待的续约，并在有界预算内按 `xact_key` 串行清理已提交或迟到提交的租约。
     #[must_use]
     pub fn watch(
         self,
@@ -554,23 +558,36 @@ impl InstanceLock {
         let (lost_tx, lost_rx) = tokio::sync::oneshot::channel();
         let period = (self.ttl / 3).max(MIN_LEASE_STEP);
         let handle = tokio::spawn(async move {
+            let mut retry_budget = Duration::ZERO;
             loop {
                 let renewed = tokio::select! {
                     biased;
                     _ = &mut stop => break,
                     () = tokio::time::sleep(period) => tokio::select! {
                         biased;
-                        _ = &mut stop => break,
+                        _ = &mut stop => {
+                            retry_budget = self.op_timeout;
+                            break;
+                        }
                         ok = self.renew() => ok,
                     },
                 };
                 if !renewed {
                     self.guard.invalidate();
                     let _ = lost_tx.send(());
+                    retry_budget = self.ttl;
                     break;
                 }
             }
-            self.release().await;
+            self.guard.invalidate();
+            cleanup_lease(
+                self.pool,
+                self.xact_key,
+                self.holder,
+                self.op_timeout,
+                retry_budget,
+            )
+            .await;
         });
         (lost_rx, handle)
     }
