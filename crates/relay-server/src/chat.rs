@@ -1,12 +1,13 @@
 //! `OpenAI` `POST /v1/chat/completions` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::{ready, Future};
 use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENT
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{extract::State, routing::post, Router};
-use billing_postgres::PostgresWallet;
+use billing_postgres::{PostgresError, PostgresWallet};
 use identity_postgres::PostgresKeys;
 use kernel::model::{
     AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, SignedMoney,
@@ -508,6 +509,341 @@ impl<L, P, R> ChatServices<L, P, R> {
         self.customer_types = Some(customer_types);
         self
     }
+    /// 启用共享的进程内活跃冻结追踪，使扫描器与管理接口跳过处理中的请求。
+    #[must_use]
+    pub fn with_active_holds(self, active: ActiveHolds) -> TrackedChatServices<L, P, R> {
+        let pending = PendingSettlements::default();
+        let wallet = PersistingWallet::new(Arc::clone(&self.wallet), active.clone(), pending);
+        let inner = ChatServices {
+            keys: self.keys,
+            limiter: self.limiter,
+            adapter: self.adapter,
+            upstream: self.upstream,
+            prices: self.prices,
+            wallet: self.wallet,
+            ids: self.ids,
+            report: TrackedReport::new(self.report, active),
+            config: self.config,
+            listings: self.listings,
+            customer_types: self.customer_types,
+        };
+        TrackedChatServices {
+            inner,
+            wallet,
+            tasks: ActiveTasks::default(),
+        }
+    }
+}
+#[derive(Default)]
+struct TaskState {
+    active: AtomicUsize,
+    done: tokio::sync::Notify,
+}
+/// 追踪网关派生的后台转发与结算任务，支持优雅停机时等待已接收请求的计费落库完成。
+#[derive(Clone, Default)]
+pub struct ActiveTasks(Arc<TaskState>);
+impl fmt::Debug for ActiveTasks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ActiveTasks(..)")
+    }
+}
+struct TaskGuard(Arc<TaskState>);
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.done.notify_waiters();
+        }
+    }
+}
+impl ActiveTasks {
+    /// 等待全部已派生的网关后台任务结束。
+    pub async fn drain(&self) {
+        loop {
+            let notified = self.0.done.notified();
+            if self.0.active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+impl Spawn for ActiveTasks {
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, future: F) {
+        self.0.active.fetch_add(1, Ordering::SeqCst);
+        let guard = TaskGuard(Arc::clone(&self.0));
+        drop(tokio::spawn(async move {
+            let _guard = guard;
+            future.await;
+        }));
+    }
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(duration)
+    }
+}
+type PgWOut<T> = Result<T, WalletError<PostgresError>>;
+const fn is_terminal_rejection<E>(err: &WalletError<E>) -> bool {
+    matches!(
+        err,
+        WalletError::Rejected(
+            BillingRejection::AlreadySettled
+                | BillingRejection::AlreadyReleased
+                | BillingRejection::HoldNotFound
+                | BillingRejection::HoldMismatch
+        )
+    )
+}
+type PendingMap = HashMap<(AccountId, RequestId), (HoldId, Money, PricingBasis)>;
+/// 缓冲因数据库故障未能落库的已知结算金额与计价依据，在恢复落库前保持 `ActiveHolds` 占位以阻止按用量不可读误释。
+#[derive(Clone, Default)]
+pub struct PendingSettlements(Arc<Mutex<PendingMap>>);
+impl fmt::Debug for PendingSettlements {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PendingSettlements(..)")
+    }
+}
+impl PendingSettlements {
+    /// 返回当前尚未落库的待补结记录条数。
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+    /// 判断是否没有待落库记录。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn record(
+        &self,
+        active: &ActiveHolds,
+        account: AccountId,
+        request: RequestId,
+        hold: HoldId,
+        amount: Money,
+        basis: PricingBasis,
+    ) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = guard
+            .insert((account.clone(), request.clone()), (hold, amount, basis))
+            .is_none();
+        drop(guard);
+        if first {
+            active.insert(account, request);
+        }
+    }
+    fn clear(&self, active: &ActiveHolds, account: &AccountId, request: &RequestId) {
+        let removed = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(account.clone(), request.clone()))
+            .is_some();
+        if removed {
+            active.remove(account, request);
+        }
+    }
+    /// 将缓冲的待补结上下文逐笔补写回 Postgres；仅在落库或冻结已终态后才释放对应的 `ActiveHolds` 保护占位。
+    pub async fn flush<C: kernel::ports::Clock + Send + Sync>(
+        &self,
+        wallet: &PostgresWallet<C>,
+        active: &ActiveHolds,
+    ) {
+        let snapshot: Vec<_> = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for ((a, r), (h, amt, basis)) in snapshot {
+            let res = wallet.record_hold_settlement(&a, &r, &h, amt, &basis).await;
+            if res.as_ref().map_or_else(is_terminal_rejection, |_| true) {
+                self.clear(active, &a, &r);
+            }
+        }
+    }
+    /// 启动后台任务按 `interval` 补写待落库结算上下文，收到 `stop` 时执行最后一次补写后退出。
+    #[must_use]
+    pub fn spawn_flusher<C: kernel::ports::Clock + Send + Sync + 'static>(
+        &self,
+        wallet: Arc<PostgresWallet<C>>,
+        active: ActiveHolds,
+        interval: Duration,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        let pending = self.clone();
+        let step = interval.max(Duration::from_millis(1));
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => {
+                        pending.flush(&wallet, &active).await;
+                        return;
+                    }
+                    () = tokio::time::sleep(step) => {
+                        pending.flush(&wallet, &active).await;
+                    }
+                }
+            }
+        })
+    }
+}
+/// 在 `PostgresWallet` 结算前先持久化已确认金额与计价依据，避免存储抖动时把已知费用当作用量不可读。
+#[derive(Clone)]
+pub struct PersistingWallet {
+    raw: Arc<PostgresWallet<SystemClock>>,
+    tracked: TrackedWallet<PostgresWallet<SystemClock>>,
+    active: ActiveHolds,
+    pending: PendingSettlements,
+}
+impl PersistingWallet {
+    /// 构造带持久化与待落库保护的 `PostgresWallet` 包装器。
+    #[must_use]
+    pub fn new(
+        raw: Arc<PostgresWallet<SystemClock>>,
+        active: ActiveHolds,
+        pending: PendingSettlements,
+    ) -> Self {
+        let tracked = TrackedWallet::new(Arc::clone(&raw), active.clone());
+        Self {
+            raw,
+            tracked,
+            active,
+            pending,
+        }
+    }
+    /// 返回共享的待落库结算上下文缓冲句柄。
+    #[must_use]
+    pub fn pending(&self) -> PendingSettlements {
+        self.pending.clone()
+    }
+}
+impl fmt::Debug for PersistingWallet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PersistingWallet(..)")
+    }
+}
+impl Wallet for PersistingWallet {
+    type Error = PostgresError;
+    async fn balance(&self, a: &AccountId, c: Currency) -> PgWOut<SignedMoney> {
+        self.tracked.balance(a, c).await
+    }
+    async fn hold(
+        &self,
+        a: &AccountId,
+        r: &RequestId,
+        k: &KeyId,
+        cap: Option<KeyCap>,
+        amt: Money,
+    ) -> PgWOut<HoldId> {
+        self.tracked.hold(a, r, k, cap, amt).await
+    }
+    async fn settle(
+        &self,
+        a: &AccountId,
+        r: &RequestId,
+        h: &HoldId,
+        amt: Money,
+        b: &PricingBasis,
+    ) -> PgWOut<()> {
+        let committed = match self.raw.record_hold_settlement(a, r, h, amt, b).await {
+            Ok(c) => {
+                self.pending.clear(&self.active, a, r);
+                c
+            }
+            Err(err) => {
+                if is_terminal_rejection(&err) {
+                    self.pending.clear(&self.active, a, r);
+                    self.active.remove(a, r);
+                } else {
+                    self.pending.record(
+                        &self.active,
+                        a.clone(),
+                        r.clone(),
+                        h.clone(),
+                        amt,
+                        b.clone(),
+                    );
+                }
+                return Err(err);
+            }
+        };
+        self.tracked.settle(a, r, h, amt, &committed.basis).await
+    }
+    async fn release(&self, a: &AccountId, r: &RequestId, h: &HoldId) -> PgWOut<()> {
+        self.tracked.release(a, r, h).await
+    }
+    async fn held(&self, a: &AccountId, r: &RequestId) -> PgWOut<Money> {
+        self.tracked.held(a, r).await
+    }
+    async fn spent(&self, k: &KeyId, c: Currency, s: UnixMillis) -> PgWOut<Money> {
+        self.tracked.spent(k, c, s).await
+    }
+    async fn open_holds_created_before(&self, c: UnixMillis) -> PgWOut<Vec<PendingHold>> {
+        self.tracked.open_holds_created_before(c).await
+    }
+}
+/// 在 [`ChatServices`] 外层启用活跃冻结追踪、待补结持久化与后台任务排空的服务集合。
+pub struct TrackedChatServices<L, P, R> {
+    inner: ChatServices<L, P, TrackedReport<R>>,
+    wallet: PersistingWallet,
+    tasks: ActiveTasks,
+}
+impl<L, P, R> TrackedChatServices<L, P, R> {
+    /// 返回后台任务追踪句柄，供优雅停机时调用 [`ActiveTasks::drain`]。
+    #[must_use]
+    pub fn tasks(&self) -> ActiveTasks {
+        self.tasks.clone()
+    }
+    /// 返回待落库结算上下文缓冲句柄，供后台周期补写与停机刷盘。
+    #[must_use]
+    pub fn pending(&self) -> PendingSettlements {
+        self.wallet.pending()
+    }
+}
+impl<L, P, R> fmt::Debug for TrackedChatServices<L, P, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TrackedChatServices(..)")
+    }
+}
+impl<L, P, R> Services for TrackedChatServices<L, P, R>
+where
+    L: RateLimiter<Error: fmt::Debug + Send> + Send + Sync + 'static,
+    P: PriceSource + Send + Sync + 'static,
+    R: Report + Send + Sync + 'static,
+{
+    type Keys = ChatKeys;
+    type Limiter = L;
+    type Adapter = OpenAiChat;
+    type Upstream = HttpUpstream;
+    type Prices = P;
+    type Wallet = PersistingWallet;
+    type Clock = SystemClock;
+    type Spawn = ActiveTasks;
+    type Ids = AtomicRequestIds;
+    type Report = TrackedReport<R>;
+    crate::chat::svc_ref!(self;
+        keys -> Self::Keys : &self.inner.keys;
+        limiter -> Self::Limiter : &self.inner.limiter;
+        adapter -> Self::Adapter : &self.inner.adapter;
+        upstream -> Self::Upstream : &self.inner.upstream;
+        prices -> Self::Prices : &self.inner.prices;
+        wallet -> Self::Wallet : &self.wallet;
+        clock -> Self::Clock : &SystemClock;
+        spawner -> Self::Spawn : &self.tasks;
+        ids -> Self::Ids : &self.inner.ids;
+        report -> Self::Report : &self.inner.report;
+        config -> GatewayConfig : &self.inner.config;
+    );
+    fn channel_registered(&self, channel: &ChannelId) -> bool {
+        self.inner.channel_registered(channel)
+    }
+    async fn list_routes(&self, model: &ModelId) -> Result<Vec<CandidateRoute>, String> {
+        self.inner.list_routes(model).await
+    }
+    async fn customer_type(&self, account: &AccountId) -> Result<CustomerType, String> {
+        self.inner.customer_type(account).await
+    }
 }
 impl<L, P, R> Services for ChatServices<L, P, R>
 where
@@ -789,8 +1125,8 @@ mod tests {
 
     use super::{err_resp, error_mapping, error_type, idempotency_header, request_model};
     use super::{
-        AtomicRequestIds, JsonReport, NoLimitReport, StaticPrices, StderrReport, TokioSpawn,
-        TrackedReport, TrackedWallet,
+        ActiveTasks, AtomicRequestIds, JsonReport, NoLimitReport, StaticPrices, StderrReport,
+        TokioSpawn, TrackedReport, TrackedWallet,
     };
 
     const AUTH: &str = "authentication_error";
@@ -1203,5 +1539,21 @@ mod tests {
         active.insert(a.clone(), r2.clone());
         assert!(tracked.release(&a, &r2, &h2).await.is_err());
         assert!(!active.contains(&a, &r2));
+    }
+    #[tokio::test]
+    async fn active_tasks_drain_waits_for_spawned_work() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tasks = ActiveTasks::default();
+        assert_eq!(format!("{tasks:?}"), "ActiveTasks(..)");
+        tasks.drain().await;
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let sleep_ref = tasks.clone();
+        tasks.spawn(async move {
+            sleep_ref.sleep(Duration::from_millis(15)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        tasks.drain().await;
+        assert!(done.load(Ordering::SeqCst));
     }
 }

@@ -17,6 +17,7 @@ use kernel::model::{AccountId, RequestId, UnixMillis};
 use kernel::ports::Clock;
 use runtime::events::{Fault, HoldExpiredReleased, Stage};
 use runtime::ports::Report;
+use sqlx::Connection as _;
 use tokio::task::JoinHandle;
 
 /// 进程内正在执行上游转发的未结束冻结集合（按引用计数跟踪并发调用），避免管理接口或扫描器误释处理中的请求。
@@ -91,6 +92,88 @@ pub async fn connect(database_url: &str) -> Result<PostgresWallet<SystemClock>, 
         .await
         .map_err(BillingError::Migrate)?;
     Ok(PostgresWallet::new(pool, SystemClock))
+}
+
+const INSTANCE_LOCK_HI: i64 = 0x4255_524E;
+const INSTANCE_LOCK_LO: i64 = 0x434C_4F55;
+const INSTANCE_LOCK_KEY: i64 = (INSTANCE_LOCK_HI << 32) | INSTANCE_LOCK_LO;
+const LOCK_HELD_SQL: &str = "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND classid::bigint = $1 AND objid::bigint = $2 AND objsubid = 1)";
+
+/// Postgres 会话级咨询锁，强制同一计费库在生产环境仅由单个 `relay-server` 实例独占活跃冻结与扫描器。
+#[derive(Debug)]
+pub struct InstanceLock(sqlx::PgConnection);
+
+impl InstanceLock {
+    /// 尝试获取单实例咨询锁；若已有其他实例持有则返回 `Ok(None)`。
+    ///
+    /// # Errors
+    ///
+    /// 连接数据库或执行锁语句失败时返回 [`BillingError::Connect`]。
+    pub async fn try_acquire(database_url: &str) -> Result<Option<Self>, BillingError> {
+        let mut conn = sqlx::PgConnection::connect(database_url)
+            .await
+            .map_err(BillingError::Connect)?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(INSTANCE_LOCK_KEY)
+            .fetch_one(&mut conn)
+            .await
+            .map_err(BillingError::Connect)?;
+        if locked {
+            Ok(Some(Self(conn)))
+        } else {
+            drop(conn.close().await);
+            Ok(None)
+        }
+    }
+
+    /// 检查当前持锁会话是否存活且仍持有本咨询锁。
+    pub async fn is_held(&mut self) -> bool {
+        sqlx::query_scalar::<_, bool>(LOCK_HELD_SQL)
+            .bind(INSTANCE_LOCK_HI)
+            .bind(INSTANCE_LOCK_LO)
+            .fetch_one(&mut self.0)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// 按 `interval` 持续监测咨询锁会话；若锁丢失则通过返回的通道发出通知，收到 `stop` 后解锁退出。
+    #[must_use]
+    pub fn watch(
+        mut self,
+        interval: Duration,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> (tokio::sync::oneshot::Receiver<()>, JoinHandle<()>) {
+        let (lost_tx, lost_rx) = tokio::sync::oneshot::channel();
+        let step = interval.max(Duration::from_millis(1));
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => {
+                        self.release().await;
+                        return;
+                    }
+                    () = tokio::time::sleep(step) => {
+                        if !self.is_held().await {
+                            let _ = lost_tx.send(());
+                            self.release().await;
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        (lost_rx, handle)
+    }
+
+    /// 显式释放咨询锁并关闭连接。
+    pub async fn release(mut self) {
+        let _: Result<bool, _> = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(INSTANCE_LOCK_KEY)
+            .fetch_one(&mut self.0)
+            .await;
+        drop(self.0.close().await);
+    }
 }
 
 /// 执行一轮挂起冻结扫描（在读取上下文与任何账本处置前跳过 `active` 中处理中的请求）并将告警分发到 [`Report`]。
