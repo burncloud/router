@@ -924,7 +924,7 @@ fn failover_exhaustion_returns_last_retryable_or_upstream_error() {
         .upstream
         .push(Script::Reply(429, vec![chunk("rate-limited")]));
     gw_429.services().upstream.push(Script::Timeout);
-    let mut reply = call(&gw_429, Some("req-429"), "gpt").unwrap();
+    let mut reply = call(&gw_429, None, "gpt").unwrap();
     let (chunks, _) = drain(&mut reply.body);
     gw_429.services().threads.join();
     assert_eq!(reply.status, 429);
@@ -934,13 +934,13 @@ fn failover_exhaustion_returns_last_retryable_or_upstream_error() {
         gw_429.services().report.events(),
         [
             Event::ChannelFailed(ChannelFailed {
-                request: RequestId(String::from("req-429")),
+                request: RequestId(String::from("gen-1")),
                 channel: ChannelId(String::from("ch-1")),
                 failure: ChannelFailure::RateLimited,
                 at: UnixMillis(NOW),
             }),
             Event::ChannelFailed(ChannelFailed {
-                request: RequestId(String::from("req-429")),
+                request: RequestId(String::from("gen-1")),
                 channel: ChannelId(String::from("ch-2")),
                 failure: ChannelFailure::TimedOut,
                 at: UnixMillis(NOW),
@@ -958,7 +958,7 @@ fn failover_exhaustion_returns_last_retryable_or_upstream_error() {
         .services()
         .upstream
         .push(Script::Reply(599, vec![chunk("e599")]));
-    let mut reply = call(&gw_5xx, Some("req-599"), "gpt").unwrap();
+    let mut reply = call(&gw_5xx, None, "gpt").unwrap();
     let (chunks, _) = drain(&mut reply.body);
     gw_5xx.services().threads.join();
     assert_eq!(reply.status, 599);
@@ -971,7 +971,7 @@ fn failover_exhaustion_returns_last_retryable_or_upstream_error() {
     gw_err.services().upstream.push(Script::Fail);
     gw_err.services().upstream.push(Script::Timeout);
     assert_eq!(
-        call(&gw_err, Some("req-err"), "gpt").unwrap_err(),
+        call(&gw_err, None, "gpt").unwrap_err(),
         GatewayError::Upstream
     );
     gw_err.services().threads.join();
@@ -997,7 +997,7 @@ fn client_4xx_and_non_retryable_statuses_do_not_switch_channels() {
             200,
             vec![chunk("usage:1,0,1"), chunk("done")],
         ));
-        let mut reply = call(&gateway, Some("req-nr"), "gpt").unwrap();
+        let mut reply = call(&gateway, None, "gpt").unwrap();
         let (chunks, _) = drain(&mut reply.body);
         gateway.services().threads.join();
         assert_eq!(reply.status, status);
@@ -1072,7 +1072,7 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
         call(&empty, Some("req-empty"), "gpt").unwrap_err(),
         GatewayError::PricesUnavailable
     );
-    assert!(holds(&empty).is_empty());
+    assert_eq!(holds(&empty), []);
 }
 
 #[test]
