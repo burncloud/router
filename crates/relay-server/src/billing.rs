@@ -1,10 +1,11 @@
 //! 计费装配：连接 Postgres、执行 billing 的迁移，把 `PostgresWallet` 交给网关服务做冻结、结算、释放和开户入账。
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::pin;
 use std::str::FromStr as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,7 @@ use kernel::model::{AccountId, RequestId, UnixMillis};
 use kernel::ports::Clock;
 use runtime::events::{Fault, HoldExpiredReleased, Stage};
 use runtime::ports::Report;
+use sha2::{Digest as _, Sha256};
 use tokio::task::JoinHandle;
 
 /// 进程内正在执行上游转发的未结束冻结集合（按引用计数跟踪并发调用），避免管理接口或扫描器误释处理中的请求。
@@ -98,10 +100,20 @@ pub async fn connect(database_url: &str) -> Result<PostgresWallet<SystemClock>, 
 const CREATE_LEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_instance_lease (id SMALLINT PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL)";
 const ACQUIRE_LEASE_SQL: &str = "INSERT INTO relay_instance_lease (id, holder, expires_at) VALUES (1, $1, clock_timestamp() + make_interval(secs => $2)) ON CONFLICT (id) DO UPDATE SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at WHERE relay_instance_lease.expires_at <= clock_timestamp() RETURNING holder";
 const CHECK_LEASE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM relay_instance_lease WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp())";
-const FENCE_BACKENDS_SQL: &str = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name LIKE $1 AND application_name <> $2";
+const FENCE_BACKENDS_SQL: &str = "SELECT pg_terminate_backend(pid, $3) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND left(application_name, 26) = $1 AND application_name <> $2";
 const RENEW_LEASE_SQL: &str = "UPDATE relay_instance_lease SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp()";
 const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 AND holder = $1";
 const MIN_LEASE_STEP: Duration = Duration::from_millis(10);
+static HOLDER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn short_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 
 struct LeaseState {
     valid: AtomicBool,
@@ -132,12 +144,21 @@ impl LeaseGuard {
         if !self.0.valid.load(Ordering::SeqCst) {
             return false;
         }
-        let deadline = *self.0.deadline.lock().unwrap_or_else(PoisonError::into_inner);
-        Instant::now() < deadline
+        let guard = self
+            .0
+            .deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Instant::now() < *guard
     }
 
     fn extend(&self, deadline: Instant) {
-        *self.0.deadline.lock().unwrap_or_else(PoisonError::into_inner) = deadline;
+        let mut guard = self
+            .0
+            .deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = deadline;
     }
 
     fn invalidate(&self) {
@@ -145,7 +166,7 @@ impl LeaseGuard {
     }
 }
 
-/// Postgres 有界租约单实例锁：接管时先更新 `relay_instance_lease` 再通过 `pg_terminate_backend` 终止旧实例全部数据库会话，并配合 `connect_wallet` 的 `after_connect` 租约校验阻止失锁实例继续写入。
+/// Postgres 有界租约单实例锁：接管时先更新 `relay_instance_lease` 再通过 `pg_terminate_backend(pid, timeout)` 等待旧实例全部数据库会话退出，并配合 `connect_wallet` 的 `after_connect` 租约校验阻止失锁实例继续写入。
 #[derive(Debug)]
 pub struct InstanceLock {
     pool: sqlx::PgPool,
@@ -170,11 +191,11 @@ impl InstanceLock {
     /// 生产环境默认单实例租约时长（30 秒）。
     pub const DEFAULT_TTL: Duration = Duration::from_secs(30);
 
-    /// 按指定租约时长尝试获取单实例租约并围栏终止旧实例数据库会话；若已有存活实例持锁则返回 `Ok(None)`。
+    /// 按指定租约时长尝试获取单实例租约并等待旧实例数据库会话全部终止；若已有存活实例持锁则返回 `Ok(None)`。
     ///
     /// # Errors
     ///
-    /// 连接数据库、建表、执行租约语句或终止旧实例会话失败/超时时返回 [`BillingError::Connect`]。
+    /// 连接数据库、建表、执行租约语句或等待旧实例会话退出失败/超时时返回 [`BillingError::Connect`]。
     pub async fn try_acquire(
         database_url: &str,
         ttl: Duration,
@@ -191,8 +212,10 @@ impl InstanceLock {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let holder = format!("relay-{}-{nanos}", std::process::id());
-        let app_name = format!("burncloud-relay:{schema}:{holder}");
+        let seq = HOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let holder = short_hex(&format!("{}-{nanos}-{seq}", std::process::id()));
+        let prefix = format!("bc-relay:{}:", short_hex(&schema));
+        let app_name = format!("{prefix}{holder}");
         let deadline = Instant::now() + ttl.saturating_sub(op_timeout);
         let row: Option<String> = timed(
             op_timeout,
@@ -203,15 +226,27 @@ impl InstanceLock {
         )
         .await?;
         if row.as_deref() == Some(holder.as_str()) {
-            let prefix = format!("burncloud-relay:{schema}:%");
-            let _: Vec<bool> = timed(
+            let term_ms = i64::try_from(op_timeout.as_millis()).unwrap_or(5_000);
+            let fenced: Vec<bool> = timed(
                 op_timeout,
                 sqlx::query_scalar(FENCE_BACKENDS_SQL)
                     .bind(&prefix)
                     .bind(&app_name)
+                    .bind(term_ms)
                     .fetch_all(&pool),
             )
             .await?;
+            if fenced.into_iter().any(|exited| !exited) {
+                let _ = timed(
+                    op_timeout,
+                    sqlx::query(RELEASE_LEASE_SQL)
+                        .bind(&holder)
+                        .execute(&pool),
+                )
+                .await;
+                let _ = tokio::time::timeout(op_timeout, pool.close()).await;
+                return Err(BillingError::Connect(sqlx::Error::PoolTimedOut));
+            }
             Ok(Some(Self {
                 pool,
                 holder,
@@ -226,7 +261,21 @@ impl InstanceLock {
         }
     }
 
-    /// 构造受本实例租约围栏保护的 [`PostgresWallet`]：每条连接带专属 `application_name` 并在建连时校验租约仍归本实例持有。
+    /// 构造带本实例定长 `application_name` 的 Postgres 连接配置。
+    ///
+    /// # Errors
+    ///
+    /// 连接字符串无法解析时返回 [`BillingError::Connect`]。
+    pub fn connect_options(
+        &self,
+        database_url: &str,
+    ) -> Result<sqlx::postgres::PgConnectOptions, BillingError> {
+        sqlx::postgres::PgConnectOptions::from_str(database_url)
+            .map(|opts| opts.application_name(&self.app_name))
+            .map_err(BillingError::Connect)
+    }
+
+    /// 构造受本实例租约围栏保护的 [`PostgresWallet`]：每条连接带定长 `application_name` 并在建连时校验租约仍归本实例持有。
     ///
     /// # Errors
     ///
@@ -235,9 +284,7 @@ impl InstanceLock {
         &self,
         database_url: &str,
     ) -> Result<PostgresWallet<SystemClock>, BillingError> {
-        let opts = sqlx::postgres::PgConnectOptions::from_str(database_url)
-            .map_err(BillingError::Connect)?
-            .application_name(&self.app_name);
+        let opts = self.connect_options(database_url)?;
         let holder = self.holder.clone();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .after_connect(move |conn, _meta| {
