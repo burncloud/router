@@ -10,7 +10,10 @@ mod task;
 
 pub use channel::{BodyInterrupted, ReplyBody};
 pub use error::GatewayError;
-pub use gateway::{CandidateRoute, GatewayConfig, RelayGateway, Services, MAX_IDEMPOTENCY_KEY_LEN};
+pub use gateway::{
+    has_zero_selling, CandidateRoute, GatewayConfig, RelayGateway, Services,
+    MAX_IDEMPOTENCY_KEY_LEN,
+};
 pub use period::since;
 pub use ratio::{InvalidUnreadableThreshold, UnreadableThreshold};
 pub use runtime::events::{

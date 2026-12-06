@@ -10,8 +10,8 @@ use billing::ports::Wallet;
 use identity::model::{KeyLimit, LimitPeriod, RequestsPerMinute, SpendLimit};
 use kernel::model::{AccountId, ChannelId, Currency, KeyId, ModelId, Money, RequestId, UnixMillis};
 use relay_gateway::{
-    since, BodyInterrupted, CandidateRoute, ChannelFailed, ChannelFailure, Fault, GatewayConfig,
-    GatewayError, MeterFailed, RelayGateway, ReplyBody, Services, Shortfall, Stage,
+    has_zero_selling, since, BodyInterrupted, CandidateRoute, ChannelFailed, ChannelFailure, Fault,
+    GatewayConfig, GatewayError, MeterFailed, RelayGateway, ReplyBody, Services, Shortfall, Stage,
     UnreadableThreshold, MAX_IDEMPOTENCY_KEY_LEN,
 };
 use router::ports::ByteStream;
@@ -1140,6 +1140,33 @@ fn default_services_methods_use_default_channel() {
         only.candidate_routes(&ModelId(String::from("gpt"))),
         [route("default", "gpt")]
     );
+}
+
+#[test]
+fn zero_cached_input_selling_price_is_allowed_and_billed_at_input_rate() {
+    let ch = ChannelId(String::from("ch-zero-cached"));
+    let model = ModelId(String::from("gpt"));
+    let ok_ver = support::sample_version(&ch, &model, usd_rate(5, 0, 10), UnixMillis(NOW));
+    assert!(!has_zero_selling(&ok_ver));
+    let zero_in = support::sample_version(&ch, &model, usd_rate(0, 0, 10), UnixMillis(NOW));
+    assert!(has_zero_selling(&zero_in));
+    let zero_out = support::sample_version(&ch, &model, usd_rate(5, 1, 0), UnixMillis(NOW));
+    assert!(has_zero_selling(&zero_out));
+
+    let gateway = stack();
+    *lock(&gateway.services().routes) = Some(vec![route("ch-zero-cached", "m/gpt")]);
+    lock(&gateway.services().prices.per_channel).insert(ch, Some(usd_rate(5, 0, 10)));
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("usage:3,2,4"), chunk("done")],
+    ));
+    let mut reply = call(&gateway, Some("req-zero-cached"), "gpt").unwrap();
+    let _ = drain(&mut reply.body);
+    gateway.services().threads.join();
+    assert_eq!(reply.status, 200);
+    assert_eq!(gateway.services().report.events(), []);
+    let expected_cost = 3 * 5 + 2 * 5 + 4 * 10;
+    assert_eq!(holds(&gateway)[0].1.state, HoldState::Settled(expected_cost));
 }
 
 #[test]
