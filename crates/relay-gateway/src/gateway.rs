@@ -343,7 +343,12 @@ fn all_usd(version: &SellingPriceVersion) -> bool {
     .all(|money| money.currency == Currency::Usd)
 }
 
-const fn has_zero_selling(version: &SellingPriceVersion) -> bool {
+/// 判断售价快照是否含非法的零售价项（依据 `next 0.9.0` 与 T-0068 / `pricing-postgres 0.2.0` 契约）。
+///
+/// - 对外售价的 `input` 或 `output` 为 0 时返回 `true`，网关必须拒绝该渠道并发 `Fault(Stage::Prices)`；
+/// - 对外售价的 `cached_input` 允许为 0（T-0068 约定：表示该渠道无单独缓存折扣，计价由 [`Pricing`] 按 `input` 单价结算，不得按 0 扣费，因此不视为零价坏行）。
+#[must_use]
+pub const fn has_zero_selling(version: &SellingPriceVersion) -> bool {
     version.selling.input.minor_units == 0 || version.selling.output.minor_units == 0
 }
 

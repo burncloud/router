@@ -81,8 +81,13 @@ impl Pricing for StaticPrices {
     fn price(&self, usage: &ModelUsage) -> Result<Money, Self::Error> {
         let rate = self.0.iter().find(|m| m.id == usage.model.0);
         let (rate, tok) = (rate.ok_or("unknown")?, usage.tokens);
+        let cached_minor = if rate.cached_minor == 0 {
+            rate.input_minor
+        } else {
+            rate.cached_minor
+        };
         let inp = tok.input_tokens.checked_mul(rate.input_minor);
-        let cac = tok.cached_input_tokens.checked_mul(rate.cached_minor);
+        let cac = tok.cached_input_tokens.checked_mul(cached_minor);
         let out = tok.output_tokens.checked_mul(rate.output_minor);
         let minor_units = (|| inp?.checked_add(cac?)?.checked_add(out?))().ok_or("overflow")?;
         Ok(Money {
@@ -726,6 +731,13 @@ mod tests {
         assert_eq!(got, Ok((Currency::Usd, 93)));
         assert!(p.price(&mk("x", 1, 0, 0)).is_err());
         assert!(p.price(&mk("m", u64::MAX, 0, 0)).is_err());
+        let no_cache_raw =
+            "id='nc'\nmax_output_tokens=8\ninput_minor=5\ncached_minor=0\noutput_minor=10";
+        let nc = StaticPrices::new(&[toml::from_str(no_cache_raw)?]);
+        assert_eq!(
+            nc.price(&mk("nc", 3, 2, 4)).map(|v| v.minor_units),
+            Ok(3 * 5 + 2 * 5 + 4 * 10)
+        );
         Ok(())
     }
     #[tokio::test]

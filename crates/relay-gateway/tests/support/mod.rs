@@ -571,10 +571,15 @@ impl Pricing for PriceTable {
             .get(&usage.model)
             .ok_or(PriceError::UnknownModel)?;
         let tokens = usage.tokens;
+        let cached_rate = if rate.cached == 0 {
+            rate.input
+        } else {
+            rate.cached
+        };
         let minor_units = tokens
             .input_tokens
             .checked_mul(rate.input)
-            .zip(tokens.cached_input_tokens.checked_mul(rate.cached))
+            .zip(tokens.cached_input_tokens.checked_mul(cached_rate))
             .zip(tokens.output_tokens.checked_mul(rate.output))
             .and_then(|((input, cached), output)| input.checked_add(cached)?.checked_add(output))
             .ok_or(PriceError::Overflow)?;
