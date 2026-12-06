@@ -60,7 +60,10 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let rt = catalog::Routes::new(catalog::connect(db.url()).await.map_err(ie)?);
         let pr = pricing::connect(db.url()).await.map_err(ie)?;
         let lim = config.models().iter().map(ModelConfig::limit);
-        let (ad, uc) = (OpenAiChat::new(lim).map_err(ie)?, up.client().map_err(ie)?);
+        let (ad, uc) = (
+            OpenAiChat::new(lim).map_err(ie)?,
+            up.client_with_channels(config.channels()).map_err(ie)?,
+        );
         let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport);
         Some((rt, RelayGateway::new(svc)))
     } else {

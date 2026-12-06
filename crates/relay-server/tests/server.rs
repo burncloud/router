@@ -556,3 +556,39 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     assert!(chat_ok, "{chat}");
     Ok(())
 }
+#[test]
+fn channel_upstream_config_validates_and_redacts_keys() -> Result<(), Box<dyn std::error::Error>> {
+    let ck = secret();
+    let srv = "[server]\nlisten = \"127.0.0.1:0\"\n";
+    let db = "[database]\nurl = \"postgres://u:p@127.0.0.1:1/db\"\nidentity_url = \"postgres://u:p@127.0.0.1:1/id\"\n";
+    let up = "[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-def\"\n";
+    let md = "[[models]]\nid = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
+    let ch = format!(
+        "[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"http://127.0.0.1:2/v1\"\nkey = \"{ck}\"\n"
+    );
+    let cfg = load(&format!("{srv}{db}{up}{ch}{md}"))?;
+    assert_eq!(cfg.channels().len(), 1);
+    assert_eq!(cfg.channels()[0].channel(), "ch-qiniu");
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("ChannelUpstreamConfig(..)") && !dbg.contains(&ck));
+    let empty_ch = format!(
+        "{srv}{db}{up}[[channels]]\nchannel = \"\"\nurl = \"http://127.0.0.1:2/v1\"\nkey = \"{ck}\"\n{md}"
+    );
+    let bad_url = format!(
+        "{srv}{db}{up}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"https://bad\"\nkey = \"{ck}\"\n{md}"
+    );
+    let bad_key = format!(
+        "{srv}{db}{up}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"http://127.0.0.1:2/v1\"\nkey = \"\"\n{md}"
+    );
+    for bad in [
+        format!("{srv}{ch}"),
+        empty_ch,
+        format!("{srv}{db}{up}{ch}{ch}{md}"),
+        bad_url,
+        bad_key,
+    ] {
+        let msg = load(&bad).err().ok_or("expected parse error")?.to_string();
+        assert!(msg.contains("failed to parse config") && !msg.contains(&ck));
+    }
+    Ok(())
+}

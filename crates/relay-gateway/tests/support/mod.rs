@@ -322,6 +322,8 @@ pub const MAX_OUTPUT: u64 = 1_000;
 pub struct ScriptAdapter {
     pub streaming: AtomicBool,
     pub ended_calls: Arc<AtomicUsize>,
+    pub rewrite_prefix: Mutex<Option<String>>,
+    pub rewrite_fail: AtomicBool,
 }
 
 impl Adapter for ScriptAdapter {
@@ -356,8 +358,14 @@ impl Adapter for ScriptAdapter {
     fn rewrite_model(
         &self,
         upstream_body: &[u8],
-        _upstream_model: &ModelId,
+        upstream_model: &ModelId,
     ) -> Result<Vec<u8>, Unsupported> {
+        if self.rewrite_fail.load(Ordering::SeqCst) {
+            return Err(Unsupported);
+        }
+        if let Some(prefix) = lock(&self.rewrite_prefix).as_ref() {
+            return Ok(format!("up:{prefix}{}", upstream_model.0).into_bytes());
+        }
         Ok(upstream_body.to_vec())
     }
 }

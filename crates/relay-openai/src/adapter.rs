@@ -105,9 +105,22 @@ impl Adapter for OpenAiChat {
     fn rewrite_model(
         &self,
         upstream_body: &[u8],
-        _upstream_model: &ModelId,
+        upstream_model: &ModelId,
     ) -> Result<Vec<u8>, PrepareError> {
-        Ok(upstream_body.to_vec())
+        if upstream_model.0.is_empty() {
+            return Err(PrepareError::InvalidBody);
+        }
+        let Ok(Value::Object(mut request)) = serde_json::from_slice::<Value>(upstream_body) else {
+            return Err(PrepareError::InvalidBody);
+        };
+        let Some(Value::String(existing)) = request.get_mut("model") else {
+            return Err(PrepareError::InvalidBody);
+        };
+        if existing.is_empty() {
+            return Err(PrepareError::InvalidBody);
+        }
+        existing.clone_from(&upstream_model.0);
+        Ok(Value::Object(request).to_string().into_bytes())
     }
 }
 

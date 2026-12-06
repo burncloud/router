@@ -27,6 +27,7 @@ pub(crate) struct Job<S: Services> {
     pub(crate) hold_id: HoldId,
     pub(crate) held: Money,
     pub(crate) model: ModelId,
+    pub(crate) upstream_model: ModelId,
     pub(crate) channel: ChannelId,
     pub(crate) at: UnixMillis,
     pub(crate) upstream_body: Vec<u8>,
@@ -63,6 +64,7 @@ pub(crate) async fn relay<S: Services>(
         hold_id,
         held,
         model,
+        upstream_model,
         channel,
         at,
         upstream_body,
@@ -73,17 +75,39 @@ pub(crate) async fn relay<S: Services>(
     let mut forward = Forward {
         sender: Some(sender),
     };
+    let Ok(rewritten) = services
+        .adapter()
+        .rewrite_model(&upstream_body, &upstream_model)
+    else {
+        fail_before_head(
+            services,
+            watch,
+            &principal,
+            &request,
+            &hold_id,
+            &mut forward,
+            &"rewrite_model failed",
+        )
+        .await;
+        return;
+    };
     let reply = match services
         .upstream()
-        .call(&channel, upstream_body, streaming)
+        .call(&channel, rewritten, streaming)
         .await
     {
         Ok(reply) => reply,
         Err(error) => {
-            fault(services, Stage::Upstream, &principal, &request, 1, &error);
-            release(services, &principal, &request, &hold_id).await;
-            forward.send(Message::Failed).await;
-            count(services, watch, false, services.clock().now());
+            fail_before_head(
+                services,
+                watch,
+                &principal,
+                &request,
+                &hold_id,
+                &mut forward,
+                &error,
+            )
+            .await;
             return;
         }
     };
@@ -93,6 +117,34 @@ pub(crate) async fn relay<S: Services>(
         release(services, &principal, &request, &hold_id).await;
     }
     let mut body = reply.body;
+    let (finished, meter_failed) = stream_body(&mut body, &mut meter, &mut forward, success).await;
+    drop(forward);
+    if !success {
+        count(services, watch, false, services.clock().now());
+        return;
+    }
+    finish_success(
+        services,
+        watch,
+        &principal,
+        &request,
+        &hold_id,
+        held,
+        (model, at, prices, meter, finished, meter_failed),
+    )
+    .await;
+}
+
+async fn stream_body<B, M>(
+    body: &mut B,
+    meter: &mut M,
+    forward: &mut Forward,
+    meter_body: bool,
+) -> (bool, bool)
+where
+    B: ByteStream,
+    M: UsageMeter,
+{
     let mut meter_failed = false;
     let finished = loop {
         let chunk = match body.next_chunk().await {
@@ -104,33 +156,38 @@ pub(crate) async fn relay<S: Services>(
             forward.send(Message::Broken).await;
             break false;
         };
-        if success {
+        if meter_body {
             meter_failed |= meter.feed(&bytes).is_err();
         }
         forward.send(Message::Chunk(bytes)).await;
     };
-    drop(forward);
-    if !success {
-        count(services, watch, false, services.clock().now());
-        return;
-    }
+    (finished, meter_failed)
+}
+
+async fn finish_success<S: Services>(
+    services: &S,
+    watch: &Watch,
+    principal: &Principal,
+    request: &RequestId,
+    hold_id: &HoldId,
+    held: Money,
+    tail: (ModelId, UnixMillis, Prices<S>, Meter<S>, bool, bool),
+) {
+    let (model, at, prices, meter, finished, meter_failed) = tail;
     let ended = finished && meter.ended();
     match meter.finish().ok() {
         Some(tokens) => {
             let actual = prices.price(&ModelUsage { model, tokens }).ok();
             let basis = pricing_basis(prices.version(), CustomerType::Stable, at);
-            settle(
-                services, &principal, &request, &hold_id, held, actual, &basis,
-            )
-            .await;
+            settle(services, principal, request, hold_id, held, actual, &basis).await;
             count(services, watch, false, services.clock().now());
         }
         None if ended => {
             let at = services.clock().now();
             services.report().usage_unreadable(&UsageUnreadable {
-                request,
-                account: principal.account,
-                key: principal.key,
+                request: request.clone(),
+                account: principal.account.clone(),
+                key: principal.key.clone(),
                 held,
                 at,
             });
@@ -146,10 +203,25 @@ pub(crate) async fn relay<S: Services>(
                     at: services.clock().now(),
                 });
             }
-            release(services, &principal, &request, &hold_id).await;
+            release(services, principal, request, hold_id).await;
             count(services, watch, false, services.clock().now());
         }
     }
+}
+
+async fn fail_before_head<S: Services>(
+    services: &S,
+    watch: &Watch,
+    principal: &Principal,
+    request: &RequestId,
+    hold_id: &HoldId,
+    forward: &mut Forward,
+    detail: &dyn Debug,
+) {
+    fault(services, Stage::Upstream, principal, request, 1, detail);
+    release(services, principal, request, hold_id).await;
+    forward.send(Message::Failed).await;
+    count(services, watch, false, services.clock().now());
 }
 
 fn count<S: Services>(services: &S, watch: &Watch, unreadable: bool, at: UnixMillis) {

@@ -774,6 +774,44 @@ fn settle_passes_pricing_basis_from_snapshot_version() {
 }
 
 #[test]
+fn gateway_rewrites_model_before_calling_upstream_and_releases_on_error() {
+    let gateway = stack();
+    *lock(&gateway.services().adapter.rewrite_prefix) = Some(String::from("vendor/"));
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("usage:3,1,2"), chunk("done")],
+    ));
+    let mut reply = call(&gateway, Some("req-rewrite-ok"), "gpt").unwrap();
+    let _body = drain(&mut reply.body);
+    gateway.services().threads.join();
+    assert_eq!(
+        lock(&gateway.services().upstream.bodies).as_slice(),
+        &[(b"up:vendor/gpt".to_vec(), false)]
+    );
+
+    let failing = stack();
+    failing
+        .services()
+        .adapter
+        .rewrite_fail
+        .store(true, Ordering::SeqCst);
+    let err = call(&failing, Some("req-rewrite-err"), "gpt").unwrap_err();
+    failing.services().threads.join();
+    assert_eq!(err, GatewayError::Upstream);
+    assert_eq!(failing.services().upstream.calls(), 0);
+    assert_eq!(failing.services().wallet.balance_of(ACCOUNT), BALANCE);
+    assert!(failing
+        .services()
+        .report
+        .events()
+        .iter()
+        .any(|event| matches!(
+            event,
+            Event::Fault(fault) if fault.stage == Stage::Upstream
+        )));
+}
+
+#[test]
 fn assembly_traits_are_the_next_contract() {
     fn assert_spawn(_: &impl runtime::ports::Spawn) {}
     fn assert_prices(_: &impl runtime::ports::PriceSource) {}

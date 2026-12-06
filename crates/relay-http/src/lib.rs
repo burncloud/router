@@ -5,6 +5,7 @@
 //! 将请求体原样 `POST` 到配置的上游地址，返回状态码与按块拉取的响应体流，支持可配置的连接、首字节与读空闲超时，不整体缓冲响应体，也不做自动重试或渠道切换。
 
 use core::fmt;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -43,6 +44,12 @@ pub enum ConfigError {
     InvalidKey,
     #[error("upstream timeout must be greater than zero")]
     InvalidTimeout,
+    #[error("at least one upstream channel is required")]
+    NoChannels,
+    #[error("upstream channel id must not be empty")]
+    EmptyChannel,
+    #[error("duplicate upstream channel id")]
+    DuplicateChannel,
 }
 
 /// 上游连接、首字节与响应体读空闲超时，三项均必须大于 0。
@@ -110,6 +117,8 @@ pub enum UpstreamError {
     ResponseHead(#[source] hyper_util::client::legacy::Error),
     #[error("timed out waiting for upstream response head")]
     FirstByteTimeout,
+    #[error("unknown upstream channel")]
+    UnknownChannel,
 }
 
 /// 读取上游响应体过程中发生的传输、协议或超时错误。
@@ -214,6 +223,36 @@ impl fmt::Debug for UpstreamKey {
     }
 }
 
+/// 单条渠道的上游目标地址与鉴权密钥。`Debug` 脱敏，不输出密钥。
+#[derive(Clone)]
+pub struct ChannelEndpoint {
+    url: UpstreamUrl,
+    key: UpstreamKey,
+}
+
+impl ChannelEndpoint {
+    /// 用已校验的上游地址与密钥构造渠道端点。
+    #[must_use]
+    pub const fn new(url: UpstreamUrl, key: UpstreamKey) -> Self {
+        Self { url, key }
+    }
+
+    /// 返回该渠道的上游目标 URL。
+    #[must_use]
+    pub const fn url(&self) -> &UpstreamUrl {
+        &self.url
+    }
+}
+
+impl fmt::Debug for ChannelEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChannelEndpoint")
+            .field("url", &self.url)
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
 /// 按块读取上游响应体的流，实现 next 的 [`ByteStream`]。
 pub struct ResponseBody {
     inner: Option<Incoming>,
@@ -262,6 +301,7 @@ impl ByteStream for ResponseBody {
 pub struct HttpUpstream {
     url: UpstreamUrl,
     key: UpstreamKey,
+    channels: Option<BTreeMap<ChannelId, ChannelEndpoint>>,
     timeouts: Timeouts,
     client: Client<HttpConnector, Full<Bytes>>,
 }
@@ -285,9 +325,37 @@ impl HttpUpstream {
         Self {
             url,
             key,
+            channels: None,
             timeouts,
             client,
         }
+    }
+
+    /// 按渠道登记各自的上游地址与密钥，未登记渠道调用时返回 [`UpstreamError::UnknownChannel`]。
+    ///
+    /// # Errors
+    ///
+    /// 渠道列表为空返回 [`ConfigError::NoChannels`]，渠道名为空返回 [`ConfigError::EmptyChannel`]，
+    /// 同一渠道重复登记返回 [`ConfigError::DuplicateChannel`]。
+    pub fn from_channels(
+        entries: impl IntoIterator<Item = (ChannelId, ChannelEndpoint)>,
+        timeouts: Timeouts,
+    ) -> Result<Self, ConfigError> {
+        let mut map = BTreeMap::new();
+        for (channel, endpoint) in entries {
+            if channel.0.is_empty() {
+                return Err(ConfigError::EmptyChannel);
+            }
+            if map.insert(channel, endpoint).is_some() {
+                return Err(ConfigError::DuplicateChannel);
+            }
+        }
+        let Some(first) = map.values().next().cloned() else {
+            return Err(ConfigError::NoChannels);
+        };
+        let mut upstream = Self::with_timeouts(first.url, first.key, timeouts);
+        upstream.channels = Some(map);
+        Ok(upstream)
     }
 
     /// 返回配置的上游目标 URL。
@@ -301,6 +369,23 @@ impl HttpUpstream {
     pub const fn timeouts(&self) -> Timeouts {
         self.timeouts
     }
+
+    /// 判断 `channel` 是否已登记上游端点；单地址模式下对任意渠道返回 `true`。
+    #[must_use]
+    pub fn has_channel(&self, channel: &ChannelId) -> bool {
+        self.channels
+            .as_ref()
+            .is_none_or(|map| map.contains_key(channel))
+    }
+
+    /// 查询 `channel` 对应的上游 URL；按渠道模式未登记时返回 `None`。
+    #[must_use]
+    pub fn channel_url(&self, channel: &ChannelId) -> Option<&UpstreamUrl> {
+        match &self.channels {
+            Some(map) => map.get(channel).map(ChannelEndpoint::url),
+            None => Some(&self.url),
+        }
+    }
 }
 
 impl fmt::Debug for HttpUpstream {
@@ -308,6 +393,7 @@ impl fmt::Debug for HttpUpstream {
         f.debug_struct("HttpUpstream")
             .field("url", &self.url)
             .field("key", &self.key)
+            .field("channels", &self.channels)
             .field("timeouts", &self.timeouts)
             .finish_non_exhaustive()
     }
@@ -320,16 +406,25 @@ impl Upstream for HttpUpstream {
     fn no_response(&self, error: &Self::Error) -> NoResponse {
         match error {
             UpstreamError::FirstByteTimeout => NoResponse::TimedOut,
-            UpstreamError::Connect(_) | UpstreamError::ResponseHead(_) => NoResponse::ConnectFailed,
+            UpstreamError::Connect(_)
+            | UpstreamError::ResponseHead(_)
+            | UpstreamError::UnknownChannel => NoResponse::ConnectFailed,
         }
     }
 
     async fn call(
         &self,
-        _channel: &ChannelId,
+        channel: &ChannelId,
         body: Vec<u8>,
         streaming: bool,
     ) -> Result<UpstreamReply<Self::Body>, Self::Error> {
+        let (url, key) = match &self.channels {
+            Some(map) => {
+                let endpoint = map.get(channel).ok_or(UpstreamError::UnknownChannel)?;
+                (&endpoint.url, &endpoint.key)
+            }
+            None => (&self.url, &self.key),
+        };
         let accept = if streaming {
             HeaderValue::from_static("text/event-stream")
         } else {
@@ -337,9 +432,9 @@ impl Upstream for HttpUpstream {
         };
         let mut request = Request::new(Full::new(Bytes::from(body)));
         *request.method_mut() = Method::POST;
-        *request.uri_mut() = self.url.uri.clone();
+        *request.uri_mut() = url.uri.clone();
         let headers = request.headers_mut();
-        headers.insert(AUTHORIZATION, self.key.header.clone());
+        headers.insert(AUTHORIZATION, key.header.clone());
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT, accept);
 
@@ -457,6 +552,9 @@ mod tests {
         let upstream = HttpUpstream::new(url.clone(), key);
         assert_eq!(upstream.url(), &url);
         assert_eq!(upstream.timeouts(), Timeouts::DEFAULT);
+        let any_channel = kernel::model::ChannelId(String::from("ch-any"));
+        assert!(upstream.has_channel(&any_channel));
+        assert_eq!(upstream.channel_url(&any_channel), Some(&url));
         let debug = format!("{upstream:?}");
         assert!(debug.contains("UpstreamKey(..)"));
         assert!(debug.contains(url.as_str()));
