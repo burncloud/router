@@ -4,9 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{error::Error, fmt::Debug, net::SocketAddr, sync::Arc, time::Duration};
 
-use billing::model::{
-    DiscountVersionId, OfficialPriceVersionId, PricingBasis, SellingPriceVersionId, TokenPrices,
-};
+use billing::model::{HoldId, PricingBasis, SellingPriceVersionId, TokenPrices};
 use billing::ports::Wallet;
 use billing_postgres::PostgresWallet;
 use kernel::model::{
@@ -390,31 +388,55 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
 }
 
 async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
-    let mut lock1 = ok(InstanceLock::try_acquire(url).await)?.ok_or("lock1")?;
-    assert!(lock1.is_held().await);
-    assert!(ok(InstanceLock::try_acquire(url).await)?.is_none());
-    let (_stop1_tx, stop1_rx) = oneshot::channel();
-    let (lost_rx, handle1) = lock1.watch(Duration::from_millis(10), stop1_rx);
-    let pid_q = "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND classid::bigint = $1 AND objid::bigint = $2 AND objsubid = 1";
-    let pid: i32 = sqlx::query_scalar(pid_q)
-        .bind(0x4255_524E_i64)
-        .bind(0x434C_4F55_i64)
-        .fetch_one(&mut *adm)
-        .await?;
-    let _: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
-        .bind(pid)
-        .fetch_one(&mut *adm)
-        .await?;
-    timeout(LIM, lost_rx).await??;
-    timeout(LIM, handle1).await??;
-    let lock2 = ok(InstanceLock::try_acquire(url).await)?.ok_or("lock2")?;
-    let (stop2_tx, stop2_rx) = oneshot::channel();
-    let (_lost2_rx, handle2) = lock2.watch(Duration::from_millis(10), stop2_rx);
-    let _ = stop2_tx.send(());
-    timeout(LIM, handle2).await??;
-    let lock3 = ok(InstanceLock::try_acquire(url).await)?.ok_or("lock3")?;
-    lock3.release().await;
-    Ok(())
+    let schema = format!("il_{}", std::process::id());
+    let create_q = sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}"));
+    sqlx::query(create_q).execute(&mut *adm).await?;
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options=-c%20search_path%3D{schema}");
+    let run: Res = async {
+        let ttl = Duration::from_millis(300);
+        let lock1 = ok(InstanceLock::try_acquire(&scoped, ttl).await)?.ok_or("lock1")?;
+        let guard1 = lock1.guard();
+        assert_eq!(format!("{guard1:?}"), "LeaseGuard(..)");
+        assert!(guard1.is_valid());
+        assert!(lock1.renew().await);
+        assert!(ok(InstanceLock::try_acquire(&scoped, ttl).await)?.is_none());
+        let (_stop1_tx, stop1_rx) = oneshot::channel();
+        let (lost_rx, handle1) = lock1.watch(stop1_rx);
+        let del = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
+        sqlx::query(del).execute(&mut *adm).await?;
+        timeout(LIM, lost_rx).await??;
+        timeout(LIM, handle1).await??;
+        assert!(!guard1.is_valid());
+        let lock2 = ok(InstanceLock::try_acquire(&scoped, ttl).await)?.ok_or("lock2")?;
+        let (stop2_tx, stop2_rx) = oneshot::channel();
+        let (_lost2_rx, handle2) = lock2.watch(stop2_rx);
+        let _ = stop2_tx.send(());
+        timeout(LIM, handle2).await??;
+        let lock3 = ok(InstanceLock::try_acquire(&scoped, ttl).await)?.ok_or("lock3")?;
+        lock3.release().await;
+        let lazy = PgPool::connect_lazy(&scoped)?;
+        let raw = Arc::new(PostgresWallet::new(lazy, SystemClock));
+        let fenced =
+            PersistingWallet::new(raw, ActiveHolds::default(), PendingSettlements::default())
+                .with_lease(guard1);
+        let a = AccountId("x".into());
+        let r = RequestId("rx".into());
+        let k = KeyId("kx".into());
+        let h = HoldId("hx".into());
+        let one = Money {
+            currency: Currency::Usd,
+            minor_units: 1,
+        };
+        assert!(fenced.hold(&a, &r, &k, None, one).await.is_err());
+        assert!(fenced.settle(&a, &r, &h, one, &test_basis(one)).await.is_err());
+        assert!(fenced.release(&a, &r, &h).await.is_err());
+        Ok(())
+    }
+    .await;
+    let drop_q = sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
+    sqlx::query(drop_q).execute(&mut *adm).await?;
+    run
 }
 
 async fn check_persisting_wallet(
@@ -442,6 +464,23 @@ async fn check_persisting_wallet(
     check_pending_outage(live, bp, key, one).await
 }
 
+fn test_basis(one: Money) -> PricingBasis {
+    let p0 = TokenPrices {
+        input: one,
+        cached_input: one,
+        output: one,
+    };
+    PricingBasis {
+        channel: ChannelId("ch-openai".into()),
+        model: ModelId(MODEL.into()),
+        price: SellingPriceVersionId("s1".into()),
+        cost: p0,
+        selling: p0,
+        customer: CustomerType::Cheapest,
+        at: UnixMillis(1),
+    }
+}
+
 async fn check_pending_outage(
     live: &Arc<PostgresWallet<SystemClock>>,
     bp: &PgPool,
@@ -460,23 +499,8 @@ async fn check_pending_outage(
     let tmp_pool = PgPool::connect_lazy_with((*bp.connect_options()).clone());
     tmp_pool.close().await;
     let dead_raw = Arc::new(PostgresWallet::new(tmp_pool, SystemClock));
-    let dead_pw = PersistingWallet::new(dead_raw, active.clone(), pending.clone());
-    let p0 = TokenPrices {
-        input: one,
-        cached_input: one,
-        output: one,
-    };
-    let basis = PricingBasis {
-        selling_price: SellingPriceVersionId("s1".into()),
-        official_price: OfficialPriceVersionId("o1".into()),
-        discount: DiscountVersionId("d1".into()),
-        channel: ChannelId("ch-openai".into()),
-        model: ModelId(MODEL.into()),
-        customer: CustomerType::Cheapest,
-        cost: p0,
-        selling: p0,
-        at: UnixMillis(1),
-    };
+    let dead_pw = PersistingWallet::new(Arc::clone(&dead_raw), active.clone(), pending.clone());
+    let basis = test_basis(one);
     assert!(dead_pw
         .settle(&carol, &r_out, &h_out, one, &basis)
         .await
@@ -488,6 +512,28 @@ async fn check_pending_outage(
     assert_eq!(pending.len(), 1);
     active.remove(&carol, &r_out);
     assert!(active.contains(&carol, &r_out));
+    let live_pw = PersistingWallet::new(Arc::clone(live), active.clone(), pending.clone());
+    let wrong = HoldId("wrong-hold".into());
+    assert!(live_pw
+        .settle(&carol, &r_out, &wrong, one, &basis)
+        .await
+        .is_err());
+    assert_eq!(pending.len(), 1);
+    assert!(active.contains(&carol, &r_out));
+    let cny = Money {
+        currency: Currency::Cny,
+        minor_units: 1,
+    };
+    let r_bad = RequestId("pw-bad".into());
+    assert!(live_pw
+        .settle(&carol, &r_bad, &h_out, cny, &basis)
+        .await
+        .is_err());
+    assert_eq!(pending.len(), 1);
+    let (dtx, drx) = oneshot::channel();
+    let df = pending.spawn_flusher(dead_raw, active.clone(), Duration::from_secs(60), drx);
+    let _ = dtx.send(());
+    assert_eq!(timeout(LIM, df).await??.len(), 1);
     let (ftx, frx) = oneshot::channel();
     let flusher = pending.spawn_flusher(
         Arc::clone(live),
@@ -502,12 +548,16 @@ async fn check_pending_outage(
     })
     .await?;
     let _ = ftx.send(());
-    timeout(LIM, flusher).await??;
+    assert!(timeout(LIM, flusher).await??.is_empty());
     assert!(!active.contains(&carol, &r_out));
     let ctx = ok(live.hold_settlement_context(&carol, &r_out).await)?;
     assert_eq!(ctx.and_then(|c| c.resolved_amount), Some(one));
-    let live_pw = PersistingWallet::new(Arc::clone(live), active.clone(), pending.clone());
-    ok(live_pw.settle(&carol, &r_out, &h_out, one, &basis).await)?;
+    let two = Money {
+        currency: Currency::Usd,
+        minor_units: 2,
+    };
+    ok(live_pw.settle(&carol, &r_out, &h_out, two, &basis).await)?;
+    assert_eq!(ok(live.balance(&carol, Currency::Usd).await)?.minor_units, 0);
     active.insert(carol.clone(), r_out.clone());
     assert!(live_pw
         .settle(&carol, &r_out, &h_out, one, &basis)

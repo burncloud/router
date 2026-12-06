@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use billing::errors::{BillingRejection, WalletError};
 use billing::model::PendingHold;
@@ -17,7 +18,6 @@ use kernel::model::{AccountId, RequestId, UnixMillis};
 use kernel::ports::Clock;
 use runtime::events::{Fault, HoldExpiredReleased, Stage};
 use runtime::ports::Report;
-use sqlx::Connection as _;
 use tokio::task::JoinHandle;
 
 /// 进程内正在执行上游转发的未结束冻结集合（按引用计数跟踪并发调用），避免管理接口或扫描器误释处理中的请求。
@@ -94,57 +94,150 @@ pub async fn connect(database_url: &str) -> Result<PostgresWallet<SystemClock>, 
     Ok(PostgresWallet::new(pool, SystemClock))
 }
 
-const INSTANCE_LOCK_HI: i64 = 0x4255_524E;
-const INSTANCE_LOCK_LO: i64 = 0x434C_4F55;
-const INSTANCE_LOCK_KEY: i64 = (INSTANCE_LOCK_HI << 32) | INSTANCE_LOCK_LO;
-const LOCK_HELD_SQL: &str = "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND classid::bigint = $1 AND objid::bigint = $2 AND objsubid = 1)";
+const CREATE_LEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_instance_lease (id SMALLINT PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL)";
+const ACQUIRE_LEASE_SQL: &str = "INSERT INTO relay_instance_lease (id, holder, expires_at) VALUES (1, $1, clock_timestamp() + make_interval(secs => $2)) ON CONFLICT (id) DO UPDATE SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at WHERE relay_instance_lease.expires_at <= clock_timestamp() RETURNING holder";
+const RENEW_LEASE_SQL: &str = "UPDATE relay_instance_lease SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp()";
+const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 AND holder = $1";
+const MIN_LEASE_STEP: Duration = Duration::from_millis(10);
 
-/// Postgres 会话级咨询锁，强制同一计费库在生产环境仅由单个 `relay-server` 实例独占活跃冻结与扫描器。
+struct LeaseState {
+    valid: AtomicBool,
+    deadline: Mutex<Instant>,
+}
+
+/// 进程内单实例租约有效性与单调截止时间句柄，可在写库前以 O(1) 判定是否仍持有有效租约。
+#[derive(Clone)]
+pub struct LeaseGuard(Arc<LeaseState>);
+
+impl std::fmt::Debug for LeaseGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LeaseGuard(..)")
+    }
+}
+
+impl LeaseGuard {
+    fn new(deadline: Instant) -> Self {
+        Self(Arc::new(LeaseState {
+            valid: AtomicBool::new(true),
+            deadline: Mutex::new(deadline),
+        }))
+    }
+
+    /// 租约尚未被围栏标记失效且当前单调时钟早于本地截止时间时返回 `true`。
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        if !self.0.valid.load(Ordering::SeqCst) {
+            return false;
+        }
+        let deadline = *self.0.deadline.lock().unwrap_or_else(PoisonError::into_inner);
+        Instant::now() < deadline
+    }
+
+    fn extend(&self, deadline: Instant) {
+        *self.0.deadline.lock().unwrap_or_else(PoisonError::into_inner) = deadline;
+    }
+
+    fn invalidate(&self) {
+        self.0.valid.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Postgres 有界租约单实例锁，通过 `relay_instance_lease` 截止时间与本地单调时钟围栏防止新旧实例重叠处置活跃冻结。
 #[derive(Debug)]
-pub struct InstanceLock(sqlx::PgConnection);
+pub struct InstanceLock {
+    pool: sqlx::PgPool,
+    holder: String,
+    ttl: Duration,
+    op_timeout: Duration,
+    guard: LeaseGuard,
+}
 
 impl InstanceLock {
-    /// 尝试获取单实例咨询锁；若已有其他实例持有则返回 `Ok(None)`。
+    /// 生产环境默认单实例租约时长（30 秒）。
+    pub const DEFAULT_TTL: Duration = Duration::from_secs(30);
+
+    /// 按指定租约时长尝试获取单实例租约；若当前已有其他存活实例持有未过期租约则返回 `Ok(None)`。
     ///
     /// # Errors
     ///
-    /// 连接数据库或执行锁语句失败时返回 [`BillingError::Connect`]。
-    pub async fn try_acquire(database_url: &str) -> Result<Option<Self>, BillingError> {
-        let mut conn = sqlx::PgConnection::connect(database_url)
+    /// 连接数据库、建表或执行租约语句失败/超时时返回 [`BillingError::Connect`]。
+    pub async fn try_acquire(
+        database_url: &str,
+        ttl: Duration,
+    ) -> Result<Option<Self>, BillingError> {
+        let ttl = ttl.max(Duration::from_millis(60));
+        let op_timeout = (ttl / 5).clamp(Duration::from_millis(50), Duration::from_secs(5));
+        let pool = tokio::time::timeout(op_timeout, sqlx::PgPool::connect(database_url))
             .await
+            .map_err(|_| BillingError::Connect(sqlx::Error::PoolTimedOut))?
             .map_err(BillingError::Connect)?;
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(INSTANCE_LOCK_KEY)
-            .fetch_one(&mut conn)
+        tokio::time::timeout(op_timeout, sqlx::query(CREATE_LEASE_SQL).execute(&pool))
             .await
+            .map_err(|_| BillingError::Connect(sqlx::Error::PoolTimedOut))?
             .map_err(BillingError::Connect)?;
-        if locked {
-            Ok(Some(Self(conn)))
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let holder = format!("relay-{}-{nanos}", std::process::id());
+        let deadline = Instant::now() + ttl.saturating_sub(op_timeout);
+        let row: Option<String> = tokio::time::timeout(
+            op_timeout,
+            sqlx::query_scalar(ACQUIRE_LEASE_SQL)
+                .bind(&holder)
+                .bind(ttl.as_secs_f64())
+                .fetch_optional(&pool),
+        )
+        .await
+        .map_err(|_| BillingError::Connect(sqlx::Error::PoolTimedOut))?
+        .map_err(BillingError::Connect)?;
+        if row.as_deref() == Some(holder.as_str()) {
+            Ok(Some(Self {
+                pool,
+                holder,
+                ttl,
+                op_timeout,
+                guard: LeaseGuard::new(deadline),
+            }))
         } else {
-            drop(conn.close().await);
+            pool.close().await;
             Ok(None)
         }
     }
 
-    /// 检查当前持锁会话是否存活且仍持有本咨询锁。
-    pub async fn is_held(&mut self) -> bool {
-        sqlx::query_scalar::<_, bool>(LOCK_HELD_SQL)
-            .bind(INSTANCE_LOCK_HI)
-            .bind(INSTANCE_LOCK_LO)
-            .fetch_one(&mut self.0)
-            .await
-            .unwrap_or(false)
+    /// 返回共享的本地租约有效性围栏句柄。
+    #[must_use]
+    pub fn guard(&self) -> LeaseGuard {
+        self.guard.clone()
     }
 
-    /// 按 `interval` 持续监测咨询锁会话；若锁丢失则通过返回的通道发出通知，收到 `stop` 后解锁退出。
+    /// 尝试续约一次（受 `op_timeout` 限制）；成功时更新本地单调截止时间。
+    pub async fn renew(&self) -> bool {
+        let next_deadline = Instant::now() + self.ttl.saturating_sub(self.op_timeout);
+        let res = tokio::time::timeout(
+            self.op_timeout,
+            sqlx::query(RENEW_LEASE_SQL)
+                .bind(&self.holder)
+                .bind(self.ttl.as_secs_f64())
+                .execute(&self.pool),
+        )
+        .await;
+        match res {
+            Ok(Ok(done)) if done.rows_affected() == 1 && Instant::now() < next_deadline => {
+                self.guard.extend(next_deadline);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 周期续约并在续约失败或超时时提前触发本地围栏与丢锁通知；收到 `stop` 可立即中断正在等待的续约并释放租约。
     #[must_use]
     pub fn watch(
-        mut self,
-        interval: Duration,
+        self,
         mut stop: tokio::sync::oneshot::Receiver<()>,
     ) -> (tokio::sync::oneshot::Receiver<()>, JoinHandle<()>) {
         let (lost_tx, lost_rx) = tokio::sync::oneshot::channel();
-        let step = interval.max(Duration::from_millis(1));
+        let step = (self.ttl / 3).max(MIN_LEASE_STEP);
         let handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -154,7 +247,16 @@ impl InstanceLock {
                         return;
                     }
                     () = tokio::time::sleep(step) => {
-                        if !self.is_held().await {
+                        let renewed = tokio::select! {
+                            biased;
+                            _ = &mut stop => {
+                                self.release().await;
+                                return;
+                            }
+                            ok = self.renew() => ok,
+                        };
+                        if !renewed {
+                            self.guard.invalidate();
                             let _ = lost_tx.send(());
                             self.release().await;
                             return;
@@ -166,13 +268,17 @@ impl InstanceLock {
         (lost_rx, handle)
     }
 
-    /// 显式释放咨询锁并关闭连接。
-    pub async fn release(mut self) {
-        let _: Result<bool, _> = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
-            .bind(INSTANCE_LOCK_KEY)
-            .fetch_one(&mut self.0)
-            .await;
-        drop(self.0.close().await);
+    /// 置本地围栏失效并在有界超时内主动删除本实例持有的租约行，随后关闭连接池。
+    pub async fn release(self) {
+        self.guard.invalidate();
+        let _ = tokio::time::timeout(
+            self.op_timeout,
+            sqlx::query(RELEASE_LEASE_SQL)
+                .bind(&self.holder)
+                .execute(&self.pool),
+        )
+        .await;
+        self.pool.close().await;
     }
 }
 
