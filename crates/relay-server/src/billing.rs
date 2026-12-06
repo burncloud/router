@@ -120,7 +120,8 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
         if active.contains(&pending.account, &pending.request) {
             continue;
         }
-        process_inactive_hold(wallet, now, pending, &mut out).await;
+        let outcome = evaluate_inactive_hold(wallet, now, pending).await;
+        record_outcome(&mut out, outcome);
     }
     for alert in &out.alerts {
         dispatch_alert(alert, report);
@@ -128,30 +129,57 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
     Ok(out)
 }
 
-async fn process_inactive_hold<C: Clock + Send + Sync>(
+enum HoldOutcome {
+    Settled,
+    Expired(PendingHold, UnixMillis),
+    KeptPending(Option<ScanAlert>),
+    AlreadyFinalized,
+}
+
+const fn is_overdue_24h(age: u64) -> bool {
+    age > EXPIRE_AGE_MILLIS
+}
+
+fn record_outcome(out: &mut ScanReport, outcome: HoldOutcome) {
+    match outcome {
+        HoldOutcome::Settled => out.settled += 1,
+        HoldOutcome::Expired(pending, released_at) => {
+            out.released_expired += 1;
+            out.alerts.push(ScanAlert::ExpiredReleased {
+                pending,
+                released_at,
+            });
+        }
+        HoldOutcome::KeptPending(alert) => {
+            out.kept_pending += 1;
+            if let Some(alert) = alert {
+                out.alerts.push(alert);
+            }
+        }
+        HoldOutcome::AlreadyFinalized => out.already_finalized += 1,
+    }
+}
+
+async fn evaluate_inactive_hold<C: Clock + Send + Sync>(
     wallet: &PostgresWallet<C>,
     now: UnixMillis,
     pending: PendingHold,
-    out: &mut ScanReport,
-) {
-    let age = now.0.saturating_sub(pending.created_at.0);
-    let overdue_24h = age > EXPIRE_AGE_MILLIS;
+) -> HoldOutcome {
+    let overdue_24h = is_overdue_24h(now.0.saturating_sub(pending.created_at.0));
     let ctx = match wallet
         .hold_settlement_context(&pending.account, &pending.request)
         .await
     {
         Ok(ctx) => ctx,
         Err(err) => {
-            out.kept_pending += 1;
-            out.alerts.push(ScanAlert::LookupFailed {
+            return HoldOutcome::KeptPending(Some(ScanAlert::LookupFailed {
                 pending,
                 detail: format!("{err:?}"),
-            });
-            return;
+            }));
         }
     };
     if let Some((amount, basis)) = ctx.and_then(|c| c.resolved_amount.map(|a| (a, c.basis))) {
-        match wallet
+        return match wallet
             .settle(
                 &pending.account,
                 &pending.request,
@@ -161,54 +189,39 @@ async fn process_inactive_hold<C: Clock + Send + Sync>(
             )
             .await
         {
-            Ok(()) => out.settled += 1,
+            Ok(()) => HoldOutcome::Settled,
             Err(WalletError::Rejected(
                 BillingRejection::AlreadySettled | BillingRejection::AlreadyReleased,
-            )) => out.already_finalized += 1,
+            )) => HoldOutcome::AlreadyFinalized,
             Err(WalletError::Rejected(BillingRejection::OverdraftLimitExceeded)) => {
-                out.kept_pending += 1;
-                out.alerts.push(ScanAlert::SettleOverdraftExceeded {
+                HoldOutcome::KeptPending(Some(ScanAlert::SettleOverdraftExceeded {
                     pending,
                     amount,
                     overdue_24h,
-                });
+                }))
             }
-            Err(err) => {
-                out.kept_pending += 1;
-                out.alerts.push(ScanAlert::SettleFailed {
-                    pending,
-                    amount,
-                    detail: format!("{err:?}"),
-                    overdue_24h,
-                });
-            }
-        }
-        return;
+            Err(err) => HoldOutcome::KeptPending(Some(ScanAlert::SettleFailed {
+                pending,
+                amount,
+                detail: format!("{err:?}"),
+                overdue_24h,
+            })),
+        };
     }
     if !overdue_24h {
-        out.kept_pending += 1;
-        return;
+        return HoldOutcome::KeptPending(None);
     }
     match wallet
         .release_if_unreadable(&pending.account, &pending.request, &pending.hold)
         .await
     {
-        Ok(ReleaseIfUnreadable::Released) => {
-            out.released_expired += 1;
-            out.alerts.push(ScanAlert::ExpiredReleased {
-                pending,
-                released_at: now,
-            });
-        }
-        Ok(ReleaseIfUnreadable::AlreadyResolved) => out.kept_pending += 1,
-        Ok(ReleaseIfUnreadable::AlreadyFinalized) => out.already_finalized += 1,
-        Err(err) => {
-            out.kept_pending += 1;
-            out.alerts.push(ScanAlert::ReleaseFailed {
-                pending,
-                detail: format!("{err:?}"),
-            });
-        }
+        Ok(ReleaseIfUnreadable::Released) => HoldOutcome::Expired(pending, now),
+        Ok(ReleaseIfUnreadable::AlreadyResolved) => HoldOutcome::KeptPending(None),
+        Ok(ReleaseIfUnreadable::AlreadyFinalized) => HoldOutcome::AlreadyFinalized,
+        Err(err) => HoldOutcome::KeptPending(Some(ScanAlert::ReleaseFailed {
+            pending,
+            detail: format!("{err:?}"),
+        })),
     }
 }
 
@@ -313,14 +326,14 @@ mod tests {
     use std::sync::{Mutex, PoisonError};
 
     use billing::model::{HoldId, PendingHold};
-    use billing_postgres::ScanAlert;
+    use billing_postgres::{ScanAlert, ScanReport, EXPIRE_AGE_MILLIS};
     use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
     use relay_gateway::{
         ChannelFailed, Fault, MeterFailed, Report, Shortfall, UsageUnreadableRatio,
     };
     use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
 
-    use super::{dispatch_alert, ActiveHolds};
+    use super::{dispatch_alert, is_overdue_24h, record_outcome, ActiveHolds, HoldOutcome};
 
     #[derive(Default)]
     struct Sink {
@@ -375,6 +388,16 @@ mod tests {
             amount: usd(10),
             created_at: UnixMillis(1),
         };
+        assert!(!is_overdue_24h(EXPIRE_AGE_MILLIS));
+        assert!(is_overdue_24h(EXPIRE_AGE_MILLIS + 1));
+        let mut rep = ScanReport::default();
+        record_outcome(&mut rep, HoldOutcome::Settled);
+        record_outcome(&mut rep, HoldOutcome::AlreadyFinalized);
+        record_outcome(&mut rep, HoldOutcome::KeptPending(None));
+        let exp_out = HoldOutcome::Expired(pending.clone(), UnixMillis(99));
+        record_outcome(&mut rep, exp_out);
+        assert_eq!((rep.settled, rep.already_finalized), (1, 1));
+        assert_eq!((rep.kept_pending, rep.released_expired, rep.alerts.len()), (1, 1, 1));
         let sink = Sink::default();
         for alert in [
             ScanAlert::ExpiredReleased {

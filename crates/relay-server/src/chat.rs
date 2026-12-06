@@ -1149,71 +1149,58 @@ mod tests {
     async fn tracked_wallet_tracks_and_clears_active_holds() {
         use ::billing::ports::Funding;
         use billing_memory::{ManualClock, MemoryWallet};
-        let clock = ManualClock::new(UnixMillis(10));
-        let raw = Arc::new(MemoryWallet::new(clock));
+        let raw = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10))));
         let active = ActiveHolds::default();
         let tracked = TrackedWallet::new(Arc::clone(&raw), active.clone());
-        let cloned = tracked.clone();
-        assert_eq!(format!("{cloned:?}"), "TrackedWallet(..)");
-        let (acct, key) = (AccountId("a".into()), KeyId("k".into()));
+        assert_eq!(format!("{:?}", tracked.clone()), "TrackedWallet(..)");
+        let (a, k) = (AccountId("a".into()), KeyId("k".into()));
         let usd = |minor_units| Money {
             currency: Currency::Usd,
             minor_units,
         };
-        raw.open_account(&acct, Currency::Usd).await.unwrap();
-        raw.credit(&acct, &kernel::model::CreditId("c1".into()), usd(100))
-            .await
-            .unwrap();
-        let bal = tracked.balance(&acct, Currency::Usd).await.unwrap();
+        raw.open_account(&a, Currency::Usd).await.unwrap();
+        let cid = kernel::model::CreditId("c1".into());
+        raw.credit(&a, &cid, usd(100)).await.unwrap();
+        let bal = tracked.balance(&a, Currency::Usd).await.unwrap();
         assert_eq!(bal.minor_units, 100);
-        let r_fail = RequestId("r-fail".into());
-        let bad = tracked.hold(&acct, &r_fail, &key, None, usd(500)).await;
-        assert!(bad.is_err());
-        assert!(!active.contains(&acct, &r_fail));
-        let (r1, r2) = (RequestId("r-1".into()), RequestId("r-2".into()));
-        let h1 = tracked.hold(&acct, &r1, &key, None, usd(40)).await.unwrap();
-        assert!(active.contains(&acct, &r1));
-        assert!(tracked.hold(&acct, &r1, &key, None, usd(40)).await.is_err());
-        assert!(active.contains(&acct, &r1));
-        assert_eq!(tracked.held(&acct, &r1).await.unwrap(), usd(40));
-        let spent = tracked.spent(&key, Currency::Usd, UnixMillis(0)).await;
-        assert_eq!(spent.unwrap(), usd(40));
+        let (rf, r1, r2) = (RequestId("rf".into()), RequestId("r1".into()), RequestId("r2".into()));
+        assert!(tracked.hold(&a, &rf, &k, None, usd(500)).await.is_err());
+        assert!(!active.contains(&a, &rf));
+        let h1 = tracked.hold(&a, &r1, &k, None, usd(40)).await.unwrap();
+        assert!(active.contains(&a, &r1));
+        assert!(tracked.hold(&a, &r1, &k, None, usd(40)).await.is_err());
+        assert!(active.contains(&a, &r1));
+        assert_eq!(tracked.held(&a, &r1).await.unwrap(), usd(40));
+        let spent = tracked.spent(&k, Currency::Usd, UnixMillis(0)).await;
         let open = tracked.open_holds_created_before(UnixMillis(100)).await;
-        assert_eq!(open.unwrap().len(), 1);
-        let prices = TokenPrices {
+        assert_eq!((spent.unwrap(), open.unwrap().len()), (usd(40), 1));
+        let p = TokenPrices {
             input: usd(1),
             cached_input: usd(1),
             output: usd(1),
         };
-        let basis = PricingBasis {
+        let b = PricingBasis {
             channel: ChannelId("ch".into()),
             model: ModelId("m".into()),
             price: SellingPriceVersionId("p".into()),
-            cost: prices,
-            selling: prices,
+            cost: p,
+            selling: p,
             customer: CustomerType::Stable,
             at: UnixMillis(10),
         };
-        let od = tracked
-            .settle(&acct, &r1, &h1, usd(6_000_000_000), &basis)
-            .await;
-        assert!(od.is_err());
-        assert!(active.contains(&acct, &r1));
-        tracked
-            .settle(&acct, &r1, &h1, usd(20), &basis)
-            .await
-            .unwrap();
-        assert!(!active.contains(&acct, &r1));
-        active.insert(acct.clone(), r1.clone());
-        let dup_settle = tracked.settle(&acct, &r1, &h1, usd(20), &basis).await;
-        assert!(dup_settle.is_err());
-        assert!(!active.contains(&acct, &r1));
-        let h2 = tracked.hold(&acct, &r2, &key, None, usd(30)).await.unwrap();
-        assert!(active.contains(&acct, &r2));
-        tracked.release(&acct, &r2, &h2).await.unwrap();
-        assert!(!active.contains(&acct, &r2));
-        active.insert(acct.clone(), r2.clone());
-        assert!(tracked.release(&acct, &r2, &h2).await.is_err());
-        assert!(!active.contains(&acct, &r2));
+        let od = tracked.settle(&a, &r1, &h1, usd(6_000_000_000), &b).await;
+        assert!(od.is_err() && active.contains(&a, &r1));
+        assert!(tracked.settle(&a, &r1, &h1, usd(20), &b).await.is_ok());
+        assert!(!active.contains(&a, &r1));
+        active.insert(a.clone(), r1.clone());
+        assert!(tracked.settle(&a, &r1, &h1, usd(20), &b).await.is_err());
+        assert!(!active.contains(&a, &r1));
+        let h2 = tracked.hold(&a, &r2, &k, None, usd(30)).await.unwrap();
+        assert!(active.contains(&a, &r2));
+        assert!(tracked.release(&a, &r2, &h2).await.is_ok());
+        assert!(!active.contains(&a, &r2));
+        active.insert(a.clone(), r2.clone());
+        assert!(tracked.release(&a, &r2, &h2).await.is_err());
+        assert!(!active.contains(&a, &r2));
     }
 }
