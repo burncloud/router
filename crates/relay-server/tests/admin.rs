@@ -1078,17 +1078,14 @@ async fn check_overdraft_and_active_holds(
     use ErrorCode as E;
     let p = QuoteWire::Priced;
     let alice = AccountId("alice".into());
-    let (key, req_ov, req_lim) = (
-        KeyId("k-ov".into()),
-        RequestId("r-ov".into()),
-        RequestId("r-lim".into()),
-    );
-    let usd_100 = Money {
+    let key = KeyId("k-ov".into());
+    let (req_ov, req_lim) = (RequestId("r-ov".into()), RequestId("r-lim".into()));
+    let u = |minor_units| Money {
         currency: Currency::Usd,
-        minor_units: 100,
+        minor_units,
     };
     let h_lim = wallet
-        .hold(&alice, &req_lim, &key, None, usd_100)
+        .hold(&alice, &req_lim, &key, None, u(100))
         .await
         .map_err(|e| format!("{e:?}"))?;
     let mut lim_wire = sample_hold(&h_lim.0, "r-lim");
@@ -1109,16 +1106,15 @@ async fn check_overdraft_and_active_holds(
     release_err(client, &lim_wire, E::WrongAction).await?;
     settle_err(client, &lim_wire, p(usd_wire(50)), E::AmountChanged).await?;
     let hid = wallet
-        .hold(&alice, &req_ov, &key, None, usd_100)
+        .hold(&alice, &req_ov, &key, None, u(100))
         .await
         .map_err(|e| format!("{e:?}"))?;
     let mut hold = sample_hold(&hid.0, "r-ov");
     hold.amount = usd_wire(100);
     let over = settle_body(hold, p(usd_wire(600)))?;
     let _ = client.ok(SETTLE_HOLD.path, &over).await?;
-    let raw = client
-        .ok(BALANCE.path, r#"{"account":"alice","currency":"USD"}"#)
-        .await?;
+    let alice_q = r#"{"account":"alice","currency":"USD"}"#;
+    let raw = client.ok(BALANCE.path, alice_q).await?;
     let bal: BalanceResponse = serde_json::from_str(&raw)?;
     let want = SignedMoneyWire {
         currency: CurrencyCode::Usd,
@@ -1129,12 +1125,8 @@ async fn check_overdraft_and_active_holds(
     client.err(BALANCE.path, missing, E::NotOpened).await?;
     let (bad_bal, _, _) = client.send(BALANCE.path, Some(&client.auth), "{").await?;
     assert_eq!(bad_bal, 400);
-    let zero = Money {
-        currency: Currency::Usd,
-        minor_units: 0,
-    };
     let od = wallet
-        .hold(&alice, &RequestId("r-od".into()), &key, None, zero)
+        .hold(&alice, &RequestId("r-od".into()), &key, None, u(0))
         .await;
     assert!(od.is_err());
     assert_ledger(pool).await

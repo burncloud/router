@@ -184,6 +184,13 @@ where
         })
     }
 }
+fn hold_ids(hold: &HoldWire) -> (AccountId, RequestId, HoldId) {
+    (
+        AccountId(hold.account.0.clone()),
+        RequestId(hold.request_id.clone()),
+        HoldId(hold.hold_id.clone()),
+    )
+}
 struct PostgresHolds<C> {
     wallet: Arc<PostgresWallet<C>>,
     active: ActiveHolds,
@@ -191,8 +198,8 @@ struct PostgresHolds<C> {
 impl<C: Clock + Send + Sync + 'static> HoldOps for PostgresHolds<C> {
     fn list_open(&self) -> BoxFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
         Box::pin(async move {
-            let open = self
-                .wallet
+            let w = &self.wallet;
+            let open = w
                 .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
                 .await
                 .map_err(|e| map_wallet_error(&e))?;
@@ -201,8 +208,7 @@ impl<C: Clock + Send + Sync + 'static> HoldOps for PostgresHolds<C> {
                 if self.active.contains(&item.account, &item.request) {
                     continue;
                 }
-                let ctx = self
-                    .wallet
+                let ctx = w
                     .hold_settlement_context(&item.account, &item.request)
                     .await
                     .map_err(|_| ErrorCode::Storage)?;
@@ -227,54 +233,43 @@ impl<C: Clock + Send + Sync + 'static> HoldOps for PostgresHolds<C> {
         amount: Money,
     ) -> BoxFuture<'a, Result<(), ErrorCode>> {
         Box::pin(async move {
-            let (acct, req, id) = (
-                AccountId(hold.account.0.clone()),
-                RequestId(hold.request_id.clone()),
-                HoldId(hold.hold_id.clone()),
-            );
+            let (acct, req, id) = hold_ids(hold);
             if self.active.contains(&acct, &req) {
                 return Err(ErrorCode::NotSuspended);
             }
-            let ctx = self
-                .wallet
+            let w = &self.wallet;
+            let ctx = w
                 .hold_settlement_context(&acct, &req)
                 .await
                 .map_err(|_| ErrorCode::Storage)?;
             let basis = ctx.map_or_else(|| admin_settle_basis(hold), |c| c.basis);
-            let committed = self
-                .wallet
+            let committed = w
                 .record_hold_settlement(&acct, &req, &id, amount, &basis)
                 .await
                 .map_err(|e| map_wallet_error(&e))?;
             if committed.resolved_amount != Some(amount) {
                 return Err(ErrorCode::AmountChanged);
             }
-            self.wallet
-                .settle(&acct, &req, &id, amount, &committed.basis)
+            w.settle(&acct, &req, &id, amount, &committed.basis)
                 .await
                 .map_err(|e| map_wallet_error(&e))
         })
     }
     fn release<'a>(&'a self, hold: &'a HoldWire) -> BoxFuture<'a, Result<(), ErrorCode>> {
         Box::pin(async move {
-            let (acct, req, id) = (
-                AccountId(hold.account.0.clone()),
-                RequestId(hold.request_id.clone()),
-                HoldId(hold.hold_id.clone()),
-            );
+            let (acct, req, id) = hold_ids(hold);
             if self.active.contains(&acct, &req) {
                 return Err(ErrorCode::NotSuspended);
             }
-            match self
-                .wallet
+            let w = &self.wallet;
+            let outcome = w
                 .release_if_unreadable(&acct, &req, &id)
                 .await
-                .map_err(|e| map_wallet_error(&e))?
-            {
+                .map_err(|e| map_wallet_error(&e))?;
+            match outcome {
                 ReleaseIfUnreadable::Released => Ok(()),
                 ReleaseIfUnreadable::AlreadyResolved => Err(ErrorCode::WrongAction),
-                ReleaseIfUnreadable::AlreadyFinalized => self
-                    .wallet
+                ReleaseIfUnreadable::AlreadyFinalized => w
                     .release(&acct, &req, &id)
                     .await
                     .map_err(|e| map_wallet_error(&e)),
@@ -287,22 +282,15 @@ struct HoldEndpoints {
     ops: Arc<dyn HoldOps>,
     log: Arc<Mutex<Box<dyn Write + Send>>>,
 }
+type BalFuture<'a> = BoxFuture<'a, Result<BalanceResponse, ErrorCode>>;
 trait BalanceOps: Send + Sync {
-    fn lookup(
-        &self,
-        account: AccountId,
-        currency: Currency,
-    ) -> BoxFuture<'_, Result<BalanceResponse, ErrorCode>>;
+    fn lookup(&self, a: AccountId, c: Currency) -> BalFuture<'_>;
 }
 struct PostgresBalances<C>(Arc<PostgresWallet<C>>);
 impl<C: Clock + Send + Sync + 'static> BalanceOps for PostgresBalances<C> {
-    fn lookup(
-        &self,
-        account: AccountId,
-        currency: Currency,
-    ) -> BoxFuture<'_, Result<BalanceResponse, ErrorCode>> {
+    fn lookup(&self, a: AccountId, c: Currency) -> BalFuture<'_> {
         Box::pin(async move {
-            let res = self.0.balance(&account, currency).await;
+            let res = self.0.balance(&a, c).await;
             BalanceResponse::from_wallet_balance(res, |e| {
                 matches!(e, PostgresError::MissingBalance)
             })
@@ -347,28 +335,21 @@ impl<F, K> AdminServices<F, K> {
     }
     /// 装配 `PostgresWallet` 对应的余额查询与上下文感知挂起冻结接口（自动过滤 `active` 中处理中的请求并保护已确认待补结冻结），日志默认写标准错误。
     #[must_use]
-    pub fn with_postgres_wallet<C>(
+    pub fn with_postgres_wallet<C: Clock + Send + Sync + 'static>(
         self,
         wallet: Arc<PostgresWallet<C>>,
         active: ActiveHolds,
-    ) -> Self
-    where
-        C: Clock + Send + Sync + 'static,
-    {
+    ) -> Self {
         self.with_postgres_wallet_log(wallet, active, io::stderr())
     }
     /// 装配 `PostgresWallet` 对应的余额查询与上下文感知挂起冻结接口，并将结构化操作日志写到指定输出。
     #[must_use]
-    pub fn with_postgres_wallet_log<C, L>(
+    pub fn with_postgres_wallet_log<C: Clock + Send + Sync + 'static, L: Write + Send + 'static>(
         mut self,
         wallet: Arc<PostgresWallet<C>>,
         active: ActiveHolds,
         log: L,
-    ) -> Self
-    where
-        C: Clock + Send + Sync + 'static,
-        L: Write + Send + 'static,
-    {
+    ) -> Self {
         let ops = PostgresHolds {
             wallet: Arc::clone(&wallet),
             active,

@@ -864,33 +864,24 @@ impl LedgerWallet {
             ));
         }
         books.available.insert(account.clone(), next);
-        let avail_acct = LedgerAccount::Available(account.clone());
-        let held_acct = LedgerAccount::Held(account.clone());
-        for (acct, dir, amt) in [
-            (avail_acct, Direction::Debit, extra),
-            (held_acct.clone(), Direction::Credit, extra),
-            (held_acct, Direction::Debit, amount.minor_units),
-            (
-                LedgerAccount::Revenue,
-                Direction::Credit,
-                amount.minor_units,
-            ),
-        ] {
-            let meta = (at, basis.clone());
-            Self::entry_with_basis(books, request, acct, key, dir, amt, meta);
+        let avail = LedgerAccount::Available(account.clone());
+        let held_a = LedgerAccount::Held(account.clone());
+        let postings = [
+            (avail, Direction::Debit, extra),
+            (held_a.clone(), Direction::Credit, extra),
+            (held_a, Direction::Debit, amount.minor_units),
+            (LedgerAccount::Revenue, Direction::Credit, amount.minor_units),
+        ];
+        for (acct, dir, amt) in postings {
+            Self::entry_with_basis(books, request, acct, key, dir, amt, (at, basis.clone()));
         }
-        books.holds.insert(
-            (account.clone(), request.clone()),
-            (
-                key.clone(),
-                id,
-                Hold {
-                    amount: held,
-                    state: HoldState::Settled(amount.minor_units),
-                },
-                created_at,
-            ),
-        );
+        let settled = Hold {
+            amount: held,
+            state: HoldState::Settled(amount.minor_units),
+        };
+        let k = (account.clone(), request.clone());
+        let v = (key.clone(), id, settled, created_at);
+        books.holds.insert(k, v);
         if take_fault(&self.settle_lost_acks) {
             return Err(WalletError::Storage(StoreDown));
         }

@@ -162,7 +162,8 @@ async fn run_upstream(ln: TcpListener, hits: Arc<AtomicUsize>, g: (Rx, Rx), done
     assert!(h.to_ascii_lowercase().contains("accept: application/json"));
     assert!(h.contains(&format!("Bearer {UP_KEY}")) && v["service_tier"] == "default");
     let ns = format!(r#"{{"id":"chatcmpl-ns","choices":[],"usage":{USAGE}}}"#);
-    let ct = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length:";
+    let ct = "HTTP/1.1 200 OK\r\nConnection: close\r\n\
+Content-Type: application/json\r\nContent-Length:";
     s.write_all(format!("{ct} {}\r\n\r\n{ns}", ns.len()).as_bytes())
         .await?;
     s.flush().await?;
@@ -196,17 +197,20 @@ async fn run_upstream(ln: TcpListener, hits: Arc<AtomicUsize>, g: (Rx, Rx), done
         }
     }
     let pd = r#""prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0}"#;
-    let cd = r#""completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}"#;
+    let cd =
+        r#""completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}"#;
     for tokens in [150_u64, 10] {
         let (mut s, _) = ln.accept().await?;
         hits.fetch_add(1, Ordering::SeqCst);
         let _ = read_req(&mut s).await?;
-        let body = format!(
-            r#"{{"id":"chatcmpl-ov","choices":[],"usage":{{"prompt_tokens":0,"completion_tokens":{tokens},"total_tokens":{tokens},{pd},{cd}}}}}"#
+        let u = format!(
+            r#"{{"prompt_tokens":0,"completion_tokens":{tokens},"total_tokens":{tokens},{pd},{cd}}}"#
         );
+        let body = format!(r#"{{"id":"chatcmpl-ov","choices":[],"usage":{u}}}"#);
         s.write_all(format!("{ct} {}\r\n\r\n{body}", body.len()).as_bytes())
             .await?;
         s.flush().await?;
+        drop(s);
     }
     Ok(())
 }
@@ -338,16 +342,23 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         check_channel_wiring(deps, &mc, pools).await?;
         ct.set_customer_type(&alice, CustomerType::Cheapest).await?;
         let active = ActiveHolds::default();
-        let admin = AdminServices::new(Arc::clone(&wallet), Arc::clone(&keys)).with_postgres_wallet(Arc::clone(&wallet), active.clone());
-        let svc = ChatServices::new(Arc::clone(&keys), Arc::clone(&wallet), ad, up, StaticPrices::new(&mc), NoLimitReport, NoLimitReport)
-            .with_listings(list).with_customer_types(ct).with_active_holds(active);
+        let (w_a, k_a) = (Arc::clone(&wallet), Arc::clone(&keys));
+        let admin = AdminServices::new(w_a, k_a)
+            .with_postgres_wallet(Arc::clone(&wallet), active.clone());
+        let (k_c, w_c, pr) = (Arc::clone(&keys), Arc::clone(&wallet), StaticPrices::new(&mc));
+        let svc = ChatServices::new(k_c, w_c, ad, up, pr, NoLimitReport, NoLimitReport)
+            .with_listings(list)
+            .with_customer_types(ct)
+            .with_active_holds(active);
         assert_eq!(format!("{svc:?}"), "TrackedChatServices(..)");
         check_persisting_wallet(svc.wallet(), &alice, &KeyId(issued.key_id.clone())).await?;
         let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let addr = bound.local_addr();
         let (stx, srx) = oneshot::channel::<()>();
         let gw = relay_gateway::RelayGateway::new(svc);
-        let srv = tokio::spawn(bound.serve_chat_with_admin(None, admin, catalog::Routes::new(cat), gw, async move { drop(srx.await); }));
+        let rt = catalog::Routes::new(cat);
+        let stop = async move { drop(srx.await) };
+        let srv = tokio::spawn(bound.serve_chat_with_admin(None, admin, rt, gw, stop));
         let ns = format!(r#"{{"model":"{MODEL}","max_tokens":100,"messages":[{{"role":"user","content":"hi"}}]}}"#);
         let sr = format!(r#"{{"model":"{MODEL}","stream":true,"max_tokens":100,"messages":[{{"role":"user","content":"hi"}}]}}"#);
         check_rejections(addr, &auth, &ns, &hits).await?;
@@ -397,14 +408,10 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
 }
 
 async fn check_instance_lock(url: &str) -> Res {
-    let Some(lock1) = ok(InstanceLock::try_acquire(url).await)? else {
-        return Err("expected first advisory lock".into());
-    };
+    let lock1 = ok(InstanceLock::try_acquire(url).await)?.ok_or("lock1")?;
     assert!(ok(InstanceLock::try_acquire(url).await)?.is_none());
     lock1.release().await;
-    let Some(lock2) = ok(InstanceLock::try_acquire(url).await)? else {
-        return Err("expected re-acquired advisory lock".into());
-    };
+    let lock2 = ok(InstanceLock::try_acquire(url).await)?.ok_or("lock2")?;
     lock2.release().await;
     Ok(())
 }

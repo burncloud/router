@@ -536,19 +536,24 @@ impl<L, P, R> ChatServices<L, P, R> {
         }
     }
 }
+#[derive(Default)]
+struct TaskState {
+    active: AtomicUsize,
+    done: tokio::sync::Notify,
+}
 /// 追踪网关派生的后台转发与结算任务，支持优雅停机时等待已接收请求的计费落库完成。
 #[derive(Clone, Default)]
-pub struct ActiveTasks(Arc<(AtomicUsize, tokio::sync::Notify)>);
+pub struct ActiveTasks(Arc<TaskState>);
 impl fmt::Debug for ActiveTasks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ActiveTasks(..)")
     }
 }
-struct TaskGuard(Arc<(AtomicUsize, tokio::sync::Notify)>);
+struct TaskGuard(Arc<TaskState>);
 impl Drop for TaskGuard {
     fn drop(&mut self) {
-        if self.0 .0.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0 .1.notify_waiters();
+        if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.done.notify_waiters();
         }
     }
 }
@@ -556,8 +561,8 @@ impl ActiveTasks {
     /// 等待全部已派生的网关后台任务结束。
     pub async fn drain(&self) {
         loop {
-            let notified = self.0 .1.notified();
-            if self.0 .0.load(Ordering::SeqCst) == 0 {
+            let notified = self.0.done.notified();
+            if self.0.active.load(Ordering::SeqCst) == 0 {
                 return;
             }
             notified.await;
@@ -565,11 +570,8 @@ impl ActiveTasks {
     }
 }
 impl Spawn for ActiveTasks {
-    fn spawn<F>(&self, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.0 .0.fetch_add(1, Ordering::SeqCst);
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, future: F) {
+        self.0.active.fetch_add(1, Ordering::SeqCst);
         let guard = TaskGuard(Arc::clone(&self.0));
         drop(tokio::spawn(async move {
             let _guard = guard;
@@ -616,20 +618,17 @@ impl Wallet for PersistingWallet {
         amt: Money,
         b: &PricingBasis,
     ) -> PgWOut<()> {
-        match self.raw.record_hold_settlement(a, r, h, amt, b).await {
-            Ok(c) => self.tracked.settle(a, r, h, amt, &c.basis).await,
+        let committed = match self.raw.record_hold_settlement(a, r, h, amt, b).await {
+            Ok(c) => c,
             Err(err) => {
-                if matches!(
-                    err,
-                    WalletError::Rejected(
-                        BillingRejection::AlreadySettled | BillingRejection::AlreadyReleased
-                    )
-                ) {
+                use BillingRejection::{AlreadyReleased, AlreadySettled};
+                if matches!(err, WalletError::Rejected(AlreadySettled | AlreadyReleased)) {
                     self.active.remove(a, r);
                 }
-                Err(err)
+                return Err(err);
             }
-        }
+        };
+        self.tracked.settle(a, r, h, amt, &committed.basis).await
     }
     async fn release(&self, a: &AccountId, r: &RequestId, h: &HoldId) -> PgWOut<()> {
         self.tracked.release(a, r, h).await
