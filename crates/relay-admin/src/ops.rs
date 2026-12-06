@@ -1,8 +1,8 @@
 pub mod model {
-    use crate::{AccountWire, CurrencyCode, ErrorCode, KeyIdWire, MoneyWire};
+    use crate::{AccountWire, CurrencyCode, ErrorCode, KeyIdWire, MoneyWire, SignedMoneyWire};
     use billing::errors::{BillingRejection, WalletError};
     use billing::model::{HoldId, PendingHold};
-    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
     use runtime::errors::ReconcileError;
     use runtime::model::{ReconcileQuote, Suspended};
     use serde::{Deserialize, Serialize};
@@ -16,6 +16,14 @@ pub mod model {
     }
     impl From<Money> for MoneyWire {
         fn from(value: Money) -> Self {
+            Self {
+                currency: value.currency.into(),
+                minor_units: value.minor_units,
+            }
+        }
+    }
+    impl From<SignedMoney> for SignedMoneyWire {
+        fn from(value: SignedMoney) -> Self {
             Self {
                 currency: value.currency.into(),
                 minor_units: value.minor_units,
@@ -40,7 +48,7 @@ pub mod model {
                 BillingRejection::LimitExceeded => Self::LimitExceeded,
                 BillingRejection::CurrencyMismatch => Self::CurrencyMismatch,
                 BillingRejection::HoldNotFound => Self::HoldNotFound,
-                BillingRejection::SettlementExceedsHold => Self::SettlementExceedsHold,
+                BillingRejection::OverdraftLimitExceeded => Self::OverdraftLimitExceeded,
                 BillingRejection::AlreadySettled => Self::AlreadySettled,
                 BillingRejection::AlreadyReleased => Self::AlreadyReleased,
                 BillingRejection::Unbalanced => Self::Unbalanced,
@@ -91,7 +99,7 @@ pub mod model {
     }
     /// 查余额。查询参数对齐 `Wallet::balance`。HTTP 层对尚未开户返回 `ErrorCode::NotOpened`（404），读失败返回 `ErrorCode::Storage`（500），不把未开户或读失败当成 `0`。
     ///
-    /// 注意：`billing::ports::Wallet::balance` 契约仅返回 `Result<Money, WalletError<E>>`（`BillingRejection` 不含 `NotOpened`，读不到余额时返回 `WalletError::Storage`），单靠该 trait 签名无法区分未开户与读失败；调用方需由存储层或具体 `Wallet::Error` 辨别后，经 [`BalanceResponse::from_lookup`] 或 [`BalanceResponse::from_wallet_balance`] 转换。
+    /// 注意：`billing::ports::Wallet::balance` 契约仅返回 `Result<SignedMoney, WalletError<E>>`（`BillingRejection` 不含 `NotOpened`，读不到余额时返回 `WalletError::Storage`），单靠该 trait 签名无法区分未开户与读失败；调用方需由存储层或具体 `Wallet::Error` 辨别后，经 [`BalanceResponse::from_lookup`] 或 [`BalanceResponse::from_wallet_balance`] 转换。
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct BalanceRequest {
@@ -105,21 +113,21 @@ pub mod model {
             (self.account.into(), self.currency.into())
         }
     }
-    /// 余额响应，一笔 `Money`。
+    /// 余额响应，一笔带符号金额 [`SignedMoneyWire`]，允许展示真实负余额且不截断为 0。
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct BalanceResponse {
-        pub amount: MoneyWire,
+        pub amount: SignedMoneyWire,
     }
     impl BalanceResponse {
         /// 把已区分「未开户」的查余额结果转成响应或错误码。
         ///
-        /// `Ok(Some(amount))`（含 `0`）转成 `Ok(BalanceResponse)`；`Ok(None)` 表示尚未开户，返回 `ErrorCode::NotOpened`（404），不把未开户当成 `0`；`Err(error)` 按 `WalletError` 映射，读失败返回 `ErrorCode::Storage`（500）。
+        /// `Ok(Some(amount))`（含 `0` 与负数）转成 `Ok(BalanceResponse)`；`Ok(None)` 表示尚未开户，返回 `ErrorCode::NotOpened`（404），不把未开户当成 `0`；`Err(error)` 按 `WalletError` 映射，读失败返回 `ErrorCode::Storage`（500）。
         ///
         /// # Errors
         /// 尚未开户返回 `ErrorCode::NotOpened`；存储失败返回 `ErrorCode::Storage`；其余钱包业务拒绝按 `ErrorCode::from` 映射。
         pub fn from_lookup<E>(
-            result: Result<Option<Money>, WalletError<E>>,
+            result: Result<Option<SignedMoney>, WalletError<E>>,
         ) -> Result<Self, ErrorCode> {
             match result {
                 Ok(Some(amount)) => Ok(Self::from(amount)),
@@ -134,7 +142,7 @@ pub mod model {
         /// # Errors
         /// `is_not_opened` 判定为未开户时返回 `ErrorCode::NotOpened`；其余存储失败返回 `ErrorCode::Storage`；`WalletError::Rejected` 按对应 `ErrorCode` 返回。
         pub fn from_wallet_balance<E>(
-            result: Result<Money, WalletError<E>>,
+            result: Result<SignedMoney, WalletError<E>>,
             is_not_opened: impl FnOnce(&E) -> bool,
         ) -> Result<Self, ErrorCode> {
             let lookup = match result {
@@ -145,8 +153,8 @@ pub mod model {
             Self::from_lookup(lookup)
         }
     }
-    impl From<Money> for BalanceResponse {
-        fn from(amount: Money) -> Self {
+    impl From<SignedMoney> for BalanceResponse {
+        fn from(amount: SignedMoney) -> Self {
             Self {
                 amount: amount.into(),
             }

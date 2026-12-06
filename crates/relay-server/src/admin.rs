@@ -10,7 +10,7 @@ use ::billing::errors::{BillingRejection, FundingError, FundingRejection, Wallet
 use ::billing::model::{
     Credited, HoldId, Opened, PendingHold, PricingBasis, SellingPriceVersionId, TokenPrices,
 };
-use ::billing::ports::{Funding, Wallet};
+use ::billing::ports::{AccountBalances, Funding, Wallet};
 use ::identity::errors::KeyLifecycleError;
 use ::identity::ports::KeyLifecycle;
 
@@ -23,14 +23,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use kernel::model::{
-    AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, RequestId, UnixMillis,
+    AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, RequestId, SignedMoney,
+    UnixMillis,
 };
 use relay_admin::{
-    AccountWire, CreditRequest, CreditResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
-    IssueKeyRequest, IssueKeyResponse, KeyIdWire, ListHoldsRequest, ListHoldsResponse, MoneyWire,
-    OpenAccountRequest, OpenAccountResponse, QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse,
-    SettleHoldRequest, SettleHoldResponse, SuspendedWire, CREDIT, ISSUE_KEY, LIST_HOLDS,
-    OPEN_ACCOUNT, RELEASE_HOLD, SETTLE_HOLD,
+    AccountWire, BalanceRequest, BalanceResponse, CreditRequest, CreditResponse, CurrencyCode,
+    ErrorBody, ErrorCode, HoldWire, IssueKeyRequest, IssueKeyResponse, KeyIdWire, ListHoldsRequest,
+    ListHoldsResponse, MoneyWire, OpenAccountRequest, OpenAccountResponse, QuoteWire,
+    ReleaseHoldRequest, ReleaseHoldResponse, SettleHoldRequest, SettleHoldResponse, SuspendedWire,
+    BALANCE, CREDIT, ISSUE_KEY, LIST_HOLDS, OPEN_ACCOUNT, RELEASE_HOLD, SETTLE_HOLD,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -181,11 +182,37 @@ struct HoldEndpoints {
     ops: Arc<dyn HoldOps>,
     log: Arc<Mutex<Box<dyn Write + Send>>>,
 }
-/// 管理接口依赖的资金、密钥与可选挂起冻结服务。
+trait BalanceOps: Send + Sync {
+    fn lookup(
+        &self,
+        account: AccountId,
+        currency: Currency,
+    ) -> BoxFuture<'_, Result<Option<SignedMoney>, ErrorCode>>;
+}
+struct AccountBalanceOps<B>(Arc<B>);
+impl<B> BalanceOps for AccountBalanceOps<B>
+where
+    B: AccountBalances + Send + Sync + 'static,
+{
+    fn lookup(
+        &self,
+        account: AccountId,
+        currency: Currency,
+    ) -> BoxFuture<'_, Result<Option<SignedMoney>, ErrorCode>> {
+        Box::pin(async move {
+            self.0
+                .balance(&account, currency)
+                .await
+                .map_err(|_| ErrorCode::Storage)
+        })
+    }
+}
+/// 管理接口依赖的资金、密钥、余额查询与可选挂起冻结服务。
 pub struct AdminServices<F, K> {
     funding: Arc<F>,
     keys: Arc<K>,
     holds: Option<AssertUnwindSafe<HoldEndpoints>>,
+    balances: Option<AssertUnwindSafe<Arc<dyn BalanceOps>>>,
 }
 impl<F, K> Clone for AdminServices<F, K> {
     fn clone(&self) -> Self {
@@ -193,6 +220,10 @@ impl<F, K> Clone for AdminServices<F, K> {
             funding: Arc::clone(&self.funding),
             keys: Arc::clone(&self.keys),
             holds: self.holds.as_ref().map(|h| AssertUnwindSafe(h.0.clone())),
+            balances: self
+                .balances
+                .as_ref()
+                .map(|b| AssertUnwindSafe(Arc::clone(&b.0))),
         }
     }
 }
@@ -209,7 +240,17 @@ impl<F, K> AdminServices<F, K> {
             funding,
             keys,
             holds: None,
+            balances: None,
         }
+    }
+    /// 装配余额查询接口（`POST /admin/v1/balances`）使用的 `AccountBalances` 实现，返回真实带符号余额不截断为 0。
+    #[must_use]
+    pub fn with_balances<B>(mut self, balances: Arc<B>) -> Self
+    where
+        B: AccountBalances + Send + Sync + 'static,
+    {
+        self.balances = Some(AssertUnwindSafe(Arc::new(AccountBalanceOps(balances))));
+        self
     }
     /// 装配挂起冻结管理接口使用的 `Wallet` 实现，操作日志默认写到标准错误。
     #[must_use]
@@ -239,22 +280,29 @@ where
     K: KeyLifecycle + Send + Sync + 'static,
 {
     let holds = services.holds.take().map(|inner| inner.0);
-    let router = Router::new()
+    let balances = services.balances.take().map(|inner| inner.0);
+    let mut router = Router::new()
         .route(OPEN_ACCOUNT.path, post(open_account::<F, K>))
         .route(CREDIT.path, post(credit::<F, K>))
         .route(ISSUE_KEY.path, post(issue_key::<F, K>))
         .with_state(services);
+    if let Some(balances) = balances {
+        router = router.merge(
+            Router::new()
+                .route(BALANCE.path, post(query_balance))
+                .with_state(balances),
+        );
+    }
     if let Some(holds) = holds {
-        router.merge(
+        router = router.merge(
             Router::new()
                 .route(LIST_HOLDS.path, post(list_holds))
                 .route(SETTLE_HOLD.path, post(settle_hold))
                 .route(RELEASE_HOLD.path, post(release_hold))
                 .with_state(holds),
-        )
-    } else {
-        router
+        );
     }
+    router
 }
 async fn open_account<F, K>(State(services): State<AdminServices<F, K>>, body: Bytes) -> Response
 where
@@ -373,6 +421,17 @@ fn log_hold_action(
         drop(out.flush());
     }
 }
+async fn query_balance(State(ops): State<Arc<dyn BalanceOps>>, body: Bytes) -> Response {
+    let Some(request) = decode::<BalanceRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let (account, currency) = request.to_query();
+    match ops.lookup(account, currency).await {
+        Ok(Some(amount)) => json_response(StatusCode::OK, &BalanceResponse::from(amount)),
+        Ok(None) => error_response(ErrorCode::NotOpened),
+        Err(code) => error_response(code),
+    }
+}
 async fn list_holds(State(holds): State<HoldEndpoints>, body: Bytes) -> Response {
     if decode::<ListHoldsRequest>(&body).is_none() {
         return StatusCode::BAD_REQUEST.into_response();
@@ -484,7 +543,7 @@ const fn map_wallet_error<E>(error: &WalletError<E>) -> ErrorCode {
             BillingRejection::LimitExceeded => ErrorCode::LimitExceeded,
             BillingRejection::CurrencyMismatch => ErrorCode::CurrencyMismatch,
             BillingRejection::HoldNotFound => ErrorCode::HoldNotFound,
-            BillingRejection::SettlementExceedsHold => ErrorCode::SettlementExceedsHold,
+            BillingRejection::OverdraftLimitExceeded => ErrorCode::OverdraftLimitExceeded,
             BillingRejection::AlreadySettled => ErrorCode::AlreadySettled,
             BillingRejection::AlreadyReleased => ErrorCode::AlreadyReleased,
             BillingRejection::Unbalanced => ErrorCode::Unbalanced,
@@ -599,7 +658,7 @@ mod tests {
             (R::LimitExceeded, C::LimitExceeded),
             (R::CurrencyMismatch, C::CurrencyMismatch),
             (R::HoldNotFound, C::HoldNotFound),
-            (R::SettlementExceedsHold, C::SettlementExceedsHold),
+            (R::OverdraftLimitExceeded, C::OverdraftLimitExceeded),
             (R::AlreadySettled, C::AlreadySettled),
             (R::AlreadyReleased, C::AlreadyReleased),
             (R::Unbalanced, C::Unbalanced),

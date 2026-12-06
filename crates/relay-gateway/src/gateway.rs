@@ -388,7 +388,7 @@ fn hold_failure<S: Services>(
         }
         WalletError::Rejected(
             reason @ (BillingRejection::HoldNotFound
-            | BillingRejection::SettlementExceedsHold
+            | BillingRejection::OverdraftLimitExceeded
             | BillingRejection::AlreadySettled
             | BillingRejection::AlreadyReleased
             | BillingRejection::Unbalanced

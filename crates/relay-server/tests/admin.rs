@@ -22,14 +22,17 @@ use billing_postgres::PostgresWallet;
 use identity::errors::KeyLifecycleError;
 use identity::model::{IssuedKey, Principal};
 use identity::ports::{ApiKeys, KeyLifecycle};
-use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::model::{
+    AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis,
+};
 use kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
 use kernel::ports::Clock;
 use relay_admin::{
-    AccountWire, CreditResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire, IssueKeyResponse,
-    KeyIdWire, ListHoldsResponse, MoneyWire, OpenAccountResponse, QuoteWire, ReleaseHoldRequest,
-    ReleaseHoldResponse, SettleHoldRequest, SettleHoldResponse, CREDIT, ISSUE_KEY, LIST_HOLDS,
-    OPEN_ACCOUNT, RELEASE_HOLD, SETTLE_HOLD,
+    AccountWire, BalanceResponse, CreditResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
+    IssueKeyResponse, KeyIdWire, ListHoldsResponse, MoneyWire, OpenAccountResponse, QuoteWire,
+    ReleaseHoldRequest, ReleaseHoldResponse, SettleHoldRequest, SettleHoldResponse,
+    SignedMoneyWire, BALANCE, CREDIT, ISSUE_KEY, LIST_HOLDS, OPEN_ACCOUNT, RELEASE_HOLD,
+    SETTLE_HOLD,
 };
 use relay_server::billing::SystemClock;
 use relay_server::identity::{from_pool, KeyService};
@@ -357,7 +360,11 @@ fn w_err<T>() -> std::future::Ready<WOut<T>> {
 
 impl Wallet for FailingBackend {
     type Error = FakeError;
-    fn balance(&self, _: &AccountId, _: Currency) -> impl Future<Output = WOut<Money>> + Send {
+    fn balance(
+        &self,
+        _: &AccountId,
+        _: Currency,
+    ) -> impl Future<Output = WOut<SignedMoney>> + Send {
         w_err()
     }
     fn hold(
@@ -764,7 +771,7 @@ async fn assert_ledger(pool: &PgPool) -> TestResult {
     let row = sqlx::query(funds_sql).fetch_one(pool).await?;
     let funds = vec![CurrencyFunds {
         currency: Currency::Usd,
-        available: unsigned_col(&row, "available")?,
+        available: i128::from(row.get::<i64, _>("available")),
         held: unsigned_col(&row, "held")?,
         revenue: u64::try_from(rev)?,
     }];
@@ -777,7 +784,7 @@ async fn assert_ledger(pool: &PgPool) -> TestResult {
             Ok(AccountFunds {
                 account: AccountId(r.get("account")),
                 currency: parse_currency(&r.get::<String, _>("currency"))?,
-                available: unsigned_col(r, "available")?,
+                available: r.get::<i64, _>("available"),
                 held: unsigned_col(r, "held")?,
             })
         })
@@ -845,7 +852,13 @@ async fn check_hold_rejections(
     release_err(client, &unknown, E::HoldNotFound).await?;
     settle_err(client, &wrong_id, p(usd_wire(60)), E::HoldMismatch).await?;
     release_err(client, &wrong_id, E::HoldMismatch).await?;
-    settle_err(client, hold_1, p(usd_wire(101)), E::SettlementExceedsHold).await?;
+    settle_err(
+        client,
+        hold_1,
+        p(usd_wire(5_000_000_421)),
+        E::OverdraftLimitExceeded,
+    )
+    .await?;
     settle_err(client, hold_1, p(cny_wire(10)), E::CurrencyMismatch).await?;
     settle_err(client, hold_1, QuoteWire::Missing, E::MissingPrice).await?;
     settle_err(client, hold_1, QuoteWire::Zero, E::ZeroPrice).await?;
@@ -936,7 +949,13 @@ fn check_audit_records(
         (miss, "req-missing", rl, None, rej(E::HoldNotFound)),
         (bad, "req-1", st, usd(60), rej(E::HoldMismatch)),
         (bad, "req-1", rl, None, rej(E::HoldMismatch)),
-        (id1, "req-1", st, usd(101), rej(E::SettlementExceedsHold)),
+        (
+            id1,
+            "req-1",
+            st,
+            usd(5_000_000_421),
+            rej(E::OverdraftLimitExceeded),
+        ),
         (id1, "req-1", st, cny(10), rej(E::CurrencyMismatch)),
         (id1, "req-1", st, None, rej(E::MissingPrice)),
         (id1, "req-1", st, None, rej(E::ZeroPrice)),
@@ -1042,6 +1061,7 @@ async fn list_settle_and_release_holds_over_http_with_ledger_conservation() -> T
     let token = secret();
     let log = SharedLog::default();
     let services = AdminServices::new(Arc::clone(&wallet), Arc::clone(&keys))
+        .with_balances(Arc::clone(&wallet))
         .with_wallet_log(Arc::clone(&wallet), log.clone());
     let server = Server::start(Some(load_admin(&token)?), services).await?;
     let client = Client {
@@ -1049,7 +1069,55 @@ async fn list_settle_and_release_holds_over_http_with_ledger_conservation() -> T
         auth: format!("Bearer {token}"),
     };
 
-    let run = run_holds_flow(&client, &wallet, &billing_pool, &now, &log, &token).await;
+    let run = async {
+        run_holds_flow(&client, &wallet, &billing_pool, &now, &log, &token).await?;
+        let alice = AccountId("alice".to_owned());
+        let key = KeyId("k-over".to_owned());
+        let req = RequestId("req-over".to_owned());
+        let hold_id = wallet
+            .hold(
+                &alice,
+                &req,
+                &key,
+                None,
+                Money {
+                    currency: Currency::Usd,
+                    minor_units: 100,
+                },
+            )
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+        let hold = HoldWire {
+            hold_id: hold_id.0,
+            account: AccountWire("alice".to_owned()),
+            request_id: "req-over".to_owned(),
+            key_id: KeyIdWire("k-over".to_owned()),
+            amount: usd_wire(100),
+            created_at: 1_700_000_000_001,
+        };
+        let over = settle_body(hold, QuoteWire::Priced(usd_wire(600)))?;
+        let _ = client.ok(SETTLE_HOLD.path, &over).await?;
+        let bal_raw = client
+            .ok(BALANCE.path, r#"{"account":"alice","currency":"USD"}"#)
+            .await?;
+        let bal: BalanceResponse = serde_json::from_str(&bal_raw)?;
+        assert_eq!(
+            bal.amount,
+            SignedMoneyWire {
+                currency: CurrencyCode::Usd,
+                minor_units: -160,
+            }
+        );
+        client
+            .err(
+                BALANCE.path,
+                r#"{"account":"nobody","currency":"USD"}"#,
+                ErrorCode::NotOpened,
+            )
+            .await?;
+        assert_ledger(&billing_pool).await
+    }
+    .await;
 
     server.stop().await?;
     identity_guard.cleanup().await?;

@@ -993,7 +993,7 @@ mod tests {
             (false, Command::ListHolds, ErrorCode::Storage),
             (false, s()?, ErrorCode::Unauthorized),
             (false, release_cmd("h-1"), ErrorCode::Storage),
-            (true, s()?, ErrorCode::SettlementExceedsHold),
+            (true, s()?, ErrorCode::OverdraftLimitExceeded),
             (true, s()?, ErrorCode::AlreadySettled),
             (true, s()?, ErrorCode::CurrencyMismatch),
             (true, release_cmd("h-1"), ErrorCode::AlreadyReleased),

@@ -450,7 +450,7 @@ fn check_audit(log: &SharedLog, secrets: &[&str], h1: &str, h2: &str) -> TestRes
     });
     let r = |c| serde_json::json!({"status": "rejected", "code": c});
     let want = vec![
-        st("USD", 101, r("settlement_exceeds_hold")),
+        st("USD", 5_000_000_421, r("overdraft_limit_exceeded")),
         st("CNY", 10, r("currency_mismatch")),
         st("USD", 60, serde_json::json!({"status": "ok"})),
         rel,
@@ -534,9 +534,9 @@ where
     cust.err(&["list-holds"], 1, &["401", "unauthorized"])
         .await?;
     cli.err(
-        &[st, &h1.hold_id, "USD", "101"],
+        &[st, &h1.hold_id, "USD", "5000000421"],
         1,
-        &["422", "settlement exceeds hold"],
+        &["422", "overdraft limit exceeded"],
     )
     .await?;
     cli.err(
@@ -771,7 +771,7 @@ async fn assert_pg_ledger(pool: &PgPool) -> TestResult {
             Ok(AccountFunds {
                 account: AccountId(r.get("account")),
                 currency,
-                available: ucol(r, "available")?,
+                available: r.get::<i64, _>("available"),
                 held: ucol(r, "held")?,
             })
         })
@@ -796,7 +796,7 @@ async fn assert_pg_ledger(pool: &PgPool) -> TestResult {
         });
     let funds = vec![CurrencyFunds {
         currency: Currency::Usd,
-        available: usd_acc.clone().map(|a| a.available).sum(),
+        available: usd_acc.clone().map(|a| i128::from(a.available)).sum(),
         held: usd_acc.map(|a| a.held).sum(),
         revenue: u64::try_from(rev)?,
     }];

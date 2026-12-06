@@ -7,10 +7,10 @@ license.workspace = true
 publish.workspace = true
 description = "管理接口的 HTTP 路径、请求与响应类型、错误码。"
 [dependencies]
-billing = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
-identity = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
-kernel = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
-runtime = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
+billing = { git = "https://github.com/burncloud/next", rev = "73c970f6e141bc733ac47d4ec3bbfd6246f6cf68", version = "=0.10.0" }
+identity = { git = "https://github.com/burncloud/next", rev = "73c970f6e141bc733ac47d4ec3bbfd6246f6cf68", version = "=0.10.0" }
+kernel = { git = "https://github.com/burncloud/next", rev = "73c970f6e141bc733ac47d4ec3bbfd6246f6cf68", version = "=0.10.0" }
+runtime = { git = "https://github.com/burncloud/next", rev = "73c970f6e141bc733ac47d4ec3bbfd6246f6cf68", version = "=0.10.0" }
 serde = { version = "=1.0.229", features = ["derive"] }
 thiserror = "=2.0.21"
 [dev-dependencies]

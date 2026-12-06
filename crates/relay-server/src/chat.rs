@@ -31,7 +31,7 @@ use relay_gateway::{
 use relay_gateway::{ReplyBody, Report, RequestIds, Services, Shortfall, Spawn};
 use relay_http::HttpUpstream;
 use relay_openai::{OpenAiChat, PrepareError};
-use runtime::events::{SettlementCapped, UsageUnreadable};
+use runtime::events::{HoldExpiredReleased, SettlementCapped, UsageUnreadable};
 use runtime::{errors::Rejection, model::Reply};
 use serde::Serialize;
 use supply::ports::Listings;
@@ -64,6 +64,7 @@ impl Report for NoLimitReport {
     fn meter_failed(&self, _: &MeterFailed) {}
     fn channel_failed(&self, _: &ChannelFailed) {}
     fn fault(&self, _: &Fault) {}
+    fn hold_expired_released(&self, _: &HoldExpiredReleased) {}
 }
 /// 基于配置表的 USD 整数最小单位（`10^-9`）内存价格源。
 #[derive(Debug, Clone, PartialEq, Eq)]

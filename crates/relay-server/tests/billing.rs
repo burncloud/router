@@ -15,7 +15,7 @@ use billing_memory::ManualClock;
 use billing_postgres::{PostgresError, PostgresWallet};
 use kernel::model::{
     AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
-    UnixMillis,
+    SignedMoney, UnixMillis,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool, Row};
@@ -243,7 +243,7 @@ async fn funds(pool: &PgPool) -> CurrencyFunds {
     .await);
     CurrencyFunds {
         currency: Currency::Usd,
-        available: unsigned(&row, "available"),
+        available: i128::from(row.get::<i64, _>("available")),
         held: unsigned(&row, "held"),
         revenue: u64::try_from(revenue(pool).await).expect("non-negative revenue"),
     }
@@ -262,8 +262,15 @@ fn account_funds(row: &sqlx::postgres::PgRow) -> AccountFunds {
     AccountFunds {
         account: AccountId(row.get("account")),
         currency: currency(&row.get::<String, _>("currency")),
-        available: unsigned(row, "available"),
+        available: row.get::<i64, _>("available"),
         held: unsigned(row, "held"),
+    }
+}
+
+fn signed_usd(minor_units: i64) -> SignedMoney {
+    SignedMoney {
+        currency: Currency::Usd,
+        minor_units,
     }
 }
 
@@ -352,7 +359,10 @@ async fn a_settled_hold_is_written_to_postgres() {
     ok(wallet
         .settle(&account, &request, &hold, usd(20), &test_basis())
         .await);
-    assert_eq!(ok(wallet.balance(&account, Currency::Usd).await), usd(80));
+    assert_eq!(
+        ok(wallet.balance(&account, Currency::Usd).await),
+        signed_usd(80)
+    );
     assert_eq!(hold_state(&pool, &account, &request).await, "settled");
     assert_eq!(revenue(&pool).await, 20);
     assert_ledger(&pool).await;
@@ -374,7 +384,10 @@ async fn a_released_hold_is_written_to_postgres() {
         .await);
     let hold = ok(wallet.hold(&account, &request, &key, None, usd(30)).await);
     ok(wallet.release(&account, &request, &hold).await);
-    assert_eq!(ok(wallet.balance(&account, Currency::Usd).await), usd(100));
+    assert_eq!(
+        ok(wallet.balance(&account, Currency::Usd).await),
+        signed_usd(100)
+    );
     assert_eq!(hold_state(&pool, &account, &request).await, "released");
     assert_eq!(revenue(&pool).await, 0);
     assert_ledger(&pool).await;
@@ -394,7 +407,10 @@ async fn opening_an_account_and_crediting_it_lands_in_postgres() {
         ok(wallet.open_account(&account, Currency::Usd).await),
         Opened::AlreadyOpen
     );
-    assert_eq!(ok(wallet.balance(&account, Currency::Usd).await), usd(0));
+    assert_eq!(
+        ok(wallet.balance(&account, Currency::Usd).await),
+        signed_usd(0)
+    );
     let credit = CreditId(String::from("funding-credit"));
     assert_eq!(
         ok(wallet.credit(&account, &credit, usd(50)).await),
@@ -404,7 +420,10 @@ async fn opening_an_account_and_crediting_it_lands_in_postgres() {
         ok(wallet.credit(&account, &credit, usd(50)).await),
         Credited::AlreadyApplied
     );
-    assert_eq!(ok(wallet.balance(&account, Currency::Usd).await), usd(50));
+    assert_eq!(
+        ok(wallet.balance(&account, Currency::Usd).await),
+        signed_usd(50)
+    );
     assert_eq!(entry_count(&pool).await, 2);
     assert!(matches!(
         wallet

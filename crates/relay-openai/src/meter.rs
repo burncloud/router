@@ -133,6 +133,10 @@ impl UsageMeter for OpenAiMeter {
         }
     }
 
+    fn generated_usage(&self) -> Option<TokenUsage> {
+        None
+    }
+
     fn finish(self) -> Result<TokenUsage, MeterError> {
         if let Some(error) = self.failure {
             return Err(error);
