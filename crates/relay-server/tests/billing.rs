@@ -1,10 +1,10 @@
 #![deny(warnings)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use billing::errors::{FundingError, FundingRejection, WalletError};
+use billing::errors::{BillingRejection, FundingError, FundingRejection, WalletError};
 use billing::model::{
     Credited, Direction, Entry, EntryRef, LedgerAccount, Opened, PricingBasis,
     SellingPriceVersionId, TokenPrices,
@@ -17,6 +17,9 @@ use kernel::model::{
     AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
     UnixMillis,
 };
+use relay_gateway::{ChannelFailed, Fault, MeterFailed, Report, Shortfall, UsageUnreadableRatio};
+use relay_server::billing::{scan_holds_once, spawn_hold_scanner, ActiveHolds};
+use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use tokio::time::timeout;
@@ -457,4 +460,114 @@ async fn drop_cleans_up_schema_when_cleanup_panics() {
     let mut admin = ok(PgConnection::connect(&url).await);
     assert!(!ok(schema_exists(&mut admin, &schema).await));
     ok(admin.close().await);
+}
+
+#[derive(Default)]
+struct ScanLog {
+    expired: Mutex<Vec<HoldExpiredReleased>>,
+    faults: Mutex<Vec<Fault>>,
+}
+
+impl Report for ScanLog {
+    fn usage_unreadable(&self, _: &UsageUnreadable) {}
+    fn usage_unreadable_ratio(&self, _: &UsageUnreadableRatio) {}
+    fn settlement_capped(&self, _: &SettlementCapped, _: Shortfall) {}
+    fn meter_failed(&self, _: &MeterFailed) {}
+    fn channel_failed(&self, _: &ChannelFailed) {}
+    fn fault(&self, event: &Fault) {
+        self.faults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event.clone());
+    }
+    fn hold_expired_released(&self, event: &HoldExpiredReleased) {
+        self.expired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event.clone());
+    }
+}
+
+#[tokio::test]
+async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
+    let Some(url) = database_url() else { return };
+    let t0 = 1_000_u64;
+    let (schema, wallet, pool) = store(&url, t0).await;
+    let acct = AccountId(String::from("scan"));
+    let key = KeyId(String::from("k-scan"));
+    ok(wallet.open_account(&acct, Currency::Usd).await);
+    ok(wallet
+        .credit(&acct, &CreditId(String::from("sc-1")), usd(500))
+        .await);
+    let (r_act, r_exp, r_od) = (
+        RequestId(String::from("req-act")),
+        RequestId(String::from("req-exp")),
+        RequestId(String::from("req-od")),
+    );
+    let _h_act = ok(wallet.hold(&acct, &r_act, &key, None, usd(100)).await);
+    let h_exp = ok(wallet.hold(&acct, &r_exp, &key, None, usd(100)).await);
+    let h_od = ok(wallet.hold(&acct, &r_od, &key, None, usd(100)).await);
+    let active = ActiveHolds::default();
+    assert!(active.insert(acct.clone(), r_act.clone()));
+    assert!(matches!(
+        wallet
+            .settle(&acct, &r_od, &h_od, usd(6_000_000_000), &test_basis())
+            .await,
+        Err(WalletError::Rejected(
+            BillingRejection::OverdraftLimitExceeded
+        ))
+    ));
+    let log = ScanLog::default();
+    let hour = 3_600_000_u64;
+    let r2 = ok(scan_holds_once(&wallet, &active, UnixMillis(t0 + 2 * hour), &log).await);
+    assert_eq!((r2.settled, r2.released), (0, 0));
+    assert_eq!(hold_state(&pool, &acct, &r_exp).await, "open");
+    assert_eq!(
+        log.expired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len(),
+        0
+    );
+    let r25 = ok(scan_holds_once(&wallet, &active, UnixMillis(t0 + 25 * hour), &log).await);
+    assert_eq!((r25.settled, r25.released), (0, 1));
+    assert_eq!(hold_state(&pool, &acct, &r_act).await, "open");
+    assert_eq!(hold_state(&pool, &acct, &r_exp).await, "released");
+    assert_eq!(hold_state(&pool, &acct, &r_od).await, "open");
+    {
+        let exp = log.expired.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(exp.len(), 1);
+        assert_eq!(exp[0].hold, h_exp);
+        let faults = log.faults.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_act)));
+        assert!(faults.iter().any(|f| {
+            f.stage == Stage::Settle
+                && f.request.as_ref() == Some(&r_od)
+                && f.detail.contains("overdraft:6000000000:overdue=true")
+        }));
+    }
+    ok(wallet
+        .credit(&acct, &CreditId(String::from("sc-2")), usd(6_000_000_000))
+        .await);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = spawn_hold_scanner(
+        Arc::new(wallet),
+        active.clone(),
+        ManualClock::new(UnixMillis(t0 + 26 * hour)),
+        ScanLog::default(),
+        Duration::from_millis(10),
+        async move {
+            drop(rx.await);
+        },
+    );
+    ok(timeout(Duration::from_secs(5), async {
+        while hold_state(&pool, &acct, &r_od).await != "settled" {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await);
+    drop(tx.send(()));
+    ok(timeout(Duration::from_secs(5), handle).await);
+    assert_ledger(&pool).await;
+    schema.cleanup().await;
 }
