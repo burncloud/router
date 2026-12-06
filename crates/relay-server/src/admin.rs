@@ -135,6 +135,9 @@ trait HoldOps: Send + Sync {
     ) -> BoxFuture<'a, Result<(), ErrorCode>>;
     fn release<'a>(&'a self, hold: &'a HoldWire) -> BoxFuture<'a, Result<(), ErrorCode>>;
 }
+fn exceeds_held(amount: Money, held: Money) -> bool {
+    amount.currency == held.currency && amount.minor_units > held.minor_units
+}
 struct WalletHolds<W>(Arc<W>);
 impl<W> HoldOps for WalletHolds<W>
 where
@@ -157,23 +160,23 @@ where
             let account = AccountId(hold.account.0.clone());
             let target = RequestId(hold.request_id.clone());
             let id = HoldId(hold.hold_id.clone());
-            let over_held = self.0.held(&account, &target).await.is_ok_and(|held| {
-                amount.currency == held.currency && amount.minor_units > held.minor_units
-            });
-            if over_held {
-                let is_other = |h: &PendingHold| {
-                    h.account == account && h.request == target && h.hold != id
-                };
-                let mismatch = self
-                    .0
-                    .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
-                    .await
-                    .is_ok_and(|open| open.iter().any(is_other));
-                return Err(if mismatch {
-                    ErrorCode::HoldMismatch
-                } else {
-                    ErrorCode::OverdraftLimitExceeded
-                });
+            match self.0.held(&account, &target).await {
+                Ok(held) if exceeds_held(amount, held) => {
+                    let mismatch = self
+                        .0
+                        .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
+                        .await
+                        .map_err(|error| map_wallet_error(&error))?
+                        .into_iter()
+                        .any(|h| h.account == account && h.request == target && h.hold != id);
+                    return Err(if mismatch {
+                        ErrorCode::HoldMismatch
+                    } else {
+                        ErrorCode::OverdraftLimitExceeded
+                    });
+                }
+                Ok(_) | Err(WalletError::Rejected(BillingRejection::HoldNotFound)) => {}
+                Err(error) => return Err(map_wallet_error(&error)),
             }
             let basis = admin_settle_basis(hold);
             self.0
