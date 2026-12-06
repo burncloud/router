@@ -15,6 +15,7 @@ futures-util = { version = "=0.3.34", default-features = false }
 identity = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
 identity-postgres = { git = "https://github.com/burncloud/identity", rev = "6193061e3038e3605ab61fde25aeed833e32ae1f", version = "=0.2.0" }
 kernel = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
+pricing-postgres = { git = "https://github.com/burncloud/pricing", rev = "07010ea519e806227fa3ad62c75e27b37b46e2d9", version = "=0.2.0" }
 relay-admin = { path = "../relay-admin", version = "=0.6.0" }
 relay-gateway = { path = "../relay-gateway", version = "=0.6.0" }
 relay-http = { path = "../relay-http", version = "=0.6.0" }

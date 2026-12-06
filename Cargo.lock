@@ -915,6 +915,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "pricing-guard"
+version = "0.1.0"
+source = "git+https://github.com/burncloud/pricing?rev=07010ea519e806227fa3ad62c75e27b37b46e2d9#07010ea519e806227fa3ad62c75e27b37b46e2d9"
+dependencies = [
+ "billing",
+ "kernel",
+ "thiserror",
+]
+
+[[package]]
+name = "pricing-postgres"
+version = "0.2.0"
+source = "git+https://github.com/burncloud/pricing?rev=07010ea519e806227fa3ad62c75e27b37b46e2d9#07010ea519e806227fa3ad62c75e27b37b46e2d9"
+dependencies = [
+ "billing",
+ "kernel",
+ "pricing-guard",
+ "sqlx",
+ "thiserror",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1083,6 +1105,7 @@ dependencies = [
  "identity",
  "identity-postgres",
  "kernel",
+ "pricing-postgres",
  "relay-admin",
  "relay-gateway",
  "relay-http",
