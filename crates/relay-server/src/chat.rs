@@ -284,6 +284,9 @@ where
         report -> Self::Report : &self.report;
         config -> GatewayConfig : &self.config;
     );
+    fn channel_registered(&self, channel: &ChannelId) -> bool {
+        self.upstream.has_channel(channel)
+    }
 }
 macro_rules! svc_ref {
     ($s:ident; $($f:ident -> $t:ty : $e:expr;)*) => {

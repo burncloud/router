@@ -26,7 +26,7 @@ use kernel::model::{
     AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
 };
 use kernel::ports::Clock;
-use relay_gateway::{GatewayConfig, RelayGateway, Services, UnreadableThreshold};
+use relay_gateway::{CandidateRoute, GatewayConfig, RelayGateway, Services, UnreadableThreshold};
 use router::model::{NoResponse, Prepared, UpstreamReply};
 use router::ports::{Adapter, ByteStream, Upstream, UsageMeter};
 use runtime::events::{
@@ -383,11 +383,15 @@ pub fn chunk(text: &str) -> Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Script {
     Fail,
+    Timeout,
     Reply(u16, Vec<Step>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Unreachable;
+pub enum Unreachable {
+    ConnectFailed,
+    TimedOut,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reset;
@@ -425,6 +429,8 @@ impl ByteStream for ScriptBody {
 pub struct ScriptUpstream {
     pub scripts: Mutex<VecDeque<Script>>,
     pub bodies: Mutex<Vec<(Vec<u8>, bool)>>,
+    pub channels: Mutex<Vec<ChannelId>>,
+    pub no_response_calls: AtomicUsize,
     pub read: Arc<AtomicUsize>,
     pub exhausted: Arc<AtomicBool>,
 }
@@ -443,16 +449,21 @@ impl Upstream for ScriptUpstream {
     type Error = Unreachable;
     type Body = ScriptBody;
 
-    fn no_response(&self, _error: &Unreachable) -> NoResponse {
-        NoResponse::ConnectFailed
+    fn no_response(&self, error: &Unreachable) -> NoResponse {
+        self.no_response_calls.fetch_add(1, Ordering::SeqCst);
+        match error {
+            Unreachable::ConnectFailed => NoResponse::ConnectFailed,
+            Unreachable::TimedOut => NoResponse::TimedOut,
+        }
     }
 
     fn call(
         &self,
-        _channel: &ChannelId,
+        channel: &ChannelId,
         body: Vec<u8>,
         streaming: bool,
     ) -> impl Future<Output = Result<UpstreamReply<ScriptBody>, Unreachable>> + Send {
+        lock(&self.channels).push(channel.clone());
         lock(&self.bodies).push((body, streaming));
         let script = lock(&self.scripts).pop_front();
         let result = match script {
@@ -464,7 +475,8 @@ impl Upstream for ScriptUpstream {
                     exhausted: Arc::clone(&self.exhausted),
                 },
             }),
-            Some(Script::Fail) | None => Err(Unreachable),
+            Some(Script::Timeout) => Err(Unreachable::TimedOut),
+            Some(Script::Fail) | None => Err(Unreachable::ConnectFailed),
         };
         ready(result)
     }
@@ -584,6 +596,9 @@ pub fn gpt_price(input: u64, cached: u64, output: u64) -> u64 {
 #[derive(Debug)]
 pub struct Prices {
     pub table: PriceTable,
+    pub per_channel: Mutex<HashMap<ChannelId, Option<Rate>>>,
+    pub bad_cost_currency: Mutex<Vec<ChannelId>>,
+    pub seen_at: Mutex<Vec<(ChannelId, UnixMillis)>>,
     pub broken: AtomicBool,
     pub loads: AtomicUsize,
 }
@@ -633,6 +648,9 @@ impl Default for Prices {
                     UnixMillis(NOW),
                 ),
             },
+            per_channel: Mutex::new(HashMap::new()),
+            bad_cost_currency: Mutex::new(Vec::new()),
+            seen_at: Mutex::new(Vec::new()),
             broken: AtomicBool::new(false),
             loads: AtomicUsize::new(0),
         }
@@ -650,13 +668,32 @@ impl PriceSource for Prices {
         at: UnixMillis,
     ) -> impl Future<Output = Result<PriceTable, StoreDown>> + Send {
         self.loads.fetch_add(1, Ordering::SeqCst);
+        lock(&self.seen_at).push((channel.clone(), at));
         let result = if self.broken.load(Ordering::SeqCst) {
             Err(StoreDown)
         } else {
-            let mut table = self.table.clone();
-            let rate = table.rates.get(model).copied().unwrap_or(GPT);
-            table.version = sample_version(channel, model, rate, at);
-            Ok(table)
+            let override_rate = lock(&self.per_channel).get(channel).copied();
+            match override_rate {
+                Some(None) => Err(StoreDown),
+                Some(Some(rate)) => {
+                    let mut table = self.table.clone();
+                    table.rates.insert(model.clone(), rate);
+                    table.version = sample_version(channel, model, rate, at);
+                    if lock(&self.bad_cost_currency).contains(channel) {
+                        table.version.cost.cached_input.currency = Currency::Cny;
+                    }
+                    Ok(table)
+                }
+                None => {
+                    let mut table = self.table.clone();
+                    let rate = table.rates.get(model).copied().unwrap_or(GPT);
+                    table.version = sample_version(channel, model, rate, at);
+                    if lock(&self.bad_cost_currency).contains(channel) {
+                        table.version.cost.cached_input.currency = Currency::Cny;
+                    }
+                    Ok(table)
+                }
+            }
         };
         ready(result)
     }
@@ -1209,6 +1246,8 @@ pub struct Stack {
     pub ids: Counter,
     pub report: Recorder,
     pub config: GatewayConfig,
+    pub routes: Mutex<Option<Vec<CandidateRoute>>>,
+    pub unregistered: Mutex<Vec<ChannelId>>,
 }
 
 impl Services for Stack {
@@ -1256,6 +1295,17 @@ impl Services for Stack {
     fn config(&self) -> &GatewayConfig {
         &self.config
     }
+    fn channel_registered(&self, channel: &ChannelId) -> bool {
+        !lock(&self.unregistered).contains(channel)
+    }
+    fn candidate_routes(&self, model: &ModelId) -> Vec<CandidateRoute> {
+        lock(&self.routes).clone().unwrap_or_else(|| {
+            vec![CandidateRoute {
+                channel: ChannelId(String::from("default")),
+                upstream_model: model.clone(),
+            }]
+        })
+    }
 }
 
 pub const BALANCE: u64 = 1_000_000;
@@ -1285,6 +1335,8 @@ pub fn stack_with(limit: Option<KeyLimit>, settings: GatewayConfig) -> RelayGate
         ids: Counter::default(),
         report: Recorder::default(),
         config: settings,
+        routes: Mutex::new(None),
+        unregistered: Mutex::new(Vec::new()),
     })
 }
 

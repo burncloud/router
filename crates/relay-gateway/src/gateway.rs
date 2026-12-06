@@ -4,11 +4,11 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::KeyCap;
-use billing::ports::{Pricing, Wallet};
+use billing::model::{KeyCap, ModelUsage, SellingPriceVersion};
+use billing::ports::{Pricing, Quoted, Wallet};
 use identity::model::{Admission, Principal};
 use identity::ports::{ApiKeys, RateLimiter};
-use kernel::model::{AccountId, ChannelId, Currency, RequestId};
+use kernel::model::{AccountId, ChannelId, Currency, ModelId, Money, RequestId, UnixMillis};
 use kernel::ports::Clock;
 use router::ports::{Adapter, Upstream};
 use runtime::errors::Rejection;
@@ -20,7 +20,7 @@ use crate::channel::{channel, Message, ReplyBody};
 use crate::error::GatewayError;
 use crate::period::since;
 use crate::ratio::{UnreadableThreshold, Watch};
-use crate::task::{relay, Job};
+use crate::task::{relay, Job, PricedCandidate};
 
 /// `Idempotency-Key` 的最大字节数。
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
@@ -34,6 +34,13 @@ pub struct GatewayConfig {
     pub retry_delay: Duration,
     /// 已决次数和读不出用量的比例。默认是 `UnreadableThreshold::DEFAULT`。
     pub unreadable_threshold: UnreadableThreshold,
+}
+
+/// 供网关按顺序尝试的单条候选渠道路由。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CandidateRoute {
+    pub channel: ChannelId,
+    pub upstream_model: ModelId,
 }
 
 /// 编排用到的全部端口。实现方把各个实现放进一个结构体里交给 [`RelayGateway`]。
@@ -60,6 +67,19 @@ pub trait Services: Send + Sync + 'static {
     fn ids(&self) -> &Self::Ids;
     fn report(&self) -> &Self::Report;
     fn config(&self) -> &GatewayConfig;
+
+    /// 判断 `channel` 是否已在上游登记；未登记渠道按内部失败记 `Fault`，不调用 `Upstream::no_response`，也不发 `ChannelFailed`。
+    fn channel_registered(&self, _channel: &ChannelId) -> bool {
+        true
+    }
+
+    /// 返回按尝试顺序排列的候选渠道列表；未覆盖时退回单渠道 `"default"` 占位。
+    fn candidate_routes(&self, model: &ModelId) -> Vec<CandidateRoute> {
+        vec![CandidateRoute {
+            channel: ChannelId(String::from("default")),
+            upstream_model: model.clone(),
+        }]
+    }
 }
 
 type AdapterError<S> = <<S as Services>::Adapter as Adapter>::Error;
@@ -160,6 +180,78 @@ impl<S: Services> RelayGateway<S> {
             Some(_) => Err(GatewayError::InvalidIdempotencyKey),
         }
     }
+
+    async fn price_candidates(
+        &self,
+        principal: &Principal,
+        limit: &ModelUsage,
+        at: UnixMillis,
+    ) -> Result<(Money, Vec<PricedCandidate<S>>), Failure<S>> {
+        let services = &*self.services;
+        let routes = services.candidate_routes(&limit.model);
+        let mut candidates = Vec::with_capacity(routes.len());
+        let mut max_minor: u64 = 0;
+        let mut last_error: Option<Failure<S>> = None;
+        for route in routes {
+            let prices = match services
+                .prices()
+                .snapshot(&route.channel, &limit.model, at)
+                .await
+            {
+                Ok(prices) => prices,
+                Err(error) => {
+                    self.fault(Stage::Prices, Some(principal), &error);
+                    last_error = Some(GatewayError::PricesUnavailable);
+                    continue;
+                }
+            };
+            let quoted = match prices.price(limit) {
+                Ok(quoted) => quoted,
+                Err(error) => {
+                    self.fault(Stage::Prices, Some(principal), &"pricing failed");
+                    last_error = Some(GatewayError::Price(error));
+                    continue;
+                }
+            };
+            if quoted.currency != Currency::Usd || !all_usd(prices.version()) {
+                self.fault(Stage::Prices, Some(principal), &"unsupported currency");
+                last_error = Some(GatewayError::UnsupportedCurrency);
+                continue;
+            }
+            if quoted.minor_units == 0 {
+                self.fault(Stage::Prices, Some(principal), &"zero price");
+                last_error = Some(GatewayError::ZeroPrice);
+                continue;
+            }
+            max_minor = max_minor.max(quoted.minor_units);
+            candidates.push(PricedCandidate {
+                channel: route.channel,
+                upstream_model: route.upstream_model,
+                prices,
+            });
+        }
+        if candidates.is_empty() {
+            return Err(last_error.unwrap_or(GatewayError::PricesUnavailable));
+        }
+        let held = Money {
+            currency: Currency::Usd,
+            minor_units: max_minor,
+        };
+        Ok((held, candidates))
+    }
+}
+
+fn all_usd(version: &SellingPriceVersion) -> bool {
+    [
+        version.cost.input,
+        version.cost.cached_input,
+        version.cost.output,
+        version.selling.input,
+        version.selling.cached_input,
+        version.selling.output,
+    ]
+    .iter()
+    .all(|money| money.currency == Currency::Usd)
 }
 
 fn valid_idempotency_key(key: &str) -> bool {
@@ -216,25 +308,9 @@ impl<S: Services> Gateway for RelayGateway<S> {
             .prepare(body)
             .map_err(GatewayError::Prepare)?;
         let at = services.clock().now();
-        let target_channel = ChannelId(String::from("default"));
-        let prices = match services
-            .prices()
-            .snapshot(&target_channel, &prepared.limit.model, at)
-            .await
-        {
-            Ok(prices) => prices,
-            Err(error) => {
-                self.fault(Stage::Prices, Some(&principal), &error);
-                return Err(GatewayError::PricesUnavailable);
-            }
-        };
-        let held = prices.price(&prepared.limit).map_err(GatewayError::Price)?;
-        if held.currency != Currency::Usd {
-            return Err(GatewayError::UnsupportedCurrency);
-        }
-        if held.minor_units == 0 {
-            return Err(GatewayError::ZeroPrice);
-        }
+        let (held, candidates) = self
+            .price_candidates(&principal, &prepared.limit, at)
+            .await?;
         let account: &AccountId = &principal.account;
         let hold_id = match services
             .wallet()
@@ -260,14 +336,12 @@ impl<S: Services> Gateway for RelayGateway<S> {
                 request,
                 hold_id,
                 held,
-                upstream_model: prepared.limit.model.clone(),
                 model: prepared.limit.model,
-                channel: target_channel,
                 at,
                 upstream_body: prepared.upstream_body,
                 streaming,
                 meter: prepared.meter,
-                prices,
+                candidates,
             },
             sender,
         ));
