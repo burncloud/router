@@ -166,17 +166,6 @@ async fn try_candidates<S: Services>(
     let mut no_response_attempts: u32 = 0;
     let mut last_no_response: Option<String> = None;
     for candidate in candidates {
-        if !services.channel_registered(&candidate.channel) {
-            fault(
-                services,
-                Stage::Upstream,
-                principal,
-                request,
-                1,
-                &format!("unregistered channel: {}", candidate.channel.0),
-            );
-            continue;
-        }
         let Ok(rewritten) = services
             .adapter()
             .rewrite_model(upstream_body, &candidate.upstream_model)

@@ -1157,7 +1157,10 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
             ChannelId(String::from("ch-cny-cost")),
             Some(usd_rate(5, 1, 20)),
         );
-        map.insert(ChannelId(String::from("ch-unreg")), Some(usd_rate(1, 1, 5)));
+        map.insert(
+            ChannelId(String::from("ch-unreg")),
+            Some(usd_rate(500, 100, 5000)),
+        );
         map.insert(ChannelId(String::from("ch-ok")), Some(usd_rate(2, 1, 10)));
     }
     lock(&gateway.services().prices.bad_cost_currency).push(ChannelId(String::from("ch-cny-cost")));
@@ -1170,6 +1173,7 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
     let _ = drain(&mut reply.body);
     gateway.services().threads.join();
     assert_eq!(reply.status, 200);
+    assert_eq!(holds(&gateway)[0].1.amount, usd(3 * 2 + MAX_OUTPUT * 10));
     assert_eq!(
         *lock(&gateway.services().upstream.channels),
         [ChannelId(String::from("ch-ok"))]
@@ -1204,6 +1208,26 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
         GatewayError::PricesUnavailable
     );
     assert_eq!(holds(&empty), []);
+}
+
+#[test]
+fn all_unregistered_channels_fail_without_holding() {
+    let only_unreg = stack();
+    *lock(&only_unreg.services().routes) = Some(vec![route("ch-unreg", "m3")]);
+    lock(&only_unreg.services().unregistered).push(ChannelId(String::from("ch-unreg")));
+    assert_eq!(
+        call(&only_unreg, Some("req-unreg"), "gpt").unwrap_err(),
+        GatewayError::Upstream
+    );
+    assert_eq!(holds(&only_unreg), []);
+    assert_eq!(
+        only_unreg
+            .services()
+            .upstream
+            .no_response_calls
+            .load(Ordering::SeqCst),
+        0
+    );
 }
 
 #[test]
@@ -1287,7 +1311,10 @@ fn zero_cached_input_selling_price_is_allowed_and_billed_at_input_rate() {
     assert_eq!(reply.status, 200);
     assert_eq!(gateway.services().report.events(), []);
     let expected_cost = 3 * 5 + 2 * 5 + 4 * 10;
-    assert_eq!(holds(&gateway)[0].1.state, HoldState::Settled(expected_cost));
+    assert_eq!(
+        holds(&gateway)[0].1.state,
+        HoldState::Settled(expected_cost)
+    );
 }
 
 #[test]
