@@ -8,7 +8,7 @@ use billing::model::KeyCap;
 use billing::ports::{Pricing, Wallet};
 use identity::model::{Admission, Principal};
 use identity::ports::{ApiKeys, RateLimiter};
-use kernel::model::{AccountId, Currency, RequestId};
+use kernel::model::{AccountId, ChannelId, Currency, RequestId};
 use kernel::ports::Clock;
 use router::ports::{Adapter, Upstream};
 use runtime::errors::Rejection;
@@ -191,7 +191,8 @@ fn hold_failure<S: Services>(
             | BillingRejection::AlreadyReleased
             | BillingRejection::Unbalanced
             | BillingRejection::Overflow
-            | BillingRejection::HoldMismatch),
+            | BillingRejection::HoldMismatch
+            | BillingRejection::UnsupportedCurrency),
         ) => Some(GatewayError::Billing(*reason)),
         WalletError::Storage(_) => None,
     }
@@ -214,7 +215,9 @@ impl<S: Services> Gateway for RelayGateway<S> {
             .adapter()
             .prepare(body)
             .map_err(GatewayError::Prepare)?;
-        let prices = match services.prices().snapshot().await {
+        let at = services.clock().now();
+        let channel = ChannelId(String::from("default"));
+        let prices = match services.prices().snapshot(&channel, &prepared.limit.model, at).await {
             Ok(prices) => prices,
             Err(error) => {
                 self.fault(Stage::Prices, Some(&principal), &error);
@@ -254,6 +257,8 @@ impl<S: Services> Gateway for RelayGateway<S> {
                 hold_id,
                 held,
                 model: prepared.limit.model,
+                channel,
+                at,
                 upstream_body: prepared.upstream_body,
                 streaming,
                 meter: prepared.meter,

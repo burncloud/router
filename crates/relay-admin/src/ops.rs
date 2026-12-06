@@ -46,6 +46,7 @@ pub mod model {
                 BillingRejection::Unbalanced => Self::Unbalanced,
                 BillingRejection::Overflow => Self::Overflow,
                 BillingRejection::HoldMismatch => Self::HoldMismatch,
+                BillingRejection::UnsupportedCurrency => Self::UnsupportedCurrency,
             }
         }
     }
@@ -246,8 +247,8 @@ pub mod model {
     impl From<Suspended> for SuspendedWire {
         fn from(value: Suspended) -> Self {
             match value {
-                Suspended::UsageUnreadable(hold) => Self::UsageUnreadable(hold.into()),
-                Suspended::SettleUnfinished { pending, amount } => Self::SettleUnfinished {
+                Suspended::UsageUnreadable { pending, .. } => Self::UsageUnreadable(pending.into()),
+                Suspended::SettleUnfinished { pending, amount, .. } => Self::SettleUnfinished {
                     hold: pending.into(),
                     amount: amount.into(),
                 },

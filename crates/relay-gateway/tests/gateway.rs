@@ -742,10 +742,29 @@ fn pending_hold_is_listed_with_the_hold_id() {
             &pending.request,
             &pending.hold,
             pending.amount,
+            &support::sample_basis(),
         )),
         Ok(())
     );
     settled(&gateway, HELD);
+}
+
+#[test]
+fn settle_passes_pricing_basis_from_snapshot_version() {
+    let gateway = stack();
+    gateway
+        .services()
+        .upstream
+        .push(Script::Reply(200, vec![chunk("usage:3,1,2"), chunk("done")]));
+    let mut reply = call(&gateway, Some("req-basis"), "gpt").unwrap();
+    let _body = drain(&mut reply.body);
+    gateway.services().spawner.join();
+    let bases = gateway.services().wallet.settled_bases();
+    assert!(!bases.is_empty());
+    let expected = support::sample_basis();
+    for basis in bases {
+        assert_eq!(basis, expected);
+    }
 }
 
 #[test]

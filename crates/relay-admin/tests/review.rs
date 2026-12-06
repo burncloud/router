@@ -105,6 +105,7 @@ mod cases {
                         minor_units: 8,
                     },
                     at: UnixMillis(3),
+                    basis: None,
                 },
                 line(),
                 LINE,
@@ -120,6 +121,7 @@ mod cases {
                         minor_units: 5,
                     },
                     at: UnixMillis(9),
+                    basis: None,
                 },
                 LedgerLine {
                     reference: EntryRefWire::Request("r".to_owned()),
@@ -145,6 +147,7 @@ mod cases {
                         minor_units: 12,
                     },
                     at: UnixMillis(10),
+                    basis: None,
                 },
                 LedgerLine {
                     reference: EntryRefWire::Request("r2".to_owned()),
@@ -170,6 +173,7 @@ mod cases {
                         minor_units: 20,
                     },
                     at: UnixMillis(11),
+                    basis: None,
                 },
                 LedgerLine {
                     reference: EntryRefWire::Credit("c2".to_owned()),
