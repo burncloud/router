@@ -17,7 +17,7 @@ use billing::errors::{BillingRejection, WalletError};
 use billing::model::{
     Direction, DiscountVersionId, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, ModelUsage,
     OfficialPriceVersionId, PendingHold, PricingBasis, SellingPriceVersion, SellingPriceVersionId,
-    TokenPrices, TokenUsage, DEFAULT_USD_OVERDRAFT_LIMIT,
+    TokenPrices, TokenUsage,
 };
 use billing::ports::{Pricing, Quoted, Wallet};
 use identity::model::{Admission, KeyLimit, Principal, RequestsPerMinute};
@@ -131,7 +131,6 @@ pub enum Event {
     MeterFailed(MeterFailed),
     ChannelFailed(ChannelFailed),
     Fault(Fault),
-    HoldExpiredReleased(HoldExpiredReleased),
 }
 
 #[derive(Debug, Default)]
@@ -170,9 +169,7 @@ impl Report for Recorder {
         lock(&self.events).push(Event::Fault(fault.clone()));
     }
 
-    fn hold_expired_released(&self, event: &HoldExpiredReleased) {
-        lock(&self.events).push(Event::HoldExpiredReleased(event.clone()));
-    }
+    fn hold_expired_released(&self, _: &HoldExpiredReleased) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -732,8 +729,8 @@ pub struct Hold {
 
 #[derive(Debug, Default)]
 struct Books {
-    available: HashMap<AccountId, i128>,
-    deposits: i128,
+    available: HashMap<AccountId, u64>,
+    deposits: u64,
     holds: HashMap<(AccountId, RequestId), (KeyId, HoldId, Hold, UnixMillis)>,
     entries: Vec<Entry>,
 }
@@ -776,21 +773,19 @@ fn take_fault(counter: &AtomicU32) -> bool {
 impl LedgerWallet {
     pub fn deposit(&self, account: &str, minor_units: u64) {
         let mut books = lock(&self.books);
-        let delta = i128::from(minor_units);
         *books
             .available
             .entry(AccountId(account.to_owned()))
-            .or_insert(0) += delta;
-        books.deposits += delta;
+            .or_insert(0) += minor_units;
+        books.deposits += minor_units;
     }
 
     pub fn available(&self, account: &str) -> u64 {
-        let raw = lock(&self.books)
+        lock(&self.books)
             .available
             .get(&AccountId(account.to_owned()))
             .copied()
-            .unwrap_or(0);
-        u64::try_from(raw).unwrap_or(0)
+            .unwrap_or(0)
     }
 
     pub fn holds(&self) -> Vec<(RequestId, Hold)> {
@@ -826,7 +821,7 @@ impl LedgerWallet {
             .map(|entry| entry.amount.minor_units)
             .sum();
         assert_eq!(debits, credits);
-        let available: i128 = books.available.values().sum();
+        let available: u64 = books.available.values().sum();
         let held: u64 = books
             .holds
             .values()
@@ -834,10 +829,7 @@ impl LedgerWallet {
             .map(|(_, _, hold, _)| hold.amount.minor_units)
             .sum();
         let revenue = sum(&books.entries, &LedgerAccount::Revenue, Direction::Credit);
-        assert_eq!(
-            available + i128::from(held) + i128::from(revenue),
-            books.deposits
-        );
+        assert_eq!(available + held + revenue, books.deposits);
     }
 
     pub fn settled_bases(&self) -> Vec<PricingBasis> {
@@ -846,50 +838,6 @@ impl LedgerWallet {
             .iter()
             .filter_map(|entry| entry.basis.clone())
             .collect()
-    }
-
-    fn settle_over_hold(
-        &self,
-        books: &mut Books,
-        ids: (&AccountId, &RequestId, &KeyId, HoldId),
-        details: (Money, Money, UnixMillis, u64, &PricingBasis),
-    ) -> Result<(), WalletError<StoreDown>> {
-        let (account, request, key, id) = ids;
-        let (held, amount, created_at, at, basis) = details;
-        let extra = amount.minor_units - held.minor_units;
-        let next = books.available.get(account).copied().unwrap_or(0) - i128::from(extra);
-        if next < -i128::from(DEFAULT_USD_OVERDRAFT_LIMIT) {
-            return Err(WalletError::Rejected(
-                BillingRejection::OverdraftLimitExceeded,
-            ));
-        }
-        books.available.insert(account.clone(), next);
-        let avail = LedgerAccount::Available(account.clone());
-        let held_a = LedgerAccount::Held(account.clone());
-        let postings = [
-            (avail, Direction::Debit, extra),
-            (held_a.clone(), Direction::Credit, extra),
-            (held_a, Direction::Debit, amount.minor_units),
-            (
-                LedgerAccount::Revenue,
-                Direction::Credit,
-                amount.minor_units,
-            ),
-        ];
-        for (acct, dir, amt) in postings {
-            Self::entry_with_basis(books, request, acct, key, dir, amt, (at, basis.clone()));
-        }
-        let settled = Hold {
-            amount: held,
-            state: HoldState::Settled(amount.minor_units),
-        };
-        let k = (account.clone(), request.clone());
-        let v = (key.clone(), id, settled, created_at);
-        books.holds.insert(k, v);
-        if take_fault(&self.settle_lost_acks) {
-            return Err(WalletError::Storage(StoreDown));
-        }
-        Ok(())
     }
 
     fn entry(
@@ -1009,7 +957,7 @@ impl Wallet for LedgerWallet {
                 }
             }
             let available = books.available.get(account).copied().unwrap_or(0);
-            if available < i128::from(amount.minor_units) {
+            if available < amount.minor_units {
                 return Err(WalletError::Rejected(BillingRejection::InsufficientBalance));
             }
             let serial = self.next_hold.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1021,7 +969,7 @@ impl Wallet for LedgerWallet {
             };
             books
                 .available
-                .insert(account.clone(), available - i128::from(amount.minor_units));
+                .insert(account.clone(), available - amount.minor_units);
             books.holds.insert(
                 hold_key,
                 (
@@ -1095,14 +1043,12 @@ impl Wallet for LedgerWallet {
                 }
             }
             if amount.minor_units > hold.amount.minor_units {
-                return self.settle_over_hold(
-                    &mut books,
-                    (account, request, &key, id),
-                    (hold.amount, amount, created_at, at, basis),
-                );
+                return Err(WalletError::Rejected(
+                    BillingRejection::OverdraftLimitExceeded,
+                ));
             }
             let refund = hold.amount.minor_units - amount.minor_units;
-            *books.available.entry(account.clone()).or_insert(0) += i128::from(refund);
+            *books.available.entry(account.clone()).or_insert(0) += refund;
             books.holds.insert(
                 (account.clone(), request.clone()),
                 (
@@ -1185,8 +1131,7 @@ impl Wallet for LedgerWallet {
                     return Err(WalletError::Rejected(BillingRejection::AlreadyReleased))
                 }
             }
-            *books.available.entry(account.clone()).or_insert(0) +=
-                i128::from(hold.amount.minor_units);
+            *books.available.entry(account.clone()).or_insert(0) += hold.amount.minor_units;
             books.holds.insert(
                 (account.clone(), request.clone()),
                 (
