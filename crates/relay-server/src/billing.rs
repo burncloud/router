@@ -209,6 +209,9 @@ async fn cleanup_lease_once(
         .to_string();
     let res = tokio::time::timeout_at(deadline, async {
         let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("SELECT set_config('statement_timeout', $1, true)")
             .bind(&stmt_ms)
             .execute(&mut *tx)
@@ -234,21 +237,23 @@ async fn cleanup_lease(
     limit: Duration,
     retry_budget: Duration,
 ) {
-    if cleanup_lease_once(&pool, xact_key, &holder, limit).await || retry_budget.is_zero() {
-        let _ = tokio::time::timeout(limit, pool.close()).await;
-        return;
-    }
-    let until = tokio::time::Instant::now() + retry_budget;
+    let until = tokio::time::Instant::now() + limit.saturating_add(retry_budget);
     let pause = (limit / 2).max(Duration::from_millis(20));
-    drop(tokio::spawn(async move {
-        while tokio::time::Instant::now() < until {
-            tokio::time::sleep(pause).await;
-            if cleanup_lease_once(&pool, xact_key, &holder, limit).await {
-                break;
-            }
+    loop {
+        let rem = until.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() || cleanup_lease_once(&pool, xact_key, &holder, rem.min(limit)).await {
+            break;
         }
-        let _ = tokio::time::timeout(limit, pool.close()).await;
-    }));
+        let rem = until.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        tokio::time::sleep(pause.min(rem)).await;
+    }
+    let close_rem = until.saturating_duration_since(tokio::time::Instant::now());
+    if !close_rem.is_zero() {
+        let _ = tokio::time::timeout(close_rem, pool.close()).await;
+    }
 }
 
 async fn acquire_lease_row(
@@ -922,18 +927,66 @@ mod tests {
         sqlx::query(CREATE_LEASE_SQL).execute(&pool).await.unwrap();
         let xact_key = schema_lock_key(&schema);
         let holder = String::from("delayed-holder");
-        let mut tx = pool.begin().await.unwrap();
+        let rr_pool = sqlx::postgres::PgPoolOptions::new()
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                    )
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            })
+            .connect(&scoped)
+            .await
+            .unwrap();
+        let mut tx1 = pool.begin().await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(xact_key)
-            .execute(&mut *tx)
+            .execute(&mut *tx1)
             .await
             .unwrap();
         sqlx::query(ACQUIRE_LEASE_SQL)
             .bind(&holder)
             .bind(30.0_f64)
-            .execute(&mut *tx)
+            .execute(&mut *tx1)
             .await
             .unwrap();
+        let commit1 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tx1.commit().await.unwrap();
+        });
+        cleanup_lease(
+            rr_pool,
+            xact_key,
+            holder.clone(),
+            Duration::from_millis(400),
+            Duration::ZERO,
+        )
+        .await;
+        commit1.await.unwrap();
+        let rows1: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM relay_instance_lease")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows1, 0);
+        let mut tx2 = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(xact_key)
+            .execute(&mut *tx2)
+            .await
+            .unwrap();
+        sqlx::query(ACQUIRE_LEASE_SQL)
+            .bind(&holder)
+            .bind(30.0_f64)
+            .execute(&mut *tx2)
+            .await
+            .unwrap();
+        let commit2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            tx2.commit().await.unwrap();
+        });
         let retry_pool = sqlx::PgPool::connect(&scoped).await.unwrap();
         cleanup_lease(
             retry_pool,
@@ -943,20 +996,12 @@ mod tests {
             Duration::from_secs(2),
         )
         .await;
-        tx.commit().await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let mut rows: i64 = 1;
-        while tokio::time::Instant::now() < deadline {
-            rows = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM relay_instance_lease")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            if rows == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(rows, 0);
+        commit2.await.unwrap();
+        let rows2: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM relay_instance_lease")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows2, 0);
         pool.close().await;
         let drop_q = sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
         sqlx::query(drop_q).execute(&adm).await.unwrap();
