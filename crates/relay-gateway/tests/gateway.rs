@@ -883,7 +883,10 @@ fn failover_holds_max_and_settles_with_actual_channel_snapshot() {
     let bases = gateway.services().wallet.settled_bases();
     assert_eq!(bases.len(), 3);
     assert_eq!(bases[0].channel, ChannelId(String::from("ch-c")));
-    assert_eq!(bases[0].price, SellingPriceVersionId(String::from("sv-ch-c-gpt")));
+    assert_eq!(
+        bases[0].price,
+        SellingPriceVersionId(String::from("sv-ch-c-gpt"))
+    );
     assert_eq!(bases[0].at, UnixMillis(NOW));
     assert_eq!(
         *lock(&gateway.services().prices.seen_at),
@@ -1026,8 +1029,7 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
         map.insert(ChannelId(String::from("ch-unreg")), Some(usd_rate(1, 1, 5)));
         map.insert(ChannelId(String::from("ch-ok")), Some(usd_rate(2, 1, 10)));
     }
-    lock(&gateway.services().prices.bad_cost_currency)
-        .push(ChannelId(String::from("ch-cny-cost")));
+    lock(&gateway.services().prices.bad_cost_currency).push(ChannelId(String::from("ch-cny-cost")));
     lock(&gateway.services().unregistered).push(ChannelId(String::from("ch-unreg")));
     gateway.services().upstream.push(Script::Reply(
         200,
