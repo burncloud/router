@@ -568,7 +568,7 @@ async fn check_open_and_credit(
         .map_err(|err| format!("{err:?}"))?;
     assert_eq!(
         balance,
-        Money {
+        SignedMoney {
             currency: Currency::Usd,
             minor_units: 500_000_000,
         }
@@ -851,13 +851,7 @@ async fn check_hold_rejections(
     release_err(client, &unknown, E::HoldNotFound).await?;
     settle_err(client, &wrong_id, p(usd_wire(60)), E::HoldMismatch).await?;
     release_err(client, &wrong_id, E::HoldMismatch).await?;
-    settle_err(
-        client,
-        hold_1,
-        p(usd_wire(5_000_000_421)),
-        E::OverdraftLimitExceeded,
-    )
-    .await?;
+    settle_err(client, hold_1, p(usd_wire(101)), E::OverdraftLimitExceeded).await?;
     settle_err(client, hold_1, p(cny_wire(10)), E::CurrencyMismatch).await?;
     settle_err(client, hold_1, QuoteWire::Missing, E::MissingPrice).await?;
     settle_err(client, hold_1, QuoteWire::Zero, E::ZeroPrice).await?;
@@ -948,13 +942,7 @@ fn check_audit_records(
         (miss, "req-missing", rl, None, rej(E::HoldNotFound)),
         (bad, "req-1", st, usd(60), rej(E::HoldMismatch)),
         (bad, "req-1", rl, None, rej(E::HoldMismatch)),
-        (
-            id1,
-            "req-1",
-            st,
-            usd(5_000_000_421),
-            rej(E::OverdraftLimitExceeded),
-        ),
+        (id1, "req-1", st, usd(101), rej(E::OverdraftLimitExceeded)),
         (id1, "req-1", st, cny(10), rej(E::CurrencyMismatch)),
         (id1, "req-1", st, None, rej(E::MissingPrice)),
         (id1, "req-1", st, None, rej(E::ZeroPrice)),

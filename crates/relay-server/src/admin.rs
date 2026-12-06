@@ -157,6 +157,20 @@ where
             let account = AccountId(hold.account.0.clone());
             let target = RequestId(hold.request_id.clone());
             let id = HoldId(hold.hold_id.clone());
+            let open = self
+                .0
+                .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
+                .await
+                .map_err(|error| map_wallet_error(&error))?;
+            if open.iter().any(|item| {
+                item.hold_id == id
+                    && item.account == account
+                    && item.request_id == target
+                    && amount.currency == item.amount.currency
+                    && amount.minor_units > item.amount.minor_units
+            }) {
+                return Err(ErrorCode::OverdraftLimitExceeded);
+            }
             let basis = admin_settle_basis(hold);
             self.0
                 .settle(&account, &target, &id, amount, &basis)

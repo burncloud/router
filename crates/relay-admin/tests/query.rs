@@ -59,13 +59,6 @@ mod cases {
         common::lock::<KeyStateResponse>(r#"{"key_id":"k"}"#);
         common::lock::<BalanceRequest>(r#"{"account":"a","currency":"CNY"}"#);
         common::lock::<BalanceResponse>(r#"{"amount":{"currency":"USD","minor_units":1}}"#);
-        common::roundtrip(
-            &BalanceResponse::from(SignedMoney {
-                currency: Currency::Usd,
-                minor_units: -5_000_000_000,
-            }),
-            r#"{"amount":{"currency":"USD","minor_units":-5000000000}}"#,
-        );
         common::lock::<UsageRequest>(r#"{"key_id":"k","currency":"USD","since":5}"#);
         common::lock::<UsageRequest>(
             r#"{"key_id":"k","currency":"USD","since":5,"account":"a","until":9}"#,
@@ -133,6 +126,16 @@ mod cases {
         );
         common::rejects::<SettleHoldResponse>(
             r#"{"hold_id":"h","amount":{"currency":"USD","minor_units":-1}}"#,
+        );
+    }
+    #[test]
+    fn signed_balance_roundtrip() {
+        common::roundtrip(
+            &BalanceResponse::from(SignedMoney {
+                currency: Currency::Usd,
+                minor_units: -5_000_000_000,
+            }),
+            r#"{"amount":{"currency":"USD","minor_units":-5000000000}}"#,
         );
     }
     #[test]

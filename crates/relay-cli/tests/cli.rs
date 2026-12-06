@@ -450,7 +450,7 @@ fn check_audit(log: &SharedLog, secrets: &[&str], h1: &str, h2: &str) -> TestRes
     });
     let r = |c| serde_json::json!({"status": "rejected", "code": c});
     let want = vec![
-        st("USD", 5_000_000_421, r("overdraft_limit_exceeded")),
+        st("USD", 101, r("overdraft_limit_exceeded")),
         st("CNY", 10, r("currency_mismatch")),
         st("USD", 60, serde_json::json!({"status": "ok"})),
         rel,
@@ -534,7 +534,7 @@ where
     cust.err(&["list-holds"], 1, &["401", "unauthorized"])
         .await?;
     cli.err(
-        &[st, &h1.hold_id, "USD", "5000000421"],
+        &[st, &h1.hold_id, "USD", "101"],
         1,
         &["422", "overdraft limit exceeded"],
     )
