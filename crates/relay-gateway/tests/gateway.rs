@@ -19,7 +19,7 @@ use relay_gateway::{
 use router::model::{ChannelMetrics, ModelAverages};
 use router::ports::ByteStream;
 use runtime::errors::Rejection;
-use runtime::events::{ActualCost, SettlementCapped, UsageUnreadable};
+use runtime::events::{ActualCost, UsageUnreadable};
 use runtime::model::Reply;
 use runtime::ports::Gateway;
 use support::{
@@ -366,7 +366,8 @@ fn client_storage(gateway: &RelayGateway<Stack>) -> Vec<Fault> {
             | Event::Ratio(_)
             | Event::Capped(..)
             | Event::MeterFailed(_)
-            | Event::ChannelFailed(_) => {
+            | Event::ChannelFailed(_)
+            | Event::HoldExpiredReleased(_) => {
                 panic!("unexpected report");
             }
         }
@@ -538,7 +539,8 @@ fn hold_storage_does_not_count_as_decided() {
             | Event::Unreadable(_)
             | Event::Capped(..)
             | Event::MeterFailed(_)
-            | Event::ChannelFailed(_) => None,
+            | Event::ChannelFailed(_)
+            | Event::HoldExpiredReleased(_) => None,
         })
         .collect();
     assert_eq!(ratios, [(1, 1)]);
@@ -1383,29 +1385,33 @@ fn client_disconnect_before_headers_still_settles() {
 }
 
 #[test]
-fn cost_above_the_hold_is_capped() {
+fn cost_above_the_hold_settles_actual_without_capping() {
     let gateway = stack();
     run(
         &gateway,
         Script::Reply(200, vec![chunk("usage:5,1,2000"), chunk("done")]),
     );
-    settled(&gateway, HELD);
     let actual = gpt_price(5, 1, 2_000);
-    let (request, account, key) = principal_fields();
-    assert_eq!(
-        gateway.services().report.events(),
-        [Event::Capped(
-            SettlementCapped {
-                request,
-                account,
-                key,
-                held: usd(HELD),
-                actual: ActualCost::Priced(usd(actual)),
-                at: UnixMillis(NOW),
-            },
-            Shortfall::Minor(actual - HELD),
-        )]
+    assert!(actual > HELD);
+    settled(&gateway, actual);
+    assert_eq!(gateway.services().report.events(), []);
+}
+
+#[test]
+fn over_hold_settle_beyond_overdraft_limit_faults_and_keeps_hold_open() {
+    let gateway = stack();
+    run(
+        &gateway,
+        Script::Reply(200, vec![chunk("usage:0,0,600000000"), chunk("done")]),
     );
+    let open = holds(&gateway);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].1.state, HoldState::Open);
+    assert!(matches!(
+        gateway.services().report.events().as_slice(),
+        [Event::Fault(fault)]
+            if fault.stage == Stage::Settle && fault.detail.contains("OverdraftLimitExceeded")
+    ));
 }
 
 #[test]

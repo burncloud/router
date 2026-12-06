@@ -508,6 +508,74 @@ impl<L, P, R> ChatServices<L, P, R> {
         self.customer_types = Some(customer_types);
         self
     }
+    /// 启用共享的进程内活跃冻结追踪，使扫描器与管理接口跳过处理中的请求。
+    #[must_use]
+    pub fn with_active_holds(self, active: ActiveHolds) -> TrackedChatServices<L, P, R> {
+        let wallet = TrackedWallet::new(Arc::clone(&self.wallet), active.clone());
+        let inner = ChatServices {
+            keys: self.keys,
+            limiter: self.limiter,
+            adapter: self.adapter,
+            upstream: self.upstream,
+            prices: self.prices,
+            wallet: self.wallet,
+            ids: self.ids,
+            report: TrackedReport::new(self.report, active),
+            config: self.config,
+            listings: self.listings,
+            customer_types: self.customer_types,
+        };
+        TrackedChatServices { inner, wallet }
+    }
+}
+/// 在 [`ChatServices`] 外层启用活跃冻结追踪的服务集合。
+pub struct TrackedChatServices<L, P, R> {
+    inner: ChatServices<L, P, TrackedReport<R>>,
+    wallet: TrackedWallet<PostgresWallet<SystemClock>>,
+}
+impl<L, P, R> fmt::Debug for TrackedChatServices<L, P, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TrackedChatServices(..)")
+    }
+}
+impl<L, P, R> Services for TrackedChatServices<L, P, R>
+where
+    L: RateLimiter<Error: fmt::Debug + Send> + Send + Sync + 'static,
+    P: PriceSource + Send + Sync + 'static,
+    R: Report + Send + Sync + 'static,
+{
+    type Keys = ChatKeys;
+    type Limiter = L;
+    type Adapter = OpenAiChat;
+    type Upstream = HttpUpstream;
+    type Prices = P;
+    type Wallet = TrackedWallet<PostgresWallet<SystemClock>>;
+    type Clock = SystemClock;
+    type Spawn = TokioSpawn;
+    type Ids = AtomicRequestIds;
+    type Report = TrackedReport<R>;
+    crate::chat::svc_ref!(self;
+        keys -> Self::Keys : &self.inner.keys;
+        limiter -> Self::Limiter : &self.inner.limiter;
+        adapter -> Self::Adapter : &self.inner.adapter;
+        upstream -> Self::Upstream : &self.inner.upstream;
+        prices -> Self::Prices : &self.inner.prices;
+        wallet -> Self::Wallet : &self.wallet;
+        clock -> Self::Clock : &SystemClock;
+        spawner -> Self::Spawn : &TokioSpawn;
+        ids -> Self::Ids : &self.inner.ids;
+        report -> Self::Report : &self.inner.report;
+        config -> GatewayConfig : &self.inner.config;
+    );
+    fn channel_registered(&self, channel: &ChannelId) -> bool {
+        self.inner.channel_registered(channel)
+    }
+    async fn list_routes(&self, model: &ModelId) -> Result<Vec<CandidateRoute>, String> {
+        self.inner.list_routes(model).await
+    }
+    async fn customer_type(&self, account: &AccountId) -> Result<CustomerType, String> {
+        self.inner.customer_type(account).await
+    }
 }
 impl<L, P, R> Services for ChatServices<L, P, R>
 where

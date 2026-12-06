@@ -437,10 +437,10 @@ fn check_audit(log: &SharedLog, secrets: &[&str], h1: &str, h2: &str) -> TestRes
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
-    let st = |c: &str, n: u64, out: serde_json::Value| {
+    let st = |h: &str, r_id: &str, c: &str, n: u64, out: serde_json::Value| {
         serde_json::json!({
-            "event": "admin_hold_action", "hold_id": h1, "account": "alice",
-            "request_id": "req-1", "action": "settle",
+            "event": "admin_hold_action", "hold_id": h, "account": "alice",
+            "request_id": r_id, "action": "settle",
             "amount": {"currency": c, "minor_units": n}, "outcome": out,
         })
     };
@@ -450,9 +450,9 @@ fn check_audit(log: &SharedLog, secrets: &[&str], h1: &str, h2: &str) -> TestRes
     });
     let r = |c| serde_json::json!({"status": "rejected", "code": c});
     let want = vec![
-        st("USD", 101, r("overdraft_limit_exceeded")),
-        st("CNY", 10, r("currency_mismatch")),
-        st("USD", 60, serde_json::json!({"status": "ok"})),
+        st(h2, "req-2", "USD", 5_000_000_401, r("overdraft_limit_exceeded")),
+        st(h1, "req-1", "CNY", 10, r("currency_mismatch")),
+        st(h1, "req-1", "USD", 60, serde_json::json!({"status": "ok"})),
         rel,
     ];
     assert_eq!(got, want);
@@ -534,7 +534,7 @@ where
     cust.err(&["list-holds"], 1, &["401", "unauthorized"])
         .await?;
     cli.err(
-        &[st, &h1.hold_id, "USD", "101"],
+        &[st, &h2.hold_id, "USD", "5000000401"],
         1,
         &["422", "overdraft limit exceeded"],
     )
