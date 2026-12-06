@@ -1135,6 +1135,8 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
     *lock(&gateway.services().routes) = Some(vec![
         route("ch-missing", "m0"),
         route("ch-zero", "m1"),
+        route("ch-zero-in", "m1a"),
+        route("ch-zero-out", "m1b"),
         route("ch-cny-cost", "m2"),
         route("ch-unreg", "m3"),
         route("ch-ok", "m4"),
@@ -1143,6 +1145,14 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
         let mut map = lock(&gateway.services().prices.per_channel);
         map.insert(ChannelId(String::from("ch-missing")), None);
         map.insert(ChannelId(String::from("ch-zero")), Some(usd_rate(0, 0, 0)));
+        map.insert(
+            ChannelId(String::from("ch-zero-in")),
+            Some(usd_rate(0, 0, 10)),
+        );
+        map.insert(
+            ChannelId(String::from("ch-zero-out")),
+            Some(usd_rate(5, 1, 0)),
+        );
         map.insert(
             ChannelId(String::from("ch-cny-cost")),
             Some(usd_rate(5, 1, 20)),
@@ -1184,7 +1194,7 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
         .iter()
         .filter(|event| matches!(event, Event::Fault(f) if f.stage == Stage::Upstream))
         .count();
-    assert_eq!(price_faults, 3);
+    assert_eq!(price_faults, 5);
     assert_eq!(upstream_faults, 1);
 
     let empty = stack();
