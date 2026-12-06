@@ -1,6 +1,6 @@
 # burncloud/router
 
-BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/next) 0.9.0 的契约实现，计费走 [burncloud/billing](https://github.com/burncloud/billing) 0.5.0、定价走 [burncloud/pricing](https://github.com/burncloud/pricing) 0.2.0、目录走 [burncloud/supply](https://github.com/burncloud/supply) 0.1.0、身份走 [burncloud/identity](https://github.com/burncloud/identity) 0.2.0。
+BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/next) 0.10.0 的契约实现，计费走 [burncloud/billing](https://github.com/burncloud/billing) 0.6.0、定价走 [burncloud/pricing](https://github.com/burncloud/pricing) 0.2.0、目录走 [burncloud/supply](https://github.com/burncloud/supply) 0.1.0、身份走 [burncloud/identity](https://github.com/burncloud/identity) 0.2.0。
 
 ## 结构
 
@@ -26,9 +26,9 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 
 升级说明（相对旧版单上游静态价配置为刻意破坏性变更）：升级已有 `[database]` 部署前必须完成三步——（1）在配置文件中补充非空 `[[channels]]`（否则启动在监听前按预期拒绝退出，不再回退 `default` 占位）；（2）在 `supply` 目录中为目标模型上架对应渠道及上游模型名（`Listings`）；（3）在 `pricing` 数据库售价表中写入各渠道生效中的 USD 售价快照（旧配置 `[[models]]` 中的静态单价不会自动迁移入库；无生效售价或 `input`/`output` 为 0 的渠道按 T-0045 规则拒绝，`cached_input` 允许为 0 并按 `input` 单价计费）。
 
-计费装配：`relay_server::billing::connect` 连接 Postgres、执行 billing 的迁移，返回 billing 的 `PostgresWallet`，网关服务用它做冻结、结算、释放和开户入账。只收 USD；结算超过冻结额时由网关按冻结额封顶。Postgres 测试需要 `DATABASE_URL`，本机没有时跳过，CI 通过 `postgres: true` 提供。
+计费装配：`relay_server::billing::connect` 连接 Postgres、执行 billing 的迁移（含允许负余额与挂起冻结上下文表），返回 billing 的 `PostgresWallet`，网关服务用它做冻结、结算、释放和开户入账。只收 USD；实际费用超过冻结额时按实际金额补扣，允许 USD 账户进入小额负余额（默认下限 `-$5.00`，即 `-5_000_000_000` 纳单位）；超过透支下限时返回 `OverdraftLimitExceeded`，冻结保持挂起并持久化待补结账单；负余额期间拒绝新请求，充值后恢复。进程启动时由 `spawn_hold_scanner` 按默认 10 分钟周期扫描挂起冻结（>1h 可读用量补结、1h–24h 不可读不动钱、>24h 不可读释放并告警），并将网关与扫描告警经 `StderrReport` 输出结构化 JSON 日志。Postgres 测试需要 `DATABASE_URL`，本机没有时跳过，CI 通过 `postgres: true` 提供。
 
-管理接口与密钥装配：`relay_server::identity::connect` / `from_pool` 执行 `identity-postgres` 迁移并用 `WalletAccounts` 查 `PostgresWallet`（USD）判定账户是否已开户；`Bound::serve_admin` 在同一运营鉴权中间件之后注册 `POST /admin/v1/accounts`、`POST /admin/v1/credits`、`POST /admin/v1/keys`，分别接到 `Funding` 与 `KeyLifecycle`。通过 `AdminServices::with_wallet` / `with_wallet_log` 装配 `Wallet` 后，同时注册 `POST /admin/v1/holds`、`/admin/v1/holds/settle`、`/admin/v1/holds/release` 列出挂起冻结并带 `HoldId` 显式结算或释放（不做自动过期），每次 settle/release 输出一条不含凭证的结构化 JSON 日志。`Bound::serve` 保持不变。
+管理接口与密钥装配：`relay_server::identity::connect` / `from_pool` 执行 `identity-postgres` 迁移并用 `WalletAccounts` 查 `PostgresWallet`（USD）判定账户是否已开户；`Bound::serve_admin` 与 `Bound::serve_chat_with_admin` 在同一运营鉴权中间件之后注册 `POST /admin/v1/accounts`、`POST /admin/v1/credits`、`POST /admin/v1/keys`，分别接到 `Funding` 与 `KeyLifecycle`。通过 `AdminServices::with_postgres_wallet` / `with_wallet_balance` 装配后，同时注册 `POST /admin/v1/balances`（返回带符号余额 `SignedMoneyWire`，显示真实负数不截断为 0）及 `POST /admin/v1/holds`、`/admin/v1/holds/settle`、`/admin/v1/holds/release`（复用既有挂起冻结接口；对已确认待补结的 `SettleUnfinished` 冻结拒绝直接释放并返回 `WrongAction`），每次 settle/release 输出一条不含凭证的结构化 JSON 日志。`Bound::serve` 保持不变。
 
 ## relay-openai
 
@@ -63,7 +63,8 @@ IO 依赖由 `crates/relay-openai/bans.toml` 禁止，`cargo test` 会核对清�
 
 冻结成功后，「调用上游、读完、结算」整段交给 `Spawn`，字节经有界通道交给 `Reply::body`。结局只有一个：
 
-- 读到用量（包括上游没正常结束但已经给了用量）：按同一份快照计价，用这笔 `HoldId` `settle`。实际额超过冻结额或计价溢出时按冻结额结算，并报 `SettlementCapped`。
+- 读到用量（包括上游没正常结束但已经给了用量）：按同一份快照计价，用这笔 `HoldId` `settle`，实际费用超过冻结额时按实际金额结算；仅在计价溢出、币种不匹配或超过 `i64::MAX` 时按冻结额封顶并报 `SettlementCapped`。
+- 客户端已断开且上游未返回可读最终用量时，若 `UsageMeter::generated_usage` 返回已生成用量，则按该用量结算；否则按下方常规分支处理。
 - 上游正常结束（`ByteStream` 读完且 `UsageMeter::ended` 为真）但读不出用量：不结算也不释放，冻结挂起等对账，报 `UsageUnreadable`。
 - 上游没正常结束且没有用量、响应头之前失败、非 2xx：用这笔 `HoldId` `release`，不扣费。其中 meter 已在 `feed` 中报错过的，释放前记一条 `MeterFailed`。非 2xx 的响应体照常转发。
 

@@ -366,7 +366,8 @@ fn client_storage(gateway: &RelayGateway<Stack>) -> Vec<Fault> {
             | Event::Ratio(_)
             | Event::Capped(..)
             | Event::MeterFailed(_)
-            | Event::ChannelFailed(_) => {
+            | Event::ChannelFailed(_)
+            | Event::HoldExpiredReleased(_) => {
                 panic!("unexpected report");
             }
         }
@@ -538,7 +539,8 @@ fn hold_storage_does_not_count_as_decided() {
             | Event::Unreadable(_)
             | Event::Capped(..)
             | Event::MeterFailed(_)
-            | Event::ChannelFailed(_) => None,
+            | Event::ChannelFailed(_)
+            | Event::HoldExpiredReleased(_) => None,
         })
         .collect();
     assert_eq!(ratios, [(1, 1)]);
@@ -1392,6 +1394,22 @@ fn cost_above_the_hold_settles_actual_without_capping() {
     let actual = gpt_price(5, 1, 2_000);
     assert!(actual > HELD);
     settled(&gateway, actual);
+    assert_eq!(gateway.services().report.events(), []);
+}
+
+#[test]
+fn client_disconnect_falls_back_to_generated_usage_when_upstream_usage_missing() {
+    let gateway = stack();
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("gen:5,0,12"), Step::Error],
+    ));
+    let Ok(reply) = call(&gateway, None, "gpt") else {
+        panic!("request failed");
+    };
+    drop(reply);
+    gateway.services().threads.join();
+    settled(&gateway, gpt_price(5, 0, 12));
     assert_eq!(gateway.services().report.events(), []);
 }
 

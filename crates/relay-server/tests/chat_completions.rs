@@ -128,16 +128,27 @@ async fn check_err(
 async fn err_eq(addr: SocketAddr, h: &str, b: &str, want: u16, kind: &str, code: &str) -> Res {
     check_err(addr, h, b, (want, kind, code, None)).await
 }
-async fn settled_bal(pool: &PgPool, w: &PostgresWallet<SystemClock>, cnt: i64, bal: i64) -> Res {
-    let q = "SELECT COUNT(*)::BIGINT FROM holds WHERE account = 'alice' AND state = 'settled'";
+async fn settled_bal(
+    pool: &PgPool,
+    w: &PostgresWallet<SystemClock>,
+    acct: &str,
+    cnt: i64,
+    bal: i64,
+) -> Res {
+    let q = "SELECT COUNT(*)::BIGINT FROM holds WHERE account = $1 AND state = 'settled'";
     timeout(LIM, async {
-        while sqlx::query_scalar::<_, i64>(q).fetch_one(pool).await? != cnt {
+        while sqlx::query_scalar::<_, i64>(q)
+            .bind(acct)
+            .fetch_one(pool)
+            .await?
+            != cnt
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok::<(), sqlx::Error>(())
     })
     .await??;
-    let a = AccountId("alice".into());
+    let a = AccountId(acct.into());
     assert_eq!(ok(w.balance(&a, Currency::Usd).await)?.minor_units, bal);
     Ok(())
 }
@@ -179,6 +190,16 @@ async fn run_upstream(ln: TcpListener, hits: Arc<AtomicUsize>, g: (Rx, Rx), done
         if let Some(tx) = tx {
             let _ = tx.send(());
         }
+    }
+    for tokens in [150_u64, 10] {
+        let (mut s, _) = ln.accept().await?;
+        hits.fetch_add(1, Ordering::SeqCst);
+        let _ = read_req(&mut s).await?;
+        let body = format!(
+            r#"{{"id":"chatcmpl-ov","choices":[],"usage":{{"prompt_tokens":0,"completion_tokens":{tokens},"total_tokens":{tokens}}}}}"#
+        );
+        s.write_all(format!("{ct} {}\r\n\r\n{body}", body.len()).as_bytes())
+            .await?;
     }
     Ok(())
 }
@@ -309,7 +330,15 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let pools = (bp.clone(), ip.clone(), &alice);
         check_channel_wiring(deps, &mc, pools).await?;
         ct.set_customer_type(&alice, CustomerType::Cheapest).await?;
-        let svc = ChatServices::new(keys, Arc::clone(&wallet), ad, up, StaticPrices::new(&mc), NoLimitReport, NoLimitReport)
+        let svc = ChatServices::new(
+            Arc::clone(&keys),
+            Arc::clone(&wallet),
+            ad,
+            up,
+            StaticPrices::new(&mc),
+            NoLimitReport,
+            NoLimitReport,
+        )
             .with_listings(list)
             .with_customer_types(ct);
         assert_eq!(format!("{svc:?}"), "ChatServices(..)");
@@ -325,7 +354,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let (st, head, body) = post(addr, CHAT, &idem, &ns).await?;
         assert!(st == 200 && head.to_ascii_lowercase().contains("content-type: application/json"));
         assert_eq!(serde_json::from_slice::<Value>(&body)?["id"], "chatcmpl-ns");
-        settled_bal(&bp, &wallet, 1, 10_000 - i64::try_from(COST)?).await?;
+        settled_bal(&bp, &wallet, "alice", 1, 10_000 - i64::try_from(COST)?).await?;
         err_eq(addr, &idem, &ns, 409, "invalid_request_error", "duplicate_request").await?;
         let mut s1 = timeout(LIM, TcpStream::connect(addr)).await??;
         s1.write_all(wire(CHAT, &auth, &sr).as_bytes()).await?;
@@ -338,7 +367,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         assert!(sh.starts_with("http/1.1 200") && sh.contains("text/event-stream") && sh.contains("no-cache"));
         let sse = String::from_utf8(unchunk(&buf[sep + 4..])?)?;
         assert!(sse.contains("\"part1\"") && sse.ends_with("data: [DONE]\n\n"));
-        settled_bal(&bp, &wallet, 2, 10_000 - i64::try_from(COST * 2)?).await?;
+        settled_bal(&bp, &wallet, "alice", 2, 10_000 - i64::try_from(COST * 2)?).await?;
         let mut s2 = timeout(LIM, TcpStream::connect(addr)).await??;
         s2.write_all(wire(CHAT, &auth, &sr).as_bytes()).await?;
         let mut db = Vec::new();
@@ -347,8 +376,9 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         tokio::time::sleep(Duration::from_millis(50)).await;
         g2t.send(()).map_err(|()| "g2")?;
         timeout(LIM, dr).await??;
-        settled_bal(&bp, &wallet, 3, 10_000 - i64::try_from(COST * 3)?).await?;
-        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        settled_bal(&bp, &wallet, "alice", 3, 10_000 - i64::try_from(COST * 3)?).await?;
+        check_overdraft_flow(addr, &bp, &wallet, &keys).await?;
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
         bp.close().await;
         err_eq(addr, &auth, &ns, 503, "server_error", "catalog_unavailable").await?;
         let _ = stx.send(());
@@ -364,122 +394,30 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
     run
 }
 
-async fn serve_overdraft_upstream(ln: TcpListener) -> Res {
-    let ct_h = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length:";
-    let over_usage = r#"{"prompt_tokens":0,"completion_tokens":150,"total_tokens":150}"#;
-    let small_usage = r#"{"prompt_tokens":0,"completion_tokens":10,"total_tokens":10}"#;
-    for usage in [over_usage, small_usage] {
-        let (mut s, _) = ln.accept().await?;
-        let _ = read_req(&mut s).await?;
-        let body = format!(r#"{{"id":"chatcmpl-ov","choices":[],"usage":{usage}}}"#);
-        s.write_all(format!("{ct_h} {}\r\n\r\n{body}", body.len()).as_bytes())
-            .await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn over_hold_settles_negative_blocks_new_requests_and_recovers_after_credit() -> Res {
-    let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
-        let no_ci = std::env::var_os("CI").is_none();
-        assert!(no_ci, "DATABASE_URL is required in CI");
-        return Ok(());
+async fn check_overdraft_flow(
+    addr: SocketAddr,
+    bp: &PgPool,
+    wallet: &PostgresWallet<SystemClock>,
+    keys: &identity::KeyService<SystemClock>,
+) -> Res {
+    let bob = AccountId("bob".into());
+    ok(wallet.open_account(&bob, Currency::Usd).await)?;
+    let usd = |minor_units| Money {
+        currency: Currency::Usd,
+        minor_units,
     };
-    let mut adm = PgConnection::connect(&url).await?;
-    let ((bs, bp), (is, ip)) = (
-        pool_in(&mut adm, &url, "cob").await?,
-        pool_in(&mut adm, &url, "coi").await?,
+    ok(wallet.credit(&bob, &CreditId("b1".into()), usd(1_000)).await)?;
+    let bob_key = ok(::identity::ports::KeyLifecycle::issue(keys, &bob).await)?;
+    let bob_auth = format!("Authorization: Bearer {}\r\n", bob_key.plaintext.0);
+    let ov_req = format!(
+        r#"{{"model":"{MODEL}","max_tokens":50,"messages":[{{"role":"user","content":"hi"}}]}}"#
     );
-    let run: Res = async {
-        PostgresWallet::<SystemClock>::migrate(&bp).await?;
-        let wallet = Arc::new(PostgresWallet::new(bp.clone(), SystemClock));
-        let (cat, list) = catalog::from_pool_pair(bp.clone()).await?;
-        cat.upsert(&CatalogRecord {
-            model: ModelId(MODEL.into()),
-            channel: ChannelId("ch-openai".into()),
-            status: ListingStatus::Listed,
-            max_output_tokens: 4096,
-            updated_at: UnixMillis(1),
-        })
-        .await?;
-        let (ks_raw, ct) =
-            identity::from_pool_with_customers(ip.clone(), Arc::clone(&wallet)).await?;
-        let keys = Arc::new(ks_raw);
-        let alice = AccountId("alice".into());
-        ok(wallet.open_account(&alice, Currency::Usd).await)?;
-        let dep = Money {
-            currency: Currency::Usd,
-            minor_units: 1_000,
-        };
-        ok(wallet.credit(&alice, &CreditId("d1".into()), dep).await)?;
-        let issued = ok(::identity::ports::KeyLifecycle::issue(&*keys, &alice).await)?;
-        let auth = format!("Authorization: Bearer {}\r\n", issued.plaintext.0);
-        let ln = TcpListener::bind("127.0.0.1:0").await?;
-        let up_url = UpstreamUrl::parse(&format!("http://{}{CHAT}", ln.local_addr()?))?;
-        let up_t = tokio::spawn(serve_overdraft_upstream(ln));
-        let mc = [ModelConfig {
-            id: MODEL.into(),
-            max_output_tokens: 4096,
-            input_minor: 2,
-            cached_minor: 1,
-            output_minor: 10,
-        }];
-        let ad = relay_openai::OpenAiChat::new([mc[0].limit()])?;
-        let ep = ChannelEndpoint::new(up_url, UpstreamKey::new(UP_KEY)?);
-        let up = HttpUpstream::from_channels(
-            [(ChannelId("ch-openai".into()), ep)],
-            Timeouts::DEFAULT,
-        )?;
-        let svc = ChatServices::new(
-            keys,
-            Arc::clone(&wallet),
-            ad,
-            up,
-            StaticPrices::new(&mc),
-            NoLimitReport,
-            NoLimitReport,
-        )
-        .with_listings(list)
-        .with_customer_types(ct);
-        let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
-        let addr = bound.local_addr();
-        let (stx, srx) = oneshot::channel::<()>();
-        let gw = relay_gateway::RelayGateway::new(svc);
-        let srv = tokio::spawn(bound.serve_chat(None, catalog::Routes::new(cat), gw, async move {
-            drop(srx.await);
-        }));
-        let req = format!(
-            r#"{{"model":"{MODEL}","max_tokens":50,"messages":[{{"role":"user","content":"hi"}}]}}"#
-        );
-        let (st1, _, _) = post(addr, CHAT, &auth, &req).await?;
-        assert_eq!(st1, 200);
-        settled_bal(&bp, &wallet, 1, -500).await?;
-        err_eq(
-            addr,
-            &auth,
-            &req,
-            402,
-            "insufficient_quota",
-            "insufficient_balance",
-        )
-        .await?;
-        let topup = Money {
-            currency: Currency::Usd,
-            minor_units: 2_000,
-        };
-        ok(wallet.credit(&alice, &CreditId("d2".into()), topup).await)?;
-        let (st2, _, _) = post(addr, CHAT, &auth, &req).await?;
-        assert_eq!(st2, 200);
-        settled_bal(&bp, &wallet, 2, 1_400).await?;
-        let _ = stx.send(());
-        timeout(LIM, srv).await???;
-        timeout(LIM, up_t).await???;
-        Ok(())
-    }
-    .await;
-    tokio::join!(ip.close(), bp.close());
-    let drop_q = sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {is}, {bs} CASCADE"));
-    sqlx::query(drop_q).execute(&mut adm).await?;
-    adm.close().await?;
-    run
+    assert_eq!(post(addr, CHAT, &bob_auth, &ov_req).await?.0, 200);
+    settled_bal(bp, wallet, "bob", 1, -500).await?;
+    let (qt, code) = ("insufficient_quota", "insufficient_balance");
+    err_eq(addr, &bob_auth, &ov_req, 402, qt, code).await?;
+    ok(wallet.credit(&bob, &CreditId("b2".into()), usd(2_000)).await)?;
+    assert_eq!(post(addr, CHAT, &bob_auth, &ov_req).await?.0, 200);
+    settled_bal(bp, wallet, "bob", 2, 1_400).await?;
+    Ok(())
 }

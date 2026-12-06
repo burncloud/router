@@ -68,6 +68,10 @@ pub(crate) fn channel(capacity: NonZeroUsize) -> (Sender, Receiver) {
 }
 
 impl Sender {
+    pub(crate) fn is_closed(&self) -> bool {
+        !lock(&self.shared).receiver_alive
+    }
+
     pub(crate) async fn send(&mut self, message: Message) -> Result<(), Closed> {
         let mut slot = Some(message);
         poll_fn(|context| {

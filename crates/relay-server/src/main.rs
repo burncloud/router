@@ -6,10 +6,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use billing_postgres::DEFAULT_SCAN_INTERVAL;
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
-use relay_server::chat::{ChatServices, NoLimitReport};
-use relay_server::{billing, catalog, identity, pricing, ModelConfig};
+use relay_server::billing::{spawn_hold_scanner, SystemClock};
+use relay_server::chat::{ChatServices, NoLimitReport, StderrReport};
+use relay_server::{billing, catalog, identity, pricing, AdminServices, ModelConfig};
 use relay_server::{Bound, Config, ConfigError, ServeError};
 use tokio::runtime::Builder;
 #[cfg(unix)]
@@ -68,10 +70,20 @@ async fn listen(config: Config) -> Result<(), MainError> {
             OpenAiChat::new(lim).map_err(ie)?,
             up.channels_client(config.channels()).map_err(ie)?,
         );
-        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport)
-            .with_listings(list)
-            .with_customer_types(ct);
-        Some((rt, RelayGateway::new(svc)))
+        let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
+            .with_postgres_wallet(Arc::clone(&wl));
+        let svc = ChatServices::new(
+            ks,
+            Arc::clone(&wl),
+            ad,
+            uc,
+            pr,
+            NoLimitReport,
+            StderrReport,
+        )
+        .with_listings(list)
+        .with_customer_types(ct);
+        Some((wl, admin_svc, rt, RelayGateway::new(svc)))
     } else {
         None
     };
@@ -89,7 +101,20 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let _pressed = ctrl_c.recv().await;
     };
     match chat {
-        Some((r, g)) => bound.serve_chat(admin, r, g, shutdown).await,
+        Some((wl, admin_svc, r, g)) => {
+            let scanner = spawn_hold_scanner(
+                wl,
+                SystemClock,
+                StderrReport,
+                DEFAULT_SCAN_INTERVAL,
+                std::future::pending(),
+            );
+            let outcome = bound
+                .serve_chat_with_admin(admin, admin_svc, r, g, shutdown)
+                .await;
+            scanner.abort();
+            outcome
+        }
         None => bound.serve(admin, shutdown).await,
     }
     .map_err(MainError::Serve)

@@ -66,6 +66,36 @@ impl Report for NoLimitReport {
     fn fault(&self, _: &Fault) {}
     fn hold_expired_released(&self, _: &HoldExpiredReleased) {}
 }
+/// 面向生产运行时的结构化事件报告：把故障、过期释放、读不出用量等事件写为单行 JSON 到 stderr，不打印任何凭证。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StderrReport;
+fn emit_stderr(value: &serde_json::Value) {
+    use std::io::Write as _;
+    drop(writeln!(std::io::stderr().lock(), "{value}"));
+}
+impl Report for StderrReport {
+    fn usage_unreadable(&self, e: &UsageUnreadable) {
+        emit_stderr(&serde_json::json!({"event": "usage_unreadable", "request": e.request.0, "account": e.account.0, "held": e.held.minor_units, "at": e.at.0}));
+    }
+    fn usage_unreadable_ratio(&self, e: &relay_gateway::UsageUnreadableRatio) {
+        emit_stderr(&serde_json::json!({"event": "usage_unreadable_ratio", "decided": e.decided, "unreadable": e.unreadable, "at": e.at.0}));
+    }
+    fn settlement_capped(&self, e: &SettlementCapped, shortfall: Shortfall) {
+        emit_stderr(&serde_json::json!({"event": "settlement_capped", "request": e.request.0, "account": e.account.0, "held": e.held.minor_units, "shortfall": format!("{shortfall:?}"), "at": e.at.0}));
+    }
+    fn meter_failed(&self, e: &MeterFailed) {
+        emit_stderr(&serde_json::json!({"event": "meter_failed", "request": e.request.0, "account": e.account.0, "held": e.held.minor_units, "at": e.at.0}));
+    }
+    fn channel_failed(&self, e: &ChannelFailed) {
+        emit_stderr(&serde_json::json!({"event": "channel_failed", "request": e.request.0, "channel": e.channel.0, "failure": format!("{:?}", e.failure), "at": e.at.0}));
+    }
+    fn fault(&self, e: &Fault) {
+        emit_stderr(&serde_json::json!({"event": "fault", "stage": format!("{:?}", e.stage), "request": e.request.as_ref().map(|r| &r.0), "account": e.account.as_ref().map(|a| &a.0), "attempts": e.attempts, "detail": e.detail}));
+    }
+    fn hold_expired_released(&self, e: &HoldExpiredReleased) {
+        emit_stderr(&serde_json::json!({"event": "hold_expired_released", "request": e.request.0, "account": e.account.0, "held": e.held.minor_units, "created_at": e.created_at.0, "released_at": e.released_at.0}));
+    }
+}
 /// 基于配置表的 USD 整数最小单位（`10^-9`）内存价格源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticPrices(Arc<[ModelConfig]>);

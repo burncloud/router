@@ -10,9 +10,10 @@ use ::billing::errors::{BillingRejection, FundingError, FundingRejection, Wallet
 use ::billing::model::{
     Credited, HoldId, Opened, PendingHold, PricingBasis, SellingPriceVersionId, TokenPrices,
 };
-use ::billing::ports::{AccountBalances, Funding, Wallet};
+use ::billing::ports::{Funding, Wallet};
 use ::identity::errors::KeyLifecycleError;
 use ::identity::ports::KeyLifecycle;
+use billing_postgres::{PostgresError, PostgresWallet, ReleaseIfUnreadable};
 
 use axum::body::Bytes;
 use axum::extract::{Request, State};
@@ -23,9 +24,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use kernel::model::{
-    AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, RequestId, SignedMoney,
-    UnixMillis,
+    AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, RequestId, UnixMillis,
 };
+use kernel::ports::Clock;
 use relay_admin::{
     AccountWire, BalanceRequest, BalanceResponse, CreditRequest, CreditResponse, CurrencyCode,
     ErrorBody, ErrorCode, HoldWire, IssueKeyRequest, IssueKeyResponse, KeyIdWire, ListHoldsRequest,
@@ -128,7 +129,7 @@ pub(crate) async fn guard(
     }
 }
 trait HoldOps: Send + Sync {
-    fn list_open(&self) -> BoxFuture<'_, Result<Vec<PendingHold>, ErrorCode>>;
+    fn list_open(&self) -> BoxFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>>;
     fn settle<'a>(
         &'a self,
         hold: &'a HoldWire,
@@ -141,12 +142,17 @@ impl<W> HoldOps for WalletHolds<W>
 where
     W: Wallet + Send + Sync + 'static,
 {
-    fn list_open(&self) -> BoxFuture<'_, Result<Vec<PendingHold>, ErrorCode>> {
+    fn list_open(&self) -> BoxFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
         Box::pin(async move {
-            self.0
+            let open = self
+                .0
                 .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
                 .await
-                .map_err(|error| map_wallet_error(&error))
+                .map_err(|error| map_wallet_error(&error))?;
+            Ok(open
+                .into_iter()
+                .map(|i| SuspendedWire::UsageUnreadable(map_pending_hold(i)))
+                .collect())
         })
     }
     fn settle<'a>(
@@ -177,6 +183,84 @@ where
         })
     }
 }
+struct PostgresHolds<C>(Arc<PostgresWallet<C>>);
+impl<C: Clock + Send + Sync + 'static> HoldOps for PostgresHolds<C> {
+    fn list_open(&self) -> BoxFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
+        Box::pin(async move {
+            let open = self
+                .0
+                .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
+                .await
+                .map_err(|e| map_wallet_error(&e))?;
+            let mut items = Vec::with_capacity(open.len());
+            for item in open {
+                let ctx = self
+                    .0
+                    .hold_settlement_context(&item.account, &item.request)
+                    .await
+                    .map_err(|_| ErrorCode::Storage)?;
+                let hold = map_pending_hold(item);
+                items.push(match ctx.and_then(|c| c.resolved_amount) {
+                    Some(amt) => SuspendedWire::SettleUnfinished {
+                        hold,
+                        amount: MoneyWire {
+                            currency: map_currency_code(amt.currency),
+                            minor_units: amt.minor_units,
+                        },
+                    },
+                    None => SuspendedWire::UsageUnreadable(hold),
+                });
+            }
+            Ok(items)
+        })
+    }
+    fn settle<'a>(
+        &'a self,
+        hold: &'a HoldWire,
+        amount: Money,
+    ) -> BoxFuture<'a, Result<(), ErrorCode>> {
+        Box::pin(async move {
+            let (acct, req, id) = (
+                AccountId(hold.account.0.clone()),
+                RequestId(hold.request_id.clone()),
+                HoldId(hold.hold_id.clone()),
+            );
+            let ctx = self
+                .0
+                .hold_settlement_context(&acct, &req)
+                .await
+                .map_err(|_| ErrorCode::Storage)?;
+            let basis = ctx.map_or_else(|| admin_settle_basis(hold), |c| c.basis);
+            self.0
+                .settle(&acct, &req, &id, amount, &basis)
+                .await
+                .map_err(|e| map_wallet_error(&e))
+        })
+    }
+    fn release<'a>(&'a self, hold: &'a HoldWire) -> BoxFuture<'a, Result<(), ErrorCode>> {
+        Box::pin(async move {
+            let (acct, req, id) = (
+                AccountId(hold.account.0.clone()),
+                RequestId(hold.request_id.clone()),
+                HoldId(hold.hold_id.clone()),
+            );
+            match self
+                .0
+                .release_if_unreadable(&acct, &req, &id)
+                .await
+                .map_err(|e| map_wallet_error(&e))?
+            {
+                ReleaseIfUnreadable::Released => Ok(()),
+                ReleaseIfUnreadable::AlreadyResolved => Err(ErrorCode::WrongAction),
+                ReleaseIfUnreadable::AlreadyFinalized => self
+                    .0
+                    .release(&acct, &req, &id)
+                    .await
+                    .map_err(|e| map_wallet_error(&e)),
+            }
+        })
+    }
+}
 #[derive(Clone)]
 struct HoldEndpoints {
     ops: Arc<dyn HoldOps>,
@@ -187,23 +271,18 @@ trait BalanceOps: Send + Sync {
         &self,
         account: AccountId,
         currency: Currency,
-    ) -> BoxFuture<'_, Result<Option<SignedMoney>, ErrorCode>>;
+    ) -> BoxFuture<'_, Result<BalanceResponse, ErrorCode>>;
 }
-struct AccountBalanceOps<B>(Arc<B>);
-impl<B> BalanceOps for AccountBalanceOps<B>
-where
-    B: AccountBalances + Send + Sync + 'static,
-{
+struct PostgresBalances<C>(Arc<PostgresWallet<C>>);
+impl<C: Clock + Send + Sync + 'static> BalanceOps for PostgresBalances<C> {
     fn lookup(
         &self,
         account: AccountId,
         currency: Currency,
-    ) -> BoxFuture<'_, Result<Option<SignedMoney>, ErrorCode>> {
+    ) -> BoxFuture<'_, Result<BalanceResponse, ErrorCode>> {
         Box::pin(async move {
-            self.0
-                .balance(&account, currency)
-                .await
-                .map_err(|_| ErrorCode::Storage)
+            let res = self.0.balance(&account, currency).await;
+            BalanceResponse::from_wallet_balance(res, |e| matches!(e, PostgresError::MissingBalance))
         })
     }
 }
@@ -243,13 +322,26 @@ impl<F, K> AdminServices<F, K> {
             balances: None,
         }
     }
-    /// 装配余额查询接口（`POST /admin/v1/balances`）使用的 `AccountBalances` 实现，返回真实带符号余额不截断为 0。
+    /// 装配 `PostgresWallet` 对应的余额查询与上下文感知的挂起冻结接口（保护已确认待补结冻结不被误释），日志默认写标准错误。
     #[must_use]
-    pub fn with_balances<B>(mut self, balances: Arc<B>) -> Self
+    pub fn with_postgres_wallet<C>(self, wallet: Arc<PostgresWallet<C>>) -> Self
     where
-        B: AccountBalances + Send + Sync + 'static,
+        C: Clock + Send + Sync + 'static,
     {
-        self.balances = Some(AssertUnwindSafe(Arc::new(AccountBalanceOps(balances))));
+        self.with_postgres_wallet_log(wallet, io::stderr())
+    }
+    /// 装配 `PostgresWallet` 对应的余额查询与上下文感知挂起冻结接口，并将结构化操作日志写到指定输出。
+    #[must_use]
+    pub fn with_postgres_wallet_log<C, L>(mut self, wallet: Arc<PostgresWallet<C>>, log: L) -> Self
+    where
+        C: Clock + Send + Sync + 'static,
+        L: Write + Send + 'static,
+    {
+        self.holds = Some(AssertUnwindSafe(HoldEndpoints {
+            ops: Arc::new(PostgresHolds(Arc::clone(&wallet))),
+            log: Arc::new(Mutex::new(Box::new(log))),
+        }));
+        self.balances = Some(AssertUnwindSafe(Arc::new(PostgresBalances(wallet))));
         self
     }
     /// 装配挂起冻结管理接口使用的 `Wallet` 实现，操作日志默认写到标准错误。
@@ -427,8 +519,7 @@ async fn query_balance(State(ops): State<Arc<dyn BalanceOps>>, body: Bytes) -> R
     };
     let (account, currency) = request.to_query();
     match ops.lookup(account, currency).await {
-        Ok(Some(amount)) => json_response(StatusCode::OK, &BalanceResponse::from(amount)),
-        Ok(None) => error_response(ErrorCode::NotOpened),
+        Ok(resp) => json_response(StatusCode::OK, &resp),
         Err(code) => error_response(code),
     }
 }
@@ -437,15 +528,7 @@ async fn list_holds(State(holds): State<HoldEndpoints>, body: Bytes) -> Response
         return StatusCode::BAD_REQUEST.into_response();
     }
     match holds.ops.list_open().await {
-        Ok(pending) => {
-            let body = ListHoldsResponse {
-                holds: pending
-                    .into_iter()
-                    .map(|item| SuspendedWire::UsageUnreadable(map_pending_hold(item)))
-                    .collect(),
-            };
-            json_response(StatusCode::OK, &body)
-        }
+        Ok(holds) => json_response(StatusCode::OK, &ListHoldsResponse { holds }),
         Err(code) => error_response(code),
     }
 }

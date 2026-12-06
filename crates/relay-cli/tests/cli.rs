@@ -437,7 +437,7 @@ fn check_audit(log: &SharedLog, secrets: &[&str], h1: &str, h2: &str) -> TestRes
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
-    let st = |c, n, out| {
+    let st = |c: &str, n: u64, out: serde_json::Value| {
         serde_json::json!({
             "event": "admin_hold_action", "hold_id": h1, "account": "alice",
             "request_id": "req-1", "action": "settle",

@@ -270,6 +270,7 @@ pub enum MeterFault {
 #[derive(Debug, Default)]
 pub struct ScriptMeter {
     usage: Option<TokenUsage>,
+    generated: Option<TokenUsage>,
     done: bool,
     failure: Option<MeterFault>,
     ended_calls: Arc<AtomicUsize>,
@@ -298,6 +299,8 @@ impl UsageMeter for ScriptMeter {
             self.done = true;
         } else if text == "garbled" {
             self.failure.get_or_insert(MeterFault::Garbled);
+        } else if let Some(generated) = text.strip_prefix("gen:") {
+            self.generated = parse_usage(generated);
         } else if let Some(usage) = text.strip_prefix("usage:") {
             match (self.usage, parse_usage(usage)) {
                 (None, Some(parsed)) => self.usage = Some(parsed),
@@ -318,7 +321,7 @@ impl UsageMeter for ScriptMeter {
     }
 
     fn generated_usage(&self) -> Option<TokenUsage> {
-        None
+        self.generated
     }
 
     fn finish(self) -> Result<TokenUsage, MeterFault> {
@@ -793,15 +796,6 @@ impl LedgerWallet {
         u64::try_from(raw).unwrap_or(0)
     }
 
-    pub fn signed_available(&self, account: &str) -> i64 {
-        let raw = lock(&self.books)
-            .available
-            .get(&AccountId(account.to_owned()))
-            .copied()
-            .unwrap_or(0);
-        i64::try_from(raw).unwrap_or(0)
-    }
-
     pub fn holds(&self) -> Vec<(RequestId, Hold)> {
         let mut holds: Vec<_> = lock(&self.books)
             .holds
@@ -822,32 +816,31 @@ impl LedgerWallet {
 
     pub fn check_books(&self) {
         let books = lock(&self.books);
-        let debits: u128 = books
+        let debits: u64 = books
             .entries
             .iter()
             .filter(|entry| entry.direction == Direction::Debit)
-            .map(|entry| u128::from(entry.amount.minor_units))
+            .map(|entry| entry.amount.minor_units)
             .sum();
-        let credits: u128 = books
+        let credits: u64 = books
             .entries
             .iter()
             .filter(|entry| entry.direction == Direction::Credit)
-            .map(|entry| u128::from(entry.amount.minor_units))
+            .map(|entry| entry.amount.minor_units)
             .sum();
         assert_eq!(debits, credits);
         let available: i128 = books.available.values().sum();
-        let held: i128 = books
+        let held: u64 = books
             .holds
             .values()
             .filter(|(_, _, hold, _)| hold.state == HoldState::Open)
-            .map(|(_, _, hold, _)| i128::from(hold.amount.minor_units))
+            .map(|(_, _, hold, _)| hold.amount.minor_units)
             .sum();
-        let revenue = i128::from(sum(
-            &books.entries,
-            &LedgerAccount::Revenue,
-            Direction::Credit,
-        ));
-        assert_eq!(available + held + revenue, books.deposits);
+        let revenue = sum(&books.entries, &LedgerAccount::Revenue, Direction::Credit);
+        assert_eq!(
+            available + i128::from(held) + i128::from(revenue),
+            books.deposits
+        );
     }
 
     pub fn settled_bases(&self) -> Vec<PricingBasis> {
@@ -1062,14 +1055,24 @@ impl Wallet for LedgerWallet {
             }
             if amount.minor_units > hold.amount.minor_units {
                 let extra = amount.minor_units - hold.amount.minor_units;
-                let current = books.available.get(account).copied().unwrap_or(0);
-                let next = current - i128::from(extra);
+                let next = books.available.get(account).copied().unwrap_or(0) - i128::from(extra);
                 if next < -i128::from(DEFAULT_USD_OVERDRAFT_LIMIT) {
                     return Err(WalletError::Rejected(
                         BillingRejection::OverdraftLimitExceeded,
                     ));
                 }
                 books.available.insert(account.clone(), next);
+                let avail_acct = LedgerAccount::Available(account.clone());
+                let held_acct = LedgerAccount::Held(account.clone());
+                for (acct, dir, amt) in [
+                    (avail_acct, Direction::Debit, extra),
+                    (held_acct.clone(), Direction::Credit, extra),
+                    (held_acct, Direction::Debit, amount.minor_units),
+                    (LedgerAccount::Revenue, Direction::Credit, amount.minor_units),
+                ] {
+                    let meta = (at, basis.clone());
+                    Self::entry_with_basis(&mut books, request, acct, &key, dir, amt, meta);
+                }
                 books.holds.insert(
                     (account.clone(), request.clone()),
                     (
@@ -1082,85 +1085,52 @@ impl Wallet for LedgerWallet {
                         created_at,
                     ),
                 );
-                Self::entry_with_basis(
-                    &mut books,
-                    request,
-                    LedgerAccount::Available(account.clone()),
-                    &key,
-                    Direction::Debit,
-                    extra,
-                    (at, basis.clone()),
-                );
-                Self::entry_with_basis(
-                    &mut books,
-                    request,
-                    LedgerAccount::Held(account.clone()),
-                    &key,
-                    Direction::Credit,
-                    extra,
-                    (at, basis.clone()),
-                );
-                Self::entry_with_basis(
-                    &mut books,
-                    request,
-                    LedgerAccount::Held(account.clone()),
-                    &key,
-                    Direction::Debit,
-                    amount.minor_units,
-                    (at, basis.clone()),
-                );
-                Self::entry_with_basis(
-                    &mut books,
-                    request,
-                    LedgerAccount::Revenue,
-                    &key,
-                    Direction::Credit,
-                    amount.minor_units,
-                    (at, basis.clone()),
-                );
-            } else {
-                let refund = hold.amount.minor_units - amount.minor_units;
-                *books.available.entry(account.clone()).or_insert(0) += i128::from(refund);
-                books.holds.insert(
-                    (account.clone(), request.clone()),
-                    (
-                        key.clone(),
-                        id,
-                        Hold {
-                            amount: hold.amount,
-                            state: HoldState::Settled(amount.minor_units),
-                        },
-                        created_at,
-                    ),
-                );
-                Self::entry_with_basis(
-                    &mut books,
-                    request,
-                    LedgerAccount::Held(account.clone()),
-                    &key,
-                    Direction::Debit,
-                    hold.amount.minor_units,
-                    (at, basis.clone()),
-                );
-                Self::entry_with_basis(
-                    &mut books,
-                    request,
-                    LedgerAccount::Revenue,
-                    &key,
-                    Direction::Credit,
-                    amount.minor_units,
-                    (at, basis.clone()),
-                );
-                Self::entry_with_basis(
-                    &mut books,
-                    request,
-                    LedgerAccount::Available(account.clone()),
-                    &key,
-                    Direction::Credit,
-                    refund,
-                    (at, basis.clone()),
-                );
+                if take_fault(&self.settle_lost_acks) {
+                    return Err(WalletError::Storage(StoreDown));
+                }
+                return Ok(());
             }
+            let refund = hold.amount.minor_units - amount.minor_units;
+            *books.available.entry(account.clone()).or_insert(0) += i128::from(refund);
+            books.holds.insert(
+                (account.clone(), request.clone()),
+                (
+                    key.clone(),
+                    id,
+                    Hold {
+                        amount: hold.amount,
+                        state: HoldState::Settled(amount.minor_units),
+                    },
+                    created_at,
+                ),
+            );
+            Self::entry_with_basis(
+                &mut books,
+                request,
+                LedgerAccount::Held(account.clone()),
+                &key,
+                Direction::Debit,
+                hold.amount.minor_units,
+                (at, basis.clone()),
+            );
+            Self::entry_with_basis(
+                &mut books,
+                request,
+                LedgerAccount::Revenue,
+                &key,
+                Direction::Credit,
+                amount.minor_units,
+                (at, basis.clone()),
+            );
+            Self::entry_with_basis(
+                &mut books,
+                request,
+                LedgerAccount::Available(account.clone()),
+                &key,
+                Direction::Credit,
+                refund,
+                (at, basis.clone()),
+            );
             if take_fault(&self.settle_lost_acks) {
                 return Err(WalletError::Storage(StoreDown));
             }

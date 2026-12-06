@@ -1061,8 +1061,7 @@ async fn list_settle_and_release_holds_over_http_with_ledger_conservation() -> T
     let token = secret();
     let log = SharedLog::default();
     let services = AdminServices::new(Arc::clone(&wallet), Arc::clone(&keys))
-        .with_balances(Arc::clone(&wallet))
-        .with_wallet_log(Arc::clone(&wallet), log.clone());
+        .with_postgres_wallet_log(Arc::clone(&wallet), log.clone());
     let server = Server::start(Some(load_admin(&token)?), services).await?;
     let client = Client {
         addr: server.addr,
@@ -1071,49 +1070,32 @@ async fn list_settle_and_release_holds_over_http_with_ledger_conservation() -> T
 
     let run = async {
         run_holds_flow(&client, &wallet, &billing_pool, &now, &log, &token).await?;
-        let alice = AccountId("alice".to_owned());
-        let key = KeyId("k-over".to_owned());
-        let req = RequestId("req-over".to_owned());
-        let hold_id = wallet
-            .hold(
-                &alice,
-                &req,
-                &key,
-                None,
-                Money {
-                    currency: Currency::Usd,
-                    minor_units: 100,
-                },
-            )
-            .await
-            .map_err(|err| format!("{err:?}"))?;
-        let hold = HoldWire {
-            hold_id: hold_id.0,
-            account: AccountWire("alice".to_owned()),
-            request_id: "req-over".to_owned(),
-            key_id: KeyIdWire("k-over".to_owned()),
-            amount: usd_wire(100),
-            created_at: 1_700_000_000_001,
+        let alice = AccountId("alice".into());
+        let (key, req) = (KeyId("k-ov".into()), RequestId("r-ov".into()));
+        let usd_100 = Money {
+            currency: Currency::Usd,
+            minor_units: 100,
         };
+        let hid = wallet
+            .hold(&alice, &req, &key, None, usd_100)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let mut hold = sample_hold(&hid.0, "r-ov");
+        hold.amount = usd_wire(100);
         let over = settle_body(hold, QuoteWire::Priced(usd_wire(600)))?;
         let _ = client.ok(SETTLE_HOLD.path, &over).await?;
-        let bal_raw = client
+        let raw = client
             .ok(BALANCE.path, r#"{"account":"alice","currency":"USD"}"#)
             .await?;
-        let bal: BalanceResponse = serde_json::from_str(&bal_raw)?;
-        assert_eq!(
-            bal.amount,
-            SignedMoneyWire {
-                currency: CurrencyCode::Usd,
-                minor_units: -160,
-            }
-        );
+        let bal: BalanceResponse = serde_json::from_str(&raw)?;
+        let want = SignedMoneyWire {
+            currency: CurrencyCode::Usd,
+            minor_units: -160,
+        };
+        assert_eq!(bal.amount, want);
+        let missing = r#"{"account":"nobody","currency":"USD"}"#;
         client
-            .err(
-                BALANCE.path,
-                r#"{"account":"nobody","currency":"USD"}"#,
-                ErrorCode::NotOpened,
-            )
+            .err(BALANCE.path, missing, ErrorCode::NotOpened)
             .await?;
         assert_ledger(&billing_pool).await
     }

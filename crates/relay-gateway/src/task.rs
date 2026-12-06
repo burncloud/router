@@ -49,6 +49,10 @@ struct Forward {
 }
 
 impl Forward {
+    fn disconnected(&self) -> bool {
+        self.sender.as_ref().is_none_or(Sender::is_closed)
+    }
+
     async fn send(&mut self, message: Message) {
         if let Some(sender) = &mut self.sender {
             if sender.send(message).await.is_err() {
@@ -117,6 +121,7 @@ pub(crate) async fn relay<S: Services>(
     }
     let mut body = reply.body;
     let (finished, meter_failed) = stream_body(&mut body, &mut meter, &mut forward, success).await;
+    let disconnected = forward.disconnected();
     drop(forward);
     let Some(prices) = selected_prices.filter(|_| success) else {
         count(services, watch, false, services.clock().now());
@@ -137,6 +142,7 @@ pub(crate) async fn relay<S: Services>(
             meter,
             finished,
             meter_failed,
+            disconnected,
         },
     )
     .await;
@@ -268,6 +274,7 @@ struct SuccessOutcome<S: Services> {
     meter: Meter<S>,
     finished: bool,
     meter_failed: bool,
+    disconnected: bool,
 }
 
 async fn finish_success<S: Services>(
@@ -287,9 +294,11 @@ async fn finish_success<S: Services>(
         meter,
         finished,
         meter_failed,
+        disconnected,
     } = outcome;
     let ended = finished && meter.ended();
-    match meter.finish().ok() {
+    let generated = disconnected.then(|| meter.generated_usage()).flatten();
+    match meter.finish().ok().or(generated) {
         Some(tokens) => {
             let actual = prices.price(&ModelUsage { model, tokens }).ok();
             let basis = pricing_basis(prices.version(), customer, at);

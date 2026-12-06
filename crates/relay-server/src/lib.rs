@@ -411,6 +411,35 @@ impl Bound {
             .await
             .map_err(ServeError::Serve)
     }
+    /// 同时注册 `/healthz`、`POST /v1/chat/completions` 与 `/admin/v1/*` 管理接口（含余额与挂起冻结）。
+    ///
+    /// # Errors
+    /// `axum::serve` 失败时返回 `ServeError::Serve`。
+    pub async fn serve_chat_with_admin<C, S, F, K, Shutdown>(
+        self,
+        admin: Option<AdminCredential>,
+        admin_services: AdminServices<F, K>,
+        routes: catalog::Routes<C>,
+        gateway: RelayGateway<S>,
+        shutdown: Shutdown,
+    ) -> Result<(), ServeError>
+    where
+        C: Catalog + Send + Sync + 'static,
+        S: Services<Adapter = OpenAiChat>,
+        F: Funding + Send + Sync + 'static,
+        K: KeyLifecycle + Send + Sync + 'static,
+        Shutdown: Future<Output = ()> + Send + 'static,
+    {
+        let guard = from_fn_with_state(Arc::new(admin), admin::guard);
+        let app = chat::routes(routes, gateway)
+            .merge(admin::routes(admin_services))
+            .route("/healthz", get(healthz))
+            .layer(guard);
+        axum::serve(self.listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .map_err(ServeError::Serve)
+    }
 }
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
