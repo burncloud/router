@@ -218,14 +218,14 @@ fn check_channel_registered(
     up_url: UpstreamUrl,
     mc: &[ModelConfig],
 ) -> Res {
-    let ch_ep = ChannelEndpoint::new(up_url, UpstreamKey::new(UP_KEY)?);
-    let ch_up =
-        HttpUpstream::from_channels([(ChannelId("ch-a".into()), ch_ep)], Timeouts::DEFAULT)?;
+    let endpoint = ChannelEndpoint::new(up_url, UpstreamKey::new(UP_KEY)?);
+    let upstream =
+        HttpUpstream::from_channels([(ChannelId("ch-a".into()), endpoint)], Timeouts::DEFAULT)?;
     let ch_svc = ChatServices::new(
         keys,
         wallet,
         ad,
-        ch_up,
+        upstream,
         StaticPrices::new(mc),
         NoLimitReport,
         NoLimitReport,
