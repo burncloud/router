@@ -1010,7 +1010,7 @@ fn ranking_orders_by_customer_type_and_records_basis() {
         *lock(&qual.services().upstream.channels),
         [ChannelId(String::from("ch-fast"))]
     );
-    assert_eq!(holds(&qual)[0].1.amount, usd(3 * 3 + MAX_OUTPUT * 15));
+    assert_eq!(holds(&qual)[0].1.amount, usd(3 * 50 + MAX_OUTPUT * 200));
     assert_eq!(
         qual.services().wallet.settled_bases()[0].customer,
         CustomerType::Quality

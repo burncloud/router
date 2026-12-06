@@ -307,6 +307,11 @@ fn rank_and_hold<S: Services>(
     model: &ModelId,
     mut priced: Vec<(PricedCandidate<S>, Money)>,
 ) -> Result<(Money, Vec<PricedCandidate<S>>), Failure<S>> {
+    let max_minor = priced
+        .iter()
+        .map(|(_, price)| price.minor_units)
+        .max()
+        .unwrap_or(0);
     let inputs: Vec<ChannelCandidate> = priced
         .iter()
         .map(|(candidate, price)| ChannelCandidate {
@@ -318,14 +323,12 @@ fn rank_and_hold<S: Services>(
     let averages = services.model_averages(model);
     let order = services.rank_candidates(customer, model, &inputs, &averages);
     let mut ranked = Vec::with_capacity(order.len());
-    let mut max_minor: u64 = 0;
     for channel in order {
         if let Some(pos) = priced
             .iter()
             .position(|(candidate, _)| candidate.channel == channel)
         {
-            let (candidate, price) = priced.swap_remove(pos);
-            max_minor = max_minor.max(price.minor_units);
+            let (candidate, _) = priced.swap_remove(pos);
             ranked.push(candidate);
         }
     }
