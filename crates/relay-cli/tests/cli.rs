@@ -450,7 +450,13 @@ fn check_audit(log: &SharedLog, secrets: &[&str], h1: &str, h2: &str) -> TestRes
     });
     let r = |c| serde_json::json!({"status": "rejected", "code": c});
     let want = vec![
-        st(h2, "req-2", "USD", 5_000_000_401, r("overdraft_limit_exceeded")),
+        st(
+            h2,
+            "req-2",
+            "USD",
+            5_000_000_401,
+            r("overdraft_limit_exceeded"),
+        ),
         st(h1, "req-1", "CNY", 10, r("currency_mismatch")),
         st(h1, "req-1", "USD", 60, serde_json::json!({"status": "ok"})),
         rel,

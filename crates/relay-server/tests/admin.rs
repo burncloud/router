@@ -1075,6 +1075,8 @@ async fn check_overdraft_and_active_holds(
     active: &ActiveHolds,
     pool: &PgPool,
 ) -> TestResult {
+    use ErrorCode as E;
+    let p = QuoteWire::Priced;
     let alice = AccountId("alice".into());
     let (key, req_ov, req_lim) = (
         KeyId("k-ov".into()),
@@ -1093,43 +1095,26 @@ async fn check_overdraft_and_active_holds(
     lim_wire.amount = usd_wire(100);
     active.insert(alice.clone(), req_lim.clone());
     assert_eq!(list_holds(client).await?, Vec::<HoldWire>::new());
-    settle_err(
-        client,
-        &lim_wire,
-        QuoteWire::Priced(usd_wire(50)),
-        ErrorCode::NotSuspended,
-    )
-    .await?;
-    release_err(client, &lim_wire, ErrorCode::NotSuspended).await?;
+    settle_err(client, &lim_wire, p(usd_wire(50)), E::NotSuspended).await?;
+    release_err(client, &lim_wire, E::NotSuspended).await?;
     active.remove(&alice, &req_lim);
-    settle_err(
-        client,
-        &lim_wire,
-        QuoteWire::Priced(usd_wire(6_000_000_000)),
-        ErrorCode::OverdraftLimitExceeded,
-    )
-    .await?;
+    let too_big = p(usd_wire(6_000_000_000));
+    settle_err(client, &lim_wire, too_big, E::OverdraftLimitExceeded).await?;
     let raw_list = client.ok(LIST_HOLDS.path, "{}").await?;
     let list_res: ListHoldsResponse = serde_json::from_str(&raw_list)?;
     assert!(matches!(
         list_res.holds.as_slice(),
         [SuspendedWire::SettleUnfinished { amount, .. }] if amount.minor_units == 6_000_000_000
     ));
-    release_err(client, &lim_wire, ErrorCode::WrongAction).await?;
-    settle_err(
-        client,
-        &lim_wire,
-        QuoteWire::Priced(usd_wire(50)),
-        ErrorCode::AmountChanged,
-    )
-    .await?;
+    release_err(client, &lim_wire, E::WrongAction).await?;
+    settle_err(client, &lim_wire, p(usd_wire(50)), E::AmountChanged).await?;
     let hid = wallet
         .hold(&alice, &req_ov, &key, None, usd_100)
         .await
         .map_err(|e| format!("{e:?}"))?;
     let mut hold = sample_hold(&hid.0, "r-ov");
     hold.amount = usd_wire(100);
-    let over = settle_body(hold, QuoteWire::Priced(usd_wire(600)))?;
+    let over = settle_body(hold, p(usd_wire(600)))?;
     let _ = client.ok(SETTLE_HOLD.path, &over).await?;
     let raw = client
         .ok(BALANCE.path, r#"{"account":"alice","currency":"USD"}"#)
@@ -1141,24 +1126,16 @@ async fn check_overdraft_and_active_holds(
     };
     assert_eq!(bal.amount, want);
     let missing = r#"{"account":"nobody","currency":"USD"}"#;
-    client
-        .err(BALANCE.path, missing, ErrorCode::NotOpened)
-        .await?;
+    client.err(BALANCE.path, missing, E::NotOpened).await?;
     let (bad_bal, _, _) = client.send(BALANCE.path, Some(&client.auth), "{").await?;
     assert_eq!(bad_bal, 400);
-    let req_od = RequestId("r-od".into());
-    assert!(wallet
-        .hold(
-            &alice,
-            &req_od,
-            &key,
-            None,
-            Money {
-                currency: Currency::Usd,
-                minor_units: 0,
-            },
-        )
-        .await
-        .is_err());
+    let zero = Money {
+        currency: Currency::Usd,
+        minor_units: 0,
+    };
+    let od = wallet
+        .hold(&alice, &RequestId("r-od".into()), &key, None, zero)
+        .await;
+    assert!(od.is_err());
     assert_ledger(pool).await
 }

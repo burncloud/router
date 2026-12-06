@@ -7,13 +7,14 @@ use std::{error::Error, fmt::Debug, net::SocketAddr, sync::Arc, time::Duration};
 use billing::ports::Wallet;
 use billing_postgres::PostgresWallet;
 use kernel::model::{
-    AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, UnixMillis,
+    AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
+    UnixMillis,
 };
 use relay_gateway::Services as _;
 use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
-use relay_server::billing::{ActiveHolds, SystemClock};
+use relay_server::billing::{ActiveHolds, InstanceLock, SystemClock};
 use relay_server::chat::CHAT_COMPLETIONS_PATH as CHAT;
-use relay_server::chat::{ChatServices, NoLimitReport, StaticPrices};
+use relay_server::chat::{ChatServices, NoLimitReport, PersistingWallet, StaticPrices};
 use relay_server::{catalog, identity, AdminServices, Bound, ModelConfig};
 use serde_json::Value;
 use sqlx::{Connection, PgConnection, PgPool};
@@ -161,9 +162,11 @@ async fn run_upstream(ln: TcpListener, hits: Arc<AtomicUsize>, g: (Rx, Rx), done
     assert!(h.to_ascii_lowercase().contains("accept: application/json"));
     assert!(h.contains(&format!("Bearer {UP_KEY}")) && v["service_tier"] == "default");
     let ns = format!(r#"{{"id":"chatcmpl-ns","choices":[],"usage":{USAGE}}}"#);
-    let ct = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length:";
+    let ct = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length:";
     s.write_all(format!("{ct} {}\r\n\r\n{ns}", ns.len()).as_bytes())
         .await?;
+    s.flush().await?;
+    drop(s);
     let sh =
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
     for (tag, gate, tx) in [("part1", g.0, None), ("drop1", g.1, Some(done))] {
@@ -192,15 +195,18 @@ async fn run_upstream(ln: TcpListener, hits: Arc<AtomicUsize>, g: (Rx, Rx), done
             let _ = tx.send(());
         }
     }
+    let pd = r#""prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0}"#;
+    let cd = r#""completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}"#;
     for tokens in [150_u64, 10] {
         let (mut s, _) = ln.accept().await?;
         hits.fetch_add(1, Ordering::SeqCst);
         let _ = read_req(&mut s).await?;
         let body = format!(
-            r#"{{"id":"chatcmpl-ov","choices":[],"usage":{{"prompt_tokens":0,"completion_tokens":{tokens},"total_tokens":{tokens}}}}}"#
+            r#"{{"id":"chatcmpl-ov","choices":[],"usage":{{"prompt_tokens":0,"completion_tokens":{tokens},"total_tokens":{tokens},{pd},{cd}}}}}"#
         );
         s.write_all(format!("{ct} {}\r\n\r\n{body}", body.len()).as_bytes())
             .await?;
+        s.flush().await?;
     }
     Ok(())
 }
@@ -336,6 +342,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let svc = ChatServices::new(Arc::clone(&keys), Arc::clone(&wallet), ad, up, StaticPrices::new(&mc), NoLimitReport, NoLimitReport)
             .with_listings(list).with_customer_types(ct).with_active_holds(active);
         assert_eq!(format!("{svc:?}"), "TrackedChatServices(..)");
+        check_persisting_wallet(svc.wallet(), &alice, &KeyId(issued.key_id.clone())).await?;
         let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let addr = bound.local_addr();
         let (stx, srx) = oneshot::channel::<()>();
@@ -384,8 +391,40 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
     tokio::join!(ip.close(), bp.close());
     let drop_q = sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {is}, {bs} CASCADE"));
     sqlx::query(drop_q).execute(&mut adm).await?;
+    check_instance_lock(&url).await?;
     adm.close().await?;
     run
+}
+
+async fn check_instance_lock(url: &str) -> Res {
+    let Some(lock1) = ok(InstanceLock::try_acquire(url).await)? else {
+        return Err("expected first advisory lock".into());
+    };
+    assert!(ok(InstanceLock::try_acquire(url).await)?.is_none());
+    lock1.release().await;
+    let Some(lock2) = ok(InstanceLock::try_acquire(url).await)? else {
+        return Err("expected re-acquired advisory lock".into());
+    };
+    lock2.release().await;
+    Ok(())
+}
+
+async fn check_persisting_wallet(pw: &PersistingWallet, alice: &AccountId, key: &KeyId) -> Res {
+    assert_eq!(format!("{pw:?}"), "PersistingWallet(..)");
+    let bal = ok(pw.balance(alice, Currency::Usd).await)?;
+    assert_eq!(bal.minor_units, 10_000);
+    let r = RequestId("pw-chk".into());
+    let one = Money {
+        currency: Currency::Usd,
+        minor_units: 1,
+    };
+    let h = ok(pw.hold(alice, &r, key, None, one).await)?;
+    assert_eq!(ok(pw.held(alice, &r).await)?.minor_units, 1);
+    let spent = ok(pw.spent(key, Currency::Usd, UnixMillis(0)).await)?;
+    assert_eq!(spent.minor_units, 1);
+    let open = ok(pw.open_holds_created_before(UnixMillis(u64::MAX)).await)?;
+    assert_eq!(open.len(), 1);
+    ok(pw.release(alice, &r, &h).await)
 }
 
 async fn check_overdraft_flow(
@@ -401,7 +440,8 @@ async fn check_overdraft_flow(
         currency: Currency::Usd,
         minor_units,
     };
-    ok(wallet.credit(&bob, &CreditId("b1".into()), usd(1_000)).await)?;
+    let c1 = CreditId("b1".into());
+    ok(wallet.credit(&bob, &c1, usd(1_000)).await)?;
     let bob_key = ok(::identity::ports::KeyLifecycle::issue(keys, &bob).await)?;
     let bob_auth = format!("Authorization: Bearer {}\r\n", bob_key.plaintext.0);
     let ov_req = format!(
@@ -411,7 +451,8 @@ async fn check_overdraft_flow(
     settled_bal(bp, wallet, "bob", 1, -500).await?;
     let (qt, code) = ("insufficient_quota", "insufficient_balance");
     err_eq(addr, &bob_auth, &ov_req, 402, qt, code).await?;
-    ok(wallet.credit(&bob, &CreditId("b2".into()), usd(2_000)).await)?;
+    let c2 = CreditId("b2".into());
+    ok(wallet.credit(&bob, &c2, usd(2_000)).await)?;
     assert_eq!(post(addr, CHAT, &bob_auth, &ov_req).await?.0, 200);
     settled_bal(bp, wallet, "bob", 2, 1_400).await?;
     Ok(())

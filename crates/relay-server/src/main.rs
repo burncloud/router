@@ -9,7 +9,7 @@ use std::sync::Arc;
 use billing_postgres::DEFAULT_SCAN_INTERVAL;
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
-use relay_server::billing::{spawn_hold_scanner, ActiveHolds, SystemClock};
+use relay_server::billing::{spawn_hold_scanner, ActiveHolds, InstanceLock, SystemClock};
 use relay_server::chat::{ChatServices, NoLimitReport, StderrReport};
 use relay_server::{billing, catalog, identity, pricing, AdminServices, ModelConfig};
 use relay_server::{Bound, Config, ConfigError, ServeError};
@@ -56,6 +56,13 @@ async fn listen(config: Config) -> Result<(), MainError> {
     #[cfg(windows)]
     let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
     let chat = if let Some((db, up)) = config.database().zip(config.upstream()) {
+        let Some(lock) = InstanceLock::try_acquire(db.url()).await.map_err(ie)? else {
+            let busy = io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another relay-server instance already holds the billing database lock",
+            );
+            return Err(ie(busy));
+        };
         let wl = Arc::new(billing::connect(db.url()).await.map_err(ie)?);
         let w2 = Arc::clone(&wl);
         let (ks, ct) = identity::connect_with_customers(db.identity_url(), w2)
@@ -74,11 +81,21 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let report = StderrReport::stderr();
         let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
             .with_postgres_wallet(Arc::clone(&wl), active.clone());
-        let svc = ChatServices::new(ks, Arc::clone(&wl), ad, uc, pr, NoLimitReport, report.clone())
-            .with_listings(list)
-            .with_customer_types(ct)
-            .with_active_holds(active.clone());
-        Some((wl, active, report, admin_svc, rt, RelayGateway::new(svc)))
+        let svc = ChatServices::new(
+            ks,
+            Arc::clone(&wl),
+            ad,
+            uc,
+            pr,
+            NoLimitReport,
+            report.clone(),
+        )
+        .with_listings(list)
+        .with_customer_types(ct)
+        .with_active_holds(active.clone());
+        let tasks = svc.tasks();
+        let gw = RelayGateway::new(svc);
+        Some((lock, wl, active, tasks, report, admin_svc, rt, gw))
     } else {
         None
     };
@@ -96,7 +113,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let _pressed = ctrl_c.recv().await;
     };
     match chat {
-        Some((wl, active, report, admin_svc, r, g)) => {
+        Some((lock, wl, active, tasks, report, admin_svc, r, g)) => {
             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
             let scanner = spawn_hold_scanner(
                 wl,
@@ -111,8 +128,10 @@ async fn listen(config: Config) -> Result<(), MainError> {
             let outcome = bound
                 .serve_chat_with_admin(admin, admin_svc, r, g, shutdown)
                 .await;
+            tasks.drain().await;
             let _ = stop_tx.send(());
             let _ = scanner.await;
+            lock.release().await;
             outcome
         }
         None => bound.serve(admin, shutdown).await,

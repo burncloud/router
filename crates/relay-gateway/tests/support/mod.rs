@@ -848,6 +848,55 @@ impl LedgerWallet {
             .collect()
     }
 
+    fn settle_over_hold(
+        &self,
+        books: &mut Books,
+        ids: (&AccountId, &RequestId, &KeyId, HoldId),
+        details: (Money, Money, UnixMillis, UnixMillis, &PricingBasis),
+    ) -> Result<(), WalletError<StoreDown>> {
+        let (account, request, key, id) = ids;
+        let (held, amount, created_at, at, basis) = details;
+        let extra = amount.minor_units - held.minor_units;
+        let next = books.available.get(account).copied().unwrap_or(0) - i128::from(extra);
+        if next < -i128::from(DEFAULT_USD_OVERDRAFT_LIMIT) {
+            return Err(WalletError::Rejected(
+                BillingRejection::OverdraftLimitExceeded,
+            ));
+        }
+        books.available.insert(account.clone(), next);
+        let avail_acct = LedgerAccount::Available(account.clone());
+        let held_acct = LedgerAccount::Held(account.clone());
+        for (acct, dir, amt) in [
+            (avail_acct, Direction::Debit, extra),
+            (held_acct.clone(), Direction::Credit, extra),
+            (held_acct, Direction::Debit, amount.minor_units),
+            (
+                LedgerAccount::Revenue,
+                Direction::Credit,
+                amount.minor_units,
+            ),
+        ] {
+            let meta = (at, basis.clone());
+            Self::entry_with_basis(books, request, acct, key, dir, amt, meta);
+        }
+        books.holds.insert(
+            (account.clone(), request.clone()),
+            (
+                key.clone(),
+                id,
+                Hold {
+                    amount: held,
+                    state: HoldState::Settled(amount.minor_units),
+                },
+                created_at,
+            ),
+        );
+        if take_fault(&self.settle_lost_acks) {
+            return Err(WalletError::Storage(StoreDown));
+        }
+        Ok(())
+    }
+
     fn entry(
         books: &mut Books,
         request: &RequestId,
@@ -1051,45 +1100,11 @@ impl Wallet for LedgerWallet {
                 }
             }
             if amount.minor_units > hold.amount.minor_units {
-                let extra = amount.minor_units - hold.amount.minor_units;
-                let next = books.available.get(account).copied().unwrap_or(0) - i128::from(extra);
-                if next < -i128::from(DEFAULT_USD_OVERDRAFT_LIMIT) {
-                    return Err(WalletError::Rejected(
-                        BillingRejection::OverdraftLimitExceeded,
-                    ));
-                }
-                books.available.insert(account.clone(), next);
-                let avail_acct = LedgerAccount::Available(account.clone());
-                let held_acct = LedgerAccount::Held(account.clone());
-                for (acct, dir, amt) in [
-                    (avail_acct, Direction::Debit, extra),
-                    (held_acct.clone(), Direction::Credit, extra),
-                    (held_acct, Direction::Debit, amount.minor_units),
-                    (
-                        LedgerAccount::Revenue,
-                        Direction::Credit,
-                        amount.minor_units,
-                    ),
-                ] {
-                    let meta = (at, basis.clone());
-                    Self::entry_with_basis(&mut books, request, acct, &key, dir, amt, meta);
-                }
-                books.holds.insert(
-                    (account.clone(), request.clone()),
-                    (
-                        key.clone(),
-                        id,
-                        Hold {
-                            amount: hold.amount,
-                            state: HoldState::Settled(amount.minor_units),
-                        },
-                        created_at,
-                    ),
+                return self.settle_over_hold(
+                    &mut books,
+                    (account, request, &key, id),
+                    (hold.amount, amount, created_at, at, basis),
                 );
-                if take_fault(&self.settle_lost_acks) {
-                    return Err(WalletError::Storage(StoreDown));
-                }
-                return Ok(());
             }
             let refund = hold.amount.minor_units - amount.minor_units;
             *books.available.entry(account.clone()).or_insert(0) += i128::from(refund);

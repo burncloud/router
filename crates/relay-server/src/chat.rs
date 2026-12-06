@@ -6,7 +6,7 @@ use std::fmt;
 use std::future::{ready, Future};
 use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENT
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{extract::State, routing::post, Router};
-use billing_postgres::PostgresWallet;
+use billing_postgres::{PostgresError, PostgresWallet};
 use identity_postgres::PostgresKeys;
 use kernel::model::{
     AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, SignedMoney,
@@ -511,7 +511,11 @@ impl<L, P, R> ChatServices<L, P, R> {
     /// 启用共享的进程内活跃冻结追踪，使扫描器与管理接口跳过处理中的请求。
     #[must_use]
     pub fn with_active_holds(self, active: ActiveHolds) -> TrackedChatServices<L, P, R> {
-        let wallet = TrackedWallet::new(Arc::clone(&self.wallet), active.clone());
+        let wallet = PersistingWallet {
+            raw: Arc::clone(&self.wallet),
+            tracked: TrackedWallet::new(Arc::clone(&self.wallet), active.clone()),
+            active: active.clone(),
+        };
         let inner = ChatServices {
             keys: self.keys,
             limiter: self.limiter,
@@ -525,13 +529,133 @@ impl<L, P, R> ChatServices<L, P, R> {
             listings: self.listings,
             customer_types: self.customer_types,
         };
-        TrackedChatServices { inner, wallet }
+        TrackedChatServices {
+            inner,
+            wallet,
+            tasks: ActiveTasks::default(),
+        }
     }
 }
-/// 在 [`ChatServices`] 外层启用活跃冻结追踪的服务集合。
+/// 追踪网关派生的后台转发与结算任务，支持优雅停机时等待已接收请求的计费落库完成。
+#[derive(Clone, Default)]
+pub struct ActiveTasks(Arc<(AtomicUsize, tokio::sync::Notify)>);
+impl fmt::Debug for ActiveTasks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ActiveTasks(..)")
+    }
+}
+struct TaskGuard(Arc<(AtomicUsize, tokio::sync::Notify)>);
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if self.0 .0.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0 .1.notify_waiters();
+        }
+    }
+}
+impl ActiveTasks {
+    /// 等待全部已派生的网关后台任务结束。
+    pub async fn drain(&self) {
+        loop {
+            let notified = self.0 .1.notified();
+            if self.0 .0.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+impl Spawn for ActiveTasks {
+    fn spawn<F>(&self, future: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.0 .0.fetch_add(1, Ordering::SeqCst);
+        let guard = TaskGuard(Arc::clone(&self.0));
+        drop(tokio::spawn(async move {
+            let _guard = guard;
+            future.await;
+        }));
+    }
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(duration)
+    }
+}
+type PgWOut<T> = Result<T, WalletError<PostgresError>>;
+/// 在 `PostgresWallet` 结算前先持久化已确认金额与计价依据，避免存储抖动时把已知费用当作用量不可读。
+#[derive(Clone)]
+pub struct PersistingWallet {
+    raw: Arc<PostgresWallet<SystemClock>>,
+    tracked: TrackedWallet<PostgresWallet<SystemClock>>,
+    active: ActiveHolds,
+}
+impl fmt::Debug for PersistingWallet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PersistingWallet(..)")
+    }
+}
+impl Wallet for PersistingWallet {
+    type Error = PostgresError;
+    async fn balance(&self, a: &AccountId, c: Currency) -> PgWOut<SignedMoney> {
+        self.tracked.balance(a, c).await
+    }
+    async fn hold(
+        &self,
+        a: &AccountId,
+        r: &RequestId,
+        k: &KeyId,
+        cap: Option<KeyCap>,
+        amt: Money,
+    ) -> PgWOut<HoldId> {
+        self.tracked.hold(a, r, k, cap, amt).await
+    }
+    async fn settle(
+        &self,
+        a: &AccountId,
+        r: &RequestId,
+        h: &HoldId,
+        amt: Money,
+        b: &PricingBasis,
+    ) -> PgWOut<()> {
+        match self.raw.record_hold_settlement(a, r, h, amt, b).await {
+            Ok(c) => self.tracked.settle(a, r, h, amt, &c.basis).await,
+            Err(err) => {
+                if matches!(
+                    err,
+                    WalletError::Rejected(
+                        BillingRejection::AlreadySettled | BillingRejection::AlreadyReleased
+                    )
+                ) {
+                    self.active.remove(a, r);
+                }
+                Err(err)
+            }
+        }
+    }
+    async fn release(&self, a: &AccountId, r: &RequestId, h: &HoldId) -> PgWOut<()> {
+        self.tracked.release(a, r, h).await
+    }
+    async fn held(&self, a: &AccountId, r: &RequestId) -> PgWOut<Money> {
+        self.tracked.held(a, r).await
+    }
+    async fn spent(&self, k: &KeyId, c: Currency, s: UnixMillis) -> PgWOut<Money> {
+        self.tracked.spent(k, c, s).await
+    }
+    async fn open_holds_created_before(&self, c: UnixMillis) -> PgWOut<Vec<PendingHold>> {
+        self.tracked.open_holds_created_before(c).await
+    }
+}
+/// 在 [`ChatServices`] 外层启用活跃冻结追踪、待补结持久化与后台任务排空的服务集合。
 pub struct TrackedChatServices<L, P, R> {
     inner: ChatServices<L, P, TrackedReport<R>>,
-    wallet: TrackedWallet<PostgresWallet<SystemClock>>,
+    wallet: PersistingWallet,
+    tasks: ActiveTasks,
+}
+impl<L, P, R> TrackedChatServices<L, P, R> {
+    /// 返回后台任务追踪句柄，供优雅停机时调用 [`ActiveTasks::drain`]。
+    #[must_use]
+    pub fn tasks(&self) -> ActiveTasks {
+        self.tasks.clone()
+    }
 }
 impl<L, P, R> fmt::Debug for TrackedChatServices<L, P, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -549,9 +673,9 @@ where
     type Adapter = OpenAiChat;
     type Upstream = HttpUpstream;
     type Prices = P;
-    type Wallet = TrackedWallet<PostgresWallet<SystemClock>>;
+    type Wallet = PersistingWallet;
     type Clock = SystemClock;
-    type Spawn = TokioSpawn;
+    type Spawn = ActiveTasks;
     type Ids = AtomicRequestIds;
     type Report = TrackedReport<R>;
     crate::chat::svc_ref!(self;
@@ -562,7 +686,7 @@ where
         prices -> Self::Prices : &self.inner.prices;
         wallet -> Self::Wallet : &self.wallet;
         clock -> Self::Clock : &SystemClock;
-        spawner -> Self::Spawn : &TokioSpawn;
+        spawner -> Self::Spawn : &self.tasks;
         ids -> Self::Ids : &self.inner.ids;
         report -> Self::Report : &self.inner.report;
         config -> GatewayConfig : &self.inner.config;
@@ -857,8 +981,8 @@ mod tests {
 
     use super::{err_resp, error_mapping, error_type, idempotency_header, request_model};
     use super::{
-        AtomicRequestIds, JsonReport, NoLimitReport, StaticPrices, StderrReport, TokioSpawn,
-        TrackedReport, TrackedWallet,
+        ActiveTasks, AtomicRequestIds, JsonReport, NoLimitReport, StaticPrices, StderrReport,
+        TokioSpawn, TrackedReport, TrackedWallet,
     };
 
     const AUTH: &str = "authentication_error";
@@ -1271,5 +1395,21 @@ mod tests {
         active.insert(a.clone(), r2.clone());
         assert!(tracked.release(&a, &r2, &h2).await.is_err());
         assert!(!active.contains(&a, &r2));
+    }
+    #[tokio::test]
+    async fn active_tasks_drain_waits_for_spawned_work() {
+        use std::sync::atomic::AtomicBool;
+        let tasks = ActiveTasks::default();
+        assert_eq!(format!("{tasks:?}"), "ActiveTasks(..)");
+        tasks.drain().await;
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let sleep_ref = tasks.clone();
+        tasks.spawn(async move {
+            sleep_ref.sleep(Duration::from_millis(15)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        tasks.drain().await;
+        assert!(done.load(Ordering::SeqCst));
     }
 }
