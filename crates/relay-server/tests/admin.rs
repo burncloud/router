@@ -850,6 +850,7 @@ async fn check_hold_rejections(
     settle_err(client, &unknown, p(usd_wire(10)), E::HoldNotFound).await?;
     release_err(client, &unknown, E::HoldNotFound).await?;
     settle_err(client, &wrong_id, p(usd_wire(60)), E::HoldMismatch).await?;
+    settle_err(client, &wrong_id, p(usd_wire(101)), E::HoldMismatch).await?;
     release_err(client, &wrong_id, E::HoldMismatch).await?;
     settle_err(client, hold_1, p(usd_wire(101)), E::OverdraftLimitExceeded).await?;
     settle_err(client, hold_1, p(cny_wire(10)), E::CurrencyMismatch).await?;
@@ -941,6 +942,7 @@ fn check_audit_records(
         (miss, "req-missing", st, usd(10), rej(E::HoldNotFound)),
         (miss, "req-missing", rl, None, rej(E::HoldNotFound)),
         (bad, "req-1", st, usd(60), rej(E::HoldMismatch)),
+        (bad, "req-1", st, usd(101), rej(E::HoldMismatch)),
         (bad, "req-1", rl, None, rej(E::HoldMismatch)),
         (id1, "req-1", st, usd(101), rej(E::OverdraftLimitExceeded)),
         (id1, "req-1", st, cny(10), rej(E::CurrencyMismatch)),

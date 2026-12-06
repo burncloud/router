@@ -718,4 +718,19 @@ mod tests {
         assert_eq!(bearer(b"Bearer\ttok"), None);
         assert_eq!(bearer(b" Bearer tok"), None);
     }
+
+    #[test]
+    fn exceeds_held_requires_same_currency_and_strictly_greater_amount() {
+        let usd = |minor_units| Money {
+            currency: Currency::Usd,
+            minor_units,
+        };
+        let cny = |minor_units| Money {
+            currency: Currency::Cny,
+            minor_units,
+        };
+        assert!(!exceeds_held(usd(100), usd(100)));
+        assert!(exceeds_held(usd(101), usd(100)));
+        assert!(!exceeds_held(cny(101), usd(100)));
+    }
 }
