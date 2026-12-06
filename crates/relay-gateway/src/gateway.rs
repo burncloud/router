@@ -89,7 +89,10 @@ pub trait Services: Send + Sync + 'static {
     fn list_routes(
         &self,
         model: &ModelId,
-    ) -> impl core::future::Future<Output = Result<Vec<CandidateRoute>, String>> + Send {
+    ) -> impl core::future::Future<Output = Result<Vec<CandidateRoute>, String>> + Send
+    where
+        Self: Sized,
+    {
         core::future::ready(Ok(self.candidate_routes(model)))
     }
 
@@ -97,7 +100,10 @@ pub trait Services: Send + Sync + 'static {
     fn customer_type(
         &self,
         _account: &AccountId,
-    ) -> impl core::future::Future<Output = Result<CustomerType, String>> + Send {
+    ) -> impl core::future::Future<Output = Result<CustomerType, String>> + Send
+    where
+        Self: Sized,
+    {
         core::future::ready(Ok(CustomerType::Stable))
     }
 
@@ -237,7 +243,7 @@ impl<S: Services> RelayGateway<S> {
                 return Err(GatewayError::PricesUnavailable);
             }
         };
-        let mut priced = Vec::with_capacity(routes.len());
+        let mut entries = Vec::with_capacity(routes.len());
         let mut last_error: Option<Failure<S>> = None;
         for route in routes {
             let prices = match services
@@ -270,7 +276,7 @@ impl<S: Services> RelayGateway<S> {
                 last_error = Some(GatewayError::ZeroPrice);
                 continue;
             }
-            priced.push((
+            entries.push((
                 PricedCandidate {
                     channel: route.channel,
                     upstream_model: route.upstream_model,
@@ -279,10 +285,10 @@ impl<S: Services> RelayGateway<S> {
                 quoted,
             ));
         }
-        if priced.is_empty() {
+        if entries.is_empty() {
             return Err(last_error.unwrap_or(GatewayError::PricesUnavailable));
         }
-        rank_and_hold(services, customer, &limit.model, priced)
+        rank_and_hold(services, customer, &limit.model, entries)
     }
 }
 

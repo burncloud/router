@@ -1025,7 +1025,7 @@ fn ranking_propagates_customer_and_listings_errors() {
         call(&bad_ct, Some("req-ct-err"), "gpt").unwrap_err(),
         GatewayError::Identity
     );
-    assert!(holds(&bad_ct).is_empty());
+    assert_eq!(holds(&bad_ct), []);
 
     let bad_list = stack();
     *lock(&bad_list.services().routes_err) = Some(String::from("listings down"));
@@ -1033,7 +1033,7 @@ fn ranking_propagates_customer_and_listings_errors() {
         call(&bad_list, Some("req-list-err"), "gpt").unwrap_err(),
         GatewayError::PricesUnavailable
     );
-    assert!(holds(&bad_list).is_empty());
+    assert_eq!(holds(&bad_list), []);
 }
 
 #[test]

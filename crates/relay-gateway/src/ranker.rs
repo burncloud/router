@@ -198,9 +198,10 @@ mod tests {
     #[test]
     fn cheapest_sorts_by_price_then_id_and_deduplicates() {
         let model = ModelId(String::from("gpt"));
-        assert!(DefaultChannelRanker
-            .rank(CustomerType::Cheapest, &model, &[], &EMPTY_AVERAGES)
-            .is_empty());
+        assert_eq!(
+            DefaultChannelRanker.rank(CustomerType::Cheapest, &model, &[], &EMPTY_AVERAGES),
+            []
+        );
         let list = vec![
             cand("ch-b", 100, 100, 50, None, None),
             cand("ch-a", 100, 0, 0, None, None),

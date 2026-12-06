@@ -244,7 +244,10 @@ async fn check_channel_wiring(
     let routes = ch_svc.list_routes(&ModelId(MODEL.into())).await?;
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].channel, ChannelId("ch-openai".into()));
-    assert!(ch_svc.list_routes(&ModelId("qwen-old".into())).await.is_err());
+    assert!(ch_svc
+        .list_routes(&ModelId("qwen-old".into()))
+        .await
+        .is_err());
     assert_eq!(ch_svc.customer_type(alice).await?, CustomerType::Stable);
     Ok(())
 }
