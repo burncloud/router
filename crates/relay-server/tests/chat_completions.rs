@@ -223,16 +223,16 @@ async fn check_channel_wiring(
     mc: &[ModelConfig],
     (bp, ip, alice): (PgPool, PgPool, &AccountId),
 ) -> Res {
-    let ch_ep = ChannelEndpoint::new(up_url, UpstreamKey::new(UP_KEY)?);
-    let ch_up =
-        HttpUpstream::from_channels([(ChannelId("ch-a".into()), ch_ep)], Timeouts::DEFAULT)?;
+    let endpoint = ChannelEndpoint::new(up_url, UpstreamKey::new(UP_KEY)?);
+    let upstream =
+        HttpUpstream::from_channels([(ChannelId("ch-a".into()), endpoint)], Timeouts::DEFAULT)?;
     let (_, list) = catalog::from_pool_pair(bp).await?;
     let (_, ct) = identity::from_pool_with_customers(ip, Arc::clone(&wallet)).await?;
     let ch_svc = ChatServices::new(
         keys,
         wallet,
         ad,
-        ch_up,
+        upstream,
         StaticPrices::new(mc),
         NoLimitReport,
         NoLimitReport,

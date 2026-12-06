@@ -1197,6 +1197,63 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
 }
 
 #[test]
+fn default_services_methods_use_default_channel() {
+    struct DefaultOnly(RelayGateway<Stack>);
+    impl Services for DefaultOnly {
+        type Keys = <Stack as Services>::Keys;
+        type Limiter = <Stack as Services>::Limiter;
+        type Adapter = <Stack as Services>::Adapter;
+        type Upstream = <Stack as Services>::Upstream;
+        type Prices = <Stack as Services>::Prices;
+        type Wallet = <Stack as Services>::Wallet;
+        type Clock = <Stack as Services>::Clock;
+        type Spawn = <Stack as Services>::Spawn;
+        type Ids = <Stack as Services>::Ids;
+        type Report = <Stack as Services>::Report;
+
+        fn keys(&self) -> &Self::Keys {
+            self.0.services().keys()
+        }
+        fn limiter(&self) -> &Self::Limiter {
+            self.0.services().limiter()
+        }
+        fn adapter(&self) -> &Self::Adapter {
+            self.0.services().adapter()
+        }
+        fn upstream(&self) -> &Self::Upstream {
+            self.0.services().upstream()
+        }
+        fn prices(&self) -> &Self::Prices {
+            self.0.services().prices()
+        }
+        fn wallet(&self) -> &Self::Wallet {
+            self.0.services().wallet()
+        }
+        fn clock(&self) -> &Self::Clock {
+            self.0.services().clock()
+        }
+        fn spawner(&self) -> &Self::Spawn {
+            self.0.services().spawner()
+        }
+        fn ids(&self) -> &Self::Ids {
+            self.0.services().ids()
+        }
+        fn report(&self) -> &Self::Report {
+            self.0.services().report()
+        }
+        fn config(&self) -> &GatewayConfig {
+            self.0.services().config()
+        }
+    }
+    let only = DefaultOnly(stack());
+    assert!(only.channel_registered(&ChannelId(String::from("any"))));
+    assert_eq!(
+        only.candidate_routes(&ModelId(String::from("gpt"))),
+        [route("default", "gpt")]
+    );
+}
+
+#[test]
 fn assembly_traits_are_the_next_contract() {
     fn assert_spawn(_: &impl runtime::ports::Spawn) {}
     fn assert_prices(_: &impl runtime::ports::PriceSource) {}
