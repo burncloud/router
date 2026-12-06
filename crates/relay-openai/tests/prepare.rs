@@ -380,6 +380,27 @@ fn rewrite_model_replaces_model_and_preserves_body() {
     let expected_second = br#"{"model":"alt\"\\model","messages":[{"role":"user","content":"hi"}],"seed":18446744073709551616,"service_tier":"default"}"#;
     assert_eq!(second, expected_second);
 
+    let raw = concat!(
+        " {\n\t\"note\" : \"say \\\"model\\\":\\\"fake\\\" and \\u002f\",\r\n",
+        "  \"nested\": [{\"model\": \"keep\", \"arr\": [1, \"}\"]}],\n",
+        "  \"temp\":1e2, \"flag\": true ,\n",
+        "  \"\\u006dodel\" : \"gpt-4o-mini\" ,\n",
+        "  \"tail\": null\n} "
+    );
+    let expected_raw = concat!(
+        " {\n\t\"note\" : \"say \\\"model\\\":\\\"fake\\\" and \\u002f\",\r\n",
+        "  \"nested\": [{\"model\": \"keep\", \"arr\": [1, \"}\"]}],\n",
+        "  \"temp\":1e2, \"flag\": true ,\n",
+        "  \"\\u006dodel\" : \"vendor/gpt\" ,\n",
+        "  \"tail\": null\n} "
+    );
+    assert_eq!(
+        chat()
+            .rewrite_model(raw.as_bytes(), &ModelId("vendor/gpt".to_owned()))
+            .unwrap(),
+        expected_raw.as_bytes()
+    );
+
     for bad in [
         b"".as_slice(),
         b"[]",
@@ -388,6 +409,7 @@ fn rewrite_model_replaces_model_and_preserves_body() {
         br#"{"model":null}"#,
         br#"{"model":123}"#,
         br#"{"model":""}"#,
+        br#"{"model":"a","model":"b"}"#,
         b"{\"model\":\"gpt-4o-mini\"",
     ] {
         assert_eq!(
