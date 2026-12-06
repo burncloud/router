@@ -260,6 +260,7 @@ impl<S: Services> Gateway for RelayGateway<S> {
                 request,
                 hold_id,
                 held,
+                upstream_model: prepared.limit.model.clone(),
                 model: prepared.limit.model,
                 channel: target_channel,
                 at,

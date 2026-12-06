@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use kernel::model::ChannelId;
 use relay_http::{
-    ConfigError, HttpUpstream, ResponseBody, StreamError, Timeouts, UpstreamError, UpstreamKey,
-    UpstreamUrl,
+    ChannelEndpoint, ConfigError, HttpUpstream, ResponseBody, StreamError, Timeouts, UpstreamError,
+    UpstreamKey, UpstreamUrl,
 };
 use router::model::NoResponse;
 use router::ports::{ByteStream, Upstream};
@@ -660,4 +660,123 @@ async fn idle_timeout_returns_error_and_stops_reading() {
         .is_none());
     let _ = tx.send(());
     timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+}
+
+#[test]
+fn from_channels_validates_inputs() {
+    assert_eq!(
+        HttpUpstream::from_channels(Vec::new(), Timeouts::DEFAULT).unwrap_err(),
+        ConfigError::NoChannels
+    );
+    let url_a = UpstreamUrl::parse("http://127.0.0.1:8081/v1").unwrap();
+    let ep_a = ChannelEndpoint::new(url_a, UpstreamKey::new("sk-a").unwrap());
+    assert_eq!(
+        HttpUpstream::from_channels(
+            [(ChannelId(String::new()), ep_a.clone())],
+            Timeouts::DEFAULT
+        )
+        .unwrap_err(),
+        ConfigError::EmptyChannel
+    );
+    assert_eq!(
+        HttpUpstream::from_channels(
+            [
+                (ChannelId(String::from("ch-a")), ep_a.clone()),
+                (ChannelId(String::from("ch-a")), ep_a),
+            ],
+            Timeouts::DEFAULT,
+        )
+        .unwrap_err(),
+        ConfigError::DuplicateChannel
+    );
+}
+
+#[tokio::test]
+async fn from_channels_routes_each_channel_to_its_url_and_key() {
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+
+    let srv_a = tokio::spawn(async move {
+        let (mut s, _) = listener_a.accept().await.unwrap();
+        let req = read_http_request(&mut s).await;
+        assert_eq!(req.target, "/a/chat");
+        assert_eq!(req.header("authorization"), Some("Bearer sk-ch-a"));
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA")
+            .await
+            .unwrap();
+    });
+    let srv_b = tokio::spawn(async move {
+        let (mut s, _) = listener_b.accept().await.unwrap();
+        let req = read_http_request(&mut s).await;
+        assert_eq!(req.target, "/b/chat");
+        assert_eq!(req.header("authorization"), Some("Bearer sk-ch-b"));
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nB")
+            .await
+            .unwrap();
+    });
+
+    let u_a = UpstreamUrl::parse(&format!("http://{addr_a}/a/chat")).unwrap();
+    let u_b = UpstreamUrl::parse(&format!("http://{addr_b}/b/chat")).unwrap();
+    let up = HttpUpstream::from_channels(
+        [
+            (
+                ChannelId(String::from("ch-a")),
+                ChannelEndpoint::new(u_a.clone(), UpstreamKey::new("sk-ch-a").unwrap()),
+            ),
+            (
+                ChannelId(String::from("ch-b")),
+                ChannelEndpoint::new(u_b.clone(), UpstreamKey::new("sk-ch-b").unwrap()),
+            ),
+        ],
+        Timeouts::DEFAULT,
+    )
+    .unwrap();
+    assert!(up.has_channel(&ChannelId(String::from("ch-a"))));
+    assert!(up.has_channel(&ChannelId(String::from("ch-b"))));
+    assert!(!up.has_channel(&ChannelId(String::from("ch-missing"))));
+    assert_eq!(up.channel_url(&ChannelId(String::from("ch-a"))), Some(&u_a));
+    assert_eq!(up.channel_url(&ChannelId(String::from("ch-b"))), Some(&u_b));
+    assert_eq!(up.channel_url(&ChannelId(String::from("ch-missing"))), None);
+    let dbg = format!("{up:?}");
+    assert!(dbg.contains("ChannelEndpoint"));
+    assert!(dbg.contains("UpstreamKey(..)"));
+    assert!(dbg.contains(u_a.as_str()));
+    assert!(!dbg.contains("sk-ch-a") && !dbg.contains("sk-ch-b"));
+
+    let mut reply_a = timeout(
+        TEST_TIMEOUT,
+        up.call(&ChannelId(String::from("ch-a")), b"{}".to_vec(), false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(read_all_chunks(&mut reply_a.body).await, b"A");
+
+    let mut reply_b = timeout(
+        TEST_TIMEOUT,
+        up.call(&ChannelId(String::from("ch-b")), b"{}".to_vec(), false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(read_all_chunks(&mut reply_b.body).await, b"B");
+
+    let err = timeout(
+        TEST_TIMEOUT,
+        up.call(
+            &ChannelId(String::from("ch-missing")),
+            b"{}".to_vec(),
+            false,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(err, UpstreamError::UnknownChannel), "{err:?}");
+    assert_eq!(up.no_response(&err), NoResponse::ConnectFailed);
+
+    timeout(TEST_TIMEOUT, srv_a).await.unwrap().unwrap();
+    timeout(TEST_TIMEOUT, srv_b).await.unwrap().unwrap();
 }

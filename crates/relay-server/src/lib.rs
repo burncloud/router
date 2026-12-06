@@ -16,10 +16,10 @@ use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::Router;
-use kernel::model::ModelId;
+use kernel::model::{ChannelId, ModelId};
 use relay_gateway::{RelayGateway, Services};
 use relay_http::{
-    HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl, DEFAULT_CONNECT_TIMEOUT,
+    ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_FIRST_BYTE_TIMEOUT, DEFAULT_IDLE_TIMEOUT,
 };
 use relay_openai::{ModelLimit, OpenAiChat};
@@ -72,29 +72,82 @@ impl fmt::Debug for UpstreamConfig {
         f.write_str("UpstreamConfig(..)")
     }
 }
-impl UpstreamConfig {
-    /// 构造已校验的 [`HttpUpstream`]。
+/// 单条渠道的上游 HTTP 目标与鉴权密钥配置。`Debug` 脱敏，不输出密钥。
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelUpstreamConfig {
+    channel: String,
+    url: String,
+    key: String,
+}
+impl fmt::Debug for ChannelUpstreamConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ChannelUpstreamConfig(..)")
+    }
+}
+impl ChannelUpstreamConfig {
+    /// 返回渠道标识。
+    #[must_use]
+    pub fn channel(&self) -> &str {
+        &self.channel
+    }
+    /// 校验并构造该渠道的 [`ChannelEndpoint`]。
     ///
     /// # Errors
-    /// URL、密钥或超时配置不合法时返回 [`relay_http::ConfigError`]。
-    pub fn client(&self) -> Result<HttpUpstream, relay_http::ConfigError> {
-        let (url, key) = (UpstreamUrl::parse(&self.url)?, UpstreamKey::new(&self.key)?);
+    /// URL 或密钥不合法时返回 [`relay_http::ConfigError`]。
+    pub fn endpoint(&self) -> Result<(ChannelId, ChannelEndpoint), relay_http::ConfigError> {
+        let url = UpstreamUrl::parse(&self.url)?;
+        let key = UpstreamKey::new(&self.key)?;
+        Ok((
+            ChannelId(self.channel.clone()),
+            ChannelEndpoint::new(url, key),
+        ))
+    }
+}
+impl UpstreamConfig {
+    fn timeouts(&self) -> Result<Timeouts, relay_http::ConfigError> {
         let (None, None, None) = (
             self.connect_timeout_ms,
             self.first_byte_timeout_ms,
             self.idle_timeout_ms,
         ) else {
-            let timeouts = Timeouts::new(
+            return Timeouts::new(
                 self.connect_timeout_ms
                     .map_or(DEFAULT_CONNECT_TIMEOUT, Duration::from_millis),
                 self.first_byte_timeout_ms
                     .map_or(DEFAULT_FIRST_BYTE_TIMEOUT, Duration::from_millis),
                 self.idle_timeout_ms
                     .map_or(DEFAULT_IDLE_TIMEOUT, Duration::from_millis),
-            )?;
-            return Ok(HttpUpstream::with_timeouts(url, key, timeouts));
+            );
         };
-        Ok(HttpUpstream::new(url, key))
+        Ok(Timeouts::DEFAULT)
+    }
+    /// 构造已校验的 [`HttpUpstream`]。
+    ///
+    /// # Errors
+    /// URL、密钥或超时配置不合法时返回 [`relay_http::ConfigError`]。
+    pub fn client(&self) -> Result<HttpUpstream, relay_http::ConfigError> {
+        let (url, key) = (UpstreamUrl::parse(&self.url)?, UpstreamKey::new(&self.key)?);
+        let timeouts = self.timeouts()?;
+        Ok(HttpUpstream::with_timeouts(url, key, timeouts))
+    }
+    /// 按渠道端点构造 [`HttpUpstream`]；`channels` 为空时退回单地址 [`Self::client`]。
+    ///
+    /// # Errors
+    /// 任一渠道的渠道名、URL、密钥或超时不合法时返回 [`relay_http::ConfigError`]。
+    pub fn client_with_channels(
+        &self,
+        channels: &[ChannelUpstreamConfig],
+    ) -> Result<HttpUpstream, relay_http::ConfigError> {
+        if channels.is_empty() {
+            return self.client();
+        }
+        let timeouts = self.timeouts()?;
+        let entries = channels
+            .iter()
+            .map(ChannelUpstreamConfig::endpoint)
+            .collect::<Result<Vec<_>, _>>()?;
+        HttpUpstream::from_channels(entries, timeouts)
     }
 }
 /// 模型最大输出与 USD 整数最小单位（`10^-9`）单价配置。
@@ -124,6 +177,7 @@ pub struct Config {
     admin: Option<AdminCredential>,
     database: Option<DatabaseConfig>,
     upstream: Option<UpstreamConfig>,
+    channels: Vec<ChannelUpstreamConfig>,
     models: Vec<ModelConfig>,
 }
 impl Config {
@@ -145,6 +199,11 @@ impl Config {
     #[must_use]
     pub const fn upstream(&self) -> Option<&UpstreamConfig> {
         self.upstream.as_ref()
+    }
+    /// 按渠道配置的上游地址与密钥列表；未配置时为空，此时走 `[upstream]` 单地址。
+    #[must_use]
+    pub fn channels(&self) -> &[ChannelUpstreamConfig] {
+        &self.channels
     }
     /// 已配置的模型上限与单价表；未启用 `[database]` 时为空。
     #[must_use]
@@ -173,14 +232,20 @@ impl Config {
         let pe = || ConfigError::Parse {
             path: path.to_path_buf(),
         };
-        let (database, upstream, models) = match (parsed.database, parsed.upstream, parsed.models) {
-            (None, None, m) if m.is_empty() => (None, None, m),
-            (Some(d), Some(u), m)
+        let (database, upstream, channels, models) = match (
+            parsed.database,
+            parsed.upstream,
+            parsed.channels,
+            parsed.models,
+        ) {
+            (None, None, ch, m) if ch.is_empty() && m.is_empty() => (None, None, ch, m),
+            (Some(d), Some(u), ch, m)
                 if !d.url.trim().is_empty() && !d.identity_url.trim().is_empty() =>
             {
                 u.client().map_err(|_| pe())?;
+                u.client_with_channels(&ch).map_err(|_| pe())?;
                 OpenAiChat::new(m.iter().map(ModelConfig::limit)).map_err(|_| pe())?;
-                (Some(d), Some(u), m)
+                (Some(d), Some(u), ch, m)
             }
             _ => return Err(pe()),
         };
@@ -189,6 +254,7 @@ impl Config {
             admin,
             database,
             upstream,
+            channels,
             models,
         })
     }
@@ -221,6 +287,8 @@ struct ConfigFile {
     admin: Option<AdminFile>,
     database: Option<DatabaseConfig>,
     upstream: Option<UpstreamConfig>,
+    #[serde(default)]
+    channels: Vec<ChannelUpstreamConfig>,
     #[serde(default)]
     models: Vec<ModelConfig>,
 }
@@ -353,7 +421,7 @@ mod tests {
 
     use relay_http::{ConfigError as HttpConfigError, Timeouts};
 
-    use super::{position, UpstreamConfig};
+    use super::{position, ChannelUpstreamConfig, UpstreamConfig};
 
     #[test]
     fn position_counts_one_based_line_and_column() {
@@ -393,5 +461,17 @@ mod tests {
         ] {
             assert!(toml::from_str::<UpstreamConfig>(&format!("{base}{bad}\n")).is_err());
         }
+        let ch_raw =
+            "channel = \"qiniu\"\nurl = \"http://127.0.0.1:9001/v1\"\nkey = \"sk-ch-secret\"\n";
+        let ch: ChannelUpstreamConfig = toml::from_str(ch_raw).unwrap();
+        assert_eq!(ch.channel(), "qiniu");
+        assert_eq!(format!("{ch:?}"), "ChannelUpstreamConfig(..)");
+        let up = def.client_with_channels(&[ch]).unwrap();
+        assert!(up.has_channel(&kernel::model::ChannelId(String::from("qiniu"))));
+        assert!(!up.has_channel(&kernel::model::ChannelId(String::from("other"))));
+        assert_eq!(
+            def.client_with_channels(&[]).unwrap().url(),
+            def.client().unwrap().url()
+        );
     }
 }

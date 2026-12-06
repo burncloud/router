@@ -366,10 +366,61 @@ fn pretty_printed_request_is_rewritten_compact_with_the_same_key_order() {
 }
 
 #[test]
-fn rewrite_model_placeholder_returns_body_unchanged() {
-    let body = br#"{"model":"gpt-4o-mini","messages":[]}"#;
-    let rewritten = chat()
-        .rewrite_model(body, &ModelId("upstream-gpt".to_owned()))
+fn rewrite_model_replaces_model_and_preserves_body() {
+    let body = br#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"seed":18446744073709551616,"service_tier":"default"}"#;
+    let first = chat()
+        .rewrite_model(body, &ModelId("qiniu/gpt-4o-mini".to_owned()))
         .unwrap();
-    assert_eq!(rewritten, body);
+    let expected_first = br#"{"model":"qiniu/gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"seed":18446744073709551616,"service_tier":"default"}"#;
+    assert_eq!(first, expected_first);
+
+    let second = chat()
+        .rewrite_model(body, &ModelId("alt\"\\model".to_owned()))
+        .unwrap();
+    let expected_second = br#"{"model":"alt\"\\model","messages":[{"role":"user","content":"hi"}],"seed":18446744073709551616,"service_tier":"default"}"#;
+    assert_eq!(second, expected_second);
+
+    let raw = concat!(
+        " {\n\t\"note\" : \"say \\\"model\\\":\\\"fake\\\" and \\u002f\",\r\n",
+        "  \"nested\": [{\"model\": \"keep \\\"}\\\"\", \"arr\": [1, \"}\"]}],\n",
+        "  \"temp\":1e2, \"flag\": true ,\n",
+        "  \"\\u006dodel\" : \"gpt-4o-mini\" ,\n",
+        "  \"tail\": null\n} "
+    );
+    let expected_raw = concat!(
+        " {\n\t\"note\" : \"say \\\"model\\\":\\\"fake\\\" and \\u002f\",\r\n",
+        "  \"nested\": [{\"model\": \"keep \\\"}\\\"\", \"arr\": [1, \"}\"]}],\n",
+        "  \"temp\":1e2, \"flag\": true ,\n",
+        "  \"\\u006dodel\" : \"vendor/gpt\" ,\n",
+        "  \"tail\": null\n} "
+    );
+    assert_eq!(
+        chat()
+            .rewrite_model(raw.as_bytes(), &ModelId("vendor/gpt".to_owned()))
+            .unwrap(),
+        expected_raw.as_bytes()
+    );
+
+    for bad in [
+        b"".as_slice(),
+        b"[]",
+        b"\"str\"",
+        b"{}",
+        br#"{"model":null}"#,
+        br#"{"model":123}"#,
+        br#"{"model":""}"#,
+        br#"{"model":"a","model":"b"}"#,
+        b"{\"model\":\"gpt-4o-mini\"",
+    ] {
+        assert_eq!(
+            chat().rewrite_model(bad, &ModelId("up".to_owned())),
+            Err(PrepareError::InvalidBody),
+            "{}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    assert_eq!(
+        chat().rewrite_model(body, &ModelId(String::new())),
+        Err(PrepareError::InvalidBody)
+    );
 }
