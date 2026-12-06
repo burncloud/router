@@ -580,7 +580,7 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
         }
     })
     .await);
-    drop(tx.send(()));
+    let _ = tx.send(());
     ok(ok(timeout(Duration::from_secs(5), handle).await));
     assert_ledger(&pool).await;
     schema.cleanup().await;
