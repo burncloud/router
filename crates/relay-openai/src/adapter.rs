@@ -110,18 +110,119 @@ impl Adapter for OpenAiChat {
         if upstream_model.0.is_empty() {
             return Err(PrepareError::InvalidBody);
         }
-        let Ok(Value::Object(mut request)) = serde_json::from_slice::<Value>(upstream_body) else {
+        let Ok(Value::Object(request)) = serde_json::from_slice::<Value>(upstream_body) else {
             return Err(PrepareError::InvalidBody);
         };
-        let Some(Value::String(existing)) = request.get_mut("model") else {
+        let Some(Value::String(existing)) = request.get("model") else {
             return Err(PrepareError::InvalidBody);
         };
         if existing.is_empty() {
             return Err(PrepareError::InvalidBody);
         }
-        existing.clone_from(&upstream_model.0);
-        Ok(Value::Object(request).to_string().into_bytes())
+        let (start, end) =
+            find_top_level_model_span(upstream_body).ok_or(PrepareError::InvalidBody)?;
+        let encoded =
+            serde_json::to_string(&upstream_model.0).map_err(|_| PrepareError::InvalidBody)?;
+        let mut out = Vec::with_capacity(upstream_body.len());
+        out.extend_from_slice(&upstream_body[..start]);
+        out.extend_from_slice(encoded.as_bytes());
+        out.extend_from_slice(&upstream_body[end..]);
+        Ok(out)
     }
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        i += 1;
+    }
+    i
+}
+
+fn scan_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'\\' {
+            i += 2;
+        } else if byte == b'"' {
+            return Some(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn scan_value(bytes: &[u8], start: usize) -> Option<usize> {
+    match bytes.get(start)? {
+        b'"' => scan_string(bytes, start),
+        b'{' | b'[' => {
+            let mut depth: usize = 0;
+            let mut i = start;
+            while let Some(&byte) = bytes.get(i) {
+                match byte {
+                    b'"' => i = scan_string(bytes, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while let Some(&byte) = bytes.get(i) {
+                if matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']') {
+                    break;
+                }
+                i += 1;
+            }
+            Some(i)
+        }
+    }
+}
+
+fn find_top_level_model_span(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_ws(bytes, i + 1);
+    let mut span = None;
+    loop {
+        let key_end = scan_string(bytes, i)?;
+        let key: String = serde_json::from_slice(&bytes[i..key_end]).ok()?;
+        i = skip_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        let val_start = skip_ws(bytes, i + 1);
+        let val_end = scan_value(bytes, val_start)?;
+        if key == "model" {
+            if span.is_some() {
+                return None;
+            }
+            span = Some((val_start, val_end));
+        }
+        i = skip_ws(bytes, val_end);
+        match bytes.get(i) {
+            Some(&b',') => i = skip_ws(bytes, i + 1),
+            Some(&b'}') => break,
+            _ => return None,
+        }
+    }
+    span
 }
 
 fn present<'a>(request: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
