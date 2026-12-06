@@ -131,64 +131,71 @@ impl Adapter for OpenAiChat {
     }
 }
 
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-        i += 1;
-    }
-    i
+const fn is_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn skip_ws(bytes: &[u8], start: usize) -> usize {
+    bytes
+        .get(start..)
+        .and_then(|rest| rest.iter().position(|&byte| !is_ws(byte)))
+        .map_or(bytes.len(), |off| start + off)
 }
 
 fn scan_string(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'"') {
-        return None;
-    }
-    let mut i = start + 1;
-    while let Some(&byte) = bytes.get(i) {
-        if byte == b'\\' {
-            i += 2;
+    let rest = bytes.get(start..)?.strip_prefix(b"\"")?;
+    let mut escaped = false;
+    for (off, &byte) in rest.iter().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
         } else if byte == b'"' {
-            return Some(i + 1);
-        } else {
-            i += 1;
+            return Some(start + off + 2);
         }
     }
     None
 }
 
 fn scan_value(bytes: &[u8], start: usize) -> Option<usize> {
-    match bytes.get(start)? {
+    match *bytes.get(start)? {
         b'"' => scan_string(bytes, start),
         b'{' | b'[' => {
             let mut depth: usize = 0;
-            let mut i = start;
-            while let Some(&byte) = bytes.get(i) {
-                match byte {
-                    b'"' => i = scan_string(bytes, i)?,
-                    b'{' | b'[' => {
-                        depth += 1;
-                        i += 1;
+            let mut in_str = false;
+            let mut escaped = false;
+            for (off, &byte) in bytes.get(start..)?.iter().enumerate() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                    } else if byte == b'"' {
+                        in_str = false;
                     }
+                    continue;
+                }
+                match byte {
+                    b'"' => in_str = true,
+                    b'{' | b'[' => depth += 1,
                     b'}' | b']' => {
-                        depth -= 1;
-                        i += 1;
+                        depth = depth.checked_sub(1)?;
                         if depth == 0 {
-                            return Some(i);
+                            return Some(start + off + 1);
                         }
                     }
-                    _ => i += 1,
+                    _ => {}
                 }
             }
             None
         }
         _ => {
-            let mut i = start;
-            while let Some(&byte) = bytes.get(i) {
-                if matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']') {
-                    break;
-                }
-                i += 1;
-            }
-            Some(i)
+            let end = bytes
+                .get(start..)?
+                .iter()
+                .position(|&byte| is_ws(byte) || matches!(byte, b',' | b'}' | b']'))
+                .map_or(bytes.len(), |off| start + off);
+            Some(end)
         }
     }
 }
@@ -200,7 +207,7 @@ fn find_top_level_model_span(bytes: &[u8]) -> Option<(usize, usize)> {
     }
     i = skip_ws(bytes, i + 1);
     let mut span = None;
-    loop {
+    for _ in 0..bytes.len() {
         let key_end = scan_string(bytes, i)?;
         let key: String = serde_json::from_slice(&bytes[i..key_end]).ok()?;
         i = skip_ws(bytes, key_end);
@@ -218,11 +225,11 @@ fn find_top_level_model_span(bytes: &[u8]) -> Option<(usize, usize)> {
         i = skip_ws(bytes, val_end);
         match bytes.get(i) {
             Some(&b',') => i = skip_ws(bytes, i + 1),
-            Some(&b'}') => break,
+            Some(&b'}') => return span,
             _ => return None,
         }
     }
-    span
+    None
 }
 
 fn present<'a>(request: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
