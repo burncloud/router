@@ -799,7 +799,7 @@ fn gateway_rewrites_model_before_calling_upstream_and_releases_on_error() {
     failing.services().threads.join();
     assert_eq!(err, GatewayError::Upstream);
     assert_eq!(failing.services().upstream.calls(), 0);
-    assert_eq!(failing.services().wallet.balance_of(ACCOUNT), BALANCE);
+    assert_eq!(failing.services().wallet.available(ACCOUNT), BALANCE);
     assert!(failing
         .services()
         .report
