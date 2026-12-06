@@ -586,8 +586,8 @@ mod tests {
     use relay_admin::{AccountWire, CurrencyCode, ErrorCode as C, KeyIdWire, MoneyWire, QuoteWire};
 
     use super::{
-        admin_settle_basis, bearer, map_currency_code, map_pending_hold, map_wallet_error,
-        resolve_quote, AdminCredential,
+        admin_settle_basis, bearer, exceeds_held, map_currency_code, map_pending_hold,
+        map_wallet_error, resolve_quote, AdminCredential,
     };
 
     struct TempHash(PathBuf);
