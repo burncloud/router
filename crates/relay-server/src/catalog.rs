@@ -62,12 +62,24 @@ pub enum CatalogConnectError {
 ///
 /// 迁移失败时返回 [`CatalogConnectError::Migrate`]。
 pub async fn from_pool(pool: sqlx::PgPool) -> Result<PostgresCatalog, CatalogConnectError> {
-    let catalog = PostgresCatalog::new(pool);
+    let (catalog, _) = from_pool_pair(pool).await?;
+    Ok(catalog)
+}
+
+/// 在已连接的 `PgPool` 上执行 supply 迁移，返回共享连接池的两份 `PostgresCatalog`，分别供路由预检与网关列出已上架渠道。
+///
+/// # Errors
+///
+/// 迁移失败时返回 [`CatalogConnectError::Migrate`]。
+pub async fn from_pool_pair(
+    pool: sqlx::PgPool,
+) -> Result<(PostgresCatalog, PostgresCatalog), CatalogConnectError> {
+    let catalog = PostgresCatalog::new(pool.clone());
     catalog
         .migrate()
         .await
         .map_err(CatalogConnectError::Migrate)?;
-    Ok(catalog)
+    Ok((catalog, PostgresCatalog::new(pool)))
 }
 
 /// 连接 `database_url`，执行 supply 迁移，返回 `PostgresCatalog`。
@@ -76,8 +88,20 @@ pub async fn from_pool(pool: sqlx::PgPool) -> Result<PostgresCatalog, CatalogCon
 ///
 /// 连不上数据库时返回 [`CatalogConnectError::Connect`]。迁移失败时返回 [`CatalogConnectError::Migrate`]。
 pub async fn connect(database_url: &str) -> Result<PostgresCatalog, CatalogConnectError> {
+    let (catalog, _) = connect_pair(database_url).await?;
+    Ok(catalog)
+}
+
+/// 连接 `database_url`，执行 supply 迁移，返回共享连接池的两份 `PostgresCatalog`。
+///
+/// # Errors
+///
+/// 连不上数据库时返回 [`CatalogConnectError::Connect`]。迁移失败时返回 [`CatalogConnectError::Migrate`]。
+pub async fn connect_pair(
+    database_url: &str,
+) -> Result<(PostgresCatalog, PostgresCatalog), CatalogConnectError> {
     let pool = sqlx::PgPool::connect(database_url)
         .await
         .map_err(CatalogConnectError::Connect)?;
-    from_pool(pool).await
+    from_pool_pair(pool).await
 }

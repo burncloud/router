@@ -75,10 +75,27 @@ pub async fn from_pool<C: Clock + Send + Sync>(
     pool: PgPool,
     wallet: Arc<PostgresWallet<C>>,
 ) -> Result<KeyService<C>, IdentityError> {
-    let keys = PostgresKeys::new(pool);
+    let (service, _) = from_pool_with_customers(pool, wallet).await?;
+    Ok(service)
+}
+
+/// 在已连接的 `PgPool` 上执行 identity 迁移，同时返回密钥服务与实现 `CustomerTypes` 的 [`PostgresKeys`]。
+///
+/// # Errors
+///
+/// 迁移失败时返回 [`IdentityError::Migrate`]。
+pub async fn from_pool_with_customers<C: Clock + Send + Sync>(
+    pool: PgPool,
+    wallet: Arc<PostgresWallet<C>>,
+) -> Result<(KeyService<C>, PostgresKeys), IdentityError> {
+    let keys = PostgresKeys::new(pool.clone());
     keys.migrate().await.map_err(IdentityError::Migrate)?;
+    let customers = PostgresKeys::new(pool);
     let accounts = WalletAccounts::new(wallet);
-    Ok(PostgresKeyService::new(keys, SystemClock, accounts))
+    Ok((
+        PostgresKeyService::new(keys, SystemClock, accounts),
+        customers,
+    ))
 }
 
 /// 连接 `database_url`，执行 identity 迁移，返回 `PostgresKeyService`。与 billing 共用库时需使用独立 schema。
@@ -90,8 +107,21 @@ pub async fn connect<C: Clock + Send + Sync>(
     database_url: &str,
     wallet: Arc<PostgresWallet<C>>,
 ) -> Result<KeyService<C>, IdentityError> {
+    let (service, _) = connect_with_customers(database_url, wallet).await?;
+    Ok(service)
+}
+
+/// 连接 `database_url`，执行 identity 迁移，同时返回密钥服务与实现 `CustomerTypes` 的 [`PostgresKeys`]。
+///
+/// # Errors
+///
+/// 连不上数据库时返回 [`IdentityError::Connect`]。迁移失败时返回 [`IdentityError::Migrate`]。
+pub async fn connect_with_customers<C: Clock + Send + Sync>(
+    database_url: &str,
+    wallet: Arc<PostgresWallet<C>>,
+) -> Result<(KeyService<C>, PostgresKeys), IdentityError> {
     let pool = PgPool::connect(database_url)
         .await
         .map_err(IdentityError::Connect)?;
-    from_pool(pool, wallet).await
+    from_pool_with_customers(pool, wallet).await
 }

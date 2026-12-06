@@ -13,16 +13,20 @@ use ::billing::model::{
 };
 use ::billing::ports::{Pricing, Quoted};
 use ::identity::model::{Admission, KeyLimit, Principal, RequestsPerMinute};
-use ::identity::ports::{ApiKeys, RateLimiter};
+use ::identity::ports::{ApiKeys, CustomerTypes, RateLimiter};
 use axum::body::{Body, Bytes};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{extract::State, routing::post, Router};
 use billing_postgres::PostgresWallet;
-use kernel::model::{ChannelId, Currency, KeyId, ModelId, Money, RequestId, UnixMillis};
+use identity_postgres::PostgresKeys;
+use kernel::model::{
+    AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
+};
 use relay_gateway::{
-    ChannelFailed, Fault, GatewayConfig, GatewayError, MeterFailed, PriceSource, RelayGateway,
+    CandidateRoute, ChannelFailed, Fault, GatewayConfig, GatewayError, MeterFailed, PriceSource,
+    RelayGateway,
 };
 use relay_gateway::{ReplyBody, Report, RequestIds, Services, Shortfall, Spawn};
 use relay_http::HttpUpstream;
@@ -30,6 +34,8 @@ use relay_openai::{OpenAiChat, PrepareError};
 use runtime::events::{SettlementCapped, UsageUnreadable};
 use runtime::{errors::Rejection, model::Reply};
 use serde::Serialize;
+use supply::ports::Listings;
+use supply_postgres::PostgresCatalog;
 
 use crate::catalog::{RouteError, Routes};
 use crate::{admin, billing::SystemClock, identity::KeyService, ModelConfig};
@@ -217,6 +223,8 @@ pub struct ChatServices<L, P, R> {
     ids: AtomicRequestIds,
     report: R,
     config: GatewayConfig,
+    listings: Option<PostgresCatalog>,
+    customer_types: Option<PostgresKeys>,
 }
 impl<L, P, R> fmt::Debug for ChatServices<L, P, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -252,7 +260,21 @@ impl<L, P, R> ChatServices<L, P, R> {
             ids,
             report,
             config,
+            listings: None,
+            customer_types: None,
         }
+    }
+    /// 注入实现 [`Listings`] 的目录存储，按官网模型名列出当前已上架候选渠道。
+    #[must_use]
+    pub fn with_listings(mut self, listings: PostgresCatalog) -> Self {
+        self.listings = Some(listings);
+        self
+    }
+    /// 注入实现 [`CustomerTypes`] 的账户存储，按账户读取客户类型用于选渠排序与计价依据。
+    #[must_use]
+    pub fn with_customer_types(mut self, customer_types: PostgresKeys) -> Self {
+        self.customer_types = Some(customer_types);
+        self
     }
 }
 impl<L, P, R> Services for ChatServices<L, P, R>
@@ -286,6 +308,31 @@ where
     );
     fn channel_registered(&self, channel: &ChannelId) -> bool {
         self.upstream.has_channel(channel)
+    }
+    async fn list_routes(&self, model: &ModelId) -> Result<Vec<CandidateRoute>, String> {
+        let Some(listings) = &self.listings else {
+            return Ok(self.candidate_routes(model));
+        };
+        let routes = listings
+            .channels(model)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(routes
+            .into_iter()
+            .map(|route| CandidateRoute {
+                channel: route.channel,
+                upstream_model: route.upstream_model,
+            })
+            .collect())
+    }
+    async fn customer_type(&self, account: &AccountId) -> Result<CustomerType, String> {
+        let Some(customer_types) = &self.customer_types else {
+            return Ok(CustomerType::Stable);
+        };
+        customer_types
+            .customer_type(account)
+            .await
+            .map_err(|error| format!("{error:?}"))
     }
 }
 macro_rules! svc_ref {

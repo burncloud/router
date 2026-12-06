@@ -8,12 +8,15 @@ use billing::errors::BillingRejection;
 use billing::model::{KeyCap, SellingPriceVersionId};
 use billing::ports::Wallet;
 use identity::model::{KeyLimit, LimitPeriod, RequestsPerMinute, SpendLimit};
-use kernel::model::{AccountId, ChannelId, Currency, KeyId, ModelId, Money, RequestId, UnixMillis};
+use kernel::model::{
+    AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
+};
 use relay_gateway::{
     since, BodyInterrupted, CandidateRoute, ChannelFailed, ChannelFailure, Fault, GatewayConfig,
     GatewayError, MeterFailed, RelayGateway, ReplyBody, Services, Shortfall, Stage,
     UnreadableThreshold, MAX_IDEMPOTENCY_KEY_LEN,
 };
+use router::model::{ChannelMetrics, ModelAverages};
 use router::ports::ByteStream;
 use runtime::errors::Rejection;
 use runtime::events::{ActualCost, SettlementCapped, UsageUnreadable};
@@ -863,29 +866,29 @@ fn failover_holds_max_and_settles_with_actual_channel_snapshot() {
         *lock(&gateway.services().upstream.channels),
         [
             ChannelId(String::from("ch-a")),
-            ChannelId(String::from("ch-b")),
             ChannelId(String::from("ch-c")),
+            ChannelId(String::from("ch-b")),
         ]
     );
     assert_eq!(
         *lock(&gateway.services().upstream.bodies),
         [
             (b"up:m:a/gpt".to_vec(), false),
-            (b"up:m:b/gpt".to_vec(), false),
             (b"up:m:c/gpt".to_vec(), false),
+            (b"up:m:b/gpt".to_vec(), false),
         ]
     );
     let max_held = 3 * 4 + MAX_OUTPUT * 20;
-    let actual_cost = 3 * 2 + 1 + 2 * 10;
+    let actual_cost = 3 * 4 + 2 + 2 * 20;
     assert_eq!(holds(&gateway)[0].1.amount, usd(max_held));
     assert_eq!(holds(&gateway)[0].1.state, HoldState::Settled(actual_cost));
     assert_eq!(calls(&gateway), (1, 0));
     let bases = gateway.services().wallet.settled_bases();
     assert_eq!(bases.len(), 3);
-    assert_eq!(bases[0].channel, ChannelId(String::from("ch-c")));
+    assert_eq!(bases[0].channel, ChannelId(String::from("ch-b")));
     assert_eq!(
         bases[0].price,
-        SellingPriceVersionId(String::from("sv-ch-c-gpt"))
+        SellingPriceVersionId(String::from("sv-ch-b-gpt"))
     );
     assert_eq!(bases[0].at, UnixMillis(NOW));
     assert_eq!(
@@ -907,12 +910,130 @@ fn failover_holds_max_and_settles_with_actual_channel_snapshot() {
             }),
             Event::ChannelFailed(ChannelFailed {
                 request: RequestId(String::from("req-fo-1")),
-                channel: ChannelId(String::from("ch-b")),
+                channel: ChannelId(String::from("ch-c")),
                 failure: ChannelFailure::ServerError,
                 at: UnixMillis(NOW),
             }),
         ]
     );
+}
+
+#[test]
+fn ranking_orders_by_customer_type_and_records_basis() {
+    let cheap = stack();
+    *lock(&cheap.services().customer) = Ok(CustomerType::Cheapest);
+    *lock(&cheap.services().routes) = Some(vec![
+        route("ch-fast", "fast/gpt"),
+        route("ch-cheap", "cheap/gpt"),
+    ]);
+    {
+        let mut map = lock(&cheap.services().prices.per_channel);
+        map.insert(ChannelId(String::from("ch-fast")), Some(usd_rate(5, 2, 25)));
+        map.insert(ChannelId(String::from("ch-cheap")), Some(usd_rate(1, 0, 5)));
+    }
+    cheap.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("usage:3,1,2"), chunk("done")],
+    ));
+    let mut reply = call(&cheap, Some("req-cheap"), "gpt").unwrap();
+    let _ = drain(&mut reply.body);
+    cheap.services().threads.join();
+    assert_eq!(
+        *lock(&cheap.services().upstream.channels),
+        [ChannelId(String::from("ch-cheap"))]
+    );
+    assert_eq!(holds(&cheap)[0].1.amount, usd(3 * 5 + MAX_OUTPUT * 25));
+    assert_eq!(holds(&cheap)[0].1.state, HoldState::Settled(3 + 2 * 5));
+    assert_eq!(
+        cheap.services().wallet.settled_bases()[0].customer,
+        CustomerType::Cheapest
+    );
+
+    let qual = stack();
+    *lock(&qual.services().customer) = Ok(CustomerType::Quality);
+    *lock(&qual.services().routes) = Some(vec![
+        route("ch-unstable", "u/gpt"),
+        route("ch-slow", "s/gpt"),
+        route("ch-fast", "f/gpt"),
+    ]);
+    {
+        let mut map = lock(&qual.services().prices.per_channel);
+        map.insert(
+            ChannelId(String::from("ch-unstable")),
+            Some(usd_rate(50, 10, 200)),
+        );
+        map.insert(ChannelId(String::from("ch-slow")), Some(usd_rate(1, 0, 5)));
+        map.insert(ChannelId(String::from("ch-fast")), Some(usd_rate(3, 1, 15)));
+    }
+    {
+        let mut m = lock(&qual.services().metrics);
+        m.insert(
+            ChannelId(String::from("ch-unstable")),
+            ChannelMetrics {
+                requests: 5,
+                failures: 0,
+                ttft_p50_millis: Some(10),
+                output_tokens_per_second: Some(500),
+            },
+        );
+        m.insert(
+            ChannelId(String::from("ch-slow")),
+            ChannelMetrics {
+                requests: 100,
+                failures: 0,
+                ttft_p50_millis: Some(250),
+                output_tokens_per_second: Some(60),
+            },
+        );
+        m.insert(
+            ChannelId(String::from("ch-fast")),
+            ChannelMetrics {
+                requests: 100,
+                failures: 1,
+                ttft_p50_millis: Some(120),
+                output_tokens_per_second: Some(90),
+            },
+        );
+    }
+    *lock(&qual.services().averages) = ModelAverages {
+        ttft_p50_millis: Some(300),
+        output_tokens_per_second: Some(50),
+    };
+    qual.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("usage:3,1,2"), chunk("done")],
+    ));
+    let mut reply = call(&qual, Some("req-qual"), "gpt").unwrap();
+    let _ = drain(&mut reply.body);
+    qual.services().threads.join();
+    assert_eq!(
+        *lock(&qual.services().upstream.channels),
+        [ChannelId(String::from("ch-fast"))]
+    );
+    assert_eq!(holds(&qual)[0].1.amount, usd(3 * 3 + MAX_OUTPUT * 15));
+    assert_eq!(
+        qual.services().wallet.settled_bases()[0].customer,
+        CustomerType::Quality
+    );
+}
+
+#[test]
+fn ranking_propagates_customer_and_listings_errors() {
+    let bad_ct = stack();
+    *lock(&bad_ct.services().customer) = Err(String::from("customer store down"));
+    assert_eq!(
+        call(&bad_ct, Some("req-ct-err"), "gpt").unwrap_err(),
+        GatewayError::Identity
+    );
+    assert!(holds(&bad_ct).is_empty());
+
+    let bad_list = stack();
+    *lock(&bad_list.services().routes_err) = Some(String::from("listings down"));
+    assert_eq!(
+        call(&bad_list, Some("req-list-err"), "gpt").unwrap_err(),
+        GatewayError::PricesUnavailable
+    );
+    assert!(holds(&bad_list).is_empty());
 }
 
 #[test]

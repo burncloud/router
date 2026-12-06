@@ -5,6 +5,7 @@ mod channel;
 mod error;
 mod gateway;
 mod period;
+mod ranker;
 mod ratio;
 mod task;
 
@@ -12,6 +13,7 @@ pub use channel::{BodyInterrupted, ReplyBody};
 pub use error::GatewayError;
 pub use gateway::{CandidateRoute, GatewayConfig, RelayGateway, Services, MAX_IDEMPOTENCY_KEY_LEN};
 pub use period::since;
+pub use ranker::{DefaultChannelRanker, EMPTY_AVERAGES, EMPTY_METRICS};
 pub use ratio::{InvalidUnreadableThreshold, UnreadableThreshold};
 pub use runtime::events::{
     ChannelFailed, ChannelFailure, Fault, MeterFailed, Shortfall, Stage, UsageUnreadableRatio,

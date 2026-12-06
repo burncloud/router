@@ -26,8 +26,11 @@ use kernel::model::{
     AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
 };
 use kernel::ports::Clock;
-use relay_gateway::{CandidateRoute, GatewayConfig, RelayGateway, Services, UnreadableThreshold};
-use router::model::{NoResponse, Prepared, UpstreamReply};
+use relay_gateway::{
+    CandidateRoute, GatewayConfig, RelayGateway, Services, UnreadableThreshold, EMPTY_AVERAGES,
+    EMPTY_METRICS,
+};
+use router::model::{ChannelMetrics, ModelAverages, NoResponse, Prepared, UpstreamReply};
 use router::ports::{Adapter, ByteStream, Upstream, UsageMeter};
 use runtime::events::{
     ChannelFailed, Fault, MeterFailed, SettlementCapped, Shortfall, UsageUnreadable,
@@ -1247,6 +1250,10 @@ pub struct Stack {
     pub report: Recorder,
     pub config: GatewayConfig,
     pub routes: Mutex<Option<Vec<CandidateRoute>>>,
+    pub routes_err: Mutex<Option<String>>,
+    pub customer: Mutex<Result<CustomerType, String>>,
+    pub metrics: Mutex<HashMap<ChannelId, ChannelMetrics>>,
+    pub averages: Mutex<ModelAverages>,
     pub unregistered: Mutex<Vec<ChannelId>>,
 }
 
@@ -1306,6 +1313,31 @@ impl Services for Stack {
             }]
         })
     }
+    fn list_routes(
+        &self,
+        model: &ModelId,
+    ) -> impl Future<Output = Result<Vec<CandidateRoute>, String>> + Send {
+        let result = match lock(&self.routes_err).clone() {
+            Some(err) => Err(err),
+            None => Ok(self.candidate_routes(model)),
+        };
+        ready(result)
+    }
+    fn customer_type(
+        &self,
+        _account: &AccountId,
+    ) -> impl Future<Output = Result<CustomerType, String>> + Send {
+        ready(lock(&self.customer).clone())
+    }
+    fn channel_metrics(&self, channel: &ChannelId, _model: &ModelId) -> ChannelMetrics {
+        lock(&self.metrics)
+            .get(channel)
+            .copied()
+            .unwrap_or(EMPTY_METRICS)
+    }
+    fn model_averages(&self, _model: &ModelId) -> ModelAverages {
+        *lock(&self.averages)
+    }
 }
 
 pub const BALANCE: u64 = 1_000_000;
@@ -1336,6 +1368,10 @@ pub fn stack_with(limit: Option<KeyLimit>, settings: GatewayConfig) -> RelayGate
         report: Recorder::default(),
         config: settings,
         routes: Mutex::new(None),
+        routes_err: Mutex::new(None),
+        customer: Mutex::new(Ok(CustomerType::Stable)),
+        metrics: Mutex::new(HashMap::new()),
+        averages: Mutex::new(EMPTY_AVERAGES),
         unregistered: Mutex::new(Vec::new()),
     })
 }
