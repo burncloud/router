@@ -43,7 +43,7 @@ fn call(gateway: &RelayGateway<Stack>, idempotency_key: Option<&str>, body: &str
     block_on(gateway.handle(KEY, idempotency_key, body.as_bytes()))
 }
 
-fn drain(body: &mut ReplyBody) -> (Vec<Vec<u8>>, bool) {
+fn drain(mut body: ReplyBody) -> (Vec<Vec<u8>>, bool) {
     let mut chunks = Vec::new();
     loop {
         assert!(chunks.len() <= 64, "body never ends");
@@ -64,16 +64,15 @@ fn texts(chunks: &[Vec<u8>]) -> Vec<String> {
 
 fn run(gateway: &RelayGateway<Stack>, script: Script) -> (Reply<()>, Vec<String>, bool) {
     gateway.services().upstream.push(script);
-    let Ok(mut reply) = call(gateway, None, "gpt") else {
+    let Ok(reply) = call(gateway, None, "gpt") else {
         panic!("request failed");
     };
-    let (chunks, interrupted) = drain(&mut reply.body);
+    let (chunks, interrupted) = drain(reply.body);
     let head = Reply {
         status: reply.status,
         streaming: reply.streaming,
         body: (),
     };
-    drop(reply);
     gateway.services().threads.join();
     (head, texts(&chunks), interrupted)
 }
@@ -564,11 +563,10 @@ fn idempotency_keys_are_checked_and_used() {
         200,
         vec![chunk("usage:1,0,1"), chunk("done")],
     ));
-    let Ok(mut reply) = call(&gateway, Some(&longest), "gpt") else {
+    let Ok(reply) = call(&gateway, Some(&longest), "gpt") else {
         panic!("longest key was rejected");
     };
-    drain(&mut reply.body);
-    drop(reply);
+    drain(reply.body);
     gateway.services().threads.join();
     assert_eq!(holds(&gateway)[0].0, RequestId(longest.clone()));
     assert_eq!(
@@ -767,8 +765,8 @@ fn settle_passes_pricing_basis_from_snapshot_version() {
         200,
         vec![chunk("usage:3,1,2"), chunk("done")],
     ));
-    let mut reply = call(&gateway, Some("req-basis"), "gpt").unwrap();
-    let _body = drain(&mut reply.body);
+    let reply = call(&gateway, Some("req-basis"), "gpt").unwrap();
+    let _body = drain(reply.body);
     gateway.services().threads.join();
     let bases = gateway.services().wallet.settled_bases();
     assert_eq!(bases.len(), 3);
@@ -786,8 +784,8 @@ fn gateway_rewrites_model_before_calling_upstream_and_releases_on_error() {
         200,
         vec![chunk("usage:3,1,2"), chunk("done")],
     ));
-    let mut reply = call(&gateway, Some("req-rewrite-ok"), "gpt").unwrap();
-    let _body = drain(&mut reply.body);
+    let reply = call(&gateway, Some("req-rewrite-ok"), "gpt").unwrap();
+    let _body = drain(reply.body);
     gateway.services().threads.join();
     assert_eq!(
         lock(&gateway.services().upstream.bodies).as_slice(),
@@ -856,8 +854,8 @@ fn failover_holds_max_and_settles_with_actual_channel_snapshot() {
         200,
         vec![chunk("usage:3,1,2"), chunk("done")],
     ));
-    let mut reply = call(&gateway, Some("req-fo-1"), "gpt").unwrap();
-    let (chunks, interrupted) = drain(&mut reply.body);
+    let reply = call(&gateway, Some("req-fo-1"), "gpt").unwrap();
+    let (chunks, interrupted) = drain(reply.body);
     gateway.services().threads.join();
     assert_eq!(reply.status, 200);
     assert!(!interrupted);
@@ -935,8 +933,8 @@ fn ranking_orders_by_customer_type_and_records_basis() {
         200,
         vec![chunk("usage:3,1,2"), chunk("done")],
     ));
-    let mut reply = call(&cheap, Some("req-cheap"), "gpt").unwrap();
-    let _ = drain(&mut reply.body);
+    let reply = call(&cheap, Some("req-cheap"), "gpt").unwrap();
+    let _ = drain(reply.body);
     cheap.services().threads.join();
     assert_eq!(
         *lock(&cheap.services().upstream.channels),
@@ -1003,8 +1001,8 @@ fn ranking_orders_by_customer_type_and_records_basis() {
         200,
         vec![chunk("usage:3,1,2"), chunk("done")],
     ));
-    let mut reply = call(&qual, Some("req-qual"), "gpt").unwrap();
-    let _ = drain(&mut reply.body);
+    let reply = call(&qual, Some("req-qual"), "gpt").unwrap();
+    let _ = drain(reply.body);
     qual.services().threads.join();
     assert_eq!(
         *lock(&qual.services().upstream.channels),
@@ -1045,8 +1043,8 @@ fn failover_exhaustion_returns_last_retryable_or_upstream_error() {
         .upstream
         .push(Script::Reply(429, vec![chunk("rate-limited")]));
     gw_429.services().upstream.push(Script::Timeout);
-    let mut reply = call(&gw_429, None, "gpt").unwrap();
-    let (chunks, _) = drain(&mut reply.body);
+    let reply = call(&gw_429, None, "gpt").unwrap();
+    let (chunks, _) = drain(reply.body);
     gw_429.services().threads.join();
     assert_eq!(reply.status, 429);
     assert_eq!(chunks, [b"rate-limited".to_vec()]);
@@ -1079,8 +1077,8 @@ fn failover_exhaustion_returns_last_retryable_or_upstream_error() {
         .services()
         .upstream
         .push(Script::Reply(599, vec![chunk("e599")]));
-    let mut reply = call(&gw_5xx, None, "gpt").unwrap();
-    let (chunks, _) = drain(&mut reply.body);
+    let reply = call(&gw_5xx, None, "gpt").unwrap();
+    let (chunks, _) = drain(reply.body);
     gw_5xx.services().threads.join();
     assert_eq!(reply.status, 599);
     assert_eq!(chunks, [b"e599".to_vec()]);
@@ -1118,8 +1116,8 @@ fn client_4xx_and_non_retryable_statuses_do_not_switch_channels() {
             200,
             vec![chunk("usage:1,0,1"), chunk("done")],
         ));
-        let mut reply = call(&gateway, None, "gpt").unwrap();
-        let (chunks, _) = drain(&mut reply.body);
+        let reply = call(&gateway, None, "gpt").unwrap();
+        let (chunks, _) = drain(reply.body);
         gateway.services().threads.join();
         assert_eq!(reply.status, status);
         assert_eq!(chunks, [b"no-retry".to_vec()]);
@@ -1169,8 +1167,8 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
         200,
         vec![chunk("usage:3,1,2"), chunk("done")],
     ));
-    let mut reply = call(&gateway, Some("req-filter"), "gpt").unwrap();
-    let _ = drain(&mut reply.body);
+    let reply = call(&gateway, Some("req-filter"), "gpt").unwrap();
+    let _ = drain(reply.body);
     gateway.services().threads.join();
     assert_eq!(reply.status, 200);
     assert_eq!(holds(&gateway)[0].1.amount, usd(3 * 2 + MAX_OUTPUT * 10));
@@ -1305,8 +1303,8 @@ fn zero_cached_input_selling_price_is_allowed_and_billed_at_input_rate() {
         200,
         vec![chunk("usage:3,2,4"), chunk("done")],
     ));
-    let mut reply = call(&gateway, Some("req-zero-cached"), "gpt").unwrap();
-    let _ = drain(&mut reply.body);
+    let reply = call(&gateway, Some("req-zero-cached"), "gpt").unwrap();
+    let _ = drain(reply.body);
     gateway.services().threads.join();
     assert_eq!(reply.status, 200);
     assert_eq!(gateway.services().report.events(), []);
@@ -1432,11 +1430,10 @@ fn pricing_overflow_is_capped() {
         200,
         vec![chunk("usage:1,0,3000"), chunk("done")],
     ));
-    let Ok(mut reply) = call(&gateway, None, "huge") else {
+    let Ok(reply) = call(&gateway, None, "huge") else {
         panic!("request failed");
     };
-    drain(&mut reply.body);
-    drop(reply);
+    drain(reply.body);
     gateway.services().threads.join();
     let holds = holds(&gateway);
     let [(_, hold)] = holds.as_slice() else {
@@ -1466,8 +1463,8 @@ fn concurrent_duplicates_call_upstream_once() {
             std::thread::spawn(move || {
                 barrier.wait();
                 match call(&gateway, Some("same-request"), "gpt") {
-                    Ok(mut reply) => {
-                        drain(&mut reply.body);
+                    Ok(reply) => {
+                        drain(reply.body);
                         None
                     }
                     Err(error) => Some(error),
@@ -1511,8 +1508,8 @@ fn same_key_storage_failure_leaves_the_first_hold_to_settle() {
             std::thread::spawn(move || {
                 barrier.wait();
                 match call(&gateway, Some("same-request"), "gpt") {
-                    Ok(mut reply) => {
-                        drain(&mut reply.body);
+                    Ok(reply) => {
+                        drain(reply.body);
                         None
                     }
                     Err(error) => Some(error),
@@ -1767,11 +1764,10 @@ fn the_meter_is_not_asked_without_a_normal_end() {
         .services()
         .upstream
         .push(Script::Reply(500, vec![chunk("a")]));
-    let Ok(mut reply) = call(&gateway, None, "gpt") else {
+    let Ok(reply) = call(&gateway, None, "gpt") else {
         panic!("request failed");
     };
-    drain(&mut reply.body);
-    drop(reply);
+    drain(reply.body);
     gateway.services().threads.join();
     assert_eq!(ended_calls(&gateway), 0);
 }
@@ -1876,8 +1872,8 @@ fn every_request_has_exactly_one_outcome() {
     for script in scripts {
         let gateway = stack();
         gateway.services().upstream.push(script);
-        if let Ok(mut reply) = call(&gateway, None, "gpt") {
-            drain(&mut reply.body);
+        if let Ok(reply) = call(&gateway, None, "gpt") {
+            drain(reply.body);
         }
         gateway.services().threads.join();
         let (settles, releases) = calls(&gateway);

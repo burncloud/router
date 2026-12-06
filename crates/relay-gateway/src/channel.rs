@@ -169,7 +169,9 @@ mod tests {
     use std::sync::Arc;
     use std::task::{Context, Poll, Wake, Waker};
 
-    use super::{channel, Closed, Message};
+    use router::ports::ByteStream;
+
+    use super::{channel, BodyInterrupted, Closed, Message, ReplyBody};
 
     struct WakeCount(AtomicUsize);
 
@@ -239,5 +241,22 @@ mod tests {
         assert_eq!(poll_with(sender.send(bytes(4)), &tx_waker), Poll::Pending);
         drop(receiver);
         assert_eq!(tx_count.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn reply_body_next_chunk_maps_messages_and_eof() {
+        let (mut sender, receiver) = channel(NonZeroUsize::MIN);
+        let mut body = ReplyBody::new(receiver);
+        assert_eq!(poll_once(sender.send(bytes(7))), Poll::Ready(Ok(())));
+        assert_eq!(poll_once(body.next_chunk()), Poll::Ready(Some(Ok(vec![7]))));
+        for unexpected in [Message::Head(200), Message::Failed, Message::Broken] {
+            assert_eq!(poll_once(sender.send(unexpected)), Poll::Ready(Ok(())));
+            assert_eq!(
+                poll_once(body.next_chunk()),
+                Poll::Ready(Some(Err(BodyInterrupted)))
+            );
+        }
+        drop(sender);
+        assert_eq!(poll_once(body.next_chunk()), Poll::Ready(None));
     }
 }
