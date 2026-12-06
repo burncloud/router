@@ -131,6 +131,21 @@ impl UpstreamConfig {
         let timeouts = self.timeouts()?;
         Ok(HttpUpstream::with_timeouts(url, key, timeouts))
     }
+    /// 严格按 `[[channels]]` 构造 [`HttpUpstream`]；`channels` 为空时返回 [`relay_http::ConfigError::NoChannels`]，不退回单地址兜底。
+    ///
+    /// # Errors
+    /// 渠道列表为空或任一渠道的渠道名、URL、密钥或超时不合法时返回 [`relay_http::ConfigError`]。
+    pub fn channels_client(
+        &self,
+        channels: &[ChannelUpstreamConfig],
+    ) -> Result<HttpUpstream, relay_http::ConfigError> {
+        let timeouts = self.timeouts()?;
+        let entries = channels
+            .iter()
+            .map(ChannelUpstreamConfig::endpoint)
+            .collect::<Result<Vec<_>, _>>()?;
+        HttpUpstream::from_channels(entries, timeouts)
+    }
     /// 按渠道端点构造 [`HttpUpstream`]；`channels` 为空时退回单地址 [`Self::client`]。
     ///
     /// # Errors
@@ -142,12 +157,7 @@ impl UpstreamConfig {
         if channels.is_empty() {
             return self.client();
         }
-        let timeouts = self.timeouts()?;
-        let entries = channels
-            .iter()
-            .map(ChannelUpstreamConfig::endpoint)
-            .collect::<Result<Vec<_>, _>>()?;
-        HttpUpstream::from_channels(entries, timeouts)
+        self.channels_client(channels)
     }
 }
 /// 模型最大输出与 USD 整数最小单位（`10^-9`）单价配置。
@@ -200,7 +210,7 @@ impl Config {
     pub const fn upstream(&self) -> Option<&UpstreamConfig> {
         self.upstream.as_ref()
     }
-    /// 按渠道配置的上游地址与密钥列表；未配置时为空，此时走 `[upstream]` 单地址。
+    /// 按渠道配置的上游地址与密钥列表；启用 `[database]` 时必须非空。
     #[must_use]
     pub fn channels(&self) -> &[ChannelUpstreamConfig] {
         &self.channels
@@ -243,7 +253,7 @@ impl Config {
                 if !d.url.trim().is_empty() && !d.identity_url.trim().is_empty() =>
             {
                 u.client().map_err(|_| pe())?;
-                u.client_with_channels(&ch).map_err(|_| pe())?;
+                u.channels_client(&ch).map_err(|_| pe())?;
                 OpenAiChat::new(m.iter().map(ModelConfig::limit)).map_err(|_| pe())?;
                 (Some(d), Some(u), ch, m)
             }
@@ -466,9 +476,15 @@ mod tests {
         let ch: ChannelUpstreamConfig = toml::from_str(ch_raw).unwrap();
         assert_eq!(ch.channel(), "qiniu");
         assert_eq!(format!("{ch:?}"), "ChannelUpstreamConfig(..)");
-        let up = def.client_with_channels(&[ch]).unwrap();
+        assert_eq!(
+            def.channels_client(&[]).unwrap_err(),
+            HttpConfigError::NoChannels
+        );
+        let up = def.channels_client(&[ch.clone()]).unwrap();
         assert!(up.has_channel(&kernel::model::ChannelId(String::from("qiniu"))));
         assert!(!up.has_channel(&kernel::model::ChannelId(String::from("other"))));
+        let via_compat = def.client_with_channels(&[ch]).unwrap();
+        assert!(via_compat.has_channel(&kernel::model::ChannelId(String::from("qiniu"))));
         assert_eq!(
             def.client_with_channels(&[]).unwrap().url(),
             def.client().unwrap().url()

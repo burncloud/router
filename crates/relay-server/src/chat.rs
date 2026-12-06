@@ -316,7 +316,7 @@ where
     }
     async fn list_routes(&self, model: &ModelId) -> Result<Vec<CandidateRoute>, String> {
         let Some(listings) = &self.listings else {
-            return Ok(self.candidate_routes(model));
+            return Err(String::from("listings not configured"));
         };
         let routes = listings
             .channels(model)
@@ -332,7 +332,7 @@ where
     }
     async fn customer_type(&self, account: &AccountId) -> Result<CustomerType, String> {
         let Some(customer_types) = &self.customer_types else {
-            return Ok(CustomerType::Stable);
+            return Err(String::from("customer_types not configured"));
         };
         customer_types
             .customer_type(account)

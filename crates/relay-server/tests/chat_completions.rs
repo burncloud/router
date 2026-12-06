@@ -228,6 +228,19 @@ async fn check_channel_wiring(
         HttpUpstream::from_channels([(ChannelId("ch-a".into()), endpoint)], Timeouts::DEFAULT)?;
     let (_, list) = catalog::from_pool_pair(bp).await?;
     let (_, ct) = identity::from_pool_with_customers(ip, Arc::clone(&wallet)).await?;
+    let bare = ChatServices::new(
+        Arc::clone(&keys),
+        Arc::clone(&wallet),
+        ad.clone(),
+        upstream.clone(),
+        StaticPrices::new(mc),
+        NoLimitReport,
+        NoLimitReport,
+    );
+    let bare_routes = bare.list_routes(&ModelId(MODEL.into())).await;
+    assert!(bare_routes.is_err());
+    let bare_customer = bare.customer_type(alice).await;
+    assert!(bare_customer.is_err());
     let ch_svc = ChatServices::new(
         keys,
         wallet,
@@ -287,7 +300,11 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let up_t = tokio::spawn(run_upstream(ln, Arc::clone(&hits), (g1r, g2r), dt));
         let mc = [ModelConfig { id: MODEL.into(), max_output_tokens: 4096, input_minor: 2, cached_minor: 1, output_minor: 10 }];
         let ad = relay_openai::OpenAiChat::new([mc[0].limit()])?;
-        let up = HttpUpstream::new(up_url.clone(), UpstreamKey::new(UP_KEY)?);
+        let endpoint = ChannelEndpoint::new(up_url.clone(), UpstreamKey::new(UP_KEY)?);
+        let up = HttpUpstream::from_channels(
+            [(ChannelId("ch-openai".into()), endpoint)],
+            Timeouts::DEFAULT,
+        )?;
         let deps = (Arc::clone(&keys), Arc::clone(&wallet), ad.clone(), up_url);
         let pools = (bp.clone(), ip.clone(), &alice);
         check_channel_wiring(deps, &mc, pools).await?;

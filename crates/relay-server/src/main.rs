@@ -66,7 +66,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let lim = config.models().iter().map(ModelConfig::limit);
         let (ad, uc) = (
             OpenAiChat::new(lim).map_err(ie)?,
-            up.client_with_channels(config.channels()).map_err(ie)?,
+            up.channels_client(config.channels()).map_err(ie)?,
         );
         let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport)
             .with_listings(list)
