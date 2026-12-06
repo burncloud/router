@@ -17,7 +17,7 @@ use billing::errors::{BillingRejection, WalletError};
 use billing::model::{
     Direction, DiscountVersionId, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, ModelUsage,
     OfficialPriceVersionId, PendingHold, PricingBasis, SellingPriceVersion, SellingPriceVersionId,
-    TokenPrices, TokenUsage, DEFAULT_USD_OVERDRAFT_LIMIT,
+    TokenPrices, TokenUsage,
 };
 use billing::ports::{Pricing, Quoted, Wallet};
 use identity::model::{Admission, KeyLimit, Principal, RequestsPerMinute};
@@ -131,7 +131,6 @@ pub enum Event {
     MeterFailed(MeterFailed),
     ChannelFailed(ChannelFailed),
     Fault(Fault),
-    HoldExpiredReleased(HoldExpiredReleased),
 }
 
 #[derive(Debug, Default)]
@@ -170,9 +169,7 @@ impl Report for Recorder {
         lock(&self.events).push(Event::Fault(fault.clone()));
     }
 
-    fn hold_expired_released(&self, event: &HoldExpiredReleased) {
-        lock(&self.events).push(Event::HoldExpiredReleased(event.clone()));
-    }
+    fn hold_expired_released(&self, _: &HoldExpiredReleased) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,7 +267,6 @@ pub enum MeterFault {
 #[derive(Debug, Default)]
 pub struct ScriptMeter {
     usage: Option<TokenUsage>,
-    generated: Option<TokenUsage>,
     done: bool,
     failure: Option<MeterFault>,
     ended_calls: Arc<AtomicUsize>,
@@ -299,8 +295,6 @@ impl UsageMeter for ScriptMeter {
             self.done = true;
         } else if text == "garbled" {
             self.failure.get_or_insert(MeterFault::Garbled);
-        } else if let Some(generated) = text.strip_prefix("gen:") {
-            self.generated = parse_usage(generated);
         } else if let Some(usage) = text.strip_prefix("usage:") {
             match (self.usage, parse_usage(usage)) {
                 (None, Some(parsed)) => self.usage = Some(parsed),
@@ -321,7 +315,7 @@ impl UsageMeter for ScriptMeter {
     }
 
     fn generated_usage(&self) -> Option<TokenUsage> {
-        self.generated
+        None
     }
 
     fn finish(self) -> Result<TokenUsage, MeterFault> {
@@ -735,8 +729,8 @@ pub struct Hold {
 
 #[derive(Debug, Default)]
 struct Books {
-    available: HashMap<AccountId, i128>,
-    deposits: i128,
+    available: HashMap<AccountId, u64>,
+    deposits: u64,
     holds: HashMap<(AccountId, RequestId), (KeyId, HoldId, Hold, UnixMillis)>,
     entries: Vec<Entry>,
 }
@@ -779,21 +773,19 @@ fn take_fault(counter: &AtomicU32) -> bool {
 impl LedgerWallet {
     pub fn deposit(&self, account: &str, minor_units: u64) {
         let mut books = lock(&self.books);
-        let delta = i128::from(minor_units);
         *books
             .available
             .entry(AccountId(account.to_owned()))
-            .or_insert(0) += delta;
-        books.deposits += delta;
+            .or_insert(0) += minor_units;
+        books.deposits += minor_units;
     }
 
     pub fn available(&self, account: &str) -> u64 {
-        let raw = lock(&self.books)
+        lock(&self.books)
             .available
             .get(&AccountId(account.to_owned()))
             .copied()
-            .unwrap_or(0);
-        u64::try_from(raw).unwrap_or(0)
+            .unwrap_or(0)
     }
 
     pub fn holds(&self) -> Vec<(RequestId, Hold)> {
@@ -829,7 +821,7 @@ impl LedgerWallet {
             .map(|entry| entry.amount.minor_units)
             .sum();
         assert_eq!(debits, credits);
-        let available: i128 = books.available.values().sum();
+        let available: u64 = books.available.values().sum();
         let held: u64 = books
             .holds
             .values()
@@ -837,10 +829,7 @@ impl LedgerWallet {
             .map(|(_, _, hold, _)| hold.amount.minor_units)
             .sum();
         let revenue = sum(&books.entries, &LedgerAccount::Revenue, Direction::Credit);
-        assert_eq!(
-            available + i128::from(held) + i128::from(revenue),
-            books.deposits
-        );
+        assert_eq!(available + held + revenue, books.deposits);
     }
 
     pub fn settled_bases(&self) -> Vec<PricingBasis> {
@@ -968,7 +957,7 @@ impl Wallet for LedgerWallet {
                 }
             }
             let available = books.available.get(account).copied().unwrap_or(0);
-            if available < i128::from(amount.minor_units) {
+            if available < amount.minor_units {
                 return Err(WalletError::Rejected(BillingRejection::InsufficientBalance));
             }
             let serial = self.next_hold.fetch_add(1, Ordering::SeqCst) + 1;
@@ -980,7 +969,7 @@ impl Wallet for LedgerWallet {
             };
             books
                 .available
-                .insert(account.clone(), available - i128::from(amount.minor_units));
+                .insert(account.clone(), available - amount.minor_units);
             books.holds.insert(
                 hold_key,
                 (
@@ -1054,44 +1043,12 @@ impl Wallet for LedgerWallet {
                 }
             }
             if amount.minor_units > hold.amount.minor_units {
-                let extra = amount.minor_units - hold.amount.minor_units;
-                let next = books.available.get(account).copied().unwrap_or(0) - i128::from(extra);
-                if next < -i128::from(DEFAULT_USD_OVERDRAFT_LIMIT) {
-                    return Err(WalletError::Rejected(
-                        BillingRejection::OverdraftLimitExceeded,
-                    ));
-                }
-                books.available.insert(account.clone(), next);
-                let avail_acct = LedgerAccount::Available(account.clone());
-                let held_acct = LedgerAccount::Held(account.clone());
-                for (acct, dir, amt) in [
-                    (avail_acct, Direction::Debit, extra),
-                    (held_acct.clone(), Direction::Credit, extra),
-                    (held_acct, Direction::Debit, amount.minor_units),
-                    (LedgerAccount::Revenue, Direction::Credit, amount.minor_units),
-                ] {
-                    let meta = (at, basis.clone());
-                    Self::entry_with_basis(&mut books, request, acct, &key, dir, amt, meta);
-                }
-                books.holds.insert(
-                    (account.clone(), request.clone()),
-                    (
-                        key.clone(),
-                        id,
-                        Hold {
-                            amount: hold.amount,
-                            state: HoldState::Settled(amount.minor_units),
-                        },
-                        created_at,
-                    ),
-                );
-                if take_fault(&self.settle_lost_acks) {
-                    return Err(WalletError::Storage(StoreDown));
-                }
-                return Ok(());
+                return Err(WalletError::Rejected(
+                    BillingRejection::OverdraftLimitExceeded,
+                ));
             }
             let refund = hold.amount.minor_units - amount.minor_units;
-            *books.available.entry(account.clone()).or_insert(0) += i128::from(refund);
+            *books.available.entry(account.clone()).or_insert(0) += refund;
             books.holds.insert(
                 (account.clone(), request.clone()),
                 (
@@ -1174,8 +1131,7 @@ impl Wallet for LedgerWallet {
                     return Err(WalletError::Rejected(BillingRejection::AlreadyReleased))
                 }
             }
-            *books.available.entry(account.clone()).or_insert(0) +=
-                i128::from(hold.amount.minor_units);
+            *books.available.entry(account.clone()).or_insert(0) += hold.amount.minor_units;
             books.holds.insert(
                 (account.clone(), request.clone()),
                 (

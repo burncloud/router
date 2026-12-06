@@ -49,10 +49,6 @@ struct Forward {
 }
 
 impl Forward {
-    fn disconnected(&self) -> bool {
-        self.sender.as_ref().is_none_or(Sender::is_closed)
-    }
-
     async fn send(&mut self, message: Message) {
         if let Some(sender) = &mut self.sender {
             if sender.send(message).await.is_err() {
@@ -121,7 +117,6 @@ pub(crate) async fn relay<S: Services>(
     }
     let mut body = reply.body;
     let (finished, meter_failed) = stream_body(&mut body, &mut meter, &mut forward, success).await;
-    let disconnected = forward.disconnected();
     drop(forward);
     let Some(prices) = selected_prices.filter(|_| success) else {
         count(services, watch, false, services.clock().now());
@@ -142,7 +137,6 @@ pub(crate) async fn relay<S: Services>(
             meter,
             finished,
             meter_failed,
-            disconnected,
         },
     )
     .await;
@@ -274,7 +268,6 @@ struct SuccessOutcome<S: Services> {
     meter: Meter<S>,
     finished: bool,
     meter_failed: bool,
-    disconnected: bool,
 }
 
 async fn finish_success<S: Services>(
@@ -294,11 +287,9 @@ async fn finish_success<S: Services>(
         meter,
         finished,
         meter_failed,
-        disconnected,
     } = outcome;
     let ended = finished && meter.ended();
-    let generated = disconnected.then(|| meter.generated_usage()).flatten();
-    match meter.finish().ok().or(generated) {
+    match meter.finish().ok() {
         Some(tokens) => {
             let actual = prices.price(&ModelUsage { model, tokens }).ok();
             let basis = pricing_basis(prices.version(), customer, at);
@@ -360,10 +351,11 @@ fn capped(held: Money, actual: Option<Money>) -> Option<(ActualCost, Shortfall)>
         Some(actual) if actual.currency != held.currency => {
             Some((ActualCost::Priced(actual), Shortfall::CurrencyMismatch))
         }
-        Some(actual) if i64::try_from(actual.minor_units).is_err() => {
-            Some((ActualCost::Priced(actual), Shortfall::Overflow))
-        }
-        Some(_) => None,
+        Some(actual) => actual
+            .minor_units
+            .checked_sub(held.minor_units)
+            .filter(|shortfall| *shortfall > 0)
+            .map(|shortfall| (ActualCost::Priced(actual), Shortfall::Minor(shortfall))),
         None => Some((ActualCost::Overflow, Shortfall::Overflow)),
     }
 }
@@ -494,16 +486,15 @@ mod tests {
     }
 
     #[test]
-    fn capping_only_applies_to_currency_mismatch_or_overflow() {
+    fn capping_compares_within_one_currency() {
         let held = money(Currency::Usd, 10);
         assert_eq!(capped(held, Some(money(Currency::Usd, 10))), None);
         assert_eq!(capped(held, Some(money(Currency::Usd, 3))), None);
-        assert_eq!(capped(held, Some(money(Currency::Usd, 11))), None);
         assert_eq!(
-            capped(held, Some(money(Currency::Usd, u64::MAX))),
+            capped(held, Some(money(Currency::Usd, 11))),
             Some((
-                ActualCost::Priced(money(Currency::Usd, u64::MAX)),
-                Shortfall::Overflow
+                ActualCost::Priced(money(Currency::Usd, 11)),
+                Shortfall::Minor(1)
             ))
         );
         assert_eq!(

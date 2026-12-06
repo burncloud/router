@@ -352,7 +352,10 @@ async fn a_settled_hold_is_written_to_postgres() {
     ok(wallet
         .settle(&account, &request, &hold, usd(20), &test_basis())
         .await);
-    assert_eq!(ok(wallet.balance(&account, Currency::Usd).await).minor_units, 80);
+    assert_eq!(
+        ok(wallet.balance(&account, Currency::Usd).await).minor_units,
+        80
+    );
     assert_eq!(hold_state(&pool, &account, &request).await, "settled");
     assert_eq!(revenue(&pool).await, 20);
     assert_ledger(&pool).await;
@@ -374,7 +377,10 @@ async fn a_released_hold_is_written_to_postgres() {
         .await);
     let hold = ok(wallet.hold(&account, &request, &key, None, usd(30)).await);
     ok(wallet.release(&account, &request, &hold).await);
-    assert_eq!(ok(wallet.balance(&account, Currency::Usd).await).minor_units, 100);
+    assert_eq!(
+        ok(wallet.balance(&account, Currency::Usd).await).minor_units,
+        100
+    );
     assert_eq!(hold_state(&pool, &account, &request).await, "released");
     assert_eq!(revenue(&pool).await, 0);
     assert_ledger(&pool).await;
@@ -394,7 +400,10 @@ async fn opening_an_account_and_crediting_it_lands_in_postgres() {
         ok(wallet.open_account(&account, Currency::Usd).await),
         Opened::AlreadyOpen
     );
-    assert_eq!(ok(wallet.balance(&account, Currency::Usd).await).minor_units, 0);
+    assert_eq!(
+        ok(wallet.balance(&account, Currency::Usd).await).minor_units,
+        0
+    );
     let credit = CreditId(String::from("funding-credit"));
     assert_eq!(
         ok(wallet.credit(&account, &credit, usd(50)).await),
@@ -404,7 +413,10 @@ async fn opening_an_account_and_crediting_it_lands_in_postgres() {
         ok(wallet.credit(&account, &credit, usd(50)).await),
         Credited::AlreadyApplied
     );
-    assert_eq!(ok(wallet.balance(&account, Currency::Usd).await).minor_units, 50);
+    assert_eq!(
+        ok(wallet.balance(&account, Currency::Usd).await).minor_units,
+        50
+    );
     assert_eq!(entry_count(&pool).await, 2);
     assert!(matches!(
         wallet
