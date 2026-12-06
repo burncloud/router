@@ -56,15 +56,21 @@ async fn listen(config: Config) -> Result<(), MainError> {
     let chat = if let Some((db, up)) = config.database().zip(config.upstream()) {
         let wl = Arc::new(billing::connect(db.url()).await.map_err(ie)?);
         let w2 = Arc::clone(&wl);
-        let ks = Arc::new(identity::connect(db.identity_url(), w2).await.map_err(ie)?);
-        let rt = catalog::Routes::new(catalog::connect(db.url()).await.map_err(ie)?);
+        let (ks, ct) = identity::connect_with_customers(db.identity_url(), w2)
+            .await
+            .map_err(ie)?;
+        let ks = Arc::new(ks);
+        let (cat, list) = catalog::connect_pair(db.url()).await.map_err(ie)?;
+        let rt = catalog::Routes::new(cat);
         let pr = pricing::connect(db.url()).await.map_err(ie)?;
         let lim = config.models().iter().map(ModelConfig::limit);
         let (ad, uc) = (
             OpenAiChat::new(lim).map_err(ie)?,
-            up.client_with_channels(config.channels()).map_err(ie)?,
+            up.channels_client(config.channels()).map_err(ie)?,
         );
-        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport);
+        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport)
+            .with_listings(list)
+            .with_customer_types(ct);
         Some((rt, RelayGateway::new(svc)))
     } else {
         None

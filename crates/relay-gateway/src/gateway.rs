@@ -8,9 +8,12 @@ use billing::model::{KeyCap, ModelUsage, SellingPriceVersion};
 use billing::ports::{Pricing, Quoted, Wallet};
 use identity::model::{Admission, Principal};
 use identity::ports::{ApiKeys, RateLimiter};
-use kernel::model::{AccountId, ChannelId, Currency, ModelId, Money, RequestId, UnixMillis};
+use kernel::model::{
+    AccountId, ChannelId, Currency, CustomerType, ModelId, Money, RequestId, UnixMillis,
+};
 use kernel::ports::Clock;
-use router::ports::{Adapter, Upstream};
+use router::model::{ChannelCandidate, ChannelMetrics, ModelAverages};
+use router::ports::{Adapter, ChannelRanker, Upstream};
 use runtime::errors::Rejection;
 use runtime::events::{Fault, Stage};
 use runtime::model::Reply;
@@ -19,6 +22,7 @@ use runtime::ports::{Gateway, PriceSource, Report, RequestIds, Spawn};
 use crate::channel::{channel, Message, ReplyBody};
 use crate::error::GatewayError;
 use crate::period::since;
+use crate::ranker::{DefaultChannelRanker, EMPTY_AVERAGES, EMPTY_METRICS};
 use crate::ratio::{UnreadableThreshold, Watch};
 use crate::task::{relay, Job, PricedCandidate};
 
@@ -79,6 +83,49 @@ pub trait Services: Send + Sync + 'static {
             channel: ChannelId(String::from("default")),
             upstream_model: model.clone(),
         }]
+    }
+
+    /// 异步列出官网模型当前已上架的候选渠道；默认委托给 [`Self::candidate_routes`]。
+    fn list_routes(
+        &self,
+        model: &ModelId,
+    ) -> impl core::future::Future<Output = Result<Vec<CandidateRoute>, String>> + Send
+    where
+        Self: Sized,
+    {
+        core::future::ready(Ok(self.candidate_routes(model)))
+    }
+
+    /// 读取账户的客户类型；读取失败时返回 `Err`，默认退回 [`CustomerType::Stable`]。
+    fn customer_type(
+        &self,
+        _account: &AccountId,
+    ) -> impl core::future::Future<Output = Result<CustomerType, String>> + Send
+    where
+        Self: Sized,
+    {
+        core::future::ready(Ok(CustomerType::Stable))
+    }
+
+    /// 读取单渠道近 1 小时指标；指标表尚未建立或未知渠道时返回 [`EMPTY_METRICS`]。
+    fn channel_metrics(&self, _channel: &ChannelId, _model: &ModelId) -> ChannelMetrics {
+        EMPTY_METRICS
+    }
+
+    /// 读取官网模型近 1 小时渠道均值；样本不足或指标表尚未建立时返回 [`EMPTY_AVERAGES`]。
+    fn model_averages(&self, _model: &ModelId) -> ModelAverages {
+        EMPTY_AVERAGES
+    }
+
+    /// 按客户类型对已通过取价校验的候选渠道排序；默认使用 [`DefaultChannelRanker`]。
+    fn rank_candidates(
+        &self,
+        customer: CustomerType,
+        model: &ModelId,
+        candidates: &[ChannelCandidate],
+        averages: &ModelAverages,
+    ) -> Vec<ChannelId> {
+        DefaultChannelRanker.rank(customer, model, candidates, averages)
     }
 }
 
@@ -181,16 +228,22 @@ impl<S: Services> RelayGateway<S> {
         }
     }
 
-    async fn price_candidates(
+    async fn select_candidates(
         &self,
         principal: &Principal,
         limit: &ModelUsage,
+        customer: CustomerType,
         at: UnixMillis,
     ) -> Result<(Money, Vec<PricedCandidate<S>>), Failure<S>> {
         let services = &*self.services;
-        let routes = services.candidate_routes(&limit.model);
-        let mut candidates = Vec::with_capacity(routes.len());
-        let mut max_minor: u64 = 0;
+        let routes = match services.list_routes(&limit.model).await {
+            Ok(routes) => routes,
+            Err(error) => {
+                self.fault(Stage::Prices, Some(principal), &error);
+                return Err(GatewayError::PricesUnavailable);
+            }
+        };
+        let mut entries = Vec::with_capacity(routes.len());
         let mut last_error: Option<Failure<S>> = None;
         for route in routes {
             if !services.channel_registered(&route.channel) {
@@ -232,22 +285,61 @@ impl<S: Services> RelayGateway<S> {
                 last_error = Some(GatewayError::ZeroPrice);
                 continue;
             }
-            max_minor = max_minor.max(quoted.minor_units);
-            candidates.push(PricedCandidate {
-                channel: route.channel,
-                upstream_model: route.upstream_model,
-                prices,
-            });
+            entries.push((
+                PricedCandidate {
+                    channel: route.channel,
+                    upstream_model: route.upstream_model,
+                    prices,
+                },
+                quoted,
+            ));
         }
-        if candidates.is_empty() {
+        if entries.is_empty() {
             return Err(last_error.unwrap_or(GatewayError::PricesUnavailable));
         }
-        let held = Money {
-            currency: Currency::Usd,
-            minor_units: max_minor,
-        };
-        Ok((held, candidates))
+        rank_and_hold(services, customer, &limit.model, entries)
     }
+}
+
+fn rank_and_hold<S: Services>(
+    services: &S,
+    customer: CustomerType,
+    model: &ModelId,
+    mut priced: Vec<(PricedCandidate<S>, Money)>,
+) -> Result<(Money, Vec<PricedCandidate<S>>), Failure<S>> {
+    let max_minor = priced
+        .iter()
+        .map(|(_, price)| price.minor_units)
+        .max()
+        .unwrap_or(0);
+    let inputs: Vec<ChannelCandidate> = priced
+        .iter()
+        .map(|(candidate, price)| ChannelCandidate {
+            channel: candidate.channel.clone(),
+            price: *price,
+            metrics: services.channel_metrics(&candidate.channel, model),
+        })
+        .collect();
+    let averages = services.model_averages(model);
+    let order = services.rank_candidates(customer, model, &inputs, &averages);
+    let mut ranked = Vec::with_capacity(order.len());
+    for channel in order {
+        if let Some(pos) = priced
+            .iter()
+            .position(|(candidate, _)| candidate.channel == channel)
+        {
+            let (candidate, _) = priced.swap_remove(pos);
+            ranked.push(candidate);
+        }
+    }
+    if ranked.is_empty() {
+        return Err(GatewayError::PricesUnavailable);
+    }
+    let held = Money {
+        currency: Currency::Usd,
+        minor_units: max_minor,
+    };
+    Ok((held, ranked))
 }
 
 fn all_usd(version: &SellingPriceVersion) -> bool {
@@ -326,8 +418,15 @@ impl<S: Services> Gateway for RelayGateway<S> {
             .prepare(body)
             .map_err(GatewayError::Prepare)?;
         let at = services.clock().now();
+        let customer = match services.customer_type(&principal.account).await {
+            Ok(customer) => customer,
+            Err(error) => {
+                self.fault(Stage::Authenticate, Some(&principal), &error);
+                return Err(GatewayError::Identity);
+            }
+        };
         let (held, candidates) = self
-            .price_candidates(&principal, &prepared.limit, at)
+            .select_candidates(&principal, &prepared.limit, customer, at)
             .await?;
         let account: &AccountId = &principal.account;
         let hold_id = match services
@@ -355,6 +454,7 @@ impl<S: Services> Gateway for RelayGateway<S> {
                 hold_id,
                 held,
                 model: prepared.limit.model,
+                customer,
                 at,
                 upstream_body: prepared.upstream_body,
                 streaming,

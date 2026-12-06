@@ -6,7 +6,9 @@ use std::{error::Error, fmt::Debug, net::SocketAddr, sync::Arc, time::Duration};
 
 use billing::ports::Wallet;
 use billing_postgres::PostgresWallet;
-use kernel::model::{AccountId, ChannelId, CreditId, Currency, ModelId, Money, UnixMillis};
+use kernel::model::{
+    AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, UnixMillis,
+};
 use relay_gateway::Services as _;
 use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
 use relay_server::chat::CHAT_COMPLETIONS_PATH as CHAT;
@@ -211,16 +213,34 @@ async fn check_rejections(addr: SocketAddr, auth: &str, ns: &str, hits: &AtomicU
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     Ok(())
 }
-fn check_channel_registered(
-    keys: Arc<identity::KeyService<SystemClock>>,
-    wallet: Arc<PostgresWallet<SystemClock>>,
-    ad: relay_openai::OpenAiChat,
-    up_url: UpstreamUrl,
+async fn check_channel_wiring(
+    (keys, wallet, ad, up_url): (
+        Arc<identity::KeyService<SystemClock>>,
+        Arc<PostgresWallet<SystemClock>>,
+        relay_openai::OpenAiChat,
+        UpstreamUrl,
+    ),
     mc: &[ModelConfig],
+    (bp, ip, alice): (PgPool, PgPool, &AccountId),
 ) -> Res {
     let endpoint = ChannelEndpoint::new(up_url, UpstreamKey::new(UP_KEY)?);
     let upstream =
         HttpUpstream::from_channels([(ChannelId("ch-a".into()), endpoint)], Timeouts::DEFAULT)?;
+    let (_, list) = catalog::from_pool_pair(bp).await?;
+    let (_, ct) = identity::from_pool_with_customers(ip, Arc::clone(&wallet)).await?;
+    let bare = ChatServices::new(
+        Arc::clone(&keys),
+        Arc::clone(&wallet),
+        ad.clone(),
+        upstream.clone(),
+        StaticPrices::new(mc),
+        NoLimitReport,
+        NoLimitReport,
+    );
+    let bare_routes = bare.list_routes(&ModelId(MODEL.into())).await;
+    assert!(bare_routes.is_err());
+    let bare_customer = bare.customer_type(alice).await;
+    assert!(bare_customer.is_err());
     let ch_svc = ChatServices::new(
         keys,
         wallet,
@@ -229,9 +249,19 @@ fn check_channel_registered(
         StaticPrices::new(mc),
         NoLimitReport,
         NoLimitReport,
-    );
+    )
+    .with_listings(list)
+    .with_customer_types(ct);
     assert!(ch_svc.channel_registered(&ChannelId("ch-a".into())));
     assert!(!ch_svc.channel_registered(&ChannelId("ch-b".into())));
+    let routes = ch_svc.list_routes(&ModelId(MODEL.into())).await?;
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].channel, ChannelId("ch-openai".into()));
+    assert!(ch_svc
+        .list_routes(&ModelId("qwen-old".into()))
+        .await
+        .is_err());
+    assert_eq!(ch_svc.customer_type(alice).await?, CustomerType::Stable);
     Ok(())
 }
 
@@ -250,11 +280,13 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
     let run: Res = async {
         PostgresWallet::<SystemClock>::migrate(&bp).await?;
         let wallet = Arc::new(PostgresWallet::new(bp.clone(), SystemClock));
-        let cat = catalog::from_pool(bp.clone()).await?;
+        let (cat, list) = catalog::from_pool_pair(bp.clone()).await?;
         for (m, status) in [(MODEL, ListingStatus::Listed), ("qwen-old", ListingStatus::Delisted)] {
             cat.upsert(&CatalogRecord { model: ModelId(m.into()), channel: ChannelId("ch-openai".into()), status, max_output_tokens: 4096, updated_at: UnixMillis(1) }).await?;
         }
-        let keys = Arc::new(identity::from_pool(ip.clone(), Arc::clone(&wallet)).await?);
+        let (ks_raw, ct) =
+            identity::from_pool_with_customers(ip.clone(), Arc::clone(&wallet)).await?;
+        let keys = Arc::new(ks_raw);
         let alice = AccountId("alice".into());
         ok(wallet.open_account(&alice, Currency::Usd).await)?;
         let dep = Money { currency: Currency::Usd, minor_units: 10_000 };
@@ -268,9 +300,18 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let up_t = tokio::spawn(run_upstream(ln, Arc::clone(&hits), (g1r, g2r), dt));
         let mc = [ModelConfig { id: MODEL.into(), max_output_tokens: 4096, input_minor: 2, cached_minor: 1, output_minor: 10 }];
         let ad = relay_openai::OpenAiChat::new([mc[0].limit()])?;
-        let up = HttpUpstream::new(up_url.clone(), UpstreamKey::new(UP_KEY)?);
-        check_channel_registered(Arc::clone(&keys), Arc::clone(&wallet), ad.clone(), up_url, &mc)?;
-        let svc = ChatServices::new(keys, Arc::clone(&wallet), ad, up, StaticPrices::new(&mc), NoLimitReport, NoLimitReport);
+        let endpoint = ChannelEndpoint::new(up_url.clone(), UpstreamKey::new(UP_KEY)?);
+        let up = HttpUpstream::from_channels(
+            [(ChannelId("ch-openai".into()), endpoint)],
+            Timeouts::DEFAULT,
+        )?;
+        let deps = (Arc::clone(&keys), Arc::clone(&wallet), ad.clone(), up_url);
+        let pools = (bp.clone(), ip.clone(), &alice);
+        check_channel_wiring(deps, &mc, pools).await?;
+        ct.set_customer_type(&alice, CustomerType::Cheapest).await?;
+        let svc = ChatServices::new(keys, Arc::clone(&wallet), ad, up, StaticPrices::new(&mc), NoLimitReport, NoLimitReport)
+            .with_listings(list)
+            .with_customer_types(ct);
         assert_eq!(format!("{svc:?}"), "ChatServices(..)");
         let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let addr = bound.local_addr();

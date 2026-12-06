@@ -482,12 +482,15 @@ fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::
     assert!(base.database().is_none() && base.upstream().is_none() && base.models().is_empty());
     let db = format!("[database]\nurl = \"{url}\"\nidentity_url = \"{id}\"\n");
     let up = format!("[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"{uk}\"\n");
+    let ch = format!(
+        "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"{uk}\"\n"
+    );
     let md = "[[models]]\nid = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
-    let valid = TempFile::write("db-ok", &format!("{srv}{db}{up}{md}"));
+    let valid = TempFile::write("db-ok", &format!("{srv}{db}{up}{ch}{md}"));
     let cfg = Config::load(&valid.0)?;
     let ldb = cfg.database().ok_or("missing db")?;
     assert!(ldb.url() == url && ldb.identity_url() == id);
-    assert!(cfg.upstream().is_some() && cfg.models().len() == 1);
+    assert!(cfg.upstream().is_some() && cfg.channels().len() == 1 && cfg.models().len() == 1);
     let dbg = format!("{cfg:?}");
     assert!(dbg.contains("DatabaseConfig(..)") && dbg.contains("UpstreamConfig(..)"));
     assert!(!dbg.contains(&pw) && !dbg.contains(&uk));
@@ -496,12 +499,13 @@ fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::
         format!("{srv}{md}"),
         format!("{srv}{up}{md}"),
         format!("{srv}{db}{up}"),
-        format!("{srv}[database]\nurl = \"\"\nidentity_url = \"x\"\n{up}{md}"),
-        format!("{srv}[database]\nurl = \"x\"\nidentity_url = \"  \"\n{up}{md}"),
-        format!("{srv}{db}extra = 1\n{up}{md}"),
-        format!("{srv}{db}[upstream]\nurl = \"https://x\"\nkey = \"{uk}\"\n{md}"),
-        format!("{srv}{db}[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"\"\n{md}"),
-        format!("{srv}{db}{up}[[models]]\nid = \"m\"\nmax_output_tokens = 0\ninput_minor = 1\ncached_minor = 0\noutput_minor = 1\n"),
+        format!("{srv}{db}{up}{md}"),
+        format!("{srv}[database]\nurl = \"\"\nidentity_url = \"x\"\n{up}{ch}{md}"),
+        format!("{srv}[database]\nurl = \"x\"\nidentity_url = \"  \"\n{up}{ch}{md}"),
+        format!("{srv}{db}extra = 1\n{up}{ch}{md}"),
+        format!("{srv}{db}[upstream]\nurl = \"https://x\"\nkey = \"{uk}\"\n{ch}{md}"),
+        format!("{srv}{db}[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"\"\n{ch}{md}"),
+        format!("{srv}{db}{up}{ch}[[models]]\nid = \"m\"\nmax_output_tokens = 0\ninput_minor = 1\ncached_minor = 0\noutput_minor = 1\n"),
     ] {
         let msg = load(&bad).err().ok_or("expected parse error")?.to_string();
         assert!(msg.contains("failed to parse config") && !msg.contains("extra"));
@@ -532,7 +536,8 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     }
     let sep = if url.contains('?') { '&' } else { '?' };
     let tail = "id = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
-    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n[upstream]\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n[[models]]\n{tail}");
+    let ch_cfg = "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n";
+    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n[upstream]\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n{ch_cfg}[[models]]\n{tail}");
     let cfg = TempFile::write("boot", &body);
     let mut cmd = Command::new(EXE);
     cmd.arg(&cfg.0);

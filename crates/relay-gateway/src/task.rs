@@ -36,6 +36,7 @@ pub(crate) struct Job<S: Services> {
     pub(crate) hold_id: HoldId,
     pub(crate) held: Money,
     pub(crate) model: ModelId,
+    pub(crate) customer: CustomerType,
     pub(crate) at: UnixMillis,
     pub(crate) upstream_body: Vec<u8>,
     pub(crate) streaming: bool,
@@ -71,6 +72,7 @@ pub(crate) async fn relay<S: Services>(
         hold_id,
         held,
         model,
+        customer,
         at,
         upstream_body,
         streaming,
@@ -127,7 +129,15 @@ pub(crate) async fn relay<S: Services>(
         &request,
         &hold_id,
         held,
-        (model, at, prices, meter, finished, meter_failed),
+        SuccessOutcome {
+            model,
+            customer,
+            at,
+            prices,
+            meter,
+            finished,
+            meter_failed,
+        },
     )
     .await;
 }
@@ -250,6 +260,16 @@ where
     (finished, meter_failed)
 }
 
+struct SuccessOutcome<S: Services> {
+    model: ModelId,
+    customer: CustomerType,
+    at: UnixMillis,
+    prices: Prices<S>,
+    meter: Meter<S>,
+    finished: bool,
+    meter_failed: bool,
+}
+
 async fn finish_success<S: Services>(
     services: &S,
     watch: &Watch,
@@ -257,14 +277,22 @@ async fn finish_success<S: Services>(
     request: &RequestId,
     hold_id: &HoldId,
     held: Money,
-    tail: (ModelId, UnixMillis, Prices<S>, Meter<S>, bool, bool),
+    outcome: SuccessOutcome<S>,
 ) {
-    let (model, at, prices, meter, finished, meter_failed) = tail;
+    let SuccessOutcome {
+        model,
+        customer,
+        at,
+        prices,
+        meter,
+        finished,
+        meter_failed,
+    } = outcome;
     let ended = finished && meter.ended();
     match meter.finish().ok() {
         Some(tokens) => {
             let actual = prices.price(&ModelUsage { model, tokens }).ok();
-            let basis = pricing_basis(prices.version(), CustomerType::Stable, at);
+            let basis = pricing_basis(prices.version(), customer, at);
             settle(services, principal, request, hold_id, held, actual, &basis).await;
             count(services, watch, false, services.clock().now());
         }
