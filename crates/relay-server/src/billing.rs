@@ -195,6 +195,40 @@ async fn cleanup_lease(pool: &sqlx::PgPool, holder: &str, limit: Duration) {
     let _ = tokio::time::timeout_at(deadline, pool.close()).await;
 }
 
+async fn acquire_lease_row(
+    pool: &sqlx::PgPool,
+    holder: &str,
+    ttl: Duration,
+    op_timeout: Duration,
+) -> Result<bool, BillingError> {
+    let stmt_ms = (op_timeout / 2)
+        .max(Duration::from_millis(25))
+        .as_millis()
+        .to_string();
+    let mut tx = timed(op_timeout, pool.begin()).await?;
+    let _: Option<String> = timed(
+        op_timeout,
+        sqlx::query_scalar("SELECT set_config('statement_timeout', $1, true)")
+            .bind(&stmt_ms)
+            .fetch_one(&mut *tx),
+    )
+    .await?;
+    let row: Option<String> = timed(
+        op_timeout,
+        sqlx::query_scalar(ACQUIRE_LEASE_SQL)
+            .bind(holder)
+            .bind(ttl.as_secs_f64())
+            .fetch_optional(&mut *tx),
+    )
+    .await?;
+    if row.as_deref() != Some(holder) {
+        let _ = timed(op_timeout, tx.rollback()).await;
+        return Ok(false);
+    }
+    timed(op_timeout, tx.commit()).await?;
+    Ok(true)
+}
+
 async fn fence_and_confirm(
     pool: &sqlx::PgPool,
     ids: (&str, &str, &str),
@@ -202,7 +236,18 @@ async fn fence_and_confirm(
     op_timeout: Duration,
 ) -> Result<Option<Instant>, BillingError> {
     let (holder, prefix, app_name) = ids;
+    let stmt_ms = (op_timeout / 2)
+        .max(Duration::from_millis(25))
+        .as_millis()
+        .to_string();
     let mut tx = timed(op_timeout, pool.begin()).await?;
+    let _: Option<String> = timed(
+        op_timeout,
+        sqlx::query_scalar("SELECT set_config('statement_timeout', $1, true)")
+            .bind(&stmt_ms)
+            .fetch_one(&mut *tx),
+    )
+    .await?;
     let locked: Option<i32> = timed(
         op_timeout,
         sqlx::query_scalar(LOCK_LEASE_SQL)
@@ -214,9 +259,9 @@ async fn fence_and_confirm(
         let _ = timed(op_timeout, tx.rollback()).await;
         return Ok(None);
     }
-    let half = (op_timeout / 2).max(Duration::from_millis(20));
-    let term_ms = i64::try_from(half.as_millis()).unwrap_or(2_500);
-    let fenced: Vec<bool> = timed(
+    let quarter = (op_timeout / 4).max(Duration::from_millis(10));
+    let term_ms = i64::try_from(quarter.as_millis()).unwrap_or(1_250);
+    let fenced: Vec<bool> = match timed(
         op_timeout,
         sqlx::query_scalar(FENCE_BACKENDS_SQL)
             .bind(prefix)
@@ -224,7 +269,14 @@ async fn fence_and_confirm(
             .bind(term_ms)
             .fetch_all(&mut *tx),
     )
-    .await?;
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = timed(op_timeout, tx.rollback()).await;
+            return Err(err);
+        }
+    };
     if fenced.into_iter().any(|exited| !exited) {
         let _ = timed(op_timeout, tx.rollback()).await;
         return Err(BillingError::Connect(sqlx::Error::PoolTimedOut));
@@ -275,17 +327,16 @@ impl InstanceLock {
         let holder = short_hex(&format!("{}-{nanos}-{seq}", std::process::id()));
         let prefix = format!("bc-relay:{}:", short_hex(&schema));
         let app_name = format!("{prefix}{holder}");
-        let row: Option<String> = timed(
-            op_timeout,
-            sqlx::query_scalar(ACQUIRE_LEASE_SQL)
-                .bind(&holder)
-                .bind(ttl.as_secs_f64())
-                .fetch_optional(&pool),
-        )
-        .await?;
-        if row.as_deref() != Some(holder.as_str()) {
-            let _ = tokio::time::timeout(op_timeout, pool.close()).await;
-            return Ok(None);
+        match acquire_lease_row(&pool, &holder, ttl, op_timeout).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = tokio::time::timeout(op_timeout, pool.close()).await;
+                return Ok(None);
+            }
+            Err(err) => {
+                cleanup_lease(&pool, &holder, op_timeout).await;
+                return Err(err);
+            }
         }
         let ids = (holder.as_str(), prefix.as_str(), app_name.as_str());
         match fence_and_confirm(&pool, ids, ttl, op_timeout).await {

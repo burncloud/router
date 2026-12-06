@@ -392,7 +392,7 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         ok(w1.open_account(&acct, Currency::Usd).await)?;
         ok(w1.credit(&acct, &CreditId("fc1".into()), one).await)?;
         sqlx::query("BEGIN").execute(&mut inflight).await?;
-        sqlx::query("SELECT 1 FROM accounts WHERE account = 'fenced' FOR UPDATE")
+        sqlx::query("SELECT 1 FROM balances WHERE account = 'fenced' FOR UPDATE")
             .execute(&mut inflight)
             .await?;
         let del = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
