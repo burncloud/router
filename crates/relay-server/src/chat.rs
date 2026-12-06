@@ -1,12 +1,12 @@
 //! `OpenAI` `POST /v1/chat/completions` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
 use std::borrow::Cow;
-use std::future::{ready, Future};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::convert::Infallible;
 use std::fmt;
+use std::future::{ready, Future};
 use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -1099,7 +1099,6 @@ mod tests {
             account: acct.clone(),
             key: key.clone(),
             held: usd(10),
-            detail: String::from("bad"),
             at: UnixMillis(4),
         });
         report.channel_failed(&ChannelFailed {

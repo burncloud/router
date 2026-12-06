@@ -112,12 +112,14 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
             WalletError::Storage(storage) => storage,
             WalletError::Rejected(_) => PostgresError::UnknownEntry,
         })?;
-    let mut out = ScanReport::default();
+    let mut out = ScanReport {
+        scanned: holds.len(),
+        ..ScanReport::default()
+    };
     for pending in holds {
         if active.contains(&pending.account, &pending.request) {
             continue;
         }
-        out.scanned += 1;
         process_inactive_hold(wallet, now, pending, &mut out).await;
     }
     for alert in &out.alerts {

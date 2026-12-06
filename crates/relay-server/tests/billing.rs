@@ -488,6 +488,13 @@ impl Report for ScanLog {
     }
 }
 
+fn expired_count(log: &ScanLog) -> usize {
+    log.expired
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len()
+}
+
 #[tokio::test]
 async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let Some(url) = database_url() else { return };
@@ -495,29 +502,37 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let (schema, wallet, pool) = store(&url, t0).await;
     let (acct, key) = (AccountId(String::from("scan")), KeyId(String::from("ks")));
     ok(wallet.open_account(&acct, Currency::Usd).await);
-    ok(wallet.credit(&acct, &CreditId(String::from("sc-1")), usd(500)).await);
+    let c1 = CreditId(String::from("sc-1"));
+    ok(wallet.credit(&acct, &c1, usd(500)).await);
     let req = |s: &str| RequestId(String::from(s));
     let (r_act, r_res, r_exp, r_od) = (req("act"), req("act-res"), req("exp"), req("od"));
     let _ = ok(wallet.hold(&acct, &r_act, &key, None, usd(100)).await);
     let h_res = ok(wallet.hold(&acct, &r_res, &key, None, usd(100)).await);
     let h_exp = ok(wallet.hold(&acct, &r_exp, &key, None, usd(100)).await);
     let h_od = ok(wallet.hold(&acct, &r_od, &key, None, usd(100)).await);
-    ok(wallet.record_hold_settlement(&acct, &r_res, &h_res, usd(50), &test_basis()).await);
+    let basis = test_basis();
+    let rec = wallet.record_hold_settlement(&acct, &r_res, &h_res, usd(50), &basis);
+    ok(rec.await);
     let active = ActiveHolds::default();
     active.insert(acct.clone(), r_act.clone());
     active.insert(acct.clone(), r_res.clone());
+    let od = wallet
+        .settle(&acct, &r_od, &h_od, usd(6_000_000_000), &basis)
+        .await;
     assert!(matches!(
-        wallet.settle(&acct, &r_od, &h_od, usd(6_000_000_000), &test_basis()).await,
-        Err(WalletError::Rejected(BillingRejection::OverdraftLimitExceeded))
+        od,
+        Err(WalletError::Rejected(
+            BillingRejection::OverdraftLimitExceeded
+        ))
     ));
     let log = ScanLog::default();
     let r2 = ok(scan_holds_once(&wallet, &active, UnixMillis(t0 + 2 * hour), &log).await);
-    assert_eq!((r2.scanned, r2.settled, r2.released_expired, r2.released_zero_usage), (2, 0, 0, 0));
+    assert_eq!((r2.scanned, r2.settled, r2.released_expired), (4, 0, 0));
+    assert_eq!((r2.released_zero_usage, expired_count(&log)), (0, 0));
     assert_eq!(hold_state(&pool, &acct, &r_exp).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_res).await, "open");
-    assert_eq!(log.expired.lock().unwrap_or_else(PoisonError::into_inner).len(), 0);
     let r25 = ok(scan_holds_once(&wallet, &active, UnixMillis(t0 + 25 * hour), &log).await);
-    assert_eq!((r25.scanned, r25.settled, r25.released_expired), (2, 0, 1));
+    assert_eq!((r25.scanned, r25.settled, r25.released_expired), (4, 0, 1));
     assert_eq!(hold_state(&pool, &acct, &r_act).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_res).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_exp).await, "released");
@@ -535,7 +550,8 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
                 && f.detail.contains("overdraft:6000000000:overdue=true")
         }));
     }
-    ok(wallet.credit(&acct, &CreditId(String::from("sc-2")), usd(6_000_000_000)).await);
+    let c2 = CreditId(String::from("sc-2"));
+    ok(wallet.credit(&acct, &c2, usd(6_000_000_000)).await);
     let wallet_arc = Arc::new(wallet);
     let stop_now = spawn_hold_scanner(
         Arc::clone(&wallet_arc),
