@@ -943,7 +943,7 @@ fn ranking_orders_by_customer_type_and_records_basis() {
         [ChannelId(String::from("ch-cheap"))]
     );
     assert_eq!(holds(&cheap)[0].1.amount, usd(3 * 5 + MAX_OUTPUT * 25));
-    assert_eq!(holds(&cheap)[0].1.state, HoldState::Settled(3 + 2 * 5));
+    assert_eq!(holds(&cheap)[0].1.state, HoldState::Settled(3 + 1 + 2 * 5));
     assert_eq!(
         cheap.services().wallet.settled_bases()[0].customer,
         CustomerType::Cheapest

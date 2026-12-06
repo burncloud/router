@@ -480,10 +480,11 @@ mod tests {
             def.channels_client(&[]).unwrap_err(),
             HttpConfigError::NoChannels
         );
-        let up = def.channels_client(&[ch.clone()]).unwrap();
+        let list = [ch];
+        let up = def.channels_client(&list).unwrap();
         assert!(up.has_channel(&kernel::model::ChannelId(String::from("qiniu"))));
         assert!(!up.has_channel(&kernel::model::ChannelId(String::from("other"))));
-        let via_compat = def.client_with_channels(&[ch]).unwrap();
+        let via_compat = def.client_with_channels(&list).unwrap();
         assert!(via_compat.has_channel(&kernel::model::ChannelId(String::from("qiniu"))));
         assert_eq!(
             def.client_with_channels(&[]).unwrap().url(),
