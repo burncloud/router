@@ -374,12 +374,12 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
     let sep = if url.contains('?') { '&' } else { '?' };
     let scoped = format!("{url}{sep}options=-c%20search_path%3D{schema}");
     let run: Res = async {
-        let ttl = Duration::from_millis(300);
-        let lock1 = ok(InstanceLock::try_acquire(&scoped, ttl).await)?.ok_or("lock1")?;
+        let long_ttl = Duration::from_secs(5);
+        let lock1 = ok(InstanceLock::try_acquire(&scoped, long_ttl).await)?.ok_or("lock1")?;
         let guard1 = lock1.guard();
         assert_eq!(format!("{guard1:?}"), "LeaseGuard(..)");
         assert!(guard1.is_valid() && lock1.renew().await);
-        assert!(ok(InstanceLock::try_acquire(&scoped, ttl).await)?.is_none());
+        assert!(ok(InstanceLock::try_acquire(&scoped, long_ttl).await)?.is_none());
         let w1 = ok(lock1.connect_wallet(&scoped).await)?;
         let opts1 = ok(lock1.connect_options(&scoped))?;
         let mut inflight = PgConnection::connect_with(&opts1).await?;
@@ -395,14 +395,10 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         sqlx::query("SELECT 1 FROM accounts WHERE account = 'fenced' FOR UPDATE")
             .execute(&mut inflight)
             .await?;
-        let (_s1_tx, s1_rx) = oneshot::channel();
-        let (lost_rx, h1) = lock1.watch(s1_rx);
         let del = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
         sqlx::query(del).execute(&mut *adm).await?;
-        timeout(LIM, lost_rx).await??;
-        timeout(LIM, h1).await??;
-        assert!(!guard1.is_valid());
-        let lock2 = ok(InstanceLock::try_acquire(&scoped, ttl).await)?.ok_or("lock2")?;
+        assert!(!lock1.renew().await);
+        let lock2 = ok(InstanceLock::try_acquire(&scoped, long_ttl).await)?.ok_or("lock2")?;
         let commit_res = sqlx::query("COMMIT").execute(&mut inflight).await;
         assert!(commit_res.is_err());
         let r_old = RequestId("r-old".into());
@@ -414,13 +410,27 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         let r_new = RequestId("r-new".into());
         let h_ok = ok(w2.hold(&acct, &r_new, &key, None, one).await)?;
         ok(w2.release(&acct, &r_new, &h_ok).await)?;
+        lock2.release().await;
+        lock1.release().await;
+        assert!(!guard1.is_valid());
+        let short_ttl = Duration::from_millis(300);
+        let lock_lost =
+            ok(InstanceLock::try_acquire(&scoped, short_ttl).await)?.ok_or("lock_lost")?;
+        let (_sl_tx, sl_rx) = oneshot::channel();
+        let (lost_rx, hl) = lock_lost.watch(sl_rx);
+        let del_l = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
+        sqlx::query(del_l).execute(&mut *adm).await?;
+        timeout(LIM, lost_rx).await??;
+        timeout(LIM, hl).await??;
+        let lock_blk =
+            ok(InstanceLock::try_acquire(&scoped, short_ttl).await)?.ok_or("lock_blk")?;
         let mut locker = PgConnection::connect(&scoped).await?;
         sqlx::query("BEGIN").execute(&mut locker).await?;
         sqlx::query("SELECT 1 FROM relay_instance_lease FOR UPDATE")
             .execute(&mut locker)
             .await?;
         let (s2_tx, s2_rx) = oneshot::channel();
-        let (_lost2_rx, h2) = lock2.watch(s2_rx);
+        let (_lost2_rx, h2) = lock_blk.watch(s2_rx);
         let wait_q = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE relay_instance_lease%')";
         timeout(LIM, async {
             while !sqlx::query_scalar::<_, bool>(wait_q)
@@ -438,10 +448,6 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         assert!(t0.elapsed() < Duration::from_millis(250));
         sqlx::query("ROLLBACK").execute(&mut locker).await?;
         locker.close().await?;
-        let del2 = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
-        sqlx::query(del2).execute(&mut *adm).await?;
-        let lock3 = ok(InstanceLock::try_acquire(&scoped, ttl).await)?.ok_or("lock3")?;
-        lock3.release().await;
         Ok(())
     }
     .await;

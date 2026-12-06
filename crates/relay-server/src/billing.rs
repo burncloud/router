@@ -100,6 +100,7 @@ pub async fn connect(database_url: &str) -> Result<PostgresWallet<SystemClock>, 
 const CREATE_LEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_instance_lease (id SMALLINT PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL)";
 const ACQUIRE_LEASE_SQL: &str = "INSERT INTO relay_instance_lease (id, holder, expires_at) VALUES (1, $1, clock_timestamp() + make_interval(secs => $2)) ON CONFLICT (id) DO UPDATE SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at WHERE relay_instance_lease.expires_at <= clock_timestamp() RETURNING holder";
 const CHECK_LEASE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM relay_instance_lease WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp())";
+const LOCK_LEASE_SQL: &str = "SELECT 1 FROM relay_instance_lease WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp() FOR UPDATE";
 const FENCE_BACKENDS_SQL: &str = "SELECT pg_terminate_backend(pid, $3) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND left(application_name, 26) = $1 AND application_name <> $2";
 const RENEW_LEASE_SQL: &str = "UPDATE relay_instance_lease SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp()";
 const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 AND holder = $1";
@@ -187,11 +188,69 @@ async fn timed<T, F: Future<Output = Result<T, sqlx::Error>>>(
         .map_err(BillingError::Connect)
 }
 
+async fn cleanup_lease(pool: &sqlx::PgPool, holder: &str, limit: Duration) {
+    let deadline = tokio::time::Instant::now() + limit;
+    let q = sqlx::query(RELEASE_LEASE_SQL).bind(holder).execute(pool);
+    let _ = tokio::time::timeout_at(deadline, q).await;
+    let _ = tokio::time::timeout_at(deadline, pool.close()).await;
+}
+
+async fn fence_and_confirm(
+    pool: &sqlx::PgPool,
+    ids: (&str, &str, &str),
+    ttl: Duration,
+    op_timeout: Duration,
+) -> Result<Option<Instant>, BillingError> {
+    let (holder, prefix, app_name) = ids;
+    let mut tx = timed(op_timeout, pool.begin()).await?;
+    let locked: Option<i32> = timed(
+        op_timeout,
+        sqlx::query_scalar(LOCK_LEASE_SQL)
+            .bind(holder)
+            .fetch_optional(&mut *tx),
+    )
+    .await?;
+    if locked.is_none() {
+        let _ = timed(op_timeout, tx.rollback()).await;
+        return Ok(None);
+    }
+    let half = (op_timeout / 2).max(Duration::from_millis(20));
+    let term_ms = i64::try_from(half.as_millis()).unwrap_or(2_500);
+    let fenced: Vec<bool> = timed(
+        op_timeout,
+        sqlx::query_scalar(FENCE_BACKENDS_SQL)
+            .bind(prefix)
+            .bind(app_name)
+            .bind(term_ms)
+            .fetch_all(&mut *tx),
+    )
+    .await?;
+    if fenced.into_iter().any(|exited| !exited) {
+        let _ = timed(op_timeout, tx.rollback()).await;
+        return Err(BillingError::Connect(sqlx::Error::PoolTimedOut));
+    }
+    let next_deadline = Instant::now() + ttl.saturating_sub(op_timeout);
+    let done = timed(
+        op_timeout,
+        sqlx::query(RENEW_LEASE_SQL)
+            .bind(holder)
+            .bind(ttl.as_secs_f64())
+            .execute(&mut *tx),
+    )
+    .await?;
+    if done.rows_affected() != 1 || Instant::now() >= next_deadline {
+        let _ = timed(op_timeout, tx.rollback()).await;
+        return Ok(None);
+    }
+    timed(op_timeout, tx.commit()).await?;
+    Ok(Some(next_deadline))
+}
+
 impl InstanceLock {
     /// 生产环境默认单实例租约时长（30 秒）。
     pub const DEFAULT_TTL: Duration = Duration::from_secs(30);
 
-    /// 按指定租约时长尝试获取单实例租约并等待旧实例数据库会话全部终止；若已有存活实例持锁则返回 `Ok(None)`。
+    /// 按指定租约时长尝试获取单实例租约并持租约行锁等待旧实例数据库会话全部终止；若已有存活实例持锁则返回 `Ok(None)`。
     ///
     /// # Errors
     ///
@@ -216,7 +275,6 @@ impl InstanceLock {
         let holder = short_hex(&format!("{}-{nanos}-{seq}", std::process::id()));
         let prefix = format!("bc-relay:{}:", short_hex(&schema));
         let app_name = format!("{prefix}{holder}");
-        let deadline = Instant::now() + ttl.saturating_sub(op_timeout);
         let row: Option<String> = timed(
             op_timeout,
             sqlx::query_scalar(ACQUIRE_LEASE_SQL)
@@ -225,39 +283,28 @@ impl InstanceLock {
                 .fetch_optional(&pool),
         )
         .await?;
-        if row.as_deref() == Some(holder.as_str()) {
-            let term_ms = i64::try_from(op_timeout.as_millis()).unwrap_or(5_000);
-            let fenced: Vec<bool> = timed(
-                op_timeout,
-                sqlx::query_scalar(FENCE_BACKENDS_SQL)
-                    .bind(&prefix)
-                    .bind(&app_name)
-                    .bind(term_ms)
-                    .fetch_all(&pool),
-            )
-            .await?;
-            if fenced.into_iter().any(|exited| !exited) {
-                let _ = timed(
-                    op_timeout,
-                    sqlx::query(RELEASE_LEASE_SQL)
-                        .bind(&holder)
-                        .execute(&pool),
-                )
-                .await;
-                let _ = tokio::time::timeout(op_timeout, pool.close()).await;
-                return Err(BillingError::Connect(sqlx::Error::PoolTimedOut));
-            }
-            Ok(Some(Self {
+        if row.as_deref() != Some(holder.as_str()) {
+            let _ = tokio::time::timeout(op_timeout, pool.close()).await;
+            return Ok(None);
+        }
+        let ids = (holder.as_str(), prefix.as_str(), app_name.as_str());
+        match fence_and_confirm(&pool, ids, ttl, op_timeout).await {
+            Ok(Some(deadline)) => Ok(Some(Self {
                 pool,
                 holder,
                 app_name,
                 ttl,
                 op_timeout,
                 guard: LeaseGuard::new(deadline),
-            }))
-        } else {
-            pool.close().await;
-            Ok(None)
+            })),
+            Ok(None) => {
+                cleanup_lease(&pool, &holder, op_timeout).await;
+                Ok(None)
+            }
+            Err(err) => {
+                cleanup_lease(&pool, &holder, op_timeout).await;
+                Err(err)
+            }
         }
     }
 
@@ -286,7 +333,9 @@ impl InstanceLock {
     ) -> Result<PostgresWallet<SystemClock>, BillingError> {
         let opts = self.connect_options(database_url)?;
         let holder = self.holder.clone();
+        let acquire_limit = self.op_timeout.max(Duration::from_millis(500));
         let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(acquire_limit)
             .after_connect(move |conn, _meta| {
                 let holder = holder.clone();
                 Box::pin(async move {
@@ -345,13 +394,13 @@ impl InstanceLock {
         mut stop: tokio::sync::oneshot::Receiver<()>,
     ) -> (tokio::sync::oneshot::Receiver<()>, JoinHandle<()>) {
         let (lost_tx, lost_rx) = tokio::sync::oneshot::channel();
-        let step = (self.ttl / 3).max(MIN_LEASE_STEP);
+        let period = (self.ttl / 3).max(MIN_LEASE_STEP);
         let handle = tokio::spawn(async move {
             loop {
                 let renewed = tokio::select! {
                     biased;
                     _ = &mut stop => break,
-                    () = tokio::time::sleep(step) => tokio::select! {
+                    () = tokio::time::sleep(period) => tokio::select! {
                         biased;
                         _ = &mut stop => break,
                         ok = self.renew() => ok,
@@ -371,15 +420,7 @@ impl InstanceLock {
     /// 置本地围栏失效并在单一总截止时间（`op_timeout`）内删除租约行与关闭连接池，避免行锁阻塞停机。
     pub async fn release(self) {
         self.guard.invalidate();
-        let deadline = tokio::time::Instant::now() + self.op_timeout;
-        let _ = tokio::time::timeout_at(
-            deadline,
-            sqlx::query(RELEASE_LEASE_SQL)
-                .bind(&self.holder)
-                .execute(&self.pool),
-        )
-        .await;
-        let _ = tokio::time::timeout_at(deadline, self.pool.close()).await;
+        cleanup_lease(&self.pool, &self.holder, self.op_timeout).await;
     }
 }
 
