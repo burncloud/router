@@ -382,14 +382,14 @@ fn rewrite_model_replaces_model_and_preserves_body() {
 
     let raw = concat!(
         " {\n\t\"note\" : \"say \\\"model\\\":\\\"fake\\\" and \\u002f\",\r\n",
-        "  \"nested\": [{\"model\": \"keep\", \"arr\": [1, \"}\"]}],\n",
+        "  \"nested\": [{\"model\": \"keep \\\"}\\\"\", \"arr\": [1, \"}\"]}],\n",
         "  \"temp\":1e2, \"flag\": true ,\n",
         "  \"\\u006dodel\" : \"gpt-4o-mini\" ,\n",
         "  \"tail\": null\n} "
     );
     let expected_raw = concat!(
         " {\n\t\"note\" : \"say \\\"model\\\":\\\"fake\\\" and \\u002f\",\r\n",
-        "  \"nested\": [{\"model\": \"keep\", \"arr\": [1, \"}\"]}],\n",
+        "  \"nested\": [{\"model\": \"keep \\\"}\\\"\", \"arr\": [1, \"}\"]}],\n",
         "  \"temp\":1e2, \"flag\": true ,\n",
         "  \"\\u006dodel\" : \"vendor/gpt\" ,\n",
         "  \"tail\": null\n} "
