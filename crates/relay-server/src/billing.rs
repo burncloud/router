@@ -481,7 +481,7 @@ impl InstanceLock {
                         .bind(&holder)
                         .fetch_one(conn)
                         .await?;
-                    if held {
+                    if held && guard.is_valid() {
                         Ok(())
                     } else {
                         Err(sqlx::Error::Protocol(String::from(
@@ -505,23 +505,43 @@ impl InstanceLock {
         self.guard.clone()
     }
 
-    /// 尝试续约一次（受 `op_timeout` 限制）；成功时更新本地单调截止时间。
+    /// 在显式事务内按服务端 `statement_timeout` 续约一次（受 `op_timeout` 限制）；仅在更新成功、未超时且本地围栏仍有效时提交。
     pub async fn renew(&self) -> bool {
         let next_deadline = Instant::now() + self.ttl.saturating_sub(self.op_timeout);
-        let res = timed(
-            self.op_timeout,
-            sqlx::query(RENEW_LEASE_SQL)
+        let stmt_ms = (self.op_timeout / 2)
+            .max(Duration::from_millis(25))
+            .as_millis()
+            .to_string();
+        let res = tokio::time::timeout(self.op_timeout, async {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                .bind(&stmt_ms)
+                .execute(&mut *tx)
+                .await?;
+            let done = sqlx::query(RENEW_LEASE_SQL)
                 .bind(&self.holder)
                 .bind(self.ttl.as_secs_f64())
-                .execute(&self.pool),
-        )
-        .await;
-        match res {
-            Ok(done) if done.rows_affected() == 1 && Instant::now() < next_deadline => {
-                self.guard.extend(next_deadline);
-                true
+                .execute(&mut *tx)
+                .await?;
+            if done.rows_affected() != 1
+                || Instant::now() >= next_deadline
+                || !self.guard.is_valid()
+            {
+                let _ = tx.rollback().await;
+                return Ok::<bool, sqlx::Error>(false);
             }
-            _ => false,
+            tx.commit().await?;
+            Ok(true)
+        })
+        .await;
+        if matches!(res, Ok(Ok(true))) {
+            self.guard.extend(next_deadline);
+            true
+        } else {
+            false
         }
     }
 

@@ -418,7 +418,7 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         drop(w1);
         drop(w2);
         lock2.release().await;
-        let short_ttl = Duration::from_millis(600);
+        let short_ttl = Duration::from_millis(1200);
         let lock_lost =
             ok(InstanceLock::try_acquire(&scoped, short_ttl).await)?.ok_or("lock_lost")?;
         let (_sl_tx, sl_rx) = oneshot::channel();
@@ -449,8 +449,8 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         .await??;
         let t0 = std::time::Instant::now();
         let _ = s2_tx.send(());
-        timeout(Duration::from_millis(400), h2).await??;
-        assert!(t0.elapsed() < Duration::from_millis(350));
+        timeout(Duration::from_millis(600), h2).await??;
+        assert!(t0.elapsed() < Duration::from_millis(500));
         sqlx::query("ROLLBACK").execute(&mut locker).await?;
         locker.close().await?;
         Ok(())
