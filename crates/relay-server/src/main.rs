@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
-use relay_server::chat::{ChatServices, NoLimitReport, StaticPrices};
-use relay_server::{billing, catalog, identity, ModelConfig};
+use relay_server::chat::{ChatServices, NoLimitReport};
+use relay_server::{billing, catalog, identity, pricing, ModelConfig};
 use relay_server::{Bound, Config, ConfigError, ServeError};
 use tokio::runtime::Builder;
 #[cfg(unix)]
@@ -58,9 +58,9 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let w2 = Arc::clone(&wl);
         let ks = Arc::new(identity::connect(db.identity_url(), w2).await.map_err(ie)?);
         let rt = catalog::Routes::new(catalog::connect(db.url()).await.map_err(ie)?);
+        let pr = pricing::connect(db.url()).await.map_err(ie)?;
         let lim = config.models().iter().map(ModelConfig::limit);
         let (ad, uc) = (OpenAiChat::new(lim).map_err(ie)?, up.client().map_err(ie)?);
-        let pr = StaticPrices::new(config.models());
         let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport);
         Some((rt, RelayGateway::new(svc)))
     } else {

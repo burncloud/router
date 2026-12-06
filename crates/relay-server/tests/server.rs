@@ -541,7 +541,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let raw = exchange(addr, GET).await;
     let req = "POST /v1/chat/completions HTTP/1.1\r\nHost:h\r\nContent-Type:application/json\r\nContent-Length:2\r\nConnection:close\r\n\r\n{}";
     let chat = exchange(addr, req).await;
-    let mq = format!("SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL");
+    let mq = format!("SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL");
     let mig: bool = sqlx::query_scalar(AssertSqlSafe(mq))
         .fetch_one(&mut c)
         .await?;

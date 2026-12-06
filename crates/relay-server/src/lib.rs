@@ -32,6 +32,7 @@ pub mod billing;
 pub mod catalog;
 pub mod chat;
 pub mod identity;
+pub mod pricing;
 /// 数据库连接配置。`Debug` 脱敏，不输出连接串。
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
