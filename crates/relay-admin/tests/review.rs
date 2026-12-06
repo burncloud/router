@@ -91,38 +91,55 @@ mod cases {
         common::reject_extra::<PriceReview>(r#"{"id":"p","state":"confirmed"}"#);
     }
 
+    fn entry(
+        reference: EntryRef,
+        account: LedgerAccount,
+        key: Option<KeyId>,
+        direction: Direction,
+        currency: Currency,
+        minor_units: u64,
+        at: u64,
+    ) -> Entry {
+        Entry {
+            reference,
+            account,
+            key,
+            direction,
+            amount: Money {
+                currency,
+                minor_units,
+            },
+            at: UnixMillis(at),
+            basis: None,
+        }
+    }
+
     #[test]
     fn entry_converts_to_and_from_ledger_line() {
         let cases = [
             (
-                Entry {
-                    reference: EntryRef::Credit(CreditId("c".to_owned())),
-                    account: LedgerAccount::Available(AccountId("a".to_owned())),
-                    key: None,
-                    direction: Direction::Credit,
-                    amount: Money {
-                        currency: Currency::Cny,
-                        minor_units: 8,
-                    },
-                    at: UnixMillis(3),
-                    basis: None,
-                },
+                entry(
+                    EntryRef::Credit(CreditId("c".to_owned())),
+                    LedgerAccount::Available(AccountId("a".to_owned())),
+                    None,
+                    Direction::Credit,
+                    Currency::Cny,
+                    8,
+                    3,
+                ),
                 line(),
                 LINE,
             ),
             (
-                Entry {
-                    reference: EntryRef::Request(RequestId("r".to_owned())),
-                    account: LedgerAccount::Held(AccountId("a".to_owned())),
-                    key: Some(KeyId("k".to_owned())),
-                    direction: Direction::Debit,
-                    amount: Money {
-                        currency: Currency::Usd,
-                        minor_units: 5,
-                    },
-                    at: UnixMillis(9),
-                    basis: None,
-                },
+                entry(
+                    EntryRef::Request(RequestId("r".to_owned())),
+                    LedgerAccount::Held(AccountId("a".to_owned())),
+                    Some(KeyId("k".to_owned())),
+                    Direction::Debit,
+                    Currency::Usd,
+                    5,
+                    9,
+                ),
                 LedgerLine {
                     reference: EntryRefWire::Request("r".to_owned()),
                     account: LedgerAccountWire::Held(AccountWire("a".to_owned())),
@@ -137,18 +154,15 @@ mod cases {
                 r#"{"reference":{"request":"r"},"account":{"held":"a"},"key_id":"k","direction":"debit","amount":{"currency":"USD","minor_units":5},"at":9}"#,
             ),
             (
-                Entry {
-                    reference: EntryRef::Request(RequestId("r2".to_owned())),
-                    account: LedgerAccount::Revenue,
-                    key: None,
-                    direction: Direction::Credit,
-                    amount: Money {
-                        currency: Currency::Usd,
-                        minor_units: 12,
-                    },
-                    at: UnixMillis(10),
-                    basis: None,
-                },
+                entry(
+                    EntryRef::Request(RequestId("r2".to_owned())),
+                    LedgerAccount::Revenue,
+                    None,
+                    Direction::Credit,
+                    Currency::Usd,
+                    12,
+                    10,
+                ),
                 LedgerLine {
                     reference: EntryRefWire::Request("r2".to_owned()),
                     account: LedgerAccountWire::Revenue,
@@ -163,18 +177,15 @@ mod cases {
                 r#"{"reference":{"request":"r2"},"account":"revenue","key_id":null,"direction":"credit","amount":{"currency":"USD","minor_units":12},"at":10}"#,
             ),
             (
-                Entry {
-                    reference: EntryRef::Credit(CreditId("c2".to_owned())),
-                    account: LedgerAccount::Funding,
-                    key: None,
-                    direction: Direction::Debit,
-                    amount: Money {
-                        currency: Currency::Cny,
-                        minor_units: 20,
-                    },
-                    at: UnixMillis(11),
-                    basis: None,
-                },
+                entry(
+                    EntryRef::Credit(CreditId("c2".to_owned())),
+                    LedgerAccount::Funding,
+                    None,
+                    Direction::Debit,
+                    Currency::Cny,
+                    20,
+                    11,
+                ),
                 LedgerLine {
                     reference: EntryRefWire::Credit("c2".to_owned()),
                     account: LedgerAccountWire::Funding,
