@@ -193,6 +193,15 @@ impl<S: Services> RelayGateway<S> {
         let mut max_minor: u64 = 0;
         let mut last_error: Option<Failure<S>> = None;
         for route in routes {
+            if !services.channel_registered(&route.channel) {
+                self.fault(
+                    Stage::Upstream,
+                    Some(principal),
+                    &format!("unregistered channel: {}", route.channel.0),
+                );
+                last_error = Some(GatewayError::Upstream);
+                continue;
+            }
             let prices = match services
                 .prices()
                 .snapshot(&route.channel, &limit.model, at)
