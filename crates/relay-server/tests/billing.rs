@@ -491,11 +491,11 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let scoped = format!("{url}{sep}options=-c%20search_path%3D{sname}");
     let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock acquired");
     assert!(ok(InstanceLock::try_acquire(&scoped, ttl).await).is_none());
-    let c0 = ManualClock::new(UnixMillis(t0));
-    let fenced = ok(lock.connect_wallet_with_clock(&scoped, c0.clone()).await);
+    let c0 = || ManualClock::new(UnixMillis(t0));
+    let fenced = ok(lock.connect_wallet_with_clock(&scoped, c0()).await);
     assert_eq!(format!("{:?}", fenced.clone()), "FencedWallet(..)");
     let wallet = fenced.wallet();
-    let rogue = PostgresWallet::new(pool.clone(), c0);
+    let rogue = PostgresWallet::new(pool.clone(), c0());
     let (acct, key) = (AccountId(String::from("scan")), KeyId(String::from("ks")));
     let (cid, big) = (|s: &str| CreditId(String::from(s)), usd(6_000_000_000));
     ok(wallet.open_account(&acct, Currency::Usd).await);
@@ -543,7 +543,8 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     }));
     drop((exp, faults));
     ok(wallet.credit(&acct, &cid("sc-2"), big).await);
-    let ids = (scoped.as_str(), &acct, &r_od, UnixMillis(t0 + 26 * hour), ttl);
+    let s = scoped.as_str();
+    let ids = (s, &acct, &r_od, UnixMillis(t0 + 26 * hour), ttl);
     drive_scanner_and_release(fenced, lock, active, &pool, ids).await;
     schema.cleanup().await;
 }
