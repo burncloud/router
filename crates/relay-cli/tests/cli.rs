@@ -14,8 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use billing::errors::{FundingError, FundingRejection};
-use billing::model::{Credited, Direction, Entry, EntryRef, LedgerAccount, Opened};
+use billing::errors::{BillingRejection, FundingError, FundingRejection, WalletError};
+use billing::model::{
+    Credited, Direction, Entry, EntryRef, HoldId, LedgerAccount, Opened, PricingBasis,
+    SellingPriceVersionId, TokenPrices,
+};
 use billing::ports::{Funding, Wallet};
 use billing_domain::{check_ledger, AccountFunds, CurrencyFunds, InvariantViolation};
 use billing_memory::{ManualClock, MemoryWallet, WalletContract};
@@ -23,16 +26,21 @@ use billing_postgres::PostgresWallet;
 use identity::errors::{KeyLifecycleError, KeyLifecycleRejection};
 use identity::model::{IssuedKey, KeyPlaintext, KeyPrefix};
 use identity::ports::KeyLifecycle;
-use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::model::{
+    AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
+    UnixMillis,
+};
 use kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
 use kernel::ports::Clock;
 use relay_admin::{
-    AccountWire, CreditResponse, CreditedOutcome, CurrencyCode, HoldWire, IssueKeyResponse,
-    KeyIdWire, ListHoldsResponse, MoneyWire, OpenAccountResponse, OpenedOutcome,
-    ReleaseHoldResponse, SettleHoldResponse,
+    AccountWire, CreditResponse, CreditedOutcome, CurrencyCode, ErrorCode, HoldWire,
+    IssueKeyResponse, KeyIdWire, ListHoldsResponse, MoneyWire, OpenAccountResponse, OpenedOutcome,
+    ReleaseHoldResponse, SettleHoldResponse, SuspendedWire,
 };
 use relay_server::identity::from_pool;
-use relay_server::{AdminCredential, AdminServices, Bound, Config, ServeError};
+use relay_server::{
+    AdminCredential, AdminFuture, AdminHoldOps, AdminServices, Bound, Config, ServeError,
+};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -450,7 +458,7 @@ fn check_audit(log: &SharedLog, secrets: &[&str], h1: &str, h2: &str) -> TestRes
     });
     let r = |c| serde_json::json!({"status": "rejected", "code": c});
     let want = vec![
-        st("USD", 101, r("overdraft_limit_exceeded")),
+        st("USD", 6_000_000_000, r("overdraft_limit_exceeded")),
         st("CNY", 10, r("currency_mismatch")),
         st("USD", 60, serde_json::json!({"status": "ok"})),
         rel,
@@ -534,7 +542,7 @@ where
     cust.err(&["list-holds"], 1, &["401", "unauthorized"])
         .await?;
     cli.err(
-        &[st, &h1.hold_id, "USD", "101"],
+        &[st, &h1.hold_id, "USD", "6000000000"],
         1,
         &["422", "overdraft limit exceeded"],
     )
@@ -576,6 +584,100 @@ where
     check_inv().await?;
     check_audit(log, &secrets, &h1.hold_id, &h2.hold_id)
 }
+struct MemHolds<C>(Arc<MemoryWallet<C>>);
+fn map_mem_err<E>(err: &WalletError<E>) -> ErrorCode {
+    match err {
+        WalletError::Rejected(BillingRejection::OverdraftLimitExceeded) => {
+            ErrorCode::OverdraftLimitExceeded
+        }
+        WalletError::Rejected(BillingRejection::CurrencyMismatch) => ErrorCode::CurrencyMismatch,
+        WalletError::Rejected(BillingRejection::HoldNotFound) => ErrorCode::HoldNotFound,
+        WalletError::Rejected(BillingRejection::AlreadySettled) => ErrorCode::AlreadySettled,
+        WalletError::Rejected(BillingRejection::AlreadyReleased) => ErrorCode::AlreadyReleased,
+        WalletError::Rejected(BillingRejection::HoldMismatch) => ErrorCode::HoldMismatch,
+        _ => ErrorCode::Storage,
+    }
+}
+impl<C: Clock + Send + Sync + 'static> AdminHoldOps for MemHolds<C> {
+    fn list_open(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
+        Box::pin(async move {
+            let cut = UnixMillis(i64::MAX.cast_unsigned());
+            let open = self
+                .0
+                .open_holds_created_before(cut)
+                .await
+                .map_err(|e| map_mem_err(&e))?;
+            Ok(open
+                .into_iter()
+                .map(|p| {
+                    let cur = match p.amount.currency {
+                        Currency::Usd => CurrencyCode::Usd,
+                        Currency::Cny => CurrencyCode::Cny,
+                    };
+                    SuspendedWire::UsageUnreadable(HoldWire {
+                        hold_id: p.hold.0,
+                        account: AccountWire(p.account.0),
+                        request_id: p.request.0,
+                        key_id: KeyIdWire(p.key.0),
+                        amount: MoneyWire {
+                            currency: cur,
+                            minor_units: p.amount.minor_units,
+                        },
+                        created_at: p.created_at.0,
+                    })
+                })
+                .collect())
+        })
+    }
+    fn settle<'a>(
+        &'a self,
+        hold: &'a HoldWire,
+        amount: Money,
+    ) -> AdminFuture<'a, Result<(), ErrorCode>> {
+        Box::pin(async move {
+            let z = Money {
+                currency: Currency::Usd,
+                minor_units: 0,
+            };
+            let tp = TokenPrices {
+                input: z,
+                cached_input: z,
+                output: z,
+            };
+            let basis = PricingBasis {
+                channel: ChannelId(String::from("admin")),
+                model: ModelId(String::from("admin")),
+                price: SellingPriceVersionId(String::from("admin")),
+                cost: tp,
+                selling: tp,
+                customer: CustomerType::Stable,
+                at: UnixMillis(hold.created_at),
+            };
+            let (a, r, h) = (
+                AccountId(hold.account.0.clone()),
+                RequestId(hold.request_id.clone()),
+                HoldId(hold.hold_id.clone()),
+            );
+            self.0
+                .settle(&a, &r, &h, amount, &basis)
+                .await
+                .map_err(|e| map_mem_err(&e))
+        })
+    }
+    fn release<'a>(&'a self, hold: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>> {
+        Box::pin(async move {
+            let (a, r, h) = (
+                AccountId(hold.account.0.clone()),
+                RequestId(hold.request_id.clone()),
+                HoldId(hold.hold_id.clone()),
+            );
+            self.0
+                .release(&a, &r, &h)
+                .await
+                .map_err(|e| map_mem_err(&e))
+        })
+    }
+}
 #[tokio::test]
 async fn cli_lists_settles_and_releases_holds_with_audit_log() -> TestResult {
     let token = secret();
@@ -589,7 +691,7 @@ async fn cli_lists_settles_and_releases_holds_with_audit_log() -> TestResult {
         .push(("alice".to_owned(), Currency::Usd));
     let log = SharedLog::default();
     let svc = AdminServices::new(Arc::clone(&wallet), keys)
-        .with_wallet_log(Arc::clone(&wallet), log.clone());
+        .with_wallet_log(Arc::new(MemHolds(Arc::clone(&wallet))), log.clone());
     let server = Server::start_services(&token, svc).await?;
     let check_mem = || {
         let w = Arc::clone(&wallet);
@@ -610,7 +712,7 @@ async fn cli_holds_reject_bad_auth_missing_args_and_invalid_inputs() -> TestResu
     let (token, wrong) = (secret(), secret());
     let wallet = Arc::new(MemoryWallet::default());
     let svc = AdminServices::new(Arc::clone(&wallet), Arc::new(MemoryAdmin::default()))
-        .with_wallet(wallet);
+        .with_wallet(Arc::new(MemHolds(wallet)));
     let server = Server::start_services(&token, svc).await?;
     let secrets = [token.as_str(), wrong.as_str()];
     let (cli, bad_auth) = (

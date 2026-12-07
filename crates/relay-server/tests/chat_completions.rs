@@ -380,9 +380,10 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         assert_eq!(format!("{guard1:?}"), "LeaseGuard(..)");
         assert!(guard1.is_valid() && lock1.renew().await);
         assert!(ok(InstanceLock::try_acquire(&scoped, long_ttl).await)?.is_none());
-        let w1 = ok(lock1.connect_wallet(&scoped).await)?;
+        let w1 = ok(lock1.connect_wallet(&scoped).await)?.wallet();
         let opts1 = ok(lock1.connect_options(&scoped))?;
         let mut inflight = PgConnection::connect_with(&opts1).await?;
+        let mut trigger_tx = PgConnection::connect_with(&opts1).await?;
         let acct = AccountId("fenced".into());
         let key = KeyId("kf".into());
         let one = Money {
@@ -391,26 +392,34 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         };
         ok(w1.open_account(&acct, Currency::Usd).await)?;
         ok(w1.credit(&acct, &CreditId("fc1".into()), one).await)?;
+        sqlx::query("BEGIN").execute(&mut trigger_tx).await?;
+        sqlx::query("UPDATE balances SET available = available + 1 WHERE account = 'fenced'")
+            .execute(&mut trigger_tx)
+            .await?;
+        let del = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
+        sqlx::query(del).execute(&mut *adm).await?;
+        let trigger_commit = sqlx::query("COMMIT").execute(&mut trigger_tx).await;
+        assert!(trigger_commit.is_err());
         sqlx::query("BEGIN").execute(&mut inflight).await?;
         sqlx::query("SELECT 1 FROM balances WHERE account = 'fenced' FOR UPDATE")
             .execute(&mut inflight)
             .await?;
-        let del = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
-        sqlx::query(del).execute(&mut *adm).await?;
         assert!(lock1.connect_wallet(&scoped).await.is_err());
         assert!(!lock1.renew().await);
         lock1.release().await;
         assert!(!guard1.is_valid());
+        let commit_before_successor = sqlx::query("COMMIT").execute(&mut inflight).await;
+        assert!(commit_before_successor.is_err());
+        let mut linger = PgConnection::connect_with(&opts1).await?;
         let r_pre = RequestId("r-pre".into());
         let pre_res = w1.hold(&acct, &r_pre, &key, None, one).await;
         assert!(pre_res.is_err());
         let lock2 = ok(InstanceLock::try_acquire(&scoped, long_ttl).await)?.ok_or("lock2")?;
-        let commit_res = sqlx::query("COMMIT").execute(&mut inflight).await;
-        assert!(commit_res.is_err());
+        assert!(sqlx::query("SELECT 1").execute(&mut linger).await.is_err());
         let r_old = RequestId("r-old".into());
         let old_res = w1.hold(&acct, &r_old, &key, None, one).await;
         assert!(old_res.is_err());
-        let w2 = ok(lock2.connect_wallet(&scoped).await)?;
+        let w2 = ok(lock2.connect_wallet(&scoped).await)?.wallet();
         let bal2 = ok(w2.balance(&acct, Currency::Usd).await)?;
         assert_eq!(bal2.minor_units, 10);
         let r_new = RequestId("r-new".into());

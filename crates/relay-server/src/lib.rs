@@ -27,7 +27,7 @@ use serde::Deserialize;
 use supply::ports::Catalog;
 use tokio::net::TcpListener;
 mod admin;
-pub use admin::{AdminCredential, AdminServices};
+pub use admin::{AdminCredential, AdminFuture, AdminHoldOps, AdminServices};
 pub mod billing;
 pub mod catalog;
 pub mod chat;
