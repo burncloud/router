@@ -248,6 +248,15 @@ async fn cleanup_own_lease(
     };
     matches!(tokio::time::timeout(op_limit, work).await, Ok(Ok(true)))
 }
+fn retry_pause(op_limit: Duration) -> Duration {
+    (op_limit / 2).max(Duration::from_millis(20))
+}
+fn is_before(now: Instant, deadline: Instant) -> bool {
+    now < deadline
+}
+fn fence_safe_at(fail_at: tokio::time::Instant, ttl: Duration) -> tokio::time::Instant {
+    fail_at + ttl + Duration::from_millis(100)
+}
 async fn cleanup_lease_strict(
     pool: &sqlx::PgPool,
     xact_key: i64,
@@ -257,7 +266,7 @@ async fn cleanup_lease_strict(
     budget: Duration,
 ) -> bool {
     let until = tokio::time::Instant::now() + budget.max(op_limit);
-    let pause = (op_limit / 2).max(Duration::from_millis(20));
+    let pause = retry_pause(op_limit);
     loop {
         let rem = until.saturating_duration_since(tokio::time::Instant::now());
         if cleanup_own_lease(pool, xact_key, holder, app_name, op_limit.min(rem)).await {
@@ -291,7 +300,9 @@ async fn renew_once(
             .bind(holder)
             .bind(ttl.as_secs_f64());
         let done = q.execute(&mut *tx).await.map_err(conn_err)?;
-        let ok = done.rows_affected() == 1 && Instant::now() < next_deadline && guard.is_valid();
+        let ok = done.rows_affected() == 1
+            && is_before(Instant::now(), next_deadline)
+            && guard.is_valid();
         if !ok {
             let _ = tx.rollback().await;
             return Ok::<bool, BillingError>(false);
@@ -331,13 +342,11 @@ impl LeaseGuard {
             return false;
         }
         let dl = *self.deadline.lock().unwrap_or_else(PoisonError::into_inner);
-        Instant::now() < dl
+        is_before(Instant::now(), dl)
     }
     fn extend(&self, next: Instant) {
         let mut dl = self.deadline.lock().unwrap_or_else(PoisonError::into_inner);
-        if next > *dl {
-            *dl = next;
-        }
+        *dl = (*dl).max(next);
     }
     fn invalidate(&self) {
         self.valid.store(false, Ordering::Release);
@@ -644,8 +653,7 @@ fn spawn_renew_loop(k: LeaseKeeper, mut stop: oneshot::Receiver<()>) -> JoinHand
         )
         .await;
         if lost && !fenced {
-            let safe_at = fail_at + k.ttl + Duration::from_millis(100);
-            tokio::time::sleep_until(safe_at).await;
+            tokio::time::sleep_until(fence_safe_at(fail_at, k.ttl)).await;
         }
         let _ = tokio::time::timeout(k.op_limit, k.pool.close()).await;
         if lost {
@@ -823,10 +831,8 @@ async fn evaluate_inactive_hold<C: Clock + Send + Sync, L: HoldUsageLookup>(
             release_unreadable(w, p, None).await
         }
         Ok(Some(r)) => {
-            let rec = w
-                .record_hold_settlement(&p.account, &p.request, &p.hold, r.amount, &r.basis)
-                .await;
-            match rec {
+            let rec = w.record_hold_settlement(&p.account, &p.request, &p.hold, r.amount, &r.basis);
+            match rec.await {
                 Ok(c) => match c.resolved_amount {
                     Some(amt) => settle_resolved(w, p, amt, &c.basis, overdue).await,
                     None => HoldOutcome::KeptPending(None),
@@ -845,27 +851,19 @@ async fn evaluate_inactive_hold<C: Clock + Send + Sync, L: HoldUsageLookup>(
 /// 在单实例租约围栏下按固定周期（默认 `DEFAULT_SCAN_INTERVAL` = 10 分钟）驱动挂起冻结扫描，收到关闭信号后立即退出。
 #[must_use]
 pub fn spawn_hold_scanner<C, R, F>(
-    wallet: FencedWallet<C>,
-    active: ActiveHolds,
-    clock: C,
-    report: R,
-    interval: Duration,
-    shutdown: F,
+    w: FencedWallet<C>,
+    a: ActiveHolds,
+    c: C,
+    r: R,
+    iv: Duration,
+    stop: F,
 ) -> JoinHandle<()>
 where
     C: Clock + Send + Sync + 'static,
     R: Report + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    spawn_hold_scanner_with_lookup(
-        wallet,
-        active,
-        NoExternalUsageLookup,
-        clock,
-        report,
-        interval,
-        shutdown,
-    )
+    spawn_hold_scanner_with_lookup(w, a, NoExternalUsageLookup, c, r, iv, stop)
 }
 /// 使用自定义外部用量查询器按固定周期驱动挂起冻结扫描，关闭信号可打断进行中的扫描轮次。
 #[must_use]
@@ -982,10 +980,12 @@ mod tests {
         ChannelFailed, Fault, MeterFailed, Report, Shortfall, UsageUnreadableRatio,
     };
     use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
+    use tokio::sync::{oneshot, watch};
 
     use super::{
-        dispatch_alert, fence_term_ms, is_overdue_24h, record_outcome, renew_timings,
-        schema_lock_key, short_hex, stmt_timeout_ms, ActiveHolds, HoldOutcome, LeaseGuard,
+        dispatch_alert, fence_safe_at, fence_term_ms, is_before, is_overdue_24h, record_outcome,
+        renew_timings, retry_pause, schema_lock_key, short_hex, stmt_timeout_ms, ActiveHolds,
+        HoldOutcome, InstanceLock, LeaseGuard,
     };
     #[derive(Default)]
     struct Sink(Mutex<Vec<HoldExpiredReleased>>, Mutex<Vec<Fault>>);
@@ -1004,13 +1004,19 @@ mod tests {
             out.push(e.clone());
         }
     }
-    #[test]
-    fn lease_guard_and_timeouts_cover_boundaries() {
+    #[tokio::test]
+    async fn active_holds_refcount_and_dispatch_alert_cover_all_variants() {
         assert_eq!(stmt_timeout_ms(Duration::from_millis(20)), "25");
         assert_eq!(stmt_timeout_ms(Duration::from_millis(200)), "100");
         assert_eq!(fence_term_ms(Duration::from_millis(10)), 10);
         assert_eq!(fence_term_ms(Duration::from_millis(200)), 50);
+        assert_eq!(retry_pause(Duration::from_millis(20)).as_millis(), 20);
+        assert_eq!(retry_pause(Duration::from_millis(100)).as_millis(), 50);
+        let t0 = tokio::time::Instant::now();
+        let safe = fence_safe_at(t0, Duration::from_millis(500));
+        assert_eq!(safe.duration_since(t0), Duration::from_millis(600));
         let now = Instant::now();
+        assert!(!is_before(now, now) && is_before(now, now + Duration::from_millis(1)));
         let g = LeaseGuard::new(now + Duration::from_secs(1));
         assert!(g.is_valid() && format!("{g:?}") == "LeaseGuard(..)");
         g.extend(now + Duration::from_secs(10));
@@ -1018,9 +1024,27 @@ mod tests {
         assert!(g.is_valid());
         g.invalidate();
         assert!(!g.is_valid() && !LeaseGuard::new(now).is_valid());
-    }
-    #[test]
-    fn active_holds_refcount_and_dispatch_alert_cover_all_variants() {
+        let (_, lost_rx) = watch::channel(false);
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let Ok(pool) = sqlx::PgPool::connect_lazy("postgres://127.0.0.1/u") else {
+            panic!("lazy pool");
+        };
+        let g2 = LeaseGuard::new(now + Duration::from_secs(5));
+        let lock = InstanceLock {
+            pool,
+            database_url: String::new(),
+            holder: String::new(),
+            app_name: String::new(),
+            xact_key: 0,
+            ttl: Duration::from_secs(1),
+            op_limit: Duration::from_millis(200),
+            guard: g2.clone(),
+            lost_rx,
+            stop_tx: Some(stop_tx),
+            renew_task: None,
+        };
+        drop(lock);
+        assert!(!g2.is_valid() && stop_rx.try_recv().is_ok());
         let (p_ms, o_ms) = renew_timings(Duration::from_millis(600));
         assert_eq!((p_ms.as_millis(), o_ms.as_millis()), (200, 120));
         assert_eq!(renew_timings(Duration::from_secs(60)).1.as_secs(), 5);
