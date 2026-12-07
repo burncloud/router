@@ -186,7 +186,9 @@ impl InstanceLock {
         ttl: Duration,
     ) -> Result<Option<Self>, BillingError> {
         let ttl = ttl.max(Duration::from_millis(300));
-        let pool = sqlx::PgPool::connect(database_url).await.map_err(conn_err)?;
+        let pool = sqlx::PgPool::connect(database_url)
+            .await
+            .map_err(conn_err)?;
         let schema: String = sqlx::query_scalar("SELECT current_schema()")
             .fetch_one(&pool)
             .await
@@ -395,7 +397,10 @@ async fn evaluate_inactive_hold<C: Clock + Send + Sync>(
     if !overdue {
         return HoldOutcome::KeptPending(None);
     }
-    match w.release_if_unreadable(&p.account, &p.request, &p.hold).await {
+    match w
+        .release_if_unreadable(&p.account, &p.request, &p.hold)
+        .await
+    {
         Ok(ReleaseIfUnreadable::Released) => HoldOutcome::Expired(p, now),
         Ok(ReleaseIfUnreadable::AlreadyResolved) => HoldOutcome::KeptPending(None),
         Ok(ReleaseIfUnreadable::AlreadyFinalized) => HoldOutcome::AlreadyFinalized,
@@ -582,7 +587,10 @@ mod tests {
         record_outcome(&mut rep, HoldOutcome::KeptPending(Some(lk.clone())));
         record_outcome(&mut rep, HoldOutcome::Expired(p.clone(), UnixMillis(99)));
         assert_eq!((rep.settled, rep.already_finalized), (1, 1));
-        assert_eq!((rep.kept_pending, rep.released_expired, rep.alerts.len()), (2, 1, 2));
+        assert_eq!(
+            (rep.kept_pending, rep.released_expired, rep.alerts.len()),
+            (2, 1, 2)
+        );
         let sink = Sink::default();
         let alerts = [
             ScanAlert::ExpiredReleased {
@@ -611,7 +619,10 @@ mod tests {
         }
         let exp = sink.0.lock().unwrap_or_else(PoisonError::into_inner);
         let e0 = &exp[0];
-        assert_eq!((exp.len(), e0.hold.0.as_str(), e0.released_at), (1, "h-1", UnixMillis(99)));
+        assert_eq!(
+            (exp.len(), e0.hold.0.as_str(), e0.released_at),
+            (1, "h-1", UnixMillis(99))
+        );
         let fl = sink.1.lock().unwrap_or_else(PoisonError::into_inner);
         let got: Vec<(Stage, &str)> = fl.iter().map(|f| (f.stage, f.detail.as_str())).collect();
         let want = vec![
