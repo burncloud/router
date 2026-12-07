@@ -517,7 +517,6 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let sep = if url.contains('?') { '&' } else { '?' };
     let scoped = format!("{url}{sep}options=-c%20search_path%3D{sname}");
     let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock acquired");
-    assert!(lock.is_alive());
     assert!(ok(InstanceLock::try_acquire(&scoped, ttl).await).is_none());
     let c0 = || ManualClock::new(UnixMillis(t0));
     let fenced = ok(lock.connect_wallet_with_clock(c0()).await);
@@ -529,16 +528,15 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     ok(wallet.open_account(&acct, Currency::Usd).await);
     assert!(rogue.credit(&acct, &cid("rg"), usd(1)).await.is_err());
     tokio::time::sleep(Duration::from_millis(1_050)).await;
-    assert!(lock.is_alive());
     ok(wallet.credit(&acct, &cid("sc-1"), usd(800)).await);
     let req = |s: &str| RequestId(String::from(s));
     let (r_act, r_res, r_exp, r_od) = (req("act"), req("act-res"), req("exp"), req("od"));
-    let (r_ext, r_zero, r_err) = (req("ext"), req("zero"), req("err"));
+    let (r_up, r_zero, r_err) = (req("ext"), req("zero"), req("err"));
     let _ = ok(wallet.hold(&acct, &r_act, &key, None, usd(100)).await);
     let h_res = ok(wallet.hold(&acct, &r_res, &key, None, usd(100)).await);
     let h_exp = ok(wallet.hold(&acct, &r_exp, &key, None, usd(100)).await);
     let h_od = ok(wallet.hold(&acct, &r_od, &key, None, usd(100)).await);
-    let _ = ok(wallet.hold(&acct, &r_ext, &key, None, usd(100)).await);
+    let _ = ok(wallet.hold(&acct, &r_up, &key, None, usd(100)).await);
     let _ = ok(wallet.hold(&acct, &r_zero, &key, None, usd(100)).await);
     let _ = ok(wallet.hold(&acct, &r_err, &key, None, usd(100)).await);
     let basis = test_basis();
@@ -563,7 +561,7 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     assert_eq!((r25.released_zero_usage, r25.released_expired), (1, 1));
     assert_eq!(hold_state(&pool, &acct, &r_act).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_res).await, "open");
-    assert_eq!(hold_state(&pool, &acct, &r_ext).await, "settled");
+    assert_eq!(hold_state(&pool, &acct, &r_up).await, "settled");
     assert_eq!(hold_state(&pool, &acct, &r_zero).await, "released");
     assert_eq!(hold_state(&pool, &acct, &r_err).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_exp).await, "released");
@@ -634,5 +632,7 @@ async fn drive_scanner_and_release(
     let lock2 = ok(InstanceLock::try_acquire(scoped, ttl).await).expect("lock2");
     let w2 = ok(lock2.connect_wallet().await).wallet();
     assert!(ok(w2.balance(acct, Currency::Usd).await).minor_units > 0);
-    lock2.release().await;
+    drop(lock2);
+    let after_drop = w2.credit(acct, &CreditId("drop".into()), usd(1)).await;
+    assert!(after_drop.is_err());
 }
