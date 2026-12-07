@@ -205,24 +205,18 @@ fn stmt_timeout_ms(limit: Duration) -> String {
 fn fence_term_ms(limit: Duration) -> i64 {
     i64::try_from((limit / 4).max(Duration::from_millis(10)).as_millis()).unwrap_or(1_250)
 }
-async fn cleanup_own_lease(
-    pool: &sqlx::PgPool,
-    xact_key: i64,
-    holder: &str,
-    app_name: &str,
-    op_limit: Duration,
-) -> bool {
+async fn cleanup_own_lease(k: &LeaseKeeper, op_limit: Duration) -> bool {
     let stmt_ms = stmt_timeout_ms(op_limit);
     let term_ms = fence_term_ms(op_limit);
     let work = async {
-        let mut tx = lock_schema_tx(pool, xact_key).await?;
+        let mut tx = lock_schema_tx(&k.pool, k.xact_key).await?;
         let q_st = sqlx::query_scalar::<_, Option<String>>(
             "SELECT set_config('statement_timeout', $1, true)",
         )
         .bind(&stmt_ms);
         let _ = q_st.fetch_one(&mut *tx).await.map_err(conn_err)?;
         let q_f = sqlx::query_scalar::<_, bool>(FENCE_OWN_SQL)
-            .bind(app_name)
+            .bind(&k.app_name)
             .bind(term_ms);
         let _ = q_f.fetch_all(&mut *tx).await.map_err(conn_err)?;
         sqlx::query("SELECT pg_stat_clear_snapshot()")
@@ -230,7 +224,7 @@ async fn cleanup_own_lease(
             .await
             .map_err(conn_err)?;
         let alive: bool = sqlx::query_scalar(OWN_ALIVE_SQL)
-            .bind(app_name)
+            .bind(&k.app_name)
             .fetch_one(&mut *tx)
             .await
             .map_err(conn_err)?;
@@ -239,7 +233,7 @@ async fn cleanup_own_lease(
             return Ok::<bool, BillingError>(false);
         }
         sqlx::query(RELEASE_LEASE_SQL)
-            .bind(holder)
+            .bind(&k.holder)
             .execute(&mut *tx)
             .await
             .map_err(conn_err)?;
@@ -257,19 +251,12 @@ fn is_before(now: Instant, deadline: Instant) -> bool {
 fn fence_safe_at(fail_at: tokio::time::Instant, ttl: Duration) -> tokio::time::Instant {
     fail_at + ttl + Duration::from_millis(100)
 }
-async fn cleanup_lease_strict(
-    pool: &sqlx::PgPool,
-    xact_key: i64,
-    holder: &str,
-    app_name: &str,
-    op_limit: Duration,
-    budget: Duration,
-) -> bool {
-    let until = tokio::time::Instant::now() + budget.max(op_limit);
-    let pause = retry_pause(op_limit);
+async fn cleanup_lease_strict(k: &LeaseKeeper, budget: Duration) -> bool {
+    let until = tokio::time::Instant::now() + budget.max(k.op_limit);
+    let pause = retry_pause(k.op_limit);
     loop {
         let rem = until.saturating_duration_since(tokio::time::Instant::now());
-        if cleanup_own_lease(pool, xact_key, holder, app_name, op_limit.min(rem)).await {
+        if cleanup_own_lease(k, k.op_limit.min(rem)).await {
             return true;
         }
         let rem = until.saturating_duration_since(tokio::time::Instant::now());
@@ -643,15 +630,7 @@ fn spawn_renew_loop(k: LeaseKeeper, mut stop: oneshot::Receiver<()>) -> JoinHand
         k.guard.invalidate();
         let fail_at = tokio::time::Instant::now();
         let budget = if lost { k.ttl } else { k.op_limit };
-        let fenced = cleanup_lease_strict(
-            &k.pool,
-            k.xact_key,
-            &k.holder,
-            &k.app_name,
-            k.op_limit,
-            budget,
-        )
-        .await;
+        let fenced = cleanup_lease_strict(&k, budget).await;
         if lost && !fenced {
             tokio::time::sleep_until(fence_safe_at(fail_at, k.ttl)).await;
         }
