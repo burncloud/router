@@ -491,19 +491,16 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let scoped = format!("{url}{sep}options=-c%20search_path%3D{sname}");
     let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock acquired");
     assert!(ok(InstanceLock::try_acquire(&scoped, ttl).await).is_none());
-    let fenced = ok(lock
-        .connect_wallet_with_clock(&scoped, ManualClock::new(UnixMillis(t0)))
-        .await);
+    let c0 = ManualClock::new(UnixMillis(t0));
+    let fenced = ok(lock.connect_wallet_with_clock(&scoped, c0.clone()).await);
     assert_eq!(format!("{:?}", fenced.clone()), "FencedWallet(..)");
     let wallet = fenced.wallet();
-    let rogue = PostgresWallet::new(pool.clone(), ManualClock::new(UnixMillis(t0)));
+    let rogue = PostgresWallet::new(pool.clone(), c0);
     let (acct, key) = (AccountId(String::from("scan")), KeyId(String::from("ks")));
+    let (cid, big) = (|s: &str| CreditId(String::from(s)), usd(6_000_000_000));
     ok(wallet.open_account(&acct, Currency::Usd).await);
-    let rogue_res = rogue.credit(&acct, &CreditId("rg".into()), usd(1)).await;
-    assert!(rogue_res.is_err());
-    ok(wallet
-        .credit(&acct, &CreditId("sc-1".into()), usd(500))
-        .await);
+    assert!(rogue.credit(&acct, &cid("rg"), usd(1)).await.is_err());
+    ok(wallet.credit(&acct, &cid("sc-1"), usd(500)).await);
     let req = |s: &str| RequestId(String::from(s));
     let (r_act, r_res, r_exp, r_od) = (req("act"), req("act-res"), req("exp"), req("od"));
     let _ = ok(wallet.hold(&acct, &r_act, &key, None, usd(100)).await);
@@ -516,19 +513,15 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let active = ActiveHolds::default();
     active.insert(acct.clone(), r_act.clone());
     active.insert(acct.clone(), r_res.clone());
-    let od = wallet
-        .settle(&acct, &r_od, &h_od, usd(6_000_000_000), &basis)
-        .await;
+    let od = wallet.settle(&acct, &r_od, &h_od, big, &basis).await;
     let Err(WalletError::Rejected(BillingRejection::OverdraftLimitExceeded)) = od else {
         panic!("expected overdraft rejection, got {od:?}");
     };
     let log = ScanLog::default();
     let r2 = ok(scan_holds_once(&fenced, &active, UnixMillis(t0 + 2 * hour), &log).await);
     let exp_n = log.0.lock().unwrap_or_else(PoisonError::into_inner).len();
-    assert_eq!(
-        (r2.scanned, r2.settled, r2.released_expired, exp_n),
-        (4, 0, 0, 0)
-    );
+    let got2 = (r2.scanned, r2.settled, r2.released_expired, exp_n);
+    assert_eq!(got2, (4, 0, 0, 0));
     assert_eq!((r2.kept_pending, r2.released_zero_usage), (2, 0));
     assert_eq!(hold_state(&pool, &acct, &r_exp).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_res).await, "open");
@@ -538,23 +531,19 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     assert_eq!(hold_state(&pool, &acct, &r_res).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_exp).await, "released");
     assert_eq!(hold_state(&pool, &acct, &r_od).await, "open");
-    {
-        let exp = log.0.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!((exp.len(), &exp[0].hold), (1, &h_exp));
-        let faults = log.1.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_act)));
-        assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_res)));
-        assert!(faults.iter().any(|f| {
-            f.stage == Stage::Settle
-                && f.request.as_ref() == Some(&r_od)
-                && f.detail.contains("overdraft:6000000000:overdue=true")
-        }));
-    }
-    ok(wallet
-        .credit(&acct, &CreditId("sc-2".into()), usd(6_000_000_000))
-        .await);
-    let s = scoped.as_str();
-    let ids = (s, &acct, &r_od, UnixMillis(t0 + 26 * hour), ttl);
+    let exp = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!((exp.len(), &exp[0].hold), (1, &h_exp));
+    let faults = log.1.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_act)));
+    assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_res)));
+    assert!(faults.iter().any(|f| {
+        f.stage == Stage::Settle
+            && f.request.as_ref() == Some(&r_od)
+            && f.detail.contains("overdraft:6000000000:overdue=true")
+    }));
+    drop((exp, faults));
+    ok(wallet.credit(&acct, &cid("sc-2"), big).await);
+    let ids = (scoped.as_str(), &acct, &r_od, UnixMillis(t0 + 26 * hour), ttl);
     drive_scanner_and_release(fenced, lock, active, &pool, ids).await;
     schema.cleanup().await;
 }
