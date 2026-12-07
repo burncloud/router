@@ -436,7 +436,7 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
     let sep = if url.contains('?') { '&' } else { '?' };
     let scoped = format!("{url}{sep}options=-c%20search_path%3D{schema}");
     let run: Res = async {
-        let long_ttl = Duration::from_secs(5);
+        let long_ttl = Duration::from_secs(30);
         let lock1 = ok(InstanceLock::try_acquire(&scoped, long_ttl).await)?.ok_or("lock1")?;
         let guard1 = lock1.guard();
         assert_eq!(format!("{guard1:?}"), "LeaseGuard(..)");
