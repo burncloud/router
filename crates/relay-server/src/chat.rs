@@ -655,9 +655,7 @@ impl PendingSettlements {
         rej: BillingRejection,
     ) -> Option<UnflushedSettlement> {
         let mut guard = self.lock();
-        if guard.entries.remove(key).is_none() {
-            return None;
-        }
+        guard.entries.remove(key)?;
         active.remove(&key.0, &key.1);
         if matches!(rej, BillingRejection::AlreadySettled) {
             return None;
