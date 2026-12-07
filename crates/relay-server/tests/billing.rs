@@ -531,17 +531,18 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     assert_eq!(hold_state(&pool, &acct, &r_res).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_exp).await, "released");
     assert_eq!(hold_state(&pool, &acct, &r_od).await, "open");
-    let exp = log.0.lock().unwrap_or_else(PoisonError::into_inner);
-    assert_eq!((exp.len(), &exp[0].hold), (1, &h_exp));
-    let faults = log.1.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_act)));
-    assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_res)));
-    assert!(faults.iter().any(|f| {
-        f.stage == Stage::Settle
-            && f.request.as_ref() == Some(&r_od)
-            && f.detail.contains("overdraft:6000000000:overdue=true")
-    }));
-    drop((exp, faults));
+    {
+        let exp = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!((exp.len(), &exp[0].hold), (1, &h_exp));
+        let faults = log.1.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_act)));
+        assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_res)));
+        assert!(faults.iter().any(|f| {
+            f.stage == Stage::Settle
+                && f.request.as_ref() == Some(&r_od)
+                && f.detail.contains("overdraft:6000000000:overdue=true")
+        }));
+    }
     ok(wallet.credit(&acct, &cid("sc-2"), big).await);
     let s = scoped.as_str();
     let ids = (s, &acct, &r_od, UnixMillis(t0 + 26 * hour), ttl);
