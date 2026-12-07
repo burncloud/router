@@ -857,7 +857,7 @@ fn dispatch_alert<R: Report>(alert: &ScanAlert, report: &R) {
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, PoisonError};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use billing::model::{HoldId, PendingHold};
     use billing_postgres::{ScanAlert, ScanReport, EXPIRE_AGE_MILLIS};
@@ -868,8 +868,9 @@ mod tests {
     use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
 
     use super::{
-        cleanup_lease, dispatch_alert, is_overdue_24h, record_outcome, schema_lock_key,
-        ActiveHolds, HoldOutcome, ACQUIRE_LEASE_SQL, CREATE_LEASE_SQL,
+        cleanup_lease, dispatch_alert, fence_term_ms, is_overdue_24h, lease_commit_ok,
+        lease_timings, record_outcome, retry_pause, schema_lock_key, stmt_timeout_ms, ActiveHolds,
+        HoldOutcome, LeaseGuard, ACQUIRE_LEASE_SQL, CREATE_LEASE_SQL,
     };
 
     #[derive(Default)]
