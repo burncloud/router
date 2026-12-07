@@ -252,14 +252,14 @@ fn pg_settle<'a, C: Clock + Send + Sync + 'static>(
             None => admin_settle_basis(hold),
         };
         let over_limit = match w.held(&acct, &req).await {
-            Ok(locked) if locked.currency == amount.currency => {
+            Ok(locked) => {
                 let bal = w
                     .balance(&acct, locked.currency)
                     .await
                     .map_err(|e| map_wallet_error(&e))?;
                 exceeds_overdraft_limit(bal.minor_units, locked, amount)
             }
-            Ok(_) | Err(WalletError::Rejected(BillingRejection::HoldNotFound)) => false,
+            Err(WalletError::Rejected(BillingRejection::HoldNotFound)) => false,
             Err(e) => return Err(map_wallet_error(&e)),
         };
         if over_limit {
