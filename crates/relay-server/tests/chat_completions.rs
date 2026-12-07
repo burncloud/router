@@ -279,9 +279,27 @@ async fn check_channel_wiring(
         currency: Currency::Usd,
         minor_units: 1,
     };
-    let (k, r) = (KeyId("tk".into()), RequestId("tl".into()));
+    let (k, r, h) = (
+        KeyId("tk".into()),
+        RequestId("tl".into()),
+        HoldId("th".into()),
+    );
     let res = tracked.wallet().hold(alice, &r, &k, None, one).await;
     assert!(res.is_err());
+    let sr = tracked
+        .wallet()
+        .settle(alice, &r, &h, one, &test_basis(one))
+        .await;
+    assert!(sr.is_err());
+    assert!(!tracked.pending().is_empty() && tracked.pending().len() == 1);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&done);
+    relay_gateway::Spawn::spawn(tracked.spawner(), async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        flag.store(true, Ordering::SeqCst);
+    });
+    tracked.tasks().drain().await;
+    assert!(done.load(Ordering::SeqCst));
     Ok(())
 }
 
@@ -637,6 +655,8 @@ async fn check_pending_outage(
     let rw = dead_pw.settle(&carol, &r_out, &wrong, one, &basis).await;
     assert!(rw.is_err());
     assert_eq!(pending.len(), 2);
+    assert!(!pending.is_empty());
+    assert_eq!(dead_pw.pending().len(), 2);
     active.remove(&carol, &r_out);
     assert!(active.contains(&carol, &r_out));
     let live_pw = PersistingWallet::new(Arc::clone(live), active.clone(), pending.clone());
@@ -648,6 +668,8 @@ async fn check_pending_outage(
     let rb = live_pw.settle(&carol, &r_bad, &h_out, cny, &basis).await;
     assert!(rb.is_err());
     assert_eq!(pending.len(), 2);
+    assert!(!pending.is_empty());
+    assert_eq!(dead_pw.pending().len(), 2);
     let (dtx, drx) = oneshot::channel();
     let d_times = (Duration::from_secs(60), Duration::from_millis(200));
     let df = pending.spawn_flusher(dead_raw, active.clone(), None, None, d_times, drx);
