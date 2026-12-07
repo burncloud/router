@@ -44,9 +44,11 @@ use serde::Serialize;
 use supply::ports::Listings;
 use supply_postgres::PostgresCatalog;
 
-use crate::billing::{ActiveHolds, BillingError, InstanceLock, LeaseGuard, SystemClock};
+use crate::billing::{ActiveHolds, LeaseGuard, SystemClock};
 use crate::catalog::{RouteError, Routes};
 use crate::{admin, identity::KeyService, ModelConfig};
+
+pub use crate::billing::FencedWallet;
 
 /// `OpenAI` chat completions 接口路径。
 pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
@@ -761,41 +763,6 @@ impl PendingSettlements {
             .await;
             pending.unflushed()
         })
-    }
-}
-/// 绑定同一 [`InstanceLock`] 租约围栏的受保护 Postgres 钱包句柄，保证连接池会话围栏与写前校验始终共用同一租约。
-#[derive(Clone)]
-pub struct FencedWallet {
-    wallet: Arc<PostgresWallet<SystemClock>>,
-    lease: LeaseGuard,
-}
-impl fmt::Debug for FencedWallet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("FencedWallet(..)")
-    }
-}
-impl FencedWallet {
-    /// 由已获取的单实例租约创建受围栏保护的 Postgres 钱包连接池与共享 [`LeaseGuard`]。
-    ///
-    /// # Errors
-    ///
-    /// 连接字符串无效、建连校验失败或迁移失败时返回 [`BillingError`]。
-    pub async fn connect(lock: &InstanceLock, database_url: &str) -> Result<Self, BillingError> {
-        let wallet = lock.connect_wallet(database_url).await?.wallet();
-        Ok(Self {
-            wallet,
-            lease: lock.guard(),
-        })
-    }
-    /// 返回受同一租约围栏保护的底层 [`PostgresWallet`] 句柄，供管理接口、扫描器与补写任务共用。
-    #[must_use]
-    pub fn wallet(&self) -> Arc<PostgresWallet<SystemClock>> {
-        Arc::clone(&self.wallet)
-    }
-    /// 返回与底层连接池绑定的单实例 [`LeaseGuard`]。
-    #[must_use]
-    pub fn lease(&self) -> LeaseGuard {
-        self.lease.clone()
     }
 }
 /// 在 `PostgresWallet` 结算前先持久化已确认金额与计价依据，并按可选单实例租约围栏阻止失锁后继续写入。
