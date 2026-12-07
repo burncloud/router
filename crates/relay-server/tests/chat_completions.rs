@@ -516,11 +516,11 @@ async fn check_lease_fenced_persisting(
     let h3 = ok(pw3.hold(acct, &r_f3, key, None, one).await)?;
     lock3.release().await;
     let r_f4 = RequestId("r-f4".into());
-    assert_err(pw3.hold(acct, &r_f4, key, None, one).await);
+    assert_err(&pw3.hold(acct, &r_f4, key, None, one).await);
     let b1 = test_basis(one);
-    assert_err(pw3.settle(acct, &r_f3, &h3, one, &b1).await);
+    assert_err(&pw3.settle(acct, &r_f3, &h3, one, &b1).await);
     assert_eq!(p3.unflushed().len(), 1);
-    assert_err(pw3.release(acct, &r_f3, &h3).await);
+    assert_err(&pw3.release(acct, &r_f3, &h3).await);
     let (w3, g3) = (fenced3.wallet(), fenced3.lease());
     p3.flush(&w3, &a3, Some(&g3), None).await;
     assert_eq!(p3.len(), 1);
@@ -673,7 +673,7 @@ async fn check_persisting_wallet(
     check_pending_outage(live, bp, key, one).await
 }
 
-fn assert_err<T, E>(res: Result<T, E>) {
+fn assert_err<T, E>(res: &Result<T, E>) {
     assert!(res.is_err());
 }
 
@@ -696,16 +696,16 @@ async fn check_pending_outage(
     let dead_raw = Arc::new(PostgresWallet::new(tmp_pool, SystemClock));
     let dead_pw = PersistingWallet::new(Arc::clone(&dead_raw), active.clone(), pending.clone());
     let basis = test_basis(one);
-    assert_err(dead_pw.settle(&carol, &r_out, &h_out, one, &basis).await);
-    assert_err(dead_pw.settle(&carol, &r_out, &h_out, one, &basis).await);
+    assert_err(&dead_pw.settle(&carol, &r_out, &h_out, one, &basis).await);
+    assert_err(&dead_pw.settle(&carol, &r_out, &h_out, one, &basis).await);
     let wrong = HoldId("wrong-hold".into());
-    assert_err(dead_pw.settle(&carol, &r_out, &wrong, one, &basis).await);
+    assert_err(&dead_pw.settle(&carol, &r_out, &wrong, one, &basis).await);
     assert!(!pending.is_empty() && pending.len() == 2 && dead_pw.pending().len() == 2);
     active.remove(&carol, &r_out);
     assert!(active.contains(&carol, &r_out));
     let live_pw = PersistingWallet::new(Arc::clone(live), active.clone(), pending.clone());
     let (cny, r_bad) = (money(Currency::Cny, 1), RequestId("pw-bad".into()));
-    assert_err(live_pw.settle(&carol, &r_bad, &h_out, cny, &basis).await);
+    assert_err(&live_pw.settle(&carol, &r_bad, &h_out, cny, &basis).await);
     assert!(!pending.is_empty() && pending.len() == 2 && dead_pw.pending().len() == 2);
     let (dtx, drx) = oneshot::channel();
     let d_times = (Duration::from_secs(60), Duration::from_millis(200));
@@ -757,12 +757,12 @@ async fn check_pending_terminal(
     ok(live.credit(carol, &CreditId("c2".into()), one).await)?;
     let h_rel = ok(live.hold(carol, &r_rel, key, None, one).await)?;
     ok(live.release(carol, &r_rel, &h_rel).await)?;
-    assert_err(dead_pw.settle(carol, &r_rel, &h_rel, one, &basis).await);
+    assert_err(&dead_pw.settle(carol, &r_rel, &h_rel, one, &basis).await);
     pending.flush(live, active, None, Some(ntx)).await;
     let rel_msg = nrx.try_recv()?;
     assert!(rel_msg.request == r_rel && rel_msg.reason.contains("AlreadyReleased"));
     let before = pending.unflushed().len();
-    assert_err(live_pw.settle(carol, r_out, h_out, one, &basis).await);
+    assert_err(&live_pw.settle(carol, r_out, h_out, one, &basis).await);
     assert_eq!(pending.unflushed().len(), before);
     assert!(!active.contains(carol, r_out));
     Ok(())
