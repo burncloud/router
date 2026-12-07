@@ -380,8 +380,8 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         assert_eq!(format!("{guard1:?}"), "LeaseGuard(..)");
         assert!(guard1.is_valid() && lock1.renew().await);
         assert!(ok(InstanceLock::try_acquire(&scoped, long_ttl).await)?.is_none());
-        let w1 = ok(lock1.connect_wallet(&scoped).await)?.wallet();
-        let opts1 = ok(lock1.connect_options(&scoped))?;
+        let w1 = ok(lock1.connect_wallet().await)?.wallet();
+        let opts1 = ok(lock1.connect_options())?;
         let mut inflight = PgConnection::connect_with(&opts1).await?;
         let mut trigger_tx = PgConnection::connect_with(&opts1).await?;
         let acct = AccountId("fenced".into());
@@ -400,7 +400,7 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         sqlx::query(del).execute(&mut *adm).await?;
         let trigger_commit = sqlx::query("COMMIT").execute(&mut trigger_tx).await;
         assert!(trigger_commit.is_err());
-        assert!(lock1.connect_wallet(&scoped).await.is_err());
+        assert!(lock1.connect_wallet().await.is_err());
         assert!(!lock1.renew().await);
         sqlx::query("BEGIN").execute(&mut inflight).await?;
         sqlx::query("SELECT 1 FROM balances WHERE account = 'fenced' FOR UPDATE")
@@ -419,7 +419,7 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         let r_old = RequestId("r-old".into());
         let old_res = w1.hold(&acct, &r_old, &key, None, one).await;
         assert!(old_res.is_err());
-        let w2 = ok(lock2.connect_wallet(&scoped).await)?.wallet();
+        let w2 = ok(lock2.connect_wallet().await)?.wallet();
         let bal2 = ok(w2.balance(&acct, Currency::Usd).await)?;
         assert_eq!(bal2.minor_units, 10);
         let r_new = RequestId("r-new".into());
@@ -428,6 +428,7 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         drop(w1);
         drop(w2);
         lock2.release().await;
+        check_stalled_for_share_takeover(&scoped, &schema, adm).await?;
         check_watch_stop(&scoped, &schema, adm).await?;
         Ok(())
     }
@@ -437,15 +438,62 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
     run
 }
 
+async fn check_stalled_for_share_takeover(
+    scoped: &str,
+    schema: &str,
+    adm: &mut PgConnection,
+) -> Res {
+    let long = Duration::from_secs(5);
+    let lock_sh = ok(InstanceLock::try_acquire(scoped, long).await)?.ok_or("lock_sh")?;
+    let sel = format!("SELECT app_name FROM {schema}.relay_instance_lease WHERE id = 1");
+    let app: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sel))
+        .fetch_one(&mut *adm)
+        .await?;
+    let opts_sh = ok(lock_sh.connect_options())?;
+    lock_sh.release().await;
+    let ins = format!(
+        "INSERT INTO {schema}.relay_instance_lease (id, holder, app_name, expires_at) \
+         VALUES (1, 'dead', $1, clock_timestamp() - interval '1 second')"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(ins))
+        .bind(&app)
+        .execute(&mut *adm)
+        .await?;
+    let mut stalled = PgConnection::connect_with(&opts_sh).await?;
+    sqlx::query("BEGIN").execute(&mut stalled).await?;
+    let _: (i32,) = sqlx::query_as("SELECT 1 FROM relay_instance_lease WHERE id = 1 FOR SHARE")
+        .fetch_one(&mut stalled)
+        .await?;
+    let took = ok(InstanceLock::try_acquire(scoped, long).await)?.ok_or("takeover")?;
+    assert!(sqlx::query("SELECT 1").execute(&mut stalled).await.is_err());
+    took.release().await;
+    Ok(())
+}
+
 async fn check_watch_stop(scoped: &str, schema: &str, adm: &mut PgConnection) -> Res {
-    let short_ttl = Duration::from_millis(1200);
+    let short_ttl = Duration::from_millis(600);
     let lock_lost = ok(InstanceLock::try_acquire(scoped, short_ttl).await)?.ok_or("lock_lost")?;
+    let _w_lost = ok(lock_lost.connect_wallet().await)?;
+    let opts_lost = ok(lock_lost.connect_options())?;
+    let mut inflight = PgConnection::connect_with(&opts_lost).await?;
+    sqlx::query("BEGIN").execute(&mut inflight).await?;
+    sqlx::query("UPDATE balances SET available = available + 0 WHERE account = 'fenced'")
+        .execute(&mut inflight)
+        .await?;
+    let mut blocker = PgConnection::connect(scoped).await?;
+    sqlx::query("BEGIN").execute(&mut blocker).await?;
+    let _: (i32,) = sqlx::query_as("SELECT 1 FROM relay_instance_lease WHERE id = 1 FOR UPDATE")
+        .fetch_one(&mut blocker)
+        .await?;
     let (_sl_tx, sl_rx) = oneshot::channel();
     let (lost_rx, hl) = lock_lost.watch(sl_rx);
+    timeout(LIM, lost_rx).await??;
+    sqlx::query("ROLLBACK").execute(&mut blocker).await?;
+    blocker.close().await?;
+    assert!(sqlx::query("COMMIT").execute(&mut inflight).await.is_err());
+    timeout(LIM, hl).await??;
     let del_l = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
     sqlx::query(del_l).execute(&mut *adm).await?;
-    timeout(LIM, lost_rx).await??;
-    timeout(LIM, hl).await??;
     let blk_ttl = Duration::from_secs(4);
     let lock_blk = ok(InstanceLock::try_acquire(scoped, blk_ttl).await)?.ok_or("lock_blk")?;
     let mut locker = PgConnection::connect(scoped).await?;

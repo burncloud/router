@@ -37,6 +37,7 @@ use relay_admin::{
     IssueKeyResponse, KeyIdWire, ListHoldsResponse, MoneyWire, OpenAccountResponse, OpenedOutcome,
     ReleaseHoldResponse, SettleHoldResponse, SuspendedWire,
 };
+use relay_server::billing::{ActiveHolds, InstanceLock};
 use relay_server::identity::from_pool;
 use relay_server::{
     AdminCredential, AdminFuture, AdminHoldOps, AdminServices, Bound, Config, ServeError,
@@ -913,19 +914,29 @@ async fn postgres_e2e_cli_list_settle_release_holds_and_check_ledger() -> TestRe
     };
     let billing = schema_pool(&db_url, "clihb").await?;
     let identity = schema_pool(&db_url, "clihi").await?;
-    PostgresWallet::<TestClock>::migrate(&billing.pool).await?;
+    let sep = if db_url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{db_url}{sep}options=-c%20search_path%3D{}", billing.schema);
+    let lock = InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("lock")?;
     let now = Arc::new(AtomicU64::new(1_700_000_000_000));
     let clock = TestClock(Arc::clone(&now));
-    let wallet = Arc::new(PostgresWallet::new(billing.pool.clone(), clock));
+    let fenced = lock
+        .connect_wallet_with_clock(clock)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let wallet: Arc<PostgresWallet<TestClock>> = fenced.wallet();
     let keys = Arc::new(from_pool(identity.pool.clone(), Arc::clone(&wallet)).await?);
     let (token, log) = (secret(), SharedLog::default());
     let svc = AdminServices::new(Arc::clone(&wallet), keys)
-        .with_wallet_log(Arc::clone(&wallet), log.clone());
+        .with_postgres_wallet_log(fenced, ActiveHolds::default(), log.clone());
     let server = Server::start_services(&token, svc).await?;
     let tick = |ts| now.store(ts, Ordering::SeqCst);
     let check_pg = || assert_pg_ledger(&billing.pool);
     let run = run_holds_flow(&server.url, &token, &*wallet, tick, check_pg, &log).await;
     server.stop().await?;
+    lock.release().await;
     identity.cleanup().await?;
     billing.cleanup().await?;
     run

@@ -10,6 +10,7 @@ description = "可执行的网关服务：加载配置、监听端口、GET /hea
 [dependencies]
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
 billing = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+billing-domain = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
 billing-postgres = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
 futures-util = { version = "=0.3.34", default-features = false }
 identity = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
@@ -34,7 +35,6 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "signal", "
 toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
-billing-domain = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
 billing-memory = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
 tokio = { version = "=1.54.1", features = ["macros", "io-util", "time"] }
 

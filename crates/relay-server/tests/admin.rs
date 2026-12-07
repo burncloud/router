@@ -35,7 +35,7 @@ use relay_admin::{
     SignedMoneyWire, SuspendedWire, BALANCE, CREDIT, ISSUE_KEY, LIST_HOLDS, OPEN_ACCOUNT,
     RELEASE_HOLD, SETTLE_HOLD,
 };
-use relay_server::billing::{ActiveHolds, SystemClock};
+use relay_server::billing::{ActiveHolds, FencedWallet, InstanceLock, SystemClock};
 use relay_server::identity::{from_pool, KeyService};
 use relay_server::{
     AdminCredential, AdminFuture, AdminHoldOps, AdminServices, Bound, Config, ServeError,
@@ -1060,18 +1060,28 @@ async fn list_settle_and_release_holds_over_http_with_ledger_conservation() -> T
     };
     let (billing_guard, billing_pool) = schema_pool(&url, "admhb").await?;
     let (identity_guard, identity_pool) = schema_pool(&url, "admhi").await?;
-    PostgresWallet::<TestClock>::migrate(&billing_pool).await?;
+    let sname = billing_guard.schema.as_ref().ok_or("schema")?.clone();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options=-c%20search_path%3D{sname}");
+    let lock = InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("lock")?;
     let now = Arc::new(AtomicU64::new(1_700_000_000_000));
     let clock = TestClock(Arc::clone(&now));
-    let wallet = Arc::new(PostgresWallet::new(billing_pool.clone(), clock));
+    let fenced = lock
+        .connect_wallet_with_clock(clock)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let wallet = fenced.wallet();
     let key_service = from_pool(identity_pool, Arc::clone(&wallet)).await?;
     let keys = Arc::new(key_service);
     let token = secret();
     let log = SharedLog::default();
     let active = ActiveHolds::default();
     let services = AdminServices::new(Arc::clone(&wallet), Arc::clone(&keys))
-        .with_postgres_wallet(Arc::clone(&wallet), active.clone())
-        .with_postgres_wallet_log(Arc::clone(&wallet), active.clone(), log.clone())
+        .with_postgres_wallet(fenced.clone(), active.clone())
+        .with_postgres_wallet_log(fenced.clone(), active.clone(), log.clone())
         .clone();
     let server = Server::start(Some(load_admin(&token)?), services).await?;
     let client = Client {
@@ -1082,33 +1092,117 @@ async fn list_settle_and_release_holds_over_http_with_ledger_conservation() -> T
     let run = async {
         run_holds_flow(&client, &wallet, &billing_pool, &now, &log, &token).await?;
         check_overdraft_and_active_holds(&client, &wallet, &active, &billing_pool).await?;
-        let plain = AdminServices::new(Arc::clone(&wallet), Arc::clone(&keys))
-            .with_wallet(Arc::clone(&wallet));
-        let s2 = Server::start(Some(load_admin(&token)?), plain).await?;
-        let c2 = Client {
-            addr: s2.addr,
-            auth: format!("Bearer {token}"),
-        };
-        let raw2 = c2.ok(LIST_HOLDS.path, "{}").await?;
-        let list2: ListHoldsResponse = serde_json::from_str(&raw2)?;
-        assert!(matches!(
-            list2.holds.as_slice(),
-            [SuspendedWire::SettleUnfinished { amount, .. }] if amount.minor_units == 6_000_000_000
-        ));
-        release_err(&c2, list2.holds[0].hold(), ErrorCode::WrongAction).await?;
-        let bal_raw = c2
-            .ok(BALANCE.path, r#"{"account":"alice","currency":"USD"}"#)
-            .await?;
-        let bal2: BalanceResponse = serde_json::from_str(&bal_raw)?;
-        assert_eq!(bal2.amount.minor_units, -260);
-        s2.stop().await
+        check_concurrent_settle_and_balance_reset(
+            &client,
+            &fenced,
+            &keys,
+            &active,
+            &billing_pool,
+            &token,
+        )
+        .await
     }
     .await;
 
     server.stop().await?;
+    lock.release().await;
     identity_guard.cleanup().await?;
     billing_guard.cleanup().await?;
     run
+}
+
+struct NoBalanceOps;
+impl AdminHoldOps for NoBalanceOps {
+    fn list_open_holds(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn settle_hold<'a>(
+        &'a self,
+        _: &'a HoldWire,
+        _: Money,
+    ) -> AdminFuture<'a, Result<(), ErrorCode>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn release_hold<'a>(&'a self, _: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn check_concurrent_settle_and_balance_reset(
+    client: &Client,
+    fenced: &FencedWallet<TestClock>,
+    keys: &Arc<KeyService<TestClock>>,
+    active: &ActiveHolds,
+    pool: &PgPool,
+    token: &str,
+) -> TestResult {
+    let wallet = fenced.wallet();
+    let alice = AccountId("alice".into());
+    let key = KeyId("k-race".into());
+    let u = |minor_units| Money {
+        currency: Currency::Usd,
+        minor_units,
+    };
+    let cid = CreditId("race-topup".into());
+    wallet
+        .credit(&alice, &cid, u(1_260))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let r_race = RequestId("r-race".into());
+    let h_race = wallet
+        .hold(&alice, &r_race, &key, None, u(100))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let mut race_wire = sample_hold(&h_race.0, "r-race");
+    race_wire.amount = usd_wire(100);
+    let lock_sql =
+        "SELECT 1 FROM holds WHERE account = 'alice' AND request = 'r-race' FOR UPDATE";
+    let mut blocker = pool.begin().await?;
+    let _: (i32,) = sqlx::query_as(lock_sql).fetch_one(&mut *blocker).await?;
+    let q = QuoteWire::Priced(usd_wire(5_000_000_800));
+    let body = settle_body(race_wire.clone(), q)?;
+    let addr = client.addr;
+    let auth = client.auth.clone();
+    let inflight = tokio::spawn(async move {
+        let c = Client { addr, auth };
+        c.send(SETTLE_HOLD.path, Some(&c.auth), &body).await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (r_drain, k_drain) = (RequestId("r-drain".into()), KeyId("k-drain".into()));
+    let h_drain = wallet
+        .hold(&alice, &r_drain, &k_drain, None, u(500))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    blocker.rollback().await?;
+    let (st, _, raw) = inflight.await??;
+    assert_eq!(st, 409);
+    let err: ErrorBody = serde_json::from_str(&raw)?;
+    assert_eq!(err.code, ErrorCode::OverdraftLimitExceeded);
+    let ctx = wallet
+        .hold_settlement_context(&alice, &r_race)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(ctx.is_none());
+    let _ = client
+        .ok(RELEASE_HOLD.path, &release_body(race_wire)?)
+        .await?;
+    wallet
+        .release(&alice, &r_drain, &h_drain)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    assert_ledger(pool).await?;
+    let swapped = AdminServices::new(Arc::clone(&wallet), Arc::clone(keys))
+        .with_postgres_wallet(fenced.clone(), active.clone())
+        .with_wallet(Arc::new(NoBalanceOps));
+    let s2 = Server::start(Some(load_admin(token)?), swapped).await?;
+    let c2 = Client {
+        addr: s2.addr,
+        auth: format!("Bearer {token}"),
+    };
+    let bal_q = r#"{"account":"alice","currency":"USD"}"#;
+    let (bal_st, _, _) = c2.send(BALANCE.path, Some(&c2.auth), bal_q).await?;
+    assert_eq!(bal_st, 404);
+    s2.stop().await
 }
 
 async fn check_overdraft_and_active_holds(
