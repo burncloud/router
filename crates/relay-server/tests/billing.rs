@@ -1,7 +1,7 @@
 #![deny(warnings)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use billing::errors::{BillingRejection, FundingError, FundingRejection, WalletError};
