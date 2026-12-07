@@ -16,9 +16,9 @@ thiserror = "=2.0.21"
 
 [dev-dependencies]
 billing = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
-billing-domain = { git = "https://github.com/burncloud/billing", rev = "c3f3e592a1d4e48323bc7e3053decf64606b4228", version = "=0.6.0" }
-billing-memory = { git = "https://github.com/burncloud/billing", rev = "c3f3e592a1d4e48323bc7e3053decf64606b4228", version = "=0.6.0" }
-billing-postgres = { git = "https://github.com/burncloud/billing", rev = "c3f3e592a1d4e48323bc7e3053decf64606b4228", version = "=0.6.0" }
+billing-domain = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
+billing-memory = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
+billing-postgres = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
 identity = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
 kernel = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
 relay-server = { path = "../relay-server", version = "=0.7.0" }

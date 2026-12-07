@@ -92,7 +92,7 @@ dependencies = [
 [[package]]
 name = "billing-domain"
 version = "0.6.0"
-source = "git+https://github.com/burncloud/billing?rev=c3f3e592a1d4e48323bc7e3053decf64606b4228#c3f3e592a1d4e48323bc7e3053decf64606b4228"
+source = "git+https://github.com/burncloud/billing?rev=ea8fbd3f1a25bd53b924175e37a39a165cdef94b#ea8fbd3f1a25bd53b924175e37a39a165cdef94b"
 dependencies = [
  "billing",
  "kernel",
@@ -101,7 +101,7 @@ dependencies = [
 [[package]]
 name = "billing-memory"
 version = "0.6.0"
-source = "git+https://github.com/burncloud/billing?rev=c3f3e592a1d4e48323bc7e3053decf64606b4228#c3f3e592a1d4e48323bc7e3053decf64606b4228"
+source = "git+https://github.com/burncloud/billing?rev=ea8fbd3f1a25bd53b924175e37a39a165cdef94b#ea8fbd3f1a25bd53b924175e37a39a165cdef94b"
 dependencies = [
  "billing",
  "billing-domain",
@@ -111,7 +111,7 @@ dependencies = [
 [[package]]
 name = "billing-postgres"
 version = "0.6.0"
-source = "git+https://github.com/burncloud/billing?rev=c3f3e592a1d4e48323bc7e3053decf64606b4228#c3f3e592a1d4e48323bc7e3053decf64606b4228"
+source = "git+https://github.com/burncloud/billing?rev=ea8fbd3f1a25bd53b924175e37a39a165cdef94b#ea8fbd3f1a25bd53b924175e37a39a165cdef94b"
 dependencies = [
  "billing",
  "billing-domain",
@@ -676,7 +676,7 @@ dependencies = [
 [[package]]
 name = "identity-postgres"
 version = "0.2.0"
-source = "git+https://github.com/burncloud/identity?rev=40f7db26c24ffa271eacea910673f729e8d9260a#40f7db26c24ffa271eacea910673f729e8d9260a"
+source = "git+https://github.com/burncloud/identity?rev=eb883ce547323bf0d987c22b54d975bf69fdd85e#eb883ce547323bf0d987c22b54d975bf69fdd85e"
 dependencies = [
  "getrandom",
  "identity",
@@ -917,7 +917,7 @@ dependencies = [
 [[package]]
 name = "pricing-guard"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/pricing?rev=a50d93745361331ec09dbe7ae9326a54de10f149#a50d93745361331ec09dbe7ae9326a54de10f149"
+source = "git+https://github.com/burncloud/pricing?rev=64d7b2f7b7f06e1bfc51ee9643cf8eb1aa2ab376#64d7b2f7b7f06e1bfc51ee9643cf8eb1aa2ab376"
 dependencies = [
  "billing",
  "kernel",
@@ -927,7 +927,7 @@ dependencies = [
 [[package]]
 name = "pricing-postgres"
 version = "0.2.0"
-source = "git+https://github.com/burncloud/pricing?rev=a50d93745361331ec09dbe7ae9326a54de10f149#a50d93745361331ec09dbe7ae9326a54de10f149"
+source = "git+https://github.com/burncloud/pricing?rev=64d7b2f7b7f06e1bfc51ee9643cf8eb1aa2ab376#64d7b2f7b7f06e1bfc51ee9643cf8eb1aa2ab376"
 dependencies = [
  "billing",
  "kernel",
@@ -1476,7 +1476,7 @@ dependencies = [
 [[package]]
 name = "supply-postgres"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/supply?rev=3fd2ac1c145014290001b33662d0d5676a9855f0#3fd2ac1c145014290001b33662d0d5676a9855f0"
+source = "git+https://github.com/burncloud/supply?rev=3321676d00276c359e5b15c012282b345d8926a3#3321676d00276c359e5b15c012282b345d8926a3"
 dependencies = [
  "kernel",
  "sqlx",
