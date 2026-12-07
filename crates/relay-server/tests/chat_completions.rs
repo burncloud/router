@@ -813,7 +813,7 @@ async fn check_stalled_for_share_takeover(
 }
 
 async fn check_watch_stop(scoped: &str, schema: &str, adm: &mut PgConnection) -> Res {
-    let short_ttl = Duration::from_millis(600);
+    let short_ttl = Duration::from_millis(1_200);
     let lock_lost = ok(InstanceLock::try_acquire(scoped, short_ttl).await)?.ok_or("lock_lost")?;
     let _w_lost = ok(lock_lost.connect_wallet().await)?;
     let opts_lost = ok(lock_lost.connect_options())?;
