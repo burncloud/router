@@ -492,15 +492,15 @@ impl HoldUsageLookup for TestLookup {
         pending: &PendingHold,
         _basis: Option<&PricingBasis>,
     ) -> impl Future<Output = Result<Option<ResolvedHoldUsage>, Self::Error>> + Send {
+        let ok_u = |n| {
+            Ok(Some(ResolvedHoldUsage {
+                amount: usd(n),
+                basis: self.0.clone(),
+            }))
+        };
         let out = match pending.request.0.as_str() {
-            "ext" => Ok(Some(ResolvedHoldUsage {
-                amount: usd(40),
-                basis: self.0.clone(),
-            })),
-            "zero" => Ok(Some(ResolvedHoldUsage {
-                amount: usd(0),
-                basis: self.0.clone(),
-            })),
+            "ext" => ok_u(40),
+            "zero" => ok_u(0),
             "err" => Err("upstream_down"),
             _ => Ok(None),
         };
@@ -596,27 +596,17 @@ async fn drive_scanner_and_release(
 ) {
     let (scoped, acct, r_od, now, ttl) = ctx;
     let wallet = fenced.wallet();
-    let stop_now = spawn_hold_scanner(
-        fenced.clone(),
-        active.clone(),
-        ManualClock::new(now),
-        ScanLog::default(),
-        Duration::ZERO,
-        std::future::ready(()),
-    );
-    ok(ok(timeout(Duration::from_secs(5), stop_now).await));
+    let (c0, c1) = (ManualClock::new(now), ManualClock::new(now));
+    let (l0, l1) = (ScanLog::default(), ScanLog::default());
+    let ready = std::future::ready(());
+    let s0 = spawn_hold_scanner(fenced.clone(), active.clone(), c0, l0, Duration::ZERO, ready);
+    ok(ok(timeout(Duration::from_secs(5), s0).await));
     assert_eq!(hold_state(pool, acct, r_od).await, "open");
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = spawn_hold_scanner(
-        fenced,
-        active,
-        ManualClock::new(now),
-        ScanLog::default(),
-        Duration::from_millis(10),
-        async move {
-            drop(rx.await);
-        },
-    );
+    let wait = async move {
+        drop(rx.await);
+    };
+    let handle = spawn_hold_scanner(fenced, active, c1, l1, Duration::from_millis(10), wait);
     ok(timeout(Duration::from_secs(5), async {
         while hold_state(pool, acct, r_od).await != "settled" {
             tokio::time::sleep(Duration::from_millis(15)).await;
