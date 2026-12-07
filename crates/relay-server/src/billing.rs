@@ -403,6 +403,11 @@ async fn fence_and_confirm(
         let _ = timed(op_timeout, tx.rollback()).await;
         return Err(err);
     }
+    timed(
+        op_timeout,
+        sqlx::query("SELECT pg_stat_clear_snapshot()").execute(&mut *tx),
+    )
+    .await?;
     let still_alive: bool = timed(
         op_timeout,
         sqlx::query_scalar(STILL_ALIVE_SQL)
