@@ -216,10 +216,16 @@ async fn cleanup_own_lease(pool: &sqlx::PgPool, xact_key: i64, holder: &str, app
     }
 }
 /// 受单实例租约与数据库提交时延迟约束触发器保护的 Postgres 钱包句柄。
-pub struct FencedWallet<C = SystemClock>(Arc<PostgresWallet<C>>);
+pub struct FencedWallet<C = SystemClock> {
+    wallet: Arc<PostgresWallet<C>>,
+    pool: sqlx::PgPool,
+}
 impl<C> Clone for FencedWallet<C> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self {
+            wallet: Arc::clone(&self.wallet),
+            pool: self.pool.clone(),
+        }
     }
 }
 impl<C> std::fmt::Debug for FencedWallet<C> {
@@ -231,7 +237,10 @@ impl<C> FencedWallet<C> {
     /// 返回受单实例租约围栏保护的底层 [`PostgresWallet`]。
     #[must_use]
     pub fn wallet(&self) -> Arc<PostgresWallet<C>> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.wallet)
+    }
+    pub(crate) fn pool(&self) -> &sqlx::PgPool {
+        &self.pool
     }
 }
 /// Postgres 数据库级单实例租约锁：获取时先围栏旧会话再接管，持有期间后台自动续约，失锁后立刻阻断新连接并清理会话。
@@ -361,7 +370,10 @@ impl InstanceLock {
             sqlx::query(ddl).execute(&mut *tx).await.map_err(conn_err)?;
         }
         tx.commit().await.map_err(conn_err)?;
-        Ok(FencedWallet(Arc::new(PostgresWallet::new(pool, clock))))
+        Ok(FencedWallet {
+            wallet: Arc::new(PostgresWallet::new(pool.clone(), clock)),
+            pool,
+        })
     }
     /// 停止续约、终止本实例全部钱包会话并删除租约行，确保释放后已借出的事务也无法提交。
     pub async fn release(mut self) {
@@ -446,7 +458,7 @@ where
     L: HoldUsageLookup,
     R: Report,
 {
-    let wallet = &*fenced.0;
+    let wallet = &*fenced.wallet;
     let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
     let holds = wallet
         .open_holds_created_before(cutoff)
