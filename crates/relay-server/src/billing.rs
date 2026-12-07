@@ -791,7 +791,10 @@ async fn evaluate_inactive_hold<C: Clock + Send + Sync>(
     if !overdue {
         return HoldOutcome::KeptPending(None);
     }
-    match w.release_if_unreadable(&p.account, &p.request, &p.hold).await {
+    match w
+        .release_if_unreadable(&p.account, &p.request, &p.hold)
+        .await
+    {
         Ok(ReleaseIfUnreadable::Released) => HoldOutcome::Expired(p, now),
         Ok(ReleaseIfUnreadable::AlreadyResolved) => HoldOutcome::KeptPending(None),
         Ok(ReleaseIfUnreadable::AlreadyFinalized) => HoldOutcome::AlreadyFinalized,
@@ -987,7 +990,10 @@ mod tests {
         record_outcome(&mut rep, HoldOutcome::KeptPending(Some(lk.clone())));
         record_outcome(&mut rep, HoldOutcome::Expired(p.clone(), UnixMillis(99)));
         assert_eq!((rep.settled, rep.already_finalized), (1, 1));
-        assert_eq!((rep.kept_pending, rep.released_expired, rep.alerts.len()), (2, 1, 2));
+        assert_eq!(
+            (rep.kept_pending, rep.released_expired, rep.alerts.len()),
+            (2, 1, 2)
+        );
         let sink = Sink::default();
         let alerts = [
             ScanAlert::ExpiredReleased {
@@ -1016,7 +1022,10 @@ mod tests {
         }
         let exp = sink.0.lock().unwrap_or_else(PoisonError::into_inner);
         let e0 = &exp[0];
-        assert_eq!((exp.len(), e0.hold.0.as_str(), e0.released_at), (1, "h-1", UnixMillis(99)));
+        assert_eq!(
+            (exp.len(), e0.hold.0.as_str(), e0.released_at),
+            (1, "h-1", UnixMillis(99))
+        );
         let fl = sink.1.lock().unwrap_or_else(PoisonError::into_inner);
         let got: Vec<(Stage, &str)> = fl.iter().map(|f| (f.stage, f.detail.as_str())).collect();
         let want = vec![
@@ -1117,7 +1126,10 @@ mod tests {
         assert_eq!(lease_timings(s(30)), (s(30), s(5), s(10)));
         assert_eq!(stmt_timeout_ms(ms(200)), "100");
         assert_eq!(stmt_timeout_ms(ms(20)), "25");
-        assert_eq!((retry_pause(ms(200)), retry_pause(ms(20))), (ms(100), ms(20)));
+        assert_eq!(
+            (retry_pause(ms(200)), retry_pause(ms(20))),
+            (ms(100), ms(20))
+        );
         assert_eq!((fence_term_ms(ms(200)), fence_term_ms(ms(20))), (50, 10));
         let t0 = Instant::now();
         let t1 = t0 + ms(10);

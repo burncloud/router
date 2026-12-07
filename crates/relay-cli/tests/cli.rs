@@ -599,7 +599,7 @@ fn map_mem_err<E>(err: &WalletError<E>) -> ErrorCode {
     }
 }
 impl<C: Clock + Send + Sync + 'static> AdminHoldOps for MemHolds<C> {
-    fn list_open(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
+    fn list_open_holds(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
         Box::pin(async move {
             let cut = UnixMillis(i64::MAX.cast_unsigned());
             let open = self
@@ -629,7 +629,7 @@ impl<C: Clock + Send + Sync + 'static> AdminHoldOps for MemHolds<C> {
                 .collect())
         })
     }
-    fn settle<'a>(
+    fn settle_hold<'a>(
         &'a self,
         hold: &'a HoldWire,
         amount: Money,
@@ -664,7 +664,7 @@ impl<C: Clock + Send + Sync + 'static> AdminHoldOps for MemHolds<C> {
                 .map_err(|e| map_mem_err(&e))
         })
     }
-    fn release<'a>(&'a self, hold: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>> {
+    fn release_hold<'a>(&'a self, hold: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>> {
         Box::pin(async move {
             let (a, r, h) = (
                 AccountId(hold.account.0.clone()),

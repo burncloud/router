@@ -418,13 +418,17 @@ impl Wallet for FailingBackend {
 }
 
 impl AdminHoldOps for FailingBackend {
-    fn list_open(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
+    fn list_open_holds(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
         Box::pin(async { Err(ErrorCode::Storage) })
     }
-    fn settle<'a>(&'a self, _: &'a HoldWire, _: Money) -> AdminFuture<'a, Result<(), ErrorCode>> {
+    fn settle_hold<'a>(
+        &'a self,
+        _: &'a HoldWire,
+        _: Money,
+    ) -> AdminFuture<'a, Result<(), ErrorCode>> {
         Box::pin(async { Err(ErrorCode::Storage) })
     }
-    fn release<'a>(&'a self, _: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>> {
+    fn release_hold<'a>(&'a self, _: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>> {
         Box::pin(async { Err(ErrorCode::Storage) })
     }
 }
@@ -1151,7 +1155,9 @@ async fn check_overdraft_and_active_holds(
         .holds
         .iter()
         .all(|s| matches!(s, SuspendedWire::UsageUnreadable(_))));
-    let _ = client.ok(RELEASE_HOLD.path, &release_body(typo_wire)?).await?;
+    let _ = client
+        .ok(RELEASE_HOLD.path, &release_body(typo_wire)?)
+        .await?;
     let tp = TokenPrices {
         input: u(1),
         cached_input: u(1),

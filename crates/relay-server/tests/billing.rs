@@ -502,7 +502,9 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     ok(wallet.open_account(&acct, Currency::Usd).await);
     let rogue_res = rogue.credit(&acct, &CreditId("rg".into()), usd(1)).await;
     assert!(rogue_res.is_err());
-    ok(wallet.credit(&acct, &CreditId("sc-1".into()), usd(500)).await);
+    ok(wallet
+        .credit(&acct, &CreditId("sc-1".into()), usd(500))
+        .await);
     let req = |s: &str| RequestId(String::from(s));
     let (r_act, r_res, r_exp, r_od) = (req("act"), req("act-res"), req("exp"), req("od"));
     let _ = ok(wallet.hold(&acct, &r_act, &key, None, usd(100)).await);
@@ -527,7 +529,10 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let log = ScanLog::default();
     let r2 = ok(scan_holds_once(&fenced, &active, UnixMillis(t0 + 2 * hour), &log).await);
     let exp_n = log.0.lock().unwrap_or_else(PoisonError::into_inner).len();
-    assert_eq!((r2.scanned, r2.settled, r2.released_expired, exp_n), (4, 0, 0, 0));
+    assert_eq!(
+        (r2.scanned, r2.settled, r2.released_expired, exp_n),
+        (4, 0, 0, 0)
+    );
     assert_eq!((r2.kept_pending, r2.released_zero_usage), (2, 0));
     assert_eq!(hold_state(&pool, &acct, &r_exp).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_res).await, "open");

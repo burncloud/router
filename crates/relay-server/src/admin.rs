@@ -134,15 +134,15 @@ pub(crate) async fn guard(
 /// 管理端挂起冻结与余额查询的后端端口。`PostgresWallet` 在本模块内直接实现此 trait，确保所有 Postgres 入口强制走 `hold_settlement_contexts` 上下文保护。
 pub trait AdminHoldOps: Send + Sync + 'static {
     /// 列出所有当前可由管理端处理的未结束冻结。
-    fn list_open(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>>;
+    fn list_open_holds(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>>;
     /// 按指定金额结算挂起冻结。
-    fn settle<'a>(
+    fn settle_hold<'a>(
         &'a self,
         hold: &'a HoldWire,
         amount: Money,
     ) -> AdminFuture<'a, Result<(), ErrorCode>>;
     /// 释放未确认用量的挂起冻结。
-    fn release<'a>(&'a self, hold: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>>;
+    fn release_hold<'a>(&'a self, hold: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>>;
     /// 返回是否支持 `/admin/v1/balances` 真实余额查询。
     fn supports_balance(&self) -> bool {
         false
@@ -252,12 +252,12 @@ fn pg_settle<'a, C: Clock + Send + Sync + 'static>(
             None => admin_settle_basis(hold),
         };
         let over_limit = match w.held(&acct, &req).await {
-            Ok(held) if held.currency == amount.currency => {
+            Ok(locked) if locked.currency == amount.currency => {
                 let bal = w
-                    .balance(&acct, held.currency)
+                    .balance(&acct, locked.currency)
                     .await
                     .map_err(|e| map_wallet_error(&e))?;
-                exceeds_overdraft_limit(bal.minor_units, held, amount)
+                exceeds_overdraft_limit(bal.minor_units, locked, amount)
             }
             Ok(_) | Err(WalletError::Rejected(BillingRejection::HoldNotFound)) => false,
             Err(e) => return Err(map_wallet_error(&e)),
@@ -328,17 +328,17 @@ fn pg_lookup_balance<C: Clock + Send + Sync + 'static>(
     })
 }
 impl<C: Clock + Send + Sync + 'static> AdminHoldOps for PostgresWallet<C> {
-    fn list_open(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
+    fn list_open_holds(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
         pg_list_open(self, None)
     }
-    fn settle<'a>(
+    fn settle_hold<'a>(
         &'a self,
         hold: &'a HoldWire,
         amount: Money,
     ) -> AdminFuture<'a, Result<(), ErrorCode>> {
         pg_settle(self, None, hold, amount)
     }
-    fn release<'a>(&'a self, hold: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>> {
+    fn release_hold<'a>(&'a self, hold: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>> {
         pg_release(self, None, hold)
     }
     fn supports_balance(&self) -> bool {
@@ -357,17 +357,17 @@ struct PostgresHolds<C> {
     active: ActiveHolds,
 }
 impl<C: Clock + Send + Sync + 'static> AdminHoldOps for PostgresHolds<C> {
-    fn list_open(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
+    fn list_open_holds(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
         pg_list_open(&self.wallet, Some(&self.active))
     }
-    fn settle<'a>(
+    fn settle_hold<'a>(
         &'a self,
         hold: &'a HoldWire,
         amount: Money,
     ) -> AdminFuture<'a, Result<(), ErrorCode>> {
         pg_settle(&self.wallet, Some(&self.active), hold, amount)
     }
-    fn release<'a>(&'a self, hold: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>> {
+    fn release_hold<'a>(&'a self, hold: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>> {
         pg_release(&self.wallet, Some(&self.active), hold)
     }
     fn supports_balance(&self) -> bool {
@@ -626,7 +626,7 @@ async fn list_holds(State(holds): State<HoldEndpoints>, body: Bytes) -> Response
     if decode::<ListHoldsRequest>(&body).is_none() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match holds.ops.list_open().await {
+    match holds.ops.list_open_holds().await {
         Ok(holds) => json_response(StatusCode::OK, &ListHoldsResponse { holds }),
         Err(code) => error_response(code),
     }
@@ -647,7 +647,7 @@ async fn settle_hold(State(holds): State<HoldEndpoints>, body: Bytes) -> Respons
         currency: map_currency(amount_wire.currency),
         minor_units: amount_wire.minor_units,
     };
-    let result = holds.ops.settle(&request.hold, amount).await;
+    let result = holds.ops.settle_hold(&request.hold, amount).await;
     let outcome = match result {
         Ok(()) => HoldActionOutcome::Ok,
         Err(code) => HoldActionOutcome::Rejected { code },
@@ -674,7 +674,7 @@ async fn release_hold(State(holds): State<HoldEndpoints>, body: Bytes) -> Respon
     let Some(request) = decode::<ReleaseHoldRequest>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let result = holds.ops.release(&request.hold).await;
+    let result = holds.ops.release_hold(&request.hold).await;
     let outcome = match result {
         Ok(()) => HoldActionOutcome::Ok,
         Err(code) => HoldActionOutcome::Rejected { code },
