@@ -563,6 +563,7 @@ impl ActiveTasks {
 impl Spawn for ActiveTasks {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, future: F) {
         let hold = take_pending_hold_guard();
+        let rt = tokio::runtime::Handle::current();
         let mut tbl = self.lock();
         if tbl.closed {
             return;
@@ -572,9 +573,9 @@ impl Spawn for ActiveTasks {
             state: Arc::clone(&self.0),
             id,
         };
-        let handle = tokio::spawn(async move {
-            let _hold = hold;
+        let handle = rt.spawn(async move {
             let _guard = guard;
+            let _hold = hold;
             future.await;
         });
         tbl.handles.insert(id, handle.abort_handle());
@@ -633,12 +634,22 @@ impl PendingSettlements {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn record(&self, active: &ActiveHolds, key: PendingKey, amount: Money, basis: PricingBasis) {
+    fn record(
+        &self,
+        active: &ActiveHolds,
+        key: PendingKey,
+        amount: Money,
+        basis: PricingBasis,
+    ) -> (Money, PricingBasis) {
         let mut guard = self.lock();
         let (a, r) = (key.0.clone(), key.1.clone());
-        if let std::collections::hash_map::Entry::Vacant(slot) = guard.entries.entry(key) {
-            slot.insert((amount, basis));
-            active.insert(a, r);
+        match guard.entries.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((amount, basis.clone()));
+                active.insert(a, r);
+                (amount, basis)
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => slot.get().clone(),
         }
     }
     fn clear_matching(&self, active: &ActiveHolds, a: &AccountId, r: &RequestId, h: &HoldId) {
@@ -873,12 +884,13 @@ impl Wallet for PersistingWallet {
         basis: &PricingBasis,
     ) -> PgWOut<()> {
         let key = (account.clone(), request.clone(), hold.clone());
-        self.pending
-            .record(&self.active, key.clone(), amount, basis.clone());
+        let (canon_amt, canon_basis) =
+            self.pending
+                .record(&self.active, key.clone(), amount, basis.clone());
         self.check_lease()?;
         let committed = match self
             .raw
-            .record_hold_settlement(account, request, hold, amount, basis)
+            .record_hold_settlement(account, request, hold, canon_amt, &canon_basis)
             .await
         {
             Ok(ctx) => {
@@ -888,12 +900,12 @@ impl Wallet for PersistingWallet {
             }
             Err(WalletError::Storage(err)) => return Err(WalletError::Storage(err)),
             Err(WalletError::Rejected(rej)) => {
-                let _ = self.pending.on_rejected(&self.active, &key, amount, rej);
+                let _ = self.pending.on_rejected(&self.active, &key, canon_amt, rej);
                 return Err(WalletError::Rejected(rej));
             }
         };
         self.check_lease()?;
-        let settle_amt = committed.resolved_amount.unwrap_or(amount);
+        let settle_amt = committed.resolved_amount.unwrap_or(canon_amt);
         self.tracked
             .settle(account, request, hold, settle_amt, &committed.basis)
             .await
