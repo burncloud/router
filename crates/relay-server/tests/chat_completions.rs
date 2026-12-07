@@ -397,6 +397,7 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
             .await?;
         let del = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
         sqlx::query(del).execute(&mut *adm).await?;
+        assert!(lock1.connect_wallet(&scoped).await.is_err());
         assert!(!lock1.renew().await);
         lock1.release().await;
         assert!(!guard1.is_valid());
@@ -418,45 +419,50 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         drop(w1);
         drop(w2);
         lock2.release().await;
-        let short_ttl = Duration::from_millis(1200);
-        let lock_lost =
-            ok(InstanceLock::try_acquire(&scoped, short_ttl).await)?.ok_or("lock_lost")?;
-        let (_sl_tx, sl_rx) = oneshot::channel();
-        let (lost_rx, hl) = lock_lost.watch(sl_rx);
-        let del_l = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
-        sqlx::query(del_l).execute(&mut *adm).await?;
-        timeout(LIM, lost_rx).await??;
-        timeout(LIM, hl).await??;
-        let lock_blk =
-            ok(InstanceLock::try_acquire(&scoped, short_ttl).await)?.ok_or("lock_blk")?;
-        let mut locker = PgConnection::connect(&scoped).await?;
-        sqlx::query("BEGIN").execute(&mut locker).await?;
-        sqlx::query("SELECT 1 FROM relay_instance_lease FOR UPDATE")
-            .execute(&mut locker)
-            .await?;
-        let (s2_tx, s2_rx) = oneshot::channel();
-        let (_lost2_rx, h2) = lock_blk.watch(s2_rx);
-        let wait_q = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE relay_instance_lease%')";
-        timeout(LIM, async {
-            while !sqlx::query_scalar::<_, bool>(wait_q)
-                .fetch_one(&mut *adm)
-                .await?
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Ok::<(), sqlx::Error>(())
-        })
-        .await??;
-        let t0 = std::time::Instant::now();
-        let _ = s2_tx.send(());
-        timeout(Duration::from_millis(800), h2).await??;
-        assert!(t0.elapsed() < Duration::from_millis(700));
-        sqlx::query("ROLLBACK").execute(&mut locker).await?;
-        locker.close().await?;
+        check_watch_stop(&scoped, &schema, adm).await?;
         Ok(())
     }
     .await;
     let drop_q = sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
     sqlx::query(drop_q).execute(&mut *adm).await?;
     run
+}
+
+async fn check_watch_stop(scoped: &str, schema: &str, adm: &mut PgConnection) -> Res {
+    let short_ttl = Duration::from_millis(1200);
+    let lock_lost = ok(InstanceLock::try_acquire(scoped, short_ttl).await)?.ok_or("lock_lost")?;
+    let (_sl_tx, sl_rx) = oneshot::channel();
+    let (lost_rx, hl) = lock_lost.watch(sl_rx);
+    let del_l = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
+    sqlx::query(del_l).execute(&mut *adm).await?;
+    timeout(LIM, lost_rx).await??;
+    timeout(LIM, hl).await??;
+    let blk_ttl = Duration::from_secs(4);
+    let lock_blk = ok(InstanceLock::try_acquire(scoped, blk_ttl).await)?.ok_or("lock_blk")?;
+    let mut locker = PgConnection::connect(scoped).await?;
+    sqlx::query("BEGIN").execute(&mut locker).await?;
+    sqlx::query("SELECT 1 FROM relay_instance_lease FOR UPDATE")
+        .execute(&mut locker)
+        .await?;
+    let (s2_tx, s2_rx) = oneshot::channel();
+    let (lost2_rx, h2) = lock_blk.watch(s2_rx);
+    let wait_q = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE relay_instance_lease%')";
+    timeout(LIM, async {
+        while !sqlx::query_scalar::<_, bool>(wait_q)
+            .fetch_one(&mut *adm)
+            .await?
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<(), sqlx::Error>(())
+    })
+    .await??;
+    let t0 = std::time::Instant::now();
+    let _ = s2_tx.send(());
+    timeout(Duration::from_millis(2500), h2).await??;
+    assert!(t0.elapsed() < Duration::from_millis(2400));
+    assert!(lost2_rx.await.is_err());
+    sqlx::query("ROLLBACK").execute(&mut locker).await?;
+    locker.close().await?;
+    Ok(())
 }

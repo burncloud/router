@@ -104,8 +104,39 @@ const LOCK_LEASE_SQL: &str = "SELECT 1 FROM relay_instance_lease WHERE id = 1 AN
 const FENCE_BACKENDS_SQL: &str = "SELECT pg_terminate_backend(pid, $3) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND left(application_name, 26) = $1 AND application_name <> $2";
 const RENEW_LEASE_SQL: &str = "UPDATE relay_instance_lease SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp()";
 const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 AND holder = $1";
-const MIN_LEASE_STEP: Duration = Duration::from_millis(10);
+const MIN_LEASE_TTL: Duration = Duration::from_millis(300);
 static HOLDER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn lease_timings(ttl: Duration) -> (Duration, Duration, Duration) {
+    let ttl = ttl.max(MIN_LEASE_TTL);
+    let op_timeout = (ttl / 5).min(Duration::from_secs(5));
+    let period = ttl / 3;
+    (ttl, op_timeout, period)
+}
+
+fn stmt_timeout_ms(limit: Duration) -> String {
+    (limit / 2)
+        .max(Duration::from_millis(25))
+        .as_millis()
+        .to_string()
+}
+
+fn retry_pause(limit: Duration) -> Duration {
+    (limit / 2).max(Duration::from_millis(20))
+}
+
+fn fence_term_ms(op_timeout: Duration) -> i64 {
+    i64::try_from((op_timeout / 4).max(Duration::from_millis(10)).as_millis()).unwrap_or(1_250)
+}
+
+fn lease_commit_ok(
+    rows_affected: u64,
+    now: Instant,
+    next_deadline: Instant,
+    guard_valid: bool,
+) -> bool {
+    rows_affected == 1 && now < next_deadline && guard_valid
+}
 
 fn schema_lock_key(schema: &str) -> i64 {
     let digest = Sha256::digest(schema.as_bytes());
@@ -149,6 +180,10 @@ impl LeaseGuard {
     /// 租约尚未被围栏标记失效且当前单调时钟早于本地截止时间时返回 `true`。
     #[must_use]
     pub fn is_valid(&self) -> bool {
+        self.is_valid_at(Instant::now())
+    }
+
+    fn is_valid_at(&self, now: Instant) -> bool {
         if !self.0.valid.load(Ordering::SeqCst) {
             return false;
         }
@@ -157,7 +192,7 @@ impl LeaseGuard {
             .deadline
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Instant::now() < *guard
+        now < *guard
     }
 
     fn extend(&self, deadline: Instant) {
@@ -203,10 +238,7 @@ async fn cleanup_lease_once(
     limit: Duration,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
-    let stmt_ms = (limit / 2)
-        .max(Duration::from_millis(25))
-        .as_millis()
-        .to_string();
+    let stmt_ms = stmt_timeout_ms(limit);
     let res = tokio::time::timeout_at(deadline, async {
         let mut tx = pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -238,7 +270,7 @@ async fn cleanup_lease(
     retry_budget: Duration,
 ) {
     let until = tokio::time::Instant::now() + limit.saturating_add(retry_budget);
-    let pause = (limit / 2).max(Duration::from_millis(20));
+    let pause = retry_pause(limit);
     loop {
         let rem = until.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() || cleanup_lease_once(&pool, xact_key, &holder, rem.min(limit)).await {
@@ -250,10 +282,7 @@ async fn cleanup_lease(
         }
         tokio::time::sleep(pause.min(rem)).await;
     }
-    let close_rem = until.saturating_duration_since(tokio::time::Instant::now());
-    if !close_rem.is_zero() {
-        let _ = tokio::time::timeout(close_rem, pool.close()).await;
-    }
+    let _ = tokio::time::timeout_at(until, pool.close()).await;
 }
 
 async fn acquire_lease_row(
@@ -263,10 +292,7 @@ async fn acquire_lease_row(
     ttl: Duration,
     op_timeout: Duration,
 ) -> Result<bool, BillingError> {
-    let stmt_ms = (op_timeout / 2)
-        .max(Duration::from_millis(25))
-        .as_millis()
-        .to_string();
+    let stmt_ms = stmt_timeout_ms(op_timeout);
     let mut tx = timed(op_timeout, pool.begin()).await?;
     let _: Option<String> = timed(
         op_timeout,
@@ -282,6 +308,7 @@ async fn acquire_lease_row(
             .execute(&mut *tx),
     )
     .await?;
+    timed(op_timeout, sqlx::query(CREATE_LEASE_SQL).execute(&mut *tx)).await?;
     let row: Option<String> = timed(
         op_timeout,
         sqlx::query_scalar(ACQUIRE_LEASE_SQL)
@@ -305,10 +332,7 @@ async fn fence_and_confirm(
     op_timeout: Duration,
 ) -> Result<Option<Instant>, BillingError> {
     let (holder, prefix, app_name) = ids;
-    let stmt_ms = (op_timeout / 2)
-        .max(Duration::from_millis(25))
-        .as_millis()
-        .to_string();
+    let stmt_ms = stmt_timeout_ms(op_timeout);
     let mut tx = timed(op_timeout, pool.begin()).await?;
     let _: Option<String> = timed(
         op_timeout,
@@ -328,8 +352,7 @@ async fn fence_and_confirm(
         let _ = timed(op_timeout, tx.rollback()).await;
         return Ok(None);
     }
-    let quarter = (op_timeout / 4).max(Duration::from_millis(10));
-    let term_ms = i64::try_from(quarter.as_millis()).unwrap_or(1_250);
+    let term_ms = fence_term_ms(op_timeout);
     let fenced: Vec<bool> = match timed(
         op_timeout,
         sqlx::query_scalar(FENCE_BACKENDS_SQL)
@@ -359,7 +382,7 @@ async fn fence_and_confirm(
             .execute(&mut *tx),
     )
     .await?;
-    if done.rows_affected() != 1 || Instant::now() >= next_deadline {
+    if !lease_commit_ok(done.rows_affected(), Instant::now(), next_deadline, true) {
         let _ = timed(op_timeout, tx.rollback()).await;
         return Ok(None);
     }
@@ -380,10 +403,8 @@ impl InstanceLock {
         database_url: &str,
         ttl: Duration,
     ) -> Result<Option<Self>, BillingError> {
-        let ttl = ttl.max(Duration::from_millis(60));
-        let op_timeout = (ttl / 5).clamp(Duration::from_millis(50), Duration::from_secs(5));
+        let (ttl, op_timeout, _) = lease_timings(ttl);
         let pool = timed(op_timeout, sqlx::PgPool::connect(database_url)).await?;
-        timed(op_timeout, sqlx::query(CREATE_LEASE_SQL).execute(&pool)).await?;
         let schema: String = timed(
             op_timeout,
             sqlx::query_scalar("SELECT current_schema()").fetch_one(&pool),
@@ -508,10 +529,7 @@ impl InstanceLock {
     /// 在显式事务内按服务端 `statement_timeout` 续约一次（受 `op_timeout` 限制）；仅在更新成功、未超时且本地围栏仍有效时提交。
     pub async fn renew(&self) -> bool {
         let next_deadline = Instant::now() + self.ttl.saturating_sub(self.op_timeout);
-        let stmt_ms = (self.op_timeout / 2)
-            .max(Duration::from_millis(25))
-            .as_millis()
-            .to_string();
+        let stmt_ms = stmt_timeout_ms(self.op_timeout);
         let res = tokio::time::timeout(self.op_timeout, async {
             let mut tx = self.pool.begin().await?;
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -530,10 +548,12 @@ impl InstanceLock {
                 .bind(self.ttl.as_secs_f64())
                 .execute(&mut *tx)
                 .await?;
-            if done.rows_affected() != 1
-                || Instant::now() >= next_deadline
-                || !self.guard.is_valid()
-            {
+            if !lease_commit_ok(
+                done.rows_affected(),
+                Instant::now(),
+                next_deadline,
+                self.guard.is_valid(),
+            ) {
                 let _ = tx.rollback().await;
                 return Ok::<bool, sqlx::Error>(false);
             }
@@ -556,7 +576,7 @@ impl InstanceLock {
         mut stop: tokio::sync::oneshot::Receiver<()>,
     ) -> (tokio::sync::oneshot::Receiver<()>, JoinHandle<()>) {
         let (lost_tx, lost_rx) = tokio::sync::oneshot::channel();
-        let period = (self.ttl / 3).max(MIN_LEASE_STEP);
+        let (_, _, period) = lease_timings(self.ttl);
         let handle = tokio::spawn(async move {
             let mut retry_budget = Duration::ZERO;
             loop {
@@ -1024,6 +1044,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows1, 0);
+        let retry_pool = sqlx::PgPool::connect(&scoped).await.unwrap();
         let mut tx2 = pool.begin().await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(xact_key)
@@ -1036,20 +1057,16 @@ mod tests {
             .execute(&mut *tx2)
             .await
             .unwrap();
-        let commit2 = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(90)).await;
-            tx2.commit().await.unwrap();
-        });
-        let retry_pool = sqlx::PgPool::connect(&scoped).await.unwrap();
-        cleanup_lease(
+        let cl = tokio::spawn(cleanup_lease(
             retry_pool,
             xact_key,
             holder,
             Duration::from_millis(60),
             Duration::from_secs(2),
-        )
-        .await;
-        commit2.await.unwrap();
+        ));
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        tx2.commit().await.unwrap();
+        cl.await.unwrap();
         let rows2: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM relay_instance_lease")
             .fetch_one(&pool)
             .await
@@ -1059,5 +1076,48 @@ mod tests {
         let drop_q = sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
         sqlx::query(drop_q).execute(&adm).await.unwrap();
         adm.close().await;
+    }
+
+    #[test]
+    fn lease_helpers_enforce_bounds_and_commit_predicate() {
+        assert_eq!(
+            lease_timings(Duration::from_millis(10)),
+            (
+                Duration::from_millis(300),
+                Duration::from_millis(60),
+                Duration::from_millis(100),
+            )
+        );
+        assert_eq!(
+            lease_timings(Duration::from_secs(30)),
+            (
+                Duration::from_secs(30),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+        );
+        assert_eq!(stmt_timeout_ms(Duration::from_millis(200)), "100");
+        assert_eq!(stmt_timeout_ms(Duration::from_millis(20)), "25");
+        assert_eq!(
+            retry_pause(Duration::from_millis(200)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            retry_pause(Duration::from_millis(20)),
+            Duration::from_millis(20)
+        );
+        assert_eq!(fence_term_ms(Duration::from_millis(200)), 50);
+        assert_eq!(fence_term_ms(Duration::from_millis(20)), 10);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(10);
+        assert!(lease_commit_ok(1, t0, t1, true));
+        assert!(!lease_commit_ok(0, t0, t1, true));
+        assert!(!lease_commit_ok(1, t1, t1, true));
+        assert!(!lease_commit_ok(1, t0, t1, false));
+        let guard = LeaseGuard::new(t1);
+        assert!(guard.is_valid_at(t0));
+        assert!(!guard.is_valid_at(t1));
+        guard.invalidate();
+        assert!(!guard.is_valid_at(t0));
     }
 }
