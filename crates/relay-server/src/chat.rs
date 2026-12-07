@@ -95,7 +95,8 @@ pub(crate) fn take_pending_hold_guard() -> Option<ActiveGuard> {
         .ok()
         .flatten()
 }
-pub(crate) struct TrackedWallet<W> {
+/// 在钱包端口外层登记进程内处理中的冻结，并通过作用域把 RAII 守卫移交给后台任务。
+pub struct TrackedWallet<W> {
     wallet: Arc<W>,
     active: ActiveHolds,
 }
@@ -113,8 +114,9 @@ impl<W> fmt::Debug for TrackedWallet<W> {
     }
 }
 impl<W> TrackedWallet<W> {
+    /// 创建带进程内活跃冻结追踪的钱包包装器。
     #[must_use]
-    pub(crate) const fn new(wallet: Arc<W>, active: ActiveHolds) -> Self {
+    pub const fn new(wallet: Arc<W>, active: ActiveHolds) -> Self {
         Self { wallet, active }
     }
 }
