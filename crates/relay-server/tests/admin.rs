@@ -14,7 +14,7 @@ use std::time::Duration;
 use billing::errors::{FundingError, WalletError};
 use billing::model::{
     Credited, Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, Opened, PendingHold,
-    PricingBasis,
+    PricingBasis, SellingPriceVersionId, TokenPrices,
 };
 use billing::ports::{Funding, Wallet};
 use billing_domain::{check_ledger, AccountFunds, CurrencyFunds, InvariantViolation};
@@ -23,7 +23,8 @@ use identity::errors::KeyLifecycleError;
 use identity::model::{IssuedKey, Principal};
 use identity::ports::{ApiKeys, KeyLifecycle};
 use kernel::model::{
-    AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis,
+    AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
+    SignedMoney, UnixMillis,
 };
 use kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
 use kernel::ports::Clock;
@@ -36,7 +37,9 @@ use relay_admin::{
 };
 use relay_server::billing::{ActiveHolds, SystemClock};
 use relay_server::identity::{from_pool, KeyService};
-use relay_server::{AdminCredential, AdminServices, Bound, Config, ServeError};
+use relay_server::{
+    AdminCredential, AdminFuture, AdminHoldOps, AdminServices, Bound, Config, ServeError,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgPoolOptions, PgRow};
@@ -414,6 +417,18 @@ impl Wallet for FailingBackend {
     }
 }
 
+impl AdminHoldOps for FailingBackend {
+    fn list_open(&self) -> AdminFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
+        Box::pin(async { Err(ErrorCode::Storage) })
+    }
+    fn settle<'a>(&'a self, _: &'a HoldWire, _: Money) -> AdminFuture<'a, Result<(), ErrorCode>> {
+        Box::pin(async { Err(ErrorCode::Storage) })
+    }
+    fn release<'a>(&'a self, _: &'a HoldWire) -> AdminFuture<'a, Result<(), ErrorCode>> {
+        Box::pin(async { Err(ErrorCode::Storage) })
+    }
+}
+
 const fn usd_wire(minor_units: u64) -> MoneyWire {
     MoneyWire {
         currency: CurrencyCode::Usd,
@@ -522,6 +537,9 @@ async fn rejects_bad_auth_invalid_body_and_storage_errors() -> TestResult {
             let zero_q = settle_body(sample_hold("h1", "r1"), QuoteWire::Zero)?;
             let code = ErrorCode::ZeroPrice;
             client.err(SETTLE_HOLD.path, &zero_q, code).await?;
+            let bal_q = r#"{"account":"a","currency":"USD"}"#;
+            let (bal_st, _, _) = client.send(BALANCE.path, Some(&auth), bal_q).await?;
+            assert_eq!(bal_st, 404);
         }
         server.stop().await?;
     }
@@ -1059,7 +1077,27 @@ async fn list_settle_and_release_holds_over_http_with_ledger_conservation() -> T
 
     let run = async {
         run_holds_flow(&client, &wallet, &billing_pool, &now, &log, &token).await?;
-        check_overdraft_and_active_holds(&client, &wallet, &active, &billing_pool).await
+        check_overdraft_and_active_holds(&client, &wallet, &active, &billing_pool).await?;
+        let plain = AdminServices::new(Arc::clone(&wallet), Arc::clone(&keys))
+            .with_wallet(Arc::clone(&wallet));
+        let s2 = Server::start(Some(load_admin(&token)?), plain).await?;
+        let c2 = Client {
+            addr: s2.addr,
+            auth: format!("Bearer {token}"),
+        };
+        let raw2 = c2.ok(LIST_HOLDS.path, "{}").await?;
+        let list2: ListHoldsResponse = serde_json::from_str(&raw2)?;
+        assert!(matches!(
+            list2.holds.as_slice(),
+            [SuspendedWire::SettleUnfinished { amount, .. }] if amount.minor_units == 6_000_000_000
+        ));
+        release_err(&c2, list2.holds[0].hold(), ErrorCode::WrongAction).await?;
+        let bal_raw = c2
+            .ok(BALANCE.path, r#"{"account":"alice","currency":"USD"}"#)
+            .await?;
+        let bal2: BalanceResponse = serde_json::from_str(&bal_raw)?;
+        assert_eq!(bal2.amount.minor_units, -260);
+        s2.stop().await
     }
     .await;
 
@@ -1080,6 +1118,7 @@ async fn check_overdraft_and_active_holds(
     let alice = AccountId("alice".into());
     let key = KeyId("k-ov".into());
     let (req_ov, req_lim) = (RequestId("r-ov".into()), RequestId("r-lim".into()));
+    let req_typo = RequestId("r-typo".into());
     let u = |minor_units| Money {
         currency: Currency::Usd,
         minor_units,
@@ -1095,8 +1134,41 @@ async fn check_overdraft_and_active_holds(
     settle_err(client, &lim_wire, p(usd_wire(50)), E::NotSuspended).await?;
     release_err(client, &lim_wire, E::NotSuspended).await?;
     active.remove(&alice, &req_lim);
+    let h_typo = wallet
+        .hold(&alice, &req_typo, &key, None, u(100))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let mut typo_wire = sample_hold(&h_typo.0, "r-typo");
+    typo_wire.amount = usd_wire(100);
     let too_big = p(usd_wire(6_000_000_000));
-    settle_err(client, &lim_wire, too_big, E::OverdraftLimitExceeded).await?;
+    let mut bad_typo = typo_wire.clone();
+    bad_typo.hold_id = String::from("wrong-id");
+    settle_err(client, &bad_typo, too_big, E::HoldMismatch).await?;
+    settle_err(client, &typo_wire, too_big, E::OverdraftLimitExceeded).await?;
+    let raw_typo = client.ok(LIST_HOLDS.path, "{}").await?;
+    let after_typo: ListHoldsResponse = serde_json::from_str(&raw_typo)?;
+    assert!(after_typo
+        .holds
+        .iter()
+        .all(|s| matches!(s, SuspendedWire::UsageUnreadable(_))));
+    let _ = client.ok(RELEASE_HOLD.path, &release_body(typo_wire)?).await?;
+    let tp = TokenPrices {
+        input: u(1),
+        cached_input: u(1),
+        output: u(1),
+    };
+    let basis = PricingBasis {
+        channel: ChannelId("ch".into()),
+        model: ModelId("m".into()),
+        price: SellingPriceVersionId("pv".into()),
+        cost: tp,
+        selling: tp,
+        customer: CustomerType::Stable,
+        at: UnixMillis(10),
+    };
+    let _ = wallet
+        .settle(&alice, &req_lim, &h_lim, u(6_000_000_000), &basis)
+        .await;
     let raw_list = client.ok(LIST_HOLDS.path, "{}").await?;
     let list_res: ListHoldsResponse = serde_json::from_str(&raw_list)?;
     assert!(matches!(
@@ -1105,6 +1177,7 @@ async fn check_overdraft_and_active_holds(
     ));
     release_err(client, &lim_wire, E::WrongAction).await?;
     settle_err(client, &lim_wire, p(usd_wire(50)), E::AmountChanged).await?;
+    settle_err(client, &lim_wire, too_big, E::OverdraftLimitExceeded).await?;
     let hid = wallet
         .hold(&alice, &req_ov, &key, None, u(100))
         .await
