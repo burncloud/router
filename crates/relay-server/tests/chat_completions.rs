@@ -400,12 +400,12 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         sqlx::query(del).execute(&mut *adm).await?;
         let trigger_commit = sqlx::query("COMMIT").execute(&mut trigger_tx).await;
         assert!(trigger_commit.is_err());
+        assert!(lock1.connect_wallet(&scoped).await.is_err());
+        assert!(!lock1.renew().await);
         sqlx::query("BEGIN").execute(&mut inflight).await?;
         sqlx::query("SELECT 1 FROM balances WHERE account = 'fenced' FOR UPDATE")
             .execute(&mut inflight)
             .await?;
-        assert!(lock1.connect_wallet(&scoped).await.is_err());
-        assert!(!lock1.renew().await);
         lock1.release().await;
         assert!(!guard1.is_valid());
         let commit_before_successor = sqlx::query("COMMIT").execute(&mut inflight).await;
