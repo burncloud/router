@@ -1027,13 +1027,7 @@ mod tests {
         .await;
         assert!(active.contains(&acct, &rpan));
         let _ = tx_p.send(());
-        for _ in 0..50 {
-            if !active.contains(&acct, &rpan) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(!active.contains(&acct, &rpan));
+        wait_inactive(&active, &acct, &rpan).await;
         let abort_task = scope_active_hold(async {
             let h = tw.hold(&acct, &rabt, &key, None, usd(40)).await.unwrap();
             assert_eq!(tw.held(&acct, &rabt).await.unwrap(), usd(40));
@@ -1066,13 +1060,16 @@ mod tests {
         .await;
         assert!(active.contains(&acct, &rabt));
         abort_task.abort();
+        wait_inactive(&active, &acct, &rabt).await;
+    }
+    async fn wait_inactive(active: &ActiveHolds, acct: &AccountId, req: &RequestId) {
         for _ in 0..50 {
-            if !active.contains(&acct, &rabt) {
-                break;
+            if !active.contains(acct, req) {
+                return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(!active.contains(&acct, &rabt));
+        panic!("hold stayed active");
     }
     #[derive(Default, Clone)]
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
