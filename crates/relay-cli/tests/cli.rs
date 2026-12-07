@@ -929,8 +929,11 @@ async fn postgres_e2e_cli_list_settle_release_holds_and_check_ledger() -> TestRe
     let wallet: Arc<PostgresWallet<TestClock>> = fenced.wallet();
     let keys = Arc::new(from_pool(identity.pool.clone(), Arc::clone(&wallet)).await?);
     let (token, log) = (secret(), SharedLog::default());
-    let svc = AdminServices::new(Arc::clone(&wallet), keys)
-        .with_postgres_wallet_log(fenced, ActiveHolds::default(), log.clone());
+    let svc = AdminServices::new(Arc::clone(&wallet), keys).with_postgres_wallet_log(
+        fenced,
+        ActiveHolds::default(),
+        log.clone(),
+    );
     let server = Server::start_services(&token, svc).await?;
     let tick = |ts| now.store(ts, Ordering::SeqCst);
     let check_pg = || assert_pg_ledger(&billing.pool);
