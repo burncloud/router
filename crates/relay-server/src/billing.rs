@@ -579,10 +579,8 @@ async fn evaluate_inactive_hold<C: Clock + Send + Sync, L: HoldUsageLookup>(
             release_unreadable(w, p, None).await
         }
         Ok(Some(r)) => {
-            let rec = w
-                .record_hold_settlement(&p.account, &p.request, &p.hold, r.amount, &r.basis)
-                .await;
-            match rec {
+            let rec = w.record_hold_settlement(&p.account, &p.request, &p.hold, r.amount, &r.basis);
+            match rec.await {
                 Ok(c) => match c.resolved_amount {
                     Some(amt) => settle_resolved(w, p, amt, &c.basis, overdue).await,
                     None => HoldOutcome::KeptPending(None),
@@ -601,27 +599,19 @@ async fn evaluate_inactive_hold<C: Clock + Send + Sync, L: HoldUsageLookup>(
 /// 在单实例租约围栏下按固定周期（默认 `DEFAULT_SCAN_INTERVAL` = 10 分钟）驱动挂起冻结扫描，收到关闭信号后立即退出。
 #[must_use]
 pub fn spawn_hold_scanner<C, R, F>(
-    wallet: FencedWallet<C>,
-    active: ActiveHolds,
-    clock: C,
-    report: R,
-    interval: Duration,
-    shutdown: F,
+    w: FencedWallet<C>,
+    a: ActiveHolds,
+    c: C,
+    r: R,
+    iv: Duration,
+    stop: F,
 ) -> JoinHandle<()>
 where
     C: Clock + Send + Sync + 'static,
     R: Report + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    spawn_hold_scanner_with_lookup(
-        wallet,
-        active,
-        NoExternalUsageLookup,
-        clock,
-        report,
-        interval,
-        shutdown,
-    )
+    spawn_hold_scanner_with_lookup(w, a, NoExternalUsageLookup, c, r, iv, stop)
 }
 /// 使用自定义外部用量查询器按固定周期驱动挂起冻结扫描，关闭信号可打断进行中的扫描轮次。
 #[must_use]
@@ -728,7 +718,8 @@ fn dispatch_alert<R: Report>(alert: &ScanAlert, report: &R) {
 }
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
     use billing::model::{HoldId, PendingHold};
@@ -738,10 +729,11 @@ mod tests {
         ChannelFailed, Fault, MeterFailed, Report, Shortfall, UsageUnreadableRatio,
     };
     use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
+    use tokio::sync::oneshot;
 
     use super::{
         dispatch_alert, is_overdue_24h, record_outcome, renew_timings, schema_lock_key, short_hex,
-        ActiveHolds, HoldOutcome,
+        ActiveHolds, HoldOutcome, InstanceLock,
     };
     #[derive(Default)]
     struct Sink(Mutex<Vec<HoldExpiredReleased>>, Mutex<Vec<Fault>>);
@@ -760,8 +752,24 @@ mod tests {
             out.push(e.clone());
         }
     }
-    #[test]
-    fn active_holds_refcount_and_dispatch_alert_cover_all_variants() {
+    #[tokio::test]
+    async fn active_holds_refcount_and_dispatch_alert_cover_all_variants() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let Ok(pool) = sqlx::PgPool::connect_lazy("postgres://127.0.0.1/u") else {
+            panic!("lazy pool");
+        };
+        let lock = InstanceLock {
+            pool,
+            database_url: String::new(),
+            app_name: String::new(),
+            xact_key: 0,
+            alive: Arc::clone(&alive),
+            stop_tx: Some(stop_tx),
+            renew_task: None,
+        };
+        drop(lock);
+        assert!(!alive.load(Ordering::Acquire) && stop_rx.try_recv().is_ok());
         let (p_ms, o_ms) = renew_timings(Duration::from_millis(600));
         assert_eq!((p_ms.as_millis(), o_ms.as_millis()), (200, 120));
         assert_eq!(renew_timings(Duration::from_secs(60)).1.as_secs(), 5);
