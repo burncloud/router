@@ -339,13 +339,15 @@ async fn pg_settle_tx(
     )
     .bind(acct.0.as_str())
     .bind(pg_currency_code(cur))
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|_| ErrorCode::Storage)?;
     let Some(bal_row) = bal_row else {
         return Err(ErrorCode::Storage);
     };
-    let avail: i64 = bal_row.try_get("available").map_err(|_| ErrorCode::Storage)?;
+    let avail: i64 = bal_row
+        .try_get("available")
+        .map_err(|_| ErrorCode::Storage)?;
     let held_i64: i64 = bal_row.try_get("held").map_err(|_| ErrorCode::Storage)?;
     let balance = WalletSnapshot {
         available: SignedMoney {
