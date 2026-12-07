@@ -132,6 +132,9 @@ fn short_hex(input: &str) -> String {
     }
     out
 }
+fn renew_timings(ttl: Duration) -> (Duration, Duration) {
+    (ttl / 3, (ttl / 5).min(Duration::from_secs(5)))
+}
 fn conn_err(err: sqlx::Error) -> BillingError {
     BillingError::Connect(err)
 }
@@ -411,8 +414,10 @@ impl InstanceLock {
         ttl: Duration,
     ) -> Result<Option<Self>, BillingError> {
         let ttl = ttl.max(Duration::from_millis(300));
-        let op_limit = (ttl / 5).min(Duration::from_secs(5));
-        let pool = sqlx::PgPool::connect(database_url).await.map_err(conn_err)?;
+        let (_, op_limit) = renew_timings(ttl);
+        let pool = sqlx::PgPool::connect(database_url)
+            .await
+            .map_err(conn_err)?;
         let schema: String = sqlx::query_scalar("SELECT current_schema()")
             .fetch_one(&pool)
             .await
@@ -428,16 +433,11 @@ impl InstanceLock {
         );
         let app_name = format!("{prefix}{holder}");
         let deadline = Instant::now() + ttl.saturating_sub(op_limit);
-        match acquire_in_tx(&pool, xact_key, (&holder, &prefix, &app_name), ttl).await {
-            Ok(true) => {}
-            Ok(false) => {
-                pool.close().await;
-                return Ok(None);
-            }
-            Err(err) => {
-                pool.close().await;
-                return Err(err);
-            }
+        let ids = (holder.as_str(), prefix.as_str(), app_name.as_str());
+        let acquired = acquire_in_tx(&pool, xact_key, ids, ttl).await;
+        if !matches!(acquired, Ok(true)) {
+            pool.close().await;
+            return acquired.map(|_| None);
         }
         let guard = LeaseGuard::new(deadline);
         let (lost_tx, lost_rx) = watch::channel(false);
@@ -466,11 +466,6 @@ impl InstanceLock {
             stop_tx: Some(stop_tx),
             renew_task: Some(renew_task),
         }))
-    }
-    /// 判断本实例当前是否仍持有有效租约。
-    #[must_use]
-    pub fn is_alive(&self) -> bool {
-        self.guard.is_valid()
     }
     /// 返回共享的本地租约有效性围栏句柄。
     #[must_use]
@@ -618,7 +613,7 @@ struct LeaseKeeper {
     lost_tx: watch::Sender<bool>,
 }
 fn spawn_renew_loop(k: LeaseKeeper, mut stop: oneshot::Receiver<()>) -> JoinHandle<()> {
-    let period = k.ttl / 3;
+    let (period, _) = renew_timings(k.ttl);
     tokio::spawn(async move {
         let mut lost = false;
         loop {
@@ -989,8 +984,8 @@ mod tests {
     use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
 
     use super::{
-        dispatch_alert, fence_term_ms, is_overdue_24h, record_outcome, schema_lock_key, short_hex,
-        stmt_timeout_ms, ActiveHolds, HoldOutcome, LeaseGuard,
+        dispatch_alert, fence_term_ms, is_overdue_24h, record_outcome, renew_timings,
+        schema_lock_key, short_hex, stmt_timeout_ms, ActiveHolds, HoldOutcome, LeaseGuard,
     };
     #[derive(Default)]
     struct Sink(Mutex<Vec<HoldExpiredReleased>>, Mutex<Vec<Fault>>);
@@ -1026,9 +1021,11 @@ mod tests {
     }
     #[test]
     fn active_holds_refcount_and_dispatch_alert_cover_all_variants() {
+        let (p_ms, o_ms) = renew_timings(Duration::from_millis(600));
+        assert_eq!((p_ms.as_millis(), o_ms.as_millis()), (200, 120));
+        assert_eq!(renew_timings(Duration::from_secs(60)).1.as_secs(), 5);
         assert_ne!(schema_lock_key("s1"), schema_lock_key("s2"));
-        assert_eq!(short_hex("a").len(), 16);
-        assert_ne!(short_hex("a"), short_hex("b"));
+        assert!(short_hex("a").len() == 16 && short_hex("a") != short_hex("b"));
         let active = ActiveHolds::default();
         let (acct, req) = (AccountId("a".into()), RequestId("r".into()));
         assert!(!active.contains(&acct, &req));

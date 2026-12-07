@@ -1155,8 +1155,7 @@ async fn check_concurrent_settle_and_balance_reset(
         .map_err(|e| format!("{e:?}"))?;
     let mut race_wire = sample_hold(&h_race.0, "r-race");
     race_wire.amount = usd_wire(100);
-    let lock_sql =
-        "SELECT 1 FROM holds WHERE account = 'alice' AND request = 'r-race' FOR UPDATE";
+    let lock_sql = "SELECT 1 FROM holds WHERE account = 'alice' AND request = 'r-race' FOR UPDATE";
     let mut blocker = pool.begin().await?;
     let _: (i32,) = sqlx::query_as(lock_sql).fetch_one(&mut *blocker).await?;
     let q = QuoteWire::Priced(usd_wire(5_000_000_800));
