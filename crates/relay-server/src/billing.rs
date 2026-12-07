@@ -133,6 +133,9 @@ fn short_hex(input: &str) -> String {
 fn ddl_lock_key(xact_key: i64) -> i64 {
     xact_key.wrapping_add(1)
 }
+fn lease_ok(held: bool, local: bool) -> bool {
+    held && local
+}
 fn renew_timings(ttl: Duration) -> (Duration, Duration) {
     (ttl / 3, (ttl / 5).min(Duration::from_secs(5)))
 }
@@ -539,7 +542,7 @@ impl InstanceLock {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(pool.clone());
-        if !held || !self.guard.is_valid() {
+        if !lease_ok(held, self.guard.is_valid()) {
             pool.close().await;
             return Err(BillingError::Connect(sqlx::Error::PoolClosed));
         }
@@ -966,7 +969,7 @@ mod tests {
 
     use super::{
         ddl_lock_key, dispatch_alert, fence_safe_at, fence_term_ms, is_before, is_overdue_24h,
-        record_outcome, renew_timings, retry_pause, schema_lock_key, short_hex,
+        lease_ok, record_outcome, renew_timings, retry_pause, schema_lock_key, short_hex,
         should_wait_fence_fallback, stmt_timeout_ms, take_pools, ActiveHolds, HoldOutcome,
         InstanceLock, LeaseGuard,
     };
@@ -1018,6 +1021,7 @@ mod tests {
         let pools = Arc::new(Mutex::new(vec![pool.clone()]));
         assert!(take_pools(&pools).len() == 1 && take_pools(&pools).is_empty());
         assert_ne!(ddl_lock_key(7), 7);
+        assert!(lease_ok(true, true) && !lease_ok(true, false) && !lease_ok(false, true));
         let g2 = LeaseGuard::new(now + Duration::from_secs(5));
         let lock = InstanceLock {
             pool,
