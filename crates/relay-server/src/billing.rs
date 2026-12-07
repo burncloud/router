@@ -333,17 +333,15 @@ impl InstanceLock {
         let opts = sqlx::postgres::PgConnectOptions::from_str(&self.database_url)
             .map(|o| o.application_name(&self.app_name))
             .map_err(conn_err)?;
-        let alive = Arc::clone(&self.alive);
+        let (a_acq, a_conn) = (Arc::clone(&self.alive), Arc::clone(&self.alive));
         let pool = sqlx::postgres::PgPoolOptions::new()
             .before_acquire(move |_, _| {
-                let ok = alive.load(Ordering::Acquire);
-                Box::pin(async move {
-                    if ok {
-                        Ok(true)
-                    } else {
-                        Err(sqlx::Error::PoolClosed)
-                    }
-                })
+                let ok = a_acq.load(Ordering::Acquire);
+                Box::pin(async move { ok.then_some(true).ok_or(sqlx::Error::PoolClosed) })
+            })
+            .after_connect(move |_, _| {
+                let ok = a_conn.load(Ordering::Acquire);
+                Box::pin(async move { ok.then_some(()).ok_or(sqlx::Error::PoolClosed) })
             })
             .connect_with(opts)
             .await
