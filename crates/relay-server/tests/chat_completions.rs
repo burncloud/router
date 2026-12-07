@@ -522,9 +522,11 @@ async fn check_mid_settle_lease_loss(
     let fenced = ok(FencedWallet::connect(&lock, scoped).await)?;
     let (active, pending) = (ActiveHolds::default(), PendingSettlements::default());
     let pw = PersistingWallet::new_fenced(&fenced, active, pending);
+    let w5 = fenced.wallet();
+    ok(w5.credit(acct, &CreditId("fc-mid".into()), one).await)?;
     let r_mid = RequestId("r-mid".into());
     let h_mid = ok(pw.hold(acct, &r_mid, key, None, one).await)?;
-    let bal_before = ok(fenced.wallet().balance(acct, Currency::Usd).await)?.minor_units;
+    let bal_before = ok(w5.balance(acct, Currency::Usd).await)?.minor_units;
     let mut locker = PgConnection::connect(scoped).await?;
     let locker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut locker)
@@ -561,7 +563,7 @@ async fn check_mid_settle_lease_loss(
     assert_eq!(bal_after, bal_before);
     let ctx = ok(w_chk.hold_settlement_context(acct, &r_mid).await)?.ok_or("mid-ctx")?;
     assert_eq!(ctx.resolved_amount, Some(one));
-    drop((pw, fenced, w_chk));
+    drop((w5, pw, fenced, w_chk));
     lock_chk.release().await;
     Ok(())
 }
