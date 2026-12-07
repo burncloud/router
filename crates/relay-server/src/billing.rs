@@ -133,6 +133,9 @@ fn short_hex(input: &str) -> String {
 fn ddl_lock_key(xact_key: i64) -> i64 {
     xact_key.wrapping_add(1)
 }
+fn lease_ok(held: bool, local: bool) -> bool {
+    held && local
+}
 fn renew_timings(ttl: Duration) -> (Duration, Duration) {
     (ttl / 3, (ttl / 5).min(Duration::from_secs(5)))
 }
@@ -354,7 +357,7 @@ impl InstanceLock {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(pool.clone());
-        if !held || !self.alive.load(Ordering::Acquire) {
+        if !lease_ok(held, self.alive.load(Ordering::Acquire)) {
             pool.close().await;
             return Err(BillingError::Connect(sqlx::Error::PoolClosed));
         }
@@ -732,7 +735,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        ddl_lock_key, dispatch_alert, is_overdue_24h, record_outcome, renew_timings,
+        ddl_lock_key, dispatch_alert, is_overdue_24h, lease_ok, record_outcome, renew_timings,
         schema_lock_key, short_hex, take_pools, ActiveHolds, HoldOutcome, InstanceLock,
     };
     #[derive(Default)]
@@ -762,6 +765,7 @@ mod tests {
         let pools = Arc::new(Mutex::new(vec![pool.clone()]));
         assert!(take_pools(&pools).len() == 1 && take_pools(&pools).is_empty());
         assert_ne!(ddl_lock_key(7), 7);
+        assert!(lease_ok(true, true) && !lease_ok(true, false) && !lease_ok(false, true));
         let lock = InstanceLock {
             pool,
             database_url: String::new(),

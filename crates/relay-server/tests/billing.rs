@@ -599,7 +599,8 @@ async fn drive_scanner_and_release(
     let (c0, c1) = (ManualClock::new(now), ManualClock::new(now));
     let (l0, l1) = (ScanLog::default(), ScanLog::default());
     let ready = std::future::ready(());
-    let s0 = spawn_hold_scanner(fenced.clone(), active.clone(), c0, l0, Duration::ZERO, ready);
+    let (f0, a0, z) = (fenced.clone(), active.clone(), Duration::ZERO);
+    let s0 = spawn_hold_scanner(f0, a0, c0, l0, z, ready);
     ok(ok(timeout(Duration::from_secs(5), s0).await));
     assert_eq!(hold_state(pool, acct, r_od).await, "open");
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
