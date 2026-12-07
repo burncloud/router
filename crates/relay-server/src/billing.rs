@@ -344,12 +344,14 @@ impl LeaseGuard {
 pub struct FencedWallet<C = SystemClock> {
     wallet: Arc<PostgresWallet<C>>,
     pool: sqlx::PgPool,
+    lease: LeaseGuard,
 }
 impl<C> Clone for FencedWallet<C> {
     fn clone(&self) -> Self {
         Self {
             wallet: Arc::clone(&self.wallet),
             pool: self.pool.clone(),
+            lease: self.lease.clone(),
         }
     }
 }
@@ -363,6 +365,11 @@ impl<C> FencedWallet<C> {
     #[must_use]
     pub fn wallet(&self) -> Arc<PostgresWallet<C>> {
         Arc::clone(&self.wallet)
+    }
+    /// 返回与本钱包连接池绑定同一租约的本地围栏句柄。
+    #[must_use]
+    pub fn lease(&self) -> LeaseGuard {
+        self.lease.clone()
     }
     pub(crate) fn pool(&self) -> &sqlx::PgPool {
         &self.pool
@@ -540,6 +547,7 @@ impl InstanceLock {
         Ok(FencedWallet {
             wallet: Arc::new(PostgresWallet::new(pool.clone(), clock)),
             pool,
+            lease: self.guard.clone(),
         })
     }
     /// 主动在显式事务内续约一次；仅在更新成功、未超时且本地围栏仍有效时提交。

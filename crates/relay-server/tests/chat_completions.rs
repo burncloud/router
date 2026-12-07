@@ -380,7 +380,9 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         assert_eq!(format!("{guard1:?}"), "LeaseGuard(..)");
         assert!(guard1.is_valid() && lock1.renew().await);
         assert!(ok(InstanceLock::try_acquire(&scoped, long_ttl).await)?.is_none());
-        let w1 = ok(lock1.connect_wallet().await)?.wallet();
+        let fenced1 = ok(lock1.connect_wallet().await)?;
+        assert!(fenced1.lease().is_valid());
+        let w1 = fenced1.wallet();
         let opts1 = ok(lock1.connect_options())?;
         let mut inflight = PgConnection::connect_with(&opts1).await?;
         let mut trigger_tx = PgConnection::connect_with(&opts1).await?;
