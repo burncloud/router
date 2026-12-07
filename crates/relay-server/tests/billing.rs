@@ -484,12 +484,11 @@ impl Report for ScanLog {
 #[tokio::test]
 async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let Some(url) = database_url() else { return };
-    let (t0, hour) = (1_000_u64, 3_600_000_u64);
+    let (t0, hour, ttl) = (1_000_u64, 3_600_000_u64, Duration::from_secs(30));
     let (schema, pool) = schema_pool(&url).await;
     let sname = schema.schema.as_ref().expect("schema").0.clone();
     let sep = if url.contains('?') { '&' } else { '?' };
     let scoped = format!("{url}{sep}options=-c%20search_path%3D{sname}");
-    let ttl = Duration::from_secs(30);
     let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock acquired");
     assert!(ok(InstanceLock::try_acquire(&scoped, ttl).await).is_none());
     let fenced = ok(lock
@@ -554,7 +553,8 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     ok(wallet
         .credit(&acct, &CreditId("sc-2".into()), usd(6_000_000_000))
         .await);
-    let ids = (scoped.as_str(), &acct, &r_od, UnixMillis(t0 + 26 * hour), ttl);
+    let s = scoped.as_str();
+    let ids = (s, &acct, &r_od, UnixMillis(t0 + 26 * hour), ttl);
     drive_scanner_and_release(fenced, lock, active, &pool, ids).await;
     schema.cleanup().await;
 }
