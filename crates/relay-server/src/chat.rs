@@ -1,7 +1,8 @@
 //! `OpenAI` `POST /v1/chat/completions` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::future::{ready, Future};
@@ -11,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ::billing::errors::{BillingRejection, WalletError};
+use ::billing::errors::WalletError;
 use ::billing::model::{
     DiscountVersionId, HoldId, KeyCap, ModelUsage, OfficialPriceVersionId, PendingHold,
     PricingBasis, SellingPriceVersion, SellingPriceVersionId, TokenPrices,
@@ -37,7 +38,7 @@ use relay_gateway::{
 use relay_gateway::{ReplyBody, Report, RequestIds, Services, Shortfall, Spawn};
 use relay_http::HttpUpstream;
 use relay_openai::{OpenAiChat, PrepareError};
-use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
+use runtime::events::{HoldExpiredReleased, SettlementCapped, UsageUnreadable};
 use runtime::{errors::Rejection, model::Reply};
 use serde::Serialize;
 use supply::ports::Listings;
@@ -133,7 +134,7 @@ impl<W: Write + Send + 'static> Report for JsonReport<W> {
         emit_json!(self; "event": "hold_expired_released", "hold_id": e.hold.0, "request": e.request.0, "account": e.account.0, "held": e.held.minor_units, "created_at": e.created_at.0, "released_at": e.released_at.0);
     }
 }
-struct ActiveGuard {
+pub(crate) struct ActiveGuard {
     active: ActiveHolds,
     key: Option<(AccountId, RequestId)>,
 }
@@ -144,8 +145,19 @@ impl Drop for ActiveGuard {
         }
     }
 }
-/// 在钱包端口外层登记/清理进程内处理中的冻结，避免扫描器与管理接口误释活跃请求。
-pub struct TrackedWallet<W> {
+tokio::task_local! {
+    static PENDING_HOLD: RefCell<Option<ActiveGuard>>;
+}
+pub(crate) async fn scope_active_hold<F: Future>(future: F) -> F::Output {
+    PENDING_HOLD.scope(RefCell::new(None), future).await
+}
+pub(crate) fn take_pending_hold_guard() -> Option<ActiveGuard> {
+    PENDING_HOLD
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten()
+}
+pub(crate) struct TrackedWallet<W> {
     wallet: Arc<W>,
     active: ActiveHolds,
 }
@@ -163,9 +175,8 @@ impl<W> fmt::Debug for TrackedWallet<W> {
     }
 }
 impl<W> TrackedWallet<W> {
-    /// 用共享的活跃冻结集合包装底层钱包。
     #[must_use]
-    pub const fn new(wallet: Arc<W>, active: ActiveHolds) -> Self {
+    pub(crate) const fn new(wallet: Arc<W>, active: ActiveHolds) -> Self {
         Self { wallet, active }
     }
 }
@@ -173,124 +184,66 @@ impl<W: Wallet + Send + Sync> Wallet for TrackedWallet<W> {
     type Error = W::Error;
     async fn balance(
         &self,
-        a: &AccountId,
-        c: Currency,
+        acct: &AccountId,
+        cur: Currency,
     ) -> Result<SignedMoney, WalletError<Self::Error>> {
-        self.wallet.balance(a, c).await
+        self.wallet.balance(acct, cur).await
     }
     async fn hold(
         &self,
-        a: &AccountId,
-        r: &RequestId,
-        k: &KeyId,
+        acct: &AccountId,
+        req: &RequestId,
+        key: &KeyId,
         cap: Option<KeyCap>,
         amt: Money,
     ) -> Result<HoldId, WalletError<Self::Error>> {
-        self.active.insert(a.clone(), r.clone());
-        let mut guard = ActiveGuard {
+        self.active.insert(acct.clone(), req.clone());
+        let guard = ActiveGuard {
             active: self.active.clone(),
-            key: Some((a.clone(), r.clone())),
+            key: Some((acct.clone(), req.clone())),
         };
-        let id = self.wallet.hold(a, r, k, cap, amt).await?;
-        guard.key = None;
+        let id = self.wallet.hold(acct, req, key, cap, amt).await?;
+        let _ = PENDING_HOLD.try_with(|slot| *slot.borrow_mut() = Some(guard));
         Ok(id)
     }
     async fn settle(
         &self,
-        a: &AccountId,
-        r: &RequestId,
-        h: &HoldId,
+        acct: &AccountId,
+        req: &RequestId,
+        hold: &HoldId,
         amt: Money,
-        b: &PricingBasis,
+        basis: &PricingBasis,
     ) -> Result<(), WalletError<Self::Error>> {
-        let res = self.wallet.settle(a, r, h, amt, b).await;
-        if matches!(
-            res,
-            Ok(())
-                | Err(WalletError::Rejected(
-                    BillingRejection::AlreadySettled | BillingRejection::AlreadyReleased
-                ))
-        ) {
-            self.active.remove(a, r);
-        }
-        res
+        self.wallet.settle(acct, req, hold, amt, basis).await
     }
     async fn release(
         &self,
-        a: &AccountId,
-        r: &RequestId,
-        h: &HoldId,
+        acct: &AccountId,
+        req: &RequestId,
+        hold: &HoldId,
     ) -> Result<(), WalletError<Self::Error>> {
-        let res = self.wallet.release(a, r, h).await;
-        if matches!(
-            res,
-            Ok(())
-                | Err(WalletError::Rejected(
-                    BillingRejection::AlreadySettled | BillingRejection::AlreadyReleased
-                ))
-        ) {
-            self.active.remove(a, r);
-        }
-        res
+        self.wallet.release(acct, req, hold).await
     }
-    async fn held(&self, a: &AccountId, r: &RequestId) -> Result<Money, WalletError<Self::Error>> {
-        self.wallet.held(a, r).await
+    async fn held(
+        &self,
+        acct: &AccountId,
+        req: &RequestId,
+    ) -> Result<Money, WalletError<Self::Error>> {
+        self.wallet.held(acct, req).await
     }
     async fn spent(
         &self,
-        k: &KeyId,
-        c: Currency,
-        s: UnixMillis,
+        key: &KeyId,
+        cur: Currency,
+        since: UnixMillis,
     ) -> Result<Money, WalletError<Self::Error>> {
-        self.wallet.spent(k, c, s).await
+        self.wallet.spent(key, cur, since).await
     }
     async fn open_holds_created_before(
         &self,
-        c: UnixMillis,
+        cutoff: UnixMillis,
     ) -> Result<Vec<PendingHold>, WalletError<Self::Error>> {
-        self.wallet.open_holds_created_before(c).await
-    }
-}
-/// 在报告端口外层清理已转入挂起或终止态的活跃冻结登记。
-#[derive(Debug, Clone)]
-pub struct TrackedReport<R> {
-    inner: R,
-    active: ActiveHolds,
-}
-impl<R> TrackedReport<R> {
-    /// 用共享的活跃冻结集合包装底层报告端口。
-    #[must_use]
-    pub const fn new(inner: R, active: ActiveHolds) -> Self {
-        Self { inner, active }
-    }
-}
-impl<R: Report> Report for TrackedReport<R> {
-    fn usage_unreadable(&self, e: &UsageUnreadable) {
-        self.active.remove(&e.account, &e.request);
-        self.inner.usage_unreadable(e);
-    }
-    fn usage_unreadable_ratio(&self, e: &relay_gateway::UsageUnreadableRatio) {
-        self.inner.usage_unreadable_ratio(e);
-    }
-    fn settlement_capped(&self, e: &SettlementCapped, s: Shortfall) {
-        self.inner.settlement_capped(e, s);
-    }
-    fn meter_failed(&self, e: &MeterFailed) {
-        self.inner.meter_failed(e);
-    }
-    fn channel_failed(&self, e: &ChannelFailed) {
-        self.inner.channel_failed(e);
-    }
-    fn fault(&self, e: &Fault) {
-        if let (Stage::Settle | Stage::Release, Some(a), Some(r)) =
-            (e.stage, &e.account, &e.request)
-        {
-            self.active.remove(a, r);
-        }
-        self.inner.fault(e);
-    }
-    fn hold_expired_released(&self, e: &HoldExpiredReleased) {
-        self.inner.hold_expired_released(e);
+        self.wallet.open_holds_created_before(cutoff).await
     }
 }
 /// 基于配置表的 USD 整数最小单位（`10^-9`）内存价格源。
@@ -389,7 +342,11 @@ impl PriceSource for StaticPrices {
 pub struct TokioSpawn;
 impl Spawn for TokioSpawn {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
-        drop(tokio::spawn(task));
+        let hold = take_pending_hold_guard();
+        drop(tokio::spawn(async move {
+            let _hold = hold;
+            task.await;
+        }));
     }
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(duration)
@@ -513,22 +470,9 @@ impl<L, P, R> ChatServices<L, P, R> {
     #[must_use]
     pub fn with_active_holds(self, active: ActiveHolds) -> TrackedChatServices<L, P, R> {
         let pending = PendingSettlements::default();
-        let wallet = PersistingWallet::new(Arc::clone(&self.wallet), active.clone(), pending);
-        let inner = ChatServices {
-            keys: self.keys,
-            limiter: self.limiter,
-            adapter: self.adapter,
-            upstream: self.upstream,
-            prices: self.prices,
-            wallet: self.wallet,
-            ids: self.ids,
-            report: TrackedReport::new(self.report, active),
-            config: self.config,
-            listings: self.listings,
-            customer_types: self.customer_types,
-        };
+        let wallet = PersistingWallet::new(Arc::clone(&self.wallet), active, pending);
         TrackedChatServices {
-            inner,
+            inner: self,
             wallet,
             tasks: ActiveTasks::default(),
         }
@@ -536,27 +480,15 @@ impl<L, P, R> ChatServices<L, P, R> {
     /// 启用受单实例租约围栏保护的活跃冻结追踪与待补结持久化，确保连接池会话围栏与写前校验共用同一 [`FencedWallet`]。
     #[must_use]
     pub fn with_fenced_holds(
-        self,
+        mut self,
         fenced: &FencedWallet,
         active: ActiveHolds,
     ) -> TrackedChatServices<L, P, R> {
         let pending = PendingSettlements::default();
-        let wallet = PersistingWallet::new_fenced(fenced, active.clone(), pending);
-        let inner = ChatServices {
-            keys: self.keys,
-            limiter: self.limiter,
-            adapter: self.adapter,
-            upstream: self.upstream,
-            prices: self.prices,
-            wallet: fenced.wallet(),
-            ids: self.ids,
-            report: TrackedReport::new(self.report, active),
-            config: self.config,
-            listings: self.listings,
-            customer_types: self.customer_types,
-        };
+        let wallet = PersistingWallet::new_fenced(fenced, active, pending);
+        self.wallet = fenced.wallet();
         TrackedChatServices {
-            inner,
+            inner: self,
             wallet,
             tasks: ActiveTasks::default(),
         }
@@ -628,6 +560,7 @@ impl ActiveTasks {
 }
 impl Spawn for ActiveTasks {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, future: F) {
+        let hold = take_pending_hold_guard();
         let mut tbl = self.lock();
         if tbl.closed {
             return;
@@ -638,6 +571,7 @@ impl Spawn for ActiveTasks {
             id,
         };
         let handle = tokio::spawn(async move {
+            let _hold = hold;
             let _guard = guard;
             future.await;
         });
@@ -649,10 +583,17 @@ impl Spawn for ActiveTasks {
 }
 type PgWOut<T> = Result<T, WalletError<PostgresError>>;
 type PendingKey = (AccountId, RequestId, HoldId);
+const MAX_REJECTED_HISTORY: usize = 256;
+fn push_bounded<T>(buf: &mut VecDeque<T>, item: T, cap: usize) {
+    if buf.len() >= cap {
+        buf.pop_front();
+    }
+    buf.push_back(item);
+}
 #[derive(Default)]
 struct PendingState {
     entries: HashMap<PendingKey, (Money, PricingBasis)>,
-    rejected: Vec<UnflushedSettlement>,
+    rejected: VecDeque<UnflushedSettlement>,
 }
 /// 停机时未能落库或被永久拒绝的单笔已知结算摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -699,9 +640,8 @@ impl PendingSettlements {
         }
     }
     fn clear_matching(&self, active: &ActiveHolds, a: &AccountId, r: &RequestId, h: &HoldId) {
-        let mut guard = self.lock();
         let key = (a.clone(), r.clone(), h.clone());
-        if guard.entries.remove(&key).is_some() {
+        if self.lock().entries.remove(&key).is_some() {
             active.remove(a, r);
         }
     }
@@ -713,9 +653,10 @@ impl PendingSettlements {
         rej: BillingRejection,
     ) -> Option<UnflushedSettlement> {
         let mut guard = self.lock();
-        if guard.entries.remove(key).is_some() {
-            active.remove(&key.0, &key.1);
+        if guard.entries.remove(key).is_none() {
+            return None;
         }
+        active.remove(&key.0, &key.1);
         if matches!(rej, BillingRejection::AlreadySettled) {
             return None;
         }
@@ -726,14 +667,14 @@ impl PendingSettlements {
             amount: amt,
             reason: format!("{rej:?}"),
         };
-        guard.rejected.push(item.clone());
+        push_bounded(&mut guard.rejected, item.clone(), MAX_REJECTED_HISTORY);
         Some(item)
     }
     /// 返回当前尚未落库以及已因永久拒绝（如 `AlreadyReleased`）放弃重试的全部记录摘要。
     #[must_use]
     pub fn unflushed(&self) -> Vec<UnflushedSettlement> {
         let guard = self.lock();
-        let mut out = guard.rejected.clone();
+        let mut out: Vec<_> = guard.rejected.iter().cloned().collect();
         for ((a, r, h), (amt, _)) in &guard.entries {
             out.push(UnflushedSettlement {
                 account: a.clone(),
@@ -767,8 +708,7 @@ impl PendingSettlements {
                 Ok(_) => self.clear_matching(active, &a, &r, &h),
                 Err(WalletError::Storage(_)) => {}
                 Err(WalletError::Rejected(rej)) => {
-                    let key = (a, r, h);
-                    if let Some(item) = self.on_rejected(active, &key, amt, rej) {
+                    if let Some(item) = self.on_rejected(active, &(a, r, h), amt, rej) {
                         if let Some(tx) = notify {
                             let _ = tx.send(item);
                         }
@@ -830,7 +770,7 @@ impl FencedWallet {
     ///
     /// 连接字符串无效、建连校验失败或迁移失败时返回 [`BillingError`]。
     pub async fn connect(lock: &InstanceLock, database_url: &str) -> Result<Self, BillingError> {
-        let wallet = Arc::new(lock.connect_wallet(database_url).await?);
+        let wallet = lock.connect_wallet(database_url).await?.wallet();
         Ok(Self {
             wallet,
             lease: lock.guard(),
@@ -864,14 +804,7 @@ impl PersistingWallet {
         active: ActiveHolds,
         pending: PendingSettlements,
     ) -> Self {
-        let tracked = TrackedWallet::new(Arc::clone(&raw), active.clone());
-        Self {
-            raw,
-            tracked,
-            active,
-            pending,
-            lease: None,
-        }
+        Self::build(raw, active, pending, None)
     }
     /// 由受单实例租约围栏保护的 [`FencedWallet`] 构造包装器，保证连接池与两段结算写前校验绑定同一租约。
     #[must_use]
@@ -880,14 +813,21 @@ impl PersistingWallet {
         active: ActiveHolds,
         pending: PendingSettlements,
     ) -> Self {
-        let raw = fenced.wallet();
+        Self::build(fenced.wallet(), active, pending, Some(fenced.lease()))
+    }
+    fn build(
+        raw: Arc<PostgresWallet<SystemClock>>,
+        active: ActiveHolds,
+        pending: PendingSettlements,
+        lease: Option<LeaseGuard>,
+    ) -> Self {
         let tracked = TrackedWallet::new(Arc::clone(&raw), active.clone());
         Self {
             raw,
             tracked,
             active,
             pending,
-            lease: Some(fenced.lease()),
+            lease,
         }
     }
     /// 返回共享的待落库结算上下文缓冲句柄。
@@ -974,7 +914,7 @@ impl Wallet for PersistingWallet {
 }
 /// 在 [`ChatServices`] 外层启用活跃冻结追踪、待补结持久化与后台任务排空的服务集合。
 pub struct TrackedChatServices<L, P, R> {
-    inner: ChatServices<L, P, TrackedReport<R>>,
+    inner: ChatServices<L, P, R>,
     wallet: PersistingWallet,
     tasks: ActiveTasks,
 }
@@ -1010,7 +950,7 @@ where
     type Clock = SystemClock;
     type Spawn = ActiveTasks;
     type Ids = AtomicRequestIds;
-    type Report = TrackedReport<R>;
+    type Report = R;
     crate::chat::svc_ref!(self;
         keys -> Self::Keys : &self.inner.keys;
         limiter -> Self::Limiter : &self.inner.limiter;
@@ -1156,7 +1096,9 @@ where
             }
         }
     }
-    match runtime::ports::Gateway::handle(gateway, key, idem, &body).await {
+    let outcome =
+        scope_active_hold(runtime::ports::Gateway::handle(gateway, key, idem, &body)).await;
+    match outcome {
         Ok(reply) => reply_resp(reply),
         Err(error) => {
             let (s, c, p) = error_mapping(&error);
@@ -1312,10 +1254,13 @@ mod tests {
 
     use crate::billing::ActiveHolds;
 
-    use super::{err_resp, error_mapping, error_type, idempotency_header, request_model};
+    use super::{
+        err_resp, error_mapping, error_type, idempotency_header, push_bounded, request_model,
+        scope_active_hold, take_pending_hold_guard,
+    };
     use super::{
         ActiveTasks, AtomicRequestIds, JsonReport, NoLimitReport, StaticPrices, StderrReport,
-        TokioSpawn, TrackedReport, TrackedWallet,
+        TokioSpawn, TrackedWallet,
     };
 
     const AUTH: &str = "authentication_error";
@@ -1545,118 +1490,181 @@ mod tests {
         assert_eq!(missing.version().selling.input.minor_units, 0);
         assert!(missing.price(&usage).is_ok());
     }
+    #[tokio::test]
+    async fn tracked_wallet_transfers_active_guard_and_clears_on_panic_or_cancel() {
+        use ::billing::ports::Funding;
+        use billing_memory::{ManualClock, MemoryWallet};
+        let raw = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10))));
+        let active = ActiveHolds::default();
+        let tw = TrackedWallet::new(Arc::clone(&raw), active.clone());
+        assert_eq!(format!("{:?}", tw.clone()), "TrackedWallet(..)");
+        let (acct, key) = (AccountId("a".into()), KeyId("k".into()));
+        let usd = |minor_units| Money {
+            currency: Currency::Usd,
+            minor_units,
+        };
+        raw.open_account(&acct, Currency::Usd).await.unwrap();
+        let cid = kernel::model::CreditId("c1".into());
+        raw.credit(&acct, &cid, usd(200)).await.unwrap();
+        let bal = tw.balance(&acct, Currency::Usd).await.unwrap().minor_units;
+        assert_eq!(bal, 200);
+        let req = |s: &str| RequestId(s.into());
+        let (rf, run, rdrop, rpan, rabt) = (req("f"), req("u"), req("d"), req("p"), req("a"));
+        assert!(tw.hold(&acct, &rf, &key, None, usd(500)).await.is_err());
+        assert!(!active.contains(&acct, &rf));
+        let hu = tw.hold(&acct, &run, &key, None, usd(10)).await.unwrap();
+        assert!(!active.contains(&acct, &run));
+        assert!(tw.release(&acct, &run, &hu).await.is_ok());
+        scope_active_hold(async {
+            let _ = tw.hold(&acct, &rdrop, &key, None, usd(20)).await.unwrap();
+            assert!(active.contains(&acct, &rdrop));
+        })
+        .await;
+        assert!(!active.contains(&acct, &rdrop));
+        let (tx_p, rx_p) = tokio::sync::oneshot::channel::<()>();
+        scope_active_hold(async {
+            let _ = tw.hold(&acct, &rpan, &key, None, usd(30)).await.unwrap();
+            assert!(active.contains(&acct, &rpan));
+            TokioSpawn.spawn(async move {
+                let _ = rx_p.await;
+                panic!("simulated task panic after hold");
+            });
+        })
+        .await;
+        assert!(active.contains(&acct, &rpan));
+        let _ = tx_p.send(());
+        for _ in 0..50 {
+            if !active.contains(&acct, &rpan) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!active.contains(&acct, &rpan));
+        let abort_task = scope_active_hold(async {
+            let h = tw.hold(&acct, &rabt, &key, None, usd(40)).await.unwrap();
+            assert_eq!(tw.held(&acct, &rabt).await.unwrap(), usd(40));
+            let spent = tw.spent(&key, Currency::Usd, UnixMillis(0)).await;
+            let open = tw.open_holds_created_before(UnixMillis(100)).await;
+            assert_eq!((spent.unwrap(), open.unwrap().len()), (usd(90), 3));
+            let guard = take_pending_hold_guard();
+            assert!(guard.is_some());
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            });
+            let tp = TokenPrices {
+                input: usd(1),
+                cached_input: usd(1),
+                output: usd(1),
+            };
+            let basis = PricingBasis {
+                channel: ChannelId("ch".into()),
+                model: ModelId("m".into()),
+                price: SellingPriceVersionId("p".into()),
+                cost: tp,
+                selling: tp,
+                customer: CustomerType::Stable,
+                at: UnixMillis(10),
+            };
+            assert!(tw.settle(&acct, &rabt, &h, usd(20), &basis).await.is_ok());
+            task
+        })
+        .await;
+        assert!(active.contains(&acct, &rabt));
+        abort_task.abort();
+        let _ = abort_task.await;
+        assert!(!active.contains(&acct, &rabt));
+    }
     #[derive(Default, Clone)]
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
     impl Write for SharedBuf {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend_from_slice(buf);
+            let mut dst = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            dst.extend_from_slice(buf);
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    fn report_event_names(buf: &SharedBuf) -> Vec<String> {
-        let raw_bytes = buf.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let raw = String::from_utf8(raw_bytes).unwrap();
-        raw.lines()
-            .map(|l| {
-                let v: serde_json::Value = serde_json::from_str(l).unwrap();
-                v["event"].as_str().unwrap().to_owned()
-            })
-            .collect()
-    }
     #[test]
-    fn json_and_tracked_reports_emit_all_events_and_clear_active_holds() {
+    fn json_report_emits_all_events() {
         let buf = SharedBuf::default();
-        let active = ActiveHolds::default();
-        let json = JsonReport::with_writer(buf.clone());
-        let cloned = json.clone();
-        assert_eq!(format!("{cloned:?}"), "JsonReport(..)");
+        let rep = JsonReport::with_writer(buf.clone());
+        assert_eq!(format!("{:?}", rep.clone()), "JsonReport(..)");
         assert_eq!(format!("{:?}", StderrReport::stderr()), "JsonReport(..)");
-        let report = TrackedReport::new(json, active.clone());
-        let (acct, key) = (AccountId("a".into()), KeyId("k".into()));
-        let usd = |minor_units| Money {
-            currency: Currency::Usd,
-            minor_units,
-        };
-        let (r_unr, r_set, r_rel, r_hold) = (
-            RequestId("r-unr".into()),
-            RequestId("r-set".into()),
-            RequestId("r-rel".into()),
-            RequestId("r-hold".into()),
+        let (acct, key, req) = (
+            AccountId("a".into()),
+            KeyId("k".into()),
+            RequestId("r".into()),
         );
-        for req in [&r_unr, &r_set, &r_rel, &r_hold] {
-            active.insert(acct.clone(), req.clone());
-        }
-        report.usage_unreadable(&UsageUnreadable {
-            request: r_unr.clone(),
+        let held = Money {
+            currency: Currency::Usd,
+            minor_units: 10,
+        };
+        let (t1, t2, t3) = (UnixMillis(1), UnixMillis(2), UnixMillis(3));
+        rep.usage_unreadable(&UsageUnreadable {
+            request: req.clone(),
             account: acct.clone(),
             key: key.clone(),
-            held: usd(10),
-            at: UnixMillis(1),
+            held,
+            at: t1,
         });
-        assert!(!active.contains(&acct, &r_unr));
-        report.usage_unreadable_ratio(&relay_gateway::UsageUnreadableRatio {
+        rep.usage_unreadable_ratio(&relay_gateway::UsageUnreadableRatio {
             decided: 10,
             unreadable: 2,
             window: 60_000,
             ratio_num: 1,
             ratio_den: 10,
-            at: UnixMillis(2),
+            at: t2,
         });
-        report.settlement_capped(
-            &SettlementCapped {
-                request: r_hold.clone(),
-                account: acct.clone(),
-                key: key.clone(),
-                held: usd(10),
-                actual: runtime::events::ActualCost::Overflow,
-                at: UnixMillis(3),
-            },
-            Shortfall::Overflow,
-        );
-        report.meter_failed(&MeterFailed {
-            request: r_hold.clone(),
+        let cap = SettlementCapped {
+            request: req.clone(),
             account: acct.clone(),
             key: key.clone(),
-            held: usd(10),
+            held,
+            actual: runtime::events::ActualCost::Overflow,
+            at: t3,
+        };
+        rep.settlement_capped(&cap, Shortfall::Overflow);
+        rep.meter_failed(&MeterFailed {
+            request: req.clone(),
+            account: acct.clone(),
+            key: key.clone(),
+            held,
             at: UnixMillis(4),
         });
-        report.channel_failed(&ChannelFailed {
-            request: r_hold.clone(),
+        rep.channel_failed(&ChannelFailed {
+            request: req.clone(),
             channel: ChannelId("ch".into()),
             failure: runtime::events::ChannelFailure::ConnectFailed,
             at: UnixMillis(5),
         });
-        for (stage, req) in [
-            (Stage::Settle, &r_set),
-            (Stage::Release, &r_rel),
-            (Stage::Hold, &r_hold),
-        ] {
-            report.fault(&Fault {
-                stage,
-                request: Some(req.clone()),
-                account: Some(acct.clone()),
-                attempts: 1,
-                detail: String::from("d"),
-            });
-        }
-        assert!(!active.contains(&acct, &r_set));
-        assert!(!active.contains(&acct, &r_rel));
-        assert!(active.contains(&acct, &r_hold));
-        report.hold_expired_released(&HoldExpiredReleased {
-            request: r_hold,
+        rep.fault(&Fault {
+            stage: Stage::Settle,
+            request: Some(req.clone()),
+            account: Some(acct.clone()),
+            attempts: 1,
+            detail: String::from("d"),
+        });
+        rep.hold_expired_released(&HoldExpiredReleased {
+            request: req,
             account: acct,
             key,
             hold: HoldId("h-1".into()),
-            held: usd(10),
-            created_at: UnixMillis(1),
+            held,
+            created_at: t1,
             released_at: UnixMillis(9),
         });
+        let raw_bytes = buf.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let raw = String::from_utf8(raw_bytes).unwrap();
+        let got: Vec<String> = raw
+            .lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                v["event"].as_str().unwrap().to_owned()
+            })
+            .collect();
         let want = [
             "usage_unreadable",
             "usage_unreadable_ratio",
@@ -1664,98 +1672,70 @@ mod tests {
             "meter_failed",
             "channel_failed",
             "fault",
-            "fault",
-            "fault",
             "hold_expired_released",
         ];
-        assert_eq!(report_event_names(&buf), want);
-    }
-    #[tokio::test]
-    async fn tracked_wallet_tracks_and_clears_active_holds() {
-        use ::billing::ports::Funding;
-        use billing_memory::{ManualClock, MemoryWallet};
-        let raw = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10))));
-        let active = ActiveHolds::default();
-        let tracked = TrackedWallet::new(Arc::clone(&raw), active.clone());
-        assert_eq!(format!("{:?}", tracked.clone()), "TrackedWallet(..)");
-        let (a, k) = (AccountId("a".into()), KeyId("k".into()));
-        let usd = |minor_units| Money {
-            currency: Currency::Usd,
-            minor_units,
-        };
-        raw.open_account(&a, Currency::Usd).await.unwrap();
-        let cid = kernel::model::CreditId("c1".into());
-        raw.credit(&a, &cid, usd(100)).await.unwrap();
-        let bal = tracked.balance(&a, Currency::Usd).await.unwrap();
-        assert_eq!(bal.minor_units, 100);
-        let req = |s: &str| RequestId(s.into());
-        let (rf, r1, r2) = (req("rf"), req("r1"), req("r2"));
-        assert!(tracked.hold(&a, &rf, &k, None, usd(500)).await.is_err());
-        assert!(!active.contains(&a, &rf));
-        let h1 = tracked.hold(&a, &r1, &k, None, usd(40)).await.unwrap();
-        assert!(active.contains(&a, &r1));
-        assert!(tracked.hold(&a, &r1, &k, None, usd(40)).await.is_err());
-        assert!(active.contains(&a, &r1));
-        assert_eq!(tracked.held(&a, &r1).await.unwrap(), usd(40));
-        let spent = tracked.spent(&k, Currency::Usd, UnixMillis(0)).await;
-        let open = tracked.open_holds_created_before(UnixMillis(100)).await;
-        assert_eq!((spent.unwrap(), open.unwrap().len()), (usd(40), 1));
-        let p = TokenPrices {
-            input: usd(1),
-            cached_input: usd(1),
-            output: usd(1),
-        };
-        let b = PricingBasis {
-            channel: ChannelId("ch".into()),
-            model: ModelId("m".into()),
-            price: SellingPriceVersionId("p".into()),
-            cost: p,
-            selling: p,
-            customer: CustomerType::Stable,
-            at: UnixMillis(10),
-        };
-        let od = tracked.settle(&a, &r1, &h1, usd(6_000_000_000), &b).await;
-        assert!(od.is_err() && active.contains(&a, &r1));
-        assert!(tracked.settle(&a, &r1, &h1, usd(20), &b).await.is_ok());
-        assert!(!active.contains(&a, &r1));
-        active.insert(a.clone(), r1.clone());
-        assert!(tracked.settle(&a, &r1, &h1, usd(20), &b).await.is_err());
-        assert!(!active.contains(&a, &r1));
-        let h2 = tracked.hold(&a, &r2, &k, None, usd(30)).await.unwrap();
-        assert!(active.contains(&a, &r2));
-        assert!(tracked.release(&a, &r2, &h2).await.is_ok());
-        assert!(!active.contains(&a, &r2));
-        active.insert(a.clone(), r2.clone());
-        assert!(tracked.release(&a, &r2, &h2).await.is_err());
-        assert!(!active.contains(&a, &r2));
+        assert_eq!(got, want);
     }
     #[tokio::test]
     async fn active_tasks_drain_waits_for_spawned_work() {
+        use std::collections::VecDeque;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use ::billing::ports::Funding;
+        use billing_memory::{ManualClock, MemoryWallet};
+        let mut hist = VecDeque::new();
+        for n in [1_u8, 2, 3] {
+            push_bounded(&mut hist, n, 2);
+        }
+        assert_eq!(hist.into_iter().collect::<Vec<_>>(), vec![2, 3]);
         let tasks = ActiveTasks::default();
         assert_eq!(format!("{tasks:?}"), "ActiveTasks(..)");
         tasks.drain().await;
         let done = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&done);
-        let sleep_ref = tasks.clone();
+        let (flag, sleep_ref) = (Arc::clone(&done), tasks.clone());
         tasks.spawn(async move {
             sleep_ref.sleep(Duration::from_millis(15)).await;
             flag.store(true, Ordering::SeqCst);
         });
         tasks.drain().await;
         assert!(done.load(Ordering::SeqCst));
+        let raw = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10))));
+        let active = ActiveHolds::default();
+        let tw = TrackedWallet::new(Arc::clone(&raw), active.clone());
+        let (acct, key) = (AccountId("a".into()), KeyId("k".into()));
+        let usd = |minor_units| Money {
+            currency: Currency::Usd,
+            minor_units,
+        };
+        raw.open_account(&acct, Currency::Usd).await.unwrap();
+        let c1 = kernel::model::CreditId("c-at".into());
+        raw.credit(&acct, &c1, usd(20)).await.unwrap();
+        let (r_ab, r_cl) = (RequestId("r-ab".into()), RequestId("r-cl".into()));
         let blocker = tasks.clone();
-        tasks.spawn(async move {
-            blocker.sleep(Duration::from_secs(60)).await;
-        });
+        scope_active_hold(async {
+            let _ = tw.hold(&acct, &r_ab, &key, None, usd(10)).await.unwrap();
+            assert!(active.contains(&acct, &r_ab));
+            tasks.spawn(async move {
+                blocker.sleep(Duration::from_secs(60)).await;
+            });
+        })
+        .await;
+        assert!(active.contains(&acct, &r_ab));
         tasks.abort_all();
         tasks.drain().await;
+        assert!(!active.contains(&acct, &r_ab));
         let late = Arc::new(AtomicBool::new(false));
         let late_flag = Arc::clone(&late);
-        tasks.spawn(async move {
-            late_flag.store(true, Ordering::SeqCst);
-        });
+        scope_active_hold(async {
+            let _ = tw.hold(&acct, &r_cl, &key, None, usd(10)).await.unwrap();
+            assert!(active.contains(&acct, &r_cl));
+            tasks.spawn(async move {
+                late_flag.store(true, Ordering::SeqCst);
+            });
+            assert!(!active.contains(&acct, &r_cl));
+        })
+        .await;
         tasks.drain().await;
         assert!(!late.load(Ordering::SeqCst));
+        assert!(!active.contains(&acct, &r_cl));
     }
 }
