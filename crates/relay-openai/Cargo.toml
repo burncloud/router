@@ -12,7 +12,7 @@ billing = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0
 kernel = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
 router = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["preserve_order", "arbitrary_precision"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order", "arbitrary_precision"] }
 thiserror = "=2.0.21"
 
 [dev-dependencies]
