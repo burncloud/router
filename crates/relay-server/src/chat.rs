@@ -1,21 +1,17 @@
 //! `OpenAI` `POST /v1/chat/completions` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::convert::Infallible;
-use std::fmt;
 use std::future::{ready, Future};
-use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-
-use ::billing::errors::WalletError;
-use ::billing::model::{
-    DiscountVersionId, HoldId, KeyCap, ModelUsage, OfficialPriceVersionId, PendingHold,
-    PricingBasis, SellingPriceVersion, SellingPriceVersionId, TokenPrices,
+use std::{
+    convert::Infallible, fmt, num::NonZeroU32, num::NonZeroUsize, sync::Arc, time::Duration,
 };
-use ::billing::ports::{Pricing, Quoted, Wallet};
+
+use ::billing::model::{
+    DiscountVersionId, ModelUsage, OfficialPriceVersionId, SellingPriceVersion,
+    SellingPriceVersionId, TokenPrices,
+};
+use ::billing::ports::{Pricing, Quoted};
 use ::identity::model::{Admission, KeyLimit, Principal, RequestsPerMinute};
 use ::identity::ports::{ApiKeys, CustomerTypes, RateLimiter};
 use axum::body::{Body, Bytes};
@@ -26,8 +22,7 @@ use axum::{extract::State, routing::post, Router};
 use billing_postgres::PostgresWallet;
 use identity_postgres::PostgresKeys;
 use kernel::model::{
-    AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, SignedMoney,
-    UnixMillis,
+    AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
 };
 use relay_gateway::{
     CandidateRoute, ChannelFailed, Fault, GatewayConfig, GatewayError, MeterFailed, PriceSource,
@@ -42,9 +37,8 @@ use serde::Serialize;
 use supply::ports::Listings;
 use supply_postgres::PostgresCatalog;
 
-use crate::billing::{ActiveHolds, SystemClock};
 use crate::catalog::{RouteError, Routes};
-use crate::{admin, identity::KeyService, ModelConfig};
+use crate::{admin, billing::SystemClock, identity::KeyService, ModelConfig};
 
 /// `OpenAI` chat completions 接口路径。
 pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
@@ -71,120 +65,6 @@ impl Report for NoLimitReport {
     fn channel_failed(&self, _: &ChannelFailed) {}
     fn fault(&self, _: &Fault) {}
     fn hold_expired_released(&self, _: &HoldExpiredReleased) {}
-}
-pub(crate) struct ActiveGuard {
-    active: ActiveHolds,
-    key: Option<(AccountId, RequestId)>,
-}
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        if let Some((account, request)) = self.key.take() {
-            self.active.remove(&account, &request);
-        }
-    }
-}
-tokio::task_local! {
-    static PENDING_HOLD: RefCell<Option<ActiveGuard>>;
-}
-pub(crate) async fn scope_active_hold<F: Future>(future: F) -> F::Output {
-    PENDING_HOLD.scope(RefCell::new(None), future).await
-}
-pub(crate) fn take_pending_hold_guard() -> Option<ActiveGuard> {
-    PENDING_HOLD
-        .try_with(|slot| slot.borrow_mut().take())
-        .ok()
-        .flatten()
-}
-/// 在钱包端口外层登记进程内处理中的冻结，并通过作用域把 RAII 守卫移交给后台任务。
-pub struct TrackedWallet<W> {
-    wallet: Arc<W>,
-    active: ActiveHolds,
-}
-impl<W> Clone for TrackedWallet<W> {
-    fn clone(&self) -> Self {
-        Self {
-            wallet: Arc::clone(&self.wallet),
-            active: self.active.clone(),
-        }
-    }
-}
-impl<W> fmt::Debug for TrackedWallet<W> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("TrackedWallet(..)")
-    }
-}
-impl<W> TrackedWallet<W> {
-    /// 创建带进程内活跃冻结追踪的钱包包装器。
-    #[must_use]
-    pub const fn new(wallet: Arc<W>, active: ActiveHolds) -> Self {
-        Self { wallet, active }
-    }
-}
-impl<W: Wallet + Send + Sync> Wallet for TrackedWallet<W> {
-    type Error = W::Error;
-    async fn balance(
-        &self,
-        acct: &AccountId,
-        cur: Currency,
-    ) -> Result<SignedMoney, WalletError<Self::Error>> {
-        self.wallet.balance(acct, cur).await
-    }
-    async fn hold(
-        &self,
-        acct: &AccountId,
-        req: &RequestId,
-        key: &KeyId,
-        cap: Option<KeyCap>,
-        amt: Money,
-    ) -> Result<HoldId, WalletError<Self::Error>> {
-        self.active.insert(acct.clone(), req.clone());
-        let guard = ActiveGuard {
-            active: self.active.clone(),
-            key: Some((acct.clone(), req.clone())),
-        };
-        let id = self.wallet.hold(acct, req, key, cap, amt).await?;
-        let _ = PENDING_HOLD.try_with(|slot| *slot.borrow_mut() = Some(guard));
-        Ok(id)
-    }
-    async fn settle(
-        &self,
-        acct: &AccountId,
-        req: &RequestId,
-        hold: &HoldId,
-        amt: Money,
-        basis: &PricingBasis,
-    ) -> Result<(), WalletError<Self::Error>> {
-        self.wallet.settle(acct, req, hold, amt, basis).await
-    }
-    async fn release(
-        &self,
-        acct: &AccountId,
-        req: &RequestId,
-        hold: &HoldId,
-    ) -> Result<(), WalletError<Self::Error>> {
-        self.wallet.release(acct, req, hold).await
-    }
-    async fn held(
-        &self,
-        acct: &AccountId,
-        req: &RequestId,
-    ) -> Result<Money, WalletError<Self::Error>> {
-        self.wallet.held(acct, req).await
-    }
-    async fn spent(
-        &self,
-        key: &KeyId,
-        cur: Currency,
-        since: UnixMillis,
-    ) -> Result<Money, WalletError<Self::Error>> {
-        self.wallet.spent(key, cur, since).await
-    }
-    async fn open_holds_created_before(
-        &self,
-        cutoff: UnixMillis,
-    ) -> Result<Vec<PendingHold>, WalletError<Self::Error>> {
-        self.wallet.open_holds_created_before(cutoff).await
-    }
 }
 /// 基于配置表的 USD 整数最小单位（`10^-9`）内存价格源。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,11 +162,7 @@ impl PriceSource for StaticPrices {
 pub struct TokioSpawn;
 impl Spawn for TokioSpawn {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
-        let hold = take_pending_hold_guard();
-        drop(tokio::spawn(async move {
-            let _hold = hold;
-            task.await;
-        }));
+        drop(tokio::spawn(task));
     }
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(duration)
@@ -529,9 +405,7 @@ where
             }
         }
     }
-    let outcome =
-        scope_active_hold(runtime::ports::Gateway::handle(gateway, key, idem, &body)).await;
-    match outcome {
+    match runtime::ports::Gateway::handle(gateway, key, idem, &body).await {
         Ok(reply) => reply_resp(reply),
         Err(error) => {
             let (s, c, p) = error_mapping(&error);
@@ -662,31 +536,21 @@ const fn error_mapping<E>(
 }
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use ::billing::errors::BillingRejection as B;
-    use ::billing::model::{
-        ModelUsage, PricingBasis, SellingPriceVersionId, TokenPrices, TokenUsage,
-    };
-    use ::billing::ports::{Pricing, Quoted, Wallet};
+    use ::billing::model::{ModelUsage, TokenUsage};
+    use ::billing::ports::{Pricing, Quoted};
     use ::identity::{model::RequestsPerMinute, ports::RateLimiter};
     use axum::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
-    use kernel::model::{
-        AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
-    };
+    use kernel::model::{ChannelId, Currency, KeyId, ModelId, UnixMillis};
     use relay_gateway::{GatewayError as G, PriceSource, RequestIds, Spawn};
     use relay_openai::PrepareError as P;
     use runtime::errors::Rejection as R;
 
-    use crate::billing::ActiveHolds;
-
-    use super::{
-        err_resp, error_mapping, error_type, idempotency_header, request_model, scope_active_hold,
-        take_pending_hold_guard,
-    };
-    use super::{AtomicRequestIds, NoLimitReport, StaticPrices, TokioSpawn, TrackedWallet};
+    use super::{err_resp, error_mapping, error_type, idempotency_header, request_model};
+    use super::{AtomicRequestIds, NoLimitReport, StaticPrices, TokioSpawn};
 
     const AUTH: &str = "authentication_error";
     const QUOTA: &str = "insufficient_quota";
@@ -914,92 +778,5 @@ mod tests {
             .unwrap();
         assert_eq!(missing.version().selling.input.minor_units, 0);
         assert!(missing.price(&usage).is_ok());
-    }
-    #[tokio::test]
-    async fn tracked_wallet_transfers_active_guard_and_clears_on_panic_or_cancel() {
-        use ::billing::ports::Funding;
-        use billing_memory::{ManualClock, MemoryWallet};
-        let raw = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10))));
-        let active = ActiveHolds::default();
-        let tw = TrackedWallet::new(Arc::clone(&raw), active.clone());
-        assert_eq!(format!("{:?}", tw.clone()), "TrackedWallet(..)");
-        let (acct, key) = (AccountId("a".into()), KeyId("k".into()));
-        let usd = |minor_units| Money {
-            currency: Currency::Usd,
-            minor_units,
-        };
-        raw.open_account(&acct, Currency::Usd).await.unwrap();
-        let cid = kernel::model::CreditId("c1".into());
-        raw.credit(&acct, &cid, usd(200)).await.unwrap();
-        let bal = tw.balance(&acct, Currency::Usd).await.unwrap().minor_units;
-        assert_eq!(bal, 200);
-        let req = |s: &str| RequestId(s.into());
-        let (rf, run, rdrop, rpan, rabt) = (req("f"), req("u"), req("d"), req("p"), req("a"));
-        assert!(tw.hold(&acct, &rf, &key, None, usd(500)).await.is_err());
-        assert!(!active.contains(&acct, &rf));
-        let hu = tw.hold(&acct, &run, &key, None, usd(10)).await.unwrap();
-        assert!(!active.contains(&acct, &run));
-        assert!(tw.release(&acct, &run, &hu).await.is_ok());
-        scope_active_hold(async {
-            let _ = tw.hold(&acct, &rdrop, &key, None, usd(20)).await.unwrap();
-            assert!(active.contains(&acct, &rdrop));
-        })
-        .await;
-        assert!(!active.contains(&acct, &rdrop));
-        let (tx_p, rx_p) = tokio::sync::oneshot::channel::<()>();
-        scope_active_hold(async {
-            let _ = tw.hold(&acct, &rpan, &key, None, usd(30)).await.unwrap();
-            assert!(active.contains(&acct, &rpan));
-            TokioSpawn.spawn(async move {
-                let _ = rx_p.await;
-                panic!("simulated task panic after hold");
-            });
-        })
-        .await;
-        assert!(active.contains(&acct, &rpan));
-        let _ = tx_p.send(());
-        wait_inactive(&active, &acct, &rpan).await;
-        let abort_task = scope_active_hold(async {
-            let h = tw.hold(&acct, &rabt, &key, None, usd(40)).await.unwrap();
-            assert_eq!(tw.held(&acct, &rabt).await.unwrap(), usd(40));
-            let spent = tw.spent(&key, Currency::Usd, UnixMillis(0)).await;
-            let open = tw.open_holds_created_before(UnixMillis(100)).await;
-            assert_eq!((spent.unwrap(), open.unwrap().len()), (usd(90), 3));
-            let guard = take_pending_hold_guard();
-            assert!(guard.is_some());
-            let task = tokio::spawn(async move {
-                let _guard = guard;
-                std::future::pending::<()>().await;
-            });
-            let tp = TokenPrices {
-                input: usd(1),
-                cached_input: usd(1),
-                output: usd(1),
-            };
-            let basis = PricingBasis {
-                channel: ChannelId("ch".into()),
-                model: ModelId("m".into()),
-                price: SellingPriceVersionId("p".into()),
-                cost: tp,
-                selling: tp,
-                customer: CustomerType::Stable,
-                at: UnixMillis(10),
-            };
-            assert!(tw.settle(&acct, &rabt, &h, usd(20), &basis).await.is_ok());
-            task.abort_handle()
-        })
-        .await;
-        assert!(active.contains(&acct, &rabt));
-        abort_task.abort();
-        wait_inactive(&active, &acct, &rabt).await;
-    }
-    async fn wait_inactive(active: &ActiveHolds, acct: &AccountId, req: &RequestId) {
-        for _ in 0..50 {
-            if !active.contains(acct, req) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("hold stayed active");
     }
 }
