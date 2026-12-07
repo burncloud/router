@@ -163,11 +163,9 @@ async fn acquire_in_tx(
     let mut tx = lock_schema_tx(pool, xact_key).await?;
     let q_c = sqlx::query(CREATE_LEASE_SQL);
     q_c.execute(&mut *tx).await.map_err(conn_err)?;
-    let expired: Option<bool> = sqlx::query_scalar(PEEK_LEASE_SQL)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(conn_err)?;
-    if matches!(expired, Some(false)) {
+    let q_p = sqlx::query_scalar::<_, bool>(PEEK_LEASE_SQL);
+    let exp = q_p.fetch_optional(&mut *tx).await.map_err(conn_err)?;
+    if matches!(exp, Some(false)) {
         let _ = tx.rollback().await;
         return Ok(false);
     }
@@ -271,10 +269,8 @@ impl InstanceLock {
         let pool = sqlx::PgPool::connect(database_url)
             .await
             .map_err(conn_err)?;
-        let schema: String = sqlx::query_scalar("SELECT current_schema()")
-            .fetch_one(&pool)
-            .await
-            .map_err(conn_err)?;
+        let q_sc = sqlx::query_scalar::<_, String>("SELECT current_schema()");
+        let schema = q_sc.fetch_one(&pool).await.map_err(conn_err)?;
         let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -345,9 +341,8 @@ impl InstanceLock {
             .connect_with(opts)
             .await
             .map_err(conn_err)?;
-        PostgresWallet::<C>::migrate(&pool)
-            .await
-            .map_err(BillingError::Migrate)?;
+        let mig = PostgresWallet::<C>::migrate(&pool);
+        mig.await.map_err(BillingError::Migrate)?;
         let mut tx = lock_schema_tx(&self.pool, ddl_lock_key(self.xact_key)).await?;
         for ddl in FENCE_DDL {
             sqlx::query(ddl).execute(&mut *tx).await.map_err(conn_err)?;
@@ -514,17 +509,11 @@ fn lookup_err(pending: PendingHold, e: impl std::fmt::Debug) -> HoldOutcome {
     let detail = format!("{e:?}");
     HoldOutcome::KeptPending(Some(ScanAlert::LookupFailed { pending, detail }))
 }
-fn settle_err(
-    pending: PendingHold,
-    amount: Money,
-    overdue_24h: bool,
-    e: impl std::fmt::Debug,
-) -> HoldOutcome {
-    let detail = format!("{e:?}");
+fn settle_err(pending: PendingHold, amount: Money, overdue_24h: bool, d: String) -> HoldOutcome {
     HoldOutcome::KeptPending(Some(ScanAlert::SettleFailed {
         pending,
         amount,
-        detail,
+        detail: d,
         overdue_24h,
     }))
 }
@@ -547,7 +536,7 @@ async fn settle_resolved<C: Clock + Send + Sync>(
                 overdue_24h: overdue,
             }))
         }
-        Err(e) => settle_err(p, amt, overdue, e),
+        Err(e) => settle_err(p, amt, overdue, format!("{e:?}")),
     }
 }
 async fn release_unreadable<C: Clock + Send + Sync>(
@@ -600,7 +589,7 @@ async fn evaluate_inactive_hold<C: Clock + Send + Sync, L: HoldUsageLookup>(
                 Err(WalletError::Rejected(
                     BillingRejection::AlreadySettled | BillingRejection::AlreadyReleased,
                 )) => HoldOutcome::AlreadyFinalized,
-                Err(e) => settle_err(p, r.amount, overdue, e),
+                Err(e) => settle_err(p, r.amount, overdue, format!("{e:?}")),
             }
         }
         Ok(None) if overdue => release_unreadable(w, p, Some(now)).await,
@@ -642,9 +631,8 @@ where
     R: Report + Send + Sync + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    let period = interval.max(Duration::from_millis(1));
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(period);
+        let mut tick = tokio::time::interval(interval.max(Duration::from_millis(1)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut stop = pin!(shutdown);
         loop {
