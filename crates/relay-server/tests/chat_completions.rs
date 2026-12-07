@@ -553,19 +553,14 @@ async fn wait_blocked(adm: &mut PgConnection, pid: i32) -> Res {
     Ok(())
 }
 
-async fn lock_hold_row(
-    scoped: &str,
-    acct: &AccountId,
-    req: &RequestId,
-) -> Res<(PgConnection, i32)> {
+async fn lock_balance_row(scoped: &str, acct: &AccountId) -> Res<(PgConnection, i32)> {
     let mut conn = PgConnection::connect(scoped).await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut conn)
         .await?;
     sqlx::query("BEGIN").execute(&mut conn).await?;
-    sqlx::query("SELECT 1 FROM holds WHERE account = $1 AND request = $2 FOR UPDATE")
+    sqlx::query("SELECT 1 FROM balances WHERE account = $1 FOR UPDATE")
         .bind(&acct.0)
-        .bind(&req.0)
         .execute(&mut conn)
         .await?;
     Ok((conn, pid))
@@ -591,7 +586,7 @@ async fn check_mid_settle_lease_loss(
     let r_mid = RequestId("r-mid".into());
     let h_mid = ok(pw.hold(acct, &r_mid, key, None, one).await)?;
     let bal_before = ok(w5.balance(acct, Currency::Usd).await)?.minor_units;
-    let (mut locker, pid1) = lock_hold_row(scoped, acct, &r_mid).await?;
+    let (mut locker, pid1) = lock_balance_row(scoped, acct).await?;
     let (a_c, r_c, h_c, b_c) = (acct.clone(), r_mid.clone(), h_mid.clone(), test_basis(one));
     let pw_c = pw.clone();
     let st = tokio::spawn(async move { pw_c.settle(&a_c, &r_c, &h_c, one, &b_c).await });
@@ -609,7 +604,7 @@ async fn check_mid_settle_lease_loss(
     assert_eq!(b_chk, bal_before);
     let ctx = ok(w_chk.hold_settlement_context(acct, &r_mid).await)?.ok_or("mid-ctx")?;
     assert_eq!(ctx.resolved_amount, Some(one));
-    let (mut locker2, pid2) = lock_hold_row(scoped, acct, &r_mid).await?;
+    let (mut locker2, pid2) = lock_balance_row(scoped, acct).await?;
     let (a2, r2, h2, b2) = (acct.clone(), r_mid.clone(), h_mid.clone(), test_basis(one));
     let pw_e2 = pw_exp.clone();
     let st2 = tokio::spawn(async move { pw_e2.settle(&a2, &r2, &h2, one, &b2).await });
