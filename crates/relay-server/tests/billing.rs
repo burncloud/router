@@ -554,7 +554,7 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     ok(wallet
         .credit(&acct, &CreditId("sc-2".into()), usd(6_000_000_000))
         .await);
-    let ids = (&scoped, &acct, &r_od, UnixMillis(t0 + 26 * hour), ttl);
+    let ids = (scoped.as_str(), &acct, &r_od, UnixMillis(t0 + 26 * hour), ttl);
     drive_scanner_and_release(fenced, lock, active, &pool, ids).await;
     schema.cleanup().await;
 }
