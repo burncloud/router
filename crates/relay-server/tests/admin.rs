@@ -1174,7 +1174,7 @@ async fn check_concurrent_settle_and_balance_reset(
         .map_err(|e| format!("{e:?}"))?;
     blocker.rollback().await?;
     let (st, _, raw) = inflight.await??;
-    assert_eq!(st, 409);
+    assert_eq!(st, 422);
     let err: ErrorBody = serde_json::from_str(&raw)?;
     assert_eq!(err.code, ErrorCode::OverdraftLimitExceeded);
     let ctx = wallet
