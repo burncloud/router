@@ -520,12 +520,9 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let od = wallet
         .settle(&acct, &r_od, &h_od, usd(6_000_000_000), &basis)
         .await;
-    assert!(matches!(
-        od,
-        Err(WalletError::Rejected(
-            BillingRejection::OverdraftLimitExceeded
-        ))
-    ));
+    let Err(WalletError::Rejected(BillingRejection::OverdraftLimitExceeded)) = od else {
+        panic!("expected overdraft rejection, got {od:?}");
+    };
     let log = ScanLog::default();
     let r2 = ok(scan_holds_once(&fenced, &active, UnixMillis(t0 + 2 * hour), &log).await);
     let exp_n = log.0.lock().unwrap_or_else(PoisonError::into_inner).len();
@@ -554,23 +551,38 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
                 && f.detail.contains("overdraft:6000000000:overdue=true")
         }));
     }
-    let c2 = CreditId(String::from("sc-2"));
-    ok(wallet.credit(&acct, &c2, usd(6_000_000_000)).await);
+    ok(wallet
+        .credit(&acct, &CreditId("sc-2".into()), usd(6_000_000_000))
+        .await);
+    let ids = (&scoped, &acct, &r_od, UnixMillis(t0 + 26 * hour), ttl);
+    drive_scanner_and_release(fenced, lock, active, &pool, ids).await;
+    schema.cleanup().await;
+}
+
+async fn drive_scanner_and_release(
+    fenced: relay_server::billing::FencedWallet<ManualClock>,
+    lock: InstanceLock,
+    active: ActiveHolds,
+    pool: &PgPool,
+    ctx: (&str, &AccountId, &RequestId, UnixMillis, Duration),
+) {
+    let (scoped, acct, r_od, now, ttl) = ctx;
+    let wallet = fenced.wallet();
     let stop_now = spawn_hold_scanner(
         fenced.clone(),
         active.clone(),
-        ManualClock::new(UnixMillis(t0 + 26 * hour)),
+        ManualClock::new(now),
         ScanLog::default(),
         Duration::ZERO,
         std::future::ready(()),
     );
     ok(ok(timeout(Duration::from_secs(5), stop_now).await));
-    assert_eq!(hold_state(&pool, &acct, &r_od).await, "open");
+    assert_eq!(hold_state(pool, acct, r_od).await, "open");
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let handle = spawn_hold_scanner(
-        fenced.clone(),
-        active.clone(),
-        ManualClock::new(UnixMillis(t0 + 26 * hour)),
+        fenced,
+        active,
+        ManualClock::new(now),
         ScanLog::default(),
         Duration::from_millis(10),
         async move {
@@ -578,20 +590,19 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
         },
     );
     ok(timeout(Duration::from_secs(5), async {
-        while hold_state(&pool, &acct, &r_od).await != "settled" {
+        while hold_state(pool, acct, r_od).await != "settled" {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     })
     .await);
     let _ = tx.send(());
     ok(ok(timeout(Duration::from_secs(5), handle).await));
-    assert_ledger(&pool).await;
+    assert_ledger(pool).await;
     lock.release().await;
-    let post = wallet.credit(&acct, &CreditId("post".into()), usd(1)).await;
+    let post = wallet.credit(acct, &CreditId("post".into()), usd(1)).await;
     assert!(post.is_err());
-    let lock2 = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock2");
-    let w2 = ok(lock2.connect_wallet(&scoped).await).wallet();
-    assert!(ok(w2.balance(&acct, Currency::Usd).await).minor_units > 0);
+    let lock2 = ok(InstanceLock::try_acquire(scoped, ttl).await).expect("lock2");
+    let w2 = ok(lock2.connect_wallet(scoped).await).wallet();
+    assert!(ok(w2.balance(acct, Currency::Usd).await).minor_units > 0);
     lock2.release().await;
-    schema.cleanup().await;
 }
