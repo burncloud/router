@@ -267,7 +267,7 @@ async fn check_channel_wiring(
         .list_routes(&ModelId("qwen-old".into()))
         .await
         .is_err());
-    assert_eq!(ch_svc.customer_type(alice).await?, CustomerType::Stable);
+    assert_eq!(ch_svc.customer_type(alice).await?, CustomerType::Cheapest);
     let ttl = Duration::from_secs(5);
     let lock = ok(InstanceLock::try_acquire(lock_url, ttl).await)?.ok_or("cl")?;
     let fenced = ok(FencedWallet::connect(&lock, lock_url).await)?;
@@ -346,7 +346,6 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let deps = (Arc::clone(&keys), Arc::clone(&wallet), ad.clone(), up_url);
         let sep = if url.contains('?') { '&' } else { '?' };
         let bscoped = format!("{url}{sep}options=-c%20search_path%3D{bs}");
-        check_channel_wiring(deps, &mc, (bp.clone(), ip.clone(), &alice), &bscoped).await?;
         ct.set_customer_type(&alice, CustomerType::Cheapest).await?;
         let (k_c, w_c, pr) = (Arc::clone(&keys), Arc::clone(&wallet), StaticPrices::new(&mc));
         let svc = ChatServices::new(k_c, w_c, ad, up, pr, NoLimitReport, NoLimitReport)
@@ -376,6 +375,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         err_eq(addr, &idem, &ns, 409, "invalid_request_error", "duplicate_request").await?;
         check_streams(addr, &auth, &sr, &bp, &wallet, (g1t, g2t, dr)).await?;
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+        check_channel_wiring(deps, &mc, (bp.clone(), ip.clone(), &alice), &bscoped).await?;
         bp.close().await;
         err_eq(addr, &auth, &ns, 503, "server_error", "catalog_unavailable").await?;
         let _ = stx.send(());
