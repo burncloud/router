@@ -18,7 +18,7 @@ use kernel::model::{
     UnixMillis,
 };
 use relay_gateway::{ChannelFailed, Fault, MeterFailed, Report, Shortfall, UsageUnreadableRatio};
-use relay_server::billing::{scan_holds_once, spawn_hold_scanner, ActiveHolds};
+use relay_server::billing::{scan_holds_once, spawn_hold_scanner, ActiveHolds, InstanceLock};
 use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool, Row};
@@ -463,10 +463,7 @@ async fn drop_cleans_up_schema_when_cleanup_panics() {
 }
 
 #[derive(Default)]
-struct ScanLog {
-    expired: Mutex<Vec<HoldExpiredReleased>>,
-    faults: Mutex<Vec<Fault>>,
-}
+struct ScanLog(Mutex<Vec<HoldExpiredReleased>>, Mutex<Vec<Fault>>);
 
 impl Report for ScanLog {
     fn usage_unreadable(&self, _: &UsageUnreadable) {}
@@ -474,36 +471,38 @@ impl Report for ScanLog {
     fn settlement_capped(&self, _: &SettlementCapped, _: Shortfall) {}
     fn meter_failed(&self, _: &MeterFailed) {}
     fn channel_failed(&self, _: &ChannelFailed) {}
-    fn fault(&self, event: &Fault) {
-        self.faults
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(event.clone());
+    fn fault(&self, e: &Fault) {
+        let mut out = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        out.push(e.clone());
     }
-    fn hold_expired_released(&self, event: &HoldExpiredReleased) {
-        self.expired
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(event.clone());
+    fn hold_expired_released(&self, e: &HoldExpiredReleased) {
+        let mut out = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        out.push(e.clone());
     }
-}
-
-fn expired_count(log: &ScanLog) -> usize {
-    log.expired
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .len()
 }
 
 #[tokio::test]
 async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let Some(url) = database_url() else { return };
     let (t0, hour) = (1_000_u64, 3_600_000_u64);
-    let (schema, wallet, pool) = store(&url, t0).await;
+    let (schema, pool) = schema_pool(&url).await;
+    let sname = schema.schema.as_ref().expect("schema").0.clone();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options=-c%20search_path%3D{sname}");
+    let ttl = Duration::from_secs(30);
+    let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock acquired");
+    assert!(ok(InstanceLock::try_acquire(&scoped, ttl).await).is_none());
+    let fenced = ok(lock
+        .connect_wallet_with_clock(&scoped, ManualClock::new(UnixMillis(t0)))
+        .await);
+    assert_eq!(format!("{:?}", fenced.clone()), "FencedWallet(..)");
+    let wallet = fenced.wallet();
+    let rogue = PostgresWallet::new(pool.clone(), ManualClock::new(UnixMillis(t0)));
     let (acct, key) = (AccountId(String::from("scan")), KeyId(String::from("ks")));
     ok(wallet.open_account(&acct, Currency::Usd).await);
-    let c1 = CreditId(String::from("sc-1"));
-    ok(wallet.credit(&acct, &c1, usd(500)).await);
+    let rogue_res = rogue.credit(&acct, &CreditId("rg".into()), usd(1)).await;
+    assert!(rogue_res.is_err());
+    ok(wallet.credit(&acct, &CreditId("sc-1".into()), usd(500)).await);
     let req = |s: &str| RequestId(String::from(s));
     let (r_act, r_res, r_exp, r_od) = (req("act"), req("act-res"), req("exp"), req("od"));
     let _ = ok(wallet.hold(&acct, &r_act, &key, None, usd(100)).await);
@@ -526,22 +525,22 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
         ))
     ));
     let log = ScanLog::default();
-    let r2 = ok(scan_holds_once(&wallet, &active, UnixMillis(t0 + 2 * hour), &log).await);
-    assert_eq!((r2.scanned, r2.settled, r2.released_expired), (4, 0, 0));
-    assert_eq!((r2.released_zero_usage, expired_count(&log)), (0, 0));
+    let r2 = ok(scan_holds_once(&fenced, &active, UnixMillis(t0 + 2 * hour), &log).await);
+    let exp_n = log.0.lock().unwrap_or_else(PoisonError::into_inner).len();
+    assert_eq!((r2.scanned, r2.settled, r2.released_expired, exp_n), (4, 0, 0, 0));
+    assert_eq!((r2.kept_pending, r2.released_zero_usage), (2, 0));
     assert_eq!(hold_state(&pool, &acct, &r_exp).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_res).await, "open");
-    let r25 = ok(scan_holds_once(&wallet, &active, UnixMillis(t0 + 25 * hour), &log).await);
+    let r25 = ok(scan_holds_once(&fenced, &active, UnixMillis(t0 + 25 * hour), &log).await);
     assert_eq!((r25.scanned, r25.settled, r25.released_expired), (4, 0, 1));
     assert_eq!(hold_state(&pool, &acct, &r_act).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_res).await, "open");
     assert_eq!(hold_state(&pool, &acct, &r_exp).await, "released");
     assert_eq!(hold_state(&pool, &acct, &r_od).await, "open");
     {
-        let exp = log.expired.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(exp.len(), 1);
-        assert_eq!(exp[0].hold, h_exp);
-        let faults = log.faults.lock().unwrap_or_else(PoisonError::into_inner);
+        let exp = log.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!((exp.len(), &exp[0].hold), (1, &h_exp));
+        let faults = log.1.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_act)));
         assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_res)));
         assert!(faults.iter().any(|f| {
@@ -552,9 +551,8 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     }
     let c2 = CreditId(String::from("sc-2"));
     ok(wallet.credit(&acct, &c2, usd(6_000_000_000)).await);
-    let wallet_arc = Arc::new(wallet);
     let stop_now = spawn_hold_scanner(
-        Arc::clone(&wallet_arc),
+        fenced.clone(),
         active.clone(),
         ManualClock::new(UnixMillis(t0 + 26 * hour)),
         ScanLog::default(),
@@ -565,7 +563,7 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     assert_eq!(hold_state(&pool, &acct, &r_od).await, "open");
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let handle = spawn_hold_scanner(
-        wallet_arc,
+        fenced.clone(),
         active.clone(),
         ManualClock::new(UnixMillis(t0 + 26 * hour)),
         ScanLog::default(),
@@ -583,5 +581,12 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let _ = tx.send(());
     ok(ok(timeout(Duration::from_secs(5), handle).await));
     assert_ledger(&pool).await;
+    lock.release().await;
+    let post = wallet.credit(&acct, &CreditId("post".into()), usd(1)).await;
+    assert!(post.is_err());
+    let lock2 = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock2");
+    let w2 = ok(lock2.connect_wallet(&scoped).await).wallet();
+    assert!(ok(w2.balance(&acct, Currency::Usd).await).minor_units > 0);
+    lock2.release().await;
     schema.cleanup().await;
 }
