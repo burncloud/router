@@ -405,6 +405,43 @@ fn cached_equal_to_prompt_leaves_no_uncached_input() {
     );
 }
 
+#[test]
+fn reasoning_equal_to_completion_is_accepted() {
+    let all_reasoning = usage_with(
+        &["completion_tokens_details", "reasoning_tokens"],
+        &json!(7),
+    );
+    assert_eq!(whole(&completion(&all_reasoning)), (true, Ok(EXPECTED)));
+    let event = usage_chunk(&all_reasoning);
+    assert_eq!(
+        stream(&sse(&[&event, "[DONE]"], "\n\n")),
+        (true, Ok(EXPECTED))
+    );
+
+    let zero_completion = json!({
+        "prompt_tokens": 13,
+        "completion_tokens": 0,
+        "total_tokens": 13,
+        "prompt_tokens_details": {"cached_tokens": 3, "audio_tokens": 0},
+        "completion_tokens_details": {
+            "reasoning_tokens": 0,
+            "audio_tokens": 0,
+            "accepted_prediction_tokens": 0,
+            "rejected_prediction_tokens": 0,
+        },
+    })
+    .to_string();
+    let expected_zero = TokenUsage {
+        input_tokens: 10,
+        cached_input_tokens: 3,
+        output_tokens: 0,
+    };
+    assert_eq!(
+        whole(&completion(&zero_completion)),
+        (true, Ok(expected_zero))
+    );
+}
+
 fn split_at(bytes: &[u8], mut cuts: Vec<usize>) -> Vec<&[u8]> {
     cuts.retain(|cut| *cut <= bytes.len());
     cuts.sort_unstable();
