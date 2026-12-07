@@ -43,7 +43,7 @@ use serde::Serialize;
 use supply::ports::Listings;
 use supply_postgres::PostgresCatalog;
 
-use crate::billing::{ActiveHolds, LeaseGuard, SystemClock};
+use crate::billing::{ActiveHolds, BillingError, InstanceLock, LeaseGuard, SystemClock};
 use crate::catalog::{RouteError, Routes};
 use crate::{admin, identity::KeyService, ModelConfig};
 
@@ -533,6 +533,34 @@ impl<L, P, R> ChatServices<L, P, R> {
             tasks: ActiveTasks::default(),
         }
     }
+    /// 启用受单实例租约围栏保护的活跃冻结追踪与待补结持久化，确保连接池会话围栏与写前校验共用同一 [`FencedWallet`]。
+    #[must_use]
+    pub fn with_fenced_holds(
+        self,
+        fenced: &FencedWallet,
+        active: ActiveHolds,
+    ) -> TrackedChatServices<L, P, R> {
+        let pending = PendingSettlements::default();
+        let wallet = PersistingWallet::new_fenced(fenced, active.clone(), pending);
+        let inner = ChatServices {
+            keys: self.keys,
+            limiter: self.limiter,
+            adapter: self.adapter,
+            upstream: self.upstream,
+            prices: self.prices,
+            wallet: fenced.wallet(),
+            ids: self.ids,
+            report: TrackedReport::new(self.report, active),
+            config: self.config,
+            listings: self.listings,
+            customer_types: self.customer_types,
+        };
+        TrackedChatServices {
+            inner,
+            wallet,
+            tasks: ActiveTasks::default(),
+        }
+    }
 }
 #[derive(Default)]
 struct TaskTable {
@@ -620,16 +648,6 @@ impl Spawn for ActiveTasks {
     }
 }
 type PgWOut<T> = Result<T, WalletError<PostgresError>>;
-const fn is_terminal_hold_state<E>(err: &WalletError<E>) -> bool {
-    matches!(
-        err,
-        WalletError::Rejected(
-            BillingRejection::AlreadySettled
-                | BillingRejection::AlreadyReleased
-                | BillingRejection::HoldNotFound
-        )
-    )
-}
 type PendingKey = (AccountId, RequestId, HoldId);
 #[derive(Default)]
 struct PendingState {
@@ -794,6 +812,41 @@ impl PendingSettlements {
         })
     }
 }
+/// 绑定同一 [`InstanceLock`] 租约围栏的受保护 Postgres 钱包句柄，保证连接池会话围栏与写前校验始终共用同一租约。
+#[derive(Clone)]
+pub struct FencedWallet {
+    wallet: Arc<PostgresWallet<SystemClock>>,
+    lease: LeaseGuard,
+}
+impl fmt::Debug for FencedWallet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FencedWallet(..)")
+    }
+}
+impl FencedWallet {
+    /// 由已获取的单实例租约创建受围栏保护的 Postgres 钱包连接池与共享 [`LeaseGuard`]。
+    ///
+    /// # Errors
+    ///
+    /// 连接字符串无效、建连校验失败或迁移失败时返回 [`BillingError`]。
+    pub async fn connect(lock: &InstanceLock, database_url: &str) -> Result<Self, BillingError> {
+        let wallet = Arc::new(lock.connect_wallet(database_url).await?);
+        Ok(Self {
+            wallet,
+            lease: lock.guard(),
+        })
+    }
+    /// 返回受同一租约围栏保护的底层 [`PostgresWallet`] 句柄，供管理接口、扫描器与补写任务共用。
+    #[must_use]
+    pub fn wallet(&self) -> Arc<PostgresWallet<SystemClock>> {
+        Arc::clone(&self.wallet)
+    }
+    /// 返回与底层连接池绑定的单实例 [`LeaseGuard`]。
+    #[must_use]
+    pub fn lease(&self) -> LeaseGuard {
+        self.lease.clone()
+    }
+}
 /// 在 `PostgresWallet` 结算前先持久化已确认金额与计价依据，并按可选单实例租约围栏阻止失锁后继续写入。
 #[derive(Clone)]
 pub struct PersistingWallet {
@@ -820,11 +873,22 @@ impl PersistingWallet {
             lease: None,
         }
     }
-    /// 绑定单实例租约围栏：租约失效后直接拒绝新的冻结、结算与释放写入。
+    /// 由受单实例租约围栏保护的 [`FencedWallet`] 构造包装器，保证连接池与两段结算写前校验绑定同一租约。
     #[must_use]
-    pub fn with_lease(mut self, lease: LeaseGuard) -> Self {
-        self.lease = Some(lease);
-        self
+    pub fn new_fenced(
+        fenced: &FencedWallet,
+        active: ActiveHolds,
+        pending: PendingSettlements,
+    ) -> Self {
+        let raw = fenced.wallet();
+        let tracked = TrackedWallet::new(Arc::clone(&raw), active.clone());
+        Self {
+            raw,
+            tracked,
+            active,
+            pending,
+            lease: Some(fenced.lease()),
+        }
     }
     /// 返回共享的待落库结算上下文缓冲句柄。
     #[must_use]
@@ -862,32 +926,36 @@ impl Wallet for PersistingWallet {
     }
     async fn settle(
         &self,
-        a: &AccountId,
-        r: &RequestId,
-        h: &HoldId,
-        amt: Money,
-        b: &PricingBasis,
+        account: &AccountId,
+        request: &RequestId,
+        hold: &HoldId,
+        amount: Money,
+        basis: &PricingBasis,
     ) -> PgWOut<()> {
-        let key = (a.clone(), r.clone(), h.clone());
-        self.pending.record(&self.active, key.clone(), amt, b.clone());
+        let key = (account.clone(), request.clone(), hold.clone());
+        self.pending
+            .record(&self.active, key.clone(), amount, basis.clone());
         self.check_lease()?;
-        let committed = match self.raw.record_hold_settlement(a, r, h, amt, b).await {
-            Ok(c) => {
-                self.pending.clear_matching(&self.active, a, r, h);
-                c
+        let committed = match self
+            .raw
+            .record_hold_settlement(account, request, hold, amount, basis)
+            .await
+        {
+            Ok(ctx) => {
+                self.pending
+                    .clear_matching(&self.active, account, request, hold);
+                ctx
             }
             Err(WalletError::Storage(err)) => return Err(WalletError::Storage(err)),
             Err(WalletError::Rejected(rej)) => {
-                let _ = self.pending.on_rejected(&self.active, &key, amt, rej);
-                if is_terminal_hold_state(&WalletError::<PostgresError>::Rejected(rej)) {
-                    self.active.remove(a, r);
-                }
+                let _ = self.pending.on_rejected(&self.active, &key, amount, rej);
                 return Err(WalletError::Rejected(rej));
             }
         };
-        let settle_amt = committed.resolved_amount.unwrap_or(amt);
+        self.check_lease()?;
+        let settle_amt = committed.resolved_amount.unwrap_or(amount);
         self.tracked
-            .settle(a, r, h, settle_amt, &committed.basis)
+            .settle(account, request, hold, settle_amt, &committed.basis)
             .await
     }
     async fn release(&self, a: &AccountId, r: &RequestId, h: &HoldId) -> PgWOut<()> {
@@ -911,12 +979,6 @@ pub struct TrackedChatServices<L, P, R> {
     tasks: ActiveTasks,
 }
 impl<L, P, R> TrackedChatServices<L, P, R> {
-    /// 绑定单实例租约围栏，租约失效后立刻阻止后续钱包写入。
-    #[must_use]
-    pub fn with_lease(mut self, lease: LeaseGuard) -> Self {
-        self.wallet = self.wallet.with_lease(lease);
-        self
-    }
     /// 返回后台任务追踪句柄，供优雅停机时调用 [`ActiveTasks::drain`] 或失锁时调用 [`ActiveTasks::abort_all`]。
     #[must_use]
     pub fn tasks(&self) -> ActiveTasks {
