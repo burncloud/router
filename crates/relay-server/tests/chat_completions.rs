@@ -553,7 +553,11 @@ async fn wait_blocked(adm: &mut PgConnection, pid: i32) -> Res {
     Ok(())
 }
 
-async fn lock_hold_row(scoped: &str, acct: &AccountId, req: &RequestId) -> Res<(PgConnection, i32)> {
+async fn lock_hold_row(
+    scoped: &str,
+    acct: &AccountId,
+    req: &RequestId,
+) -> Res<(PgConnection, i32)> {
     let mut conn = PgConnection::connect(scoped).await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut conn)
@@ -568,7 +572,8 @@ async fn lock_hold_row(scoped: &str, acct: &AccountId, req: &RequestId) -> Res<(
 }
 
 fn fenced_pw(fenced: &FencedWallet) -> PersistingWallet {
-    PersistingWallet::new_fenced(fenced, ActiveHolds::default(), PendingSettlements::default())
+    let (a, p) = (ActiveHolds::default(), PendingSettlements::default());
+    PersistingWallet::new_fenced(fenced, a, p)
 }
 
 async fn check_mid_settle_lease_loss(
@@ -600,7 +605,8 @@ async fn check_mid_settle_lease_loss(
     let lock_exp = ok(InstanceLock::try_acquire(scoped, ttl_exp).await)?.ok_or("l7")?;
     let fenced_exp = ok(FencedWallet::connect(&lock_exp, scoped).await)?;
     let (pw_exp, w_chk) = (fenced_pw(&fenced_exp), fenced_exp.wallet());
-    assert_eq!(ok(w_chk.balance(acct, Currency::Usd).await)?.minor_units, bal_before);
+    let b_chk = ok(w_chk.balance(acct, Currency::Usd).await)?.minor_units;
+    assert_eq!(b_chk, bal_before);
     let ctx = ok(w_chk.hold_settlement_context(acct, &r_mid).await)?.ok_or("mid-ctx")?;
     assert_eq!(ctx.resolved_amount, Some(one));
     let (mut locker2, pid2) = lock_hold_row(scoped, acct, &r_mid).await?;
@@ -616,7 +622,8 @@ async fn check_mid_settle_lease_loss(
     lock_exp.release().await;
     let lock_fin = ok(InstanceLock::try_acquire(scoped, ttl).await)?.ok_or("l8")?;
     let w_fin = ok(lock_fin.connect_wallet(scoped).await)?.wallet();
-    assert_eq!(ok(w_fin.balance(acct, Currency::Usd).await)?.minor_units, bal_before);
+    let b_fin = ok(w_fin.balance(acct, Currency::Usd).await)?.minor_units;
+    assert_eq!(b_fin, bal_before);
     drop(w_fin);
     lock_fin.release().await;
     Ok(())
@@ -639,6 +646,13 @@ fn test_basis(one: Money) -> PricingBasis {
     }
 }
 
+const fn money(currency: Currency, minor_units: u64) -> Money {
+    Money {
+        currency,
+        minor_units,
+    }
+}
+
 async fn check_persisting_wallet(
     pw: &PersistingWallet,
     live: &Arc<PostgresWallet<SystemClock>>,
@@ -647,16 +661,14 @@ async fn check_persisting_wallet(
     key: &KeyId,
 ) -> Res {
     assert_eq!(format!("{pw:?}"), "PersistingWallet(..)");
-    assert_eq!(ok(pw.balance(alice, Currency::Usd).await)?.minor_units, 10_000);
-    let r = RequestId("pw-chk".into());
-    let one = Money {
-        currency: Currency::Usd,
-        minor_units: 1,
-    };
+    let b0 = ok(pw.balance(alice, Currency::Usd).await)?.minor_units;
+    assert_eq!(b0, 10_000);
+    let (r, one) = (RequestId("pw-chk".into()), money(Currency::Usd, 1));
     let h = ok(pw.hold(alice, &r, key, None, one).await)?;
     assert_eq!(ok(pw.held(alice, &r).await)?.minor_units, 1);
-    assert_eq!(ok(pw.spent(key, Currency::Usd, UnixMillis(0)).await)?.minor_units, 1);
-    assert_eq!(ok(pw.open_holds_created_before(UnixMillis(u64::MAX)).await)?.len(), 1);
+    let sp = ok(pw.spent(key, Currency::Usd, UnixMillis(0)).await)?;
+    let op = ok(pw.open_holds_created_before(UnixMillis(u64::MAX)).await)?;
+    assert_eq!((sp.minor_units, op.len()), (1, 1));
     ok(pw.release(alice, &r, &h).await)?;
     check_pending_outage(live, bp, key, one).await
 }
@@ -692,11 +704,7 @@ async fn check_pending_outage(
     active.remove(&carol, &r_out);
     assert!(active.contains(&carol, &r_out));
     let live_pw = PersistingWallet::new(Arc::clone(live), active.clone(), pending.clone());
-    let cny = Money {
-        currency: Currency::Cny,
-        minor_units: 1,
-    };
-    let r_bad = RequestId("pw-bad".into());
+    let (cny, r_bad) = (money(Currency::Cny, 1), RequestId("pw-bad".into()));
     assert_err(live_pw.settle(&carol, &r_bad, &h_out, cny, &basis).await);
     assert!(!pending.is_empty() && pending.len() == 2 && dead_pw.pending().len() == 2);
     let (dtx, drx) = oneshot::channel();
@@ -742,11 +750,7 @@ async fn check_pending_terminal(
 ) -> Res {
     let (carol, r_out, h_out, key, one) = ids;
     let (active, pending, ntx, nrx) = ctx;
-    let basis = test_basis(one);
-    let two = Money {
-        currency: Currency::Usd,
-        minor_units: 2,
-    };
+    let (basis, two) = (test_basis(one), money(Currency::Usd, 2));
     ok(live_pw.settle(carol, r_out, h_out, two, &basis).await)?;
     assert_eq!(ok(live.balance(carol, Currency::Usd).await)?.minor_units, 0);
     let r_rel = RequestId("pw-rel".into());

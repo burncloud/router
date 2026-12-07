@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ::billing::errors::WalletError;
+use ::billing::errors::{BillingRejection, WalletError};
 use ::billing::model::{
     DiscountVersionId, HoldId, KeyCap, ModelUsage, OfficialPriceVersionId, PendingHold,
     PricingBasis, SellingPriceVersion, SellingPriceVersionId, TokenPrices,
@@ -1680,10 +1680,10 @@ mod tests {
     }
     #[tokio::test]
     async fn active_tasks_drain_waits_for_spawned_work() {
-        use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicBool, Ordering};
         use ::billing::ports::Funding;
         use billing_memory::{ManualClock, MemoryWallet};
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, Ordering};
         let mut hist = VecDeque::new();
         for n in [1_u8, 2, 3] {
             push_bounded(&mut hist, n, 2);
