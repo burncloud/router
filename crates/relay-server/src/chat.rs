@@ -1061,12 +1061,17 @@ mod tests {
                 at: UnixMillis(10),
             };
             assert!(tw.settle(&acct, &rabt, &h, usd(20), &basis).await.is_ok());
-            task
+            task.abort_handle()
         })
         .await;
         assert!(active.contains(&acct, &rabt));
         abort_task.abort();
-        let _ = abort_task.await;
+        for _ in 0..50 {
+            if !active.contains(&acct, &rabt) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(!active.contains(&acct, &rabt));
     }
     #[derive(Default, Clone)]
