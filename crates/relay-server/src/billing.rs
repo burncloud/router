@@ -35,7 +35,6 @@ impl ActiveHolds {
         let entry = guard.entry((account, request)).or_insert(0);
         *entry = entry.saturating_add(1);
     }
-
     /// 递减一笔请求的活跃引用计数；归零后从活跃集合移除。
     pub fn remove(&self, account: &AccountId, request: &RequestId) {
         let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -48,7 +47,6 @@ impl ActiveHolds {
             }
         }
     }
-
     /// 判断请求是否仍在本进程处理中。
     #[must_use]
     pub fn contains(&self, account: &AccountId, request: &RequestId) -> bool {
@@ -101,6 +99,7 @@ const CREATE_LEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_instance_lease 
 const PEEK_LEASE_SQL: &str =
     "SELECT expires_at <= clock_timestamp() FROM relay_instance_lease WHERE id = 1";
 const ACQUIRE_LEASE_SQL: &str = "INSERT INTO relay_instance_lease (id, holder, app_name, expires_at) VALUES (1, $1, $2, clock_timestamp() + make_interval(secs => $3)) ON CONFLICT (id) DO UPDATE SET holder = EXCLUDED.holder, app_name = EXCLUDED.app_name, expires_at = EXCLUDED.expires_at WHERE relay_instance_lease.expires_at <= clock_timestamp() RETURNING holder";
+const CHECK_LEASE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM relay_instance_lease WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp())";
 const FENCE_OLD_SQL: &str = "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND left(application_name, 26) = $1 AND application_name <> $2";
 const OLD_ALIVE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND left(application_name, 26) = $1 AND application_name <> $2)";
 const FENCE_OWN_SQL: &str = "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1";
@@ -131,8 +130,14 @@ fn short_hex(input: &str) -> String {
     }
     out
 }
+fn ddl_lock_key(xact_key: i64) -> i64 {
+    xact_key.wrapping_add(1)
+}
 fn renew_timings(ttl: Duration) -> (Duration, Duration) {
     (ttl / 3, (ttl / 5).min(Duration::from_secs(5)))
+}
+fn take_pools(pools: &Mutex<Vec<sqlx::PgPool>>) -> Vec<sqlx::PgPool> {
+    std::mem::take(&mut *pools.lock().unwrap_or_else(PoisonError::into_inner))
 }
 fn conn_err(err: sqlx::Error) -> BillingError {
     BillingError::Connect(err)
@@ -156,10 +161,8 @@ async fn acquire_in_tx(
     ttl: Duration,
 ) -> Result<bool, BillingError> {
     let mut tx = lock_schema_tx(pool, xact_key).await?;
-    sqlx::query(CREATE_LEASE_SQL)
-        .execute(&mut *tx)
-        .await
-        .map_err(conn_err)?;
+    let q_c = sqlx::query(CREATE_LEASE_SQL);
+    q_c.execute(&mut *tx).await.map_err(conn_err)?;
     let expired: Option<bool> = sqlx::query_scalar(PEEK_LEASE_SQL)
         .fetch_optional(&mut *tx)
         .await
@@ -172,10 +175,8 @@ async fn acquire_in_tx(
         .bind(prefix)
         .bind(app_name);
     let _ = q_old.fetch_all(&mut *tx).await.map_err(conn_err)?;
-    sqlx::query("SELECT pg_stat_clear_snapshot()")
-        .execute(&mut *tx)
-        .await
-        .map_err(conn_err)?;
+    let q_cl = sqlx::query("SELECT pg_stat_clear_snapshot()");
+    q_cl.execute(&mut *tx).await.map_err(conn_err)?;
     let q_alive = sqlx::query_scalar::<_, bool>(OLD_ALIVE_SQL)
         .bind(prefix)
         .bind(app_name);
@@ -195,34 +196,32 @@ async fn acquire_in_tx(
     tx.commit().await.map_err(conn_err)?;
     Ok(true)
 }
-async fn cleanup_own_lease(pool: &sqlx::PgPool, xact_key: i64, holder: &str, app_name: &str) {
-    let Ok(mut tx) = lock_schema_tx(pool, xact_key).await else {
+async fn cleanup_own_lease(k: &LeaseLoop) {
+    let Ok(mut tx) = lock_schema_tx(&k.pool, k.xact_key).await else {
         return;
     };
-    let _ = sqlx::query(FENCE_OWN_SQL)
-        .bind(app_name)
-        .fetch_all(&mut *tx)
-        .await;
-    let _ = sqlx::query("SELECT pg_stat_clear_snapshot()")
-        .execute(&mut *tx)
-        .await;
-    let alive: Result<bool, _> = sqlx::query_scalar(OWN_ALIVE_SQL)
-        .bind(app_name)
-        .fetch_one(&mut *tx)
-        .await;
-    if matches!(alive, Ok(false)) {
-        let _ = sqlx::query(RELEASE_LEASE_SQL)
-            .bind(holder)
-            .execute(&mut *tx)
-            .await;
+    let q_f = sqlx::query(FENCE_OWN_SQL).bind(&k.app_name);
+    let _ = q_f.fetch_all(&mut *tx).await;
+    let q_cl = sqlx::query("SELECT pg_stat_clear_snapshot()");
+    let _ = q_cl.execute(&mut *tx).await;
+    let q_a = sqlx::query_scalar::<_, bool>(OWN_ALIVE_SQL).bind(&k.app_name);
+    if matches!(q_a.fetch_one(&mut *tx).await, Ok(false)) {
+        let q_r = sqlx::query(RELEASE_LEASE_SQL).bind(&k.holder);
+        let _ = q_r.execute(&mut *tx).await;
         let _ = tx.commit().await;
     }
 }
 /// 受单实例租约与数据库提交时延迟约束触发器保护的 Postgres 钱包句柄。
-pub struct FencedWallet<C = SystemClock>(Arc<PostgresWallet<C>>);
+pub struct FencedWallet<C = SystemClock> {
+    wallet: Arc<PostgresWallet<C>>,
+    scan_lock: Arc<tokio::sync::Mutex<()>>,
+}
 impl<C> Clone for FencedWallet<C> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self {
+            wallet: Arc::clone(&self.wallet),
+            scan_lock: Arc::clone(&self.scan_lock),
+        }
     }
 }
 impl<C> std::fmt::Debug for FencedWallet<C> {
@@ -234,7 +233,7 @@ impl<C> FencedWallet<C> {
     /// 返回受单实例租约围栏保护的底层 [`PostgresWallet`]。
     #[must_use]
     pub fn wallet(&self) -> Arc<PostgresWallet<C>> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.wallet)
     }
 }
 /// Postgres 数据库级单实例租约锁：获取时先围栏旧会话再接管，持有期间后台自动续约，失锁后立刻阻断新连接并清理会话。
@@ -242,9 +241,11 @@ impl<C> FencedWallet<C> {
 pub struct InstanceLock {
     pool: sqlx::PgPool,
     database_url: String,
+    holder: String,
     app_name: String,
     xact_key: i64,
     alive: Arc<AtomicBool>,
+    wallet_pools: Arc<Mutex<Vec<sqlx::PgPool>>>,
     stop_tx: Option<oneshot::Sender<()>>,
     renew_task: Option<JoinHandle<()>>,
 }
@@ -260,9 +261,7 @@ impl InstanceLock {
     /// 生产环境默认单实例租约时长（30 秒）。
     pub const DEFAULT_TTL: Duration = Duration::from_secs(30);
     /// 按指定租约时长尝试获取单实例租约：先在事务咨询锁下确认旧租约已过期并终止旧会话，再接管并启动后台自动续约。
-    ///
     /// # Errors
-    ///
     /// 连接数据库、建表、围栏旧会话或写入租约失败时返回 [`BillingError::Connect`]。
     pub async fn try_acquire(
         database_url: &str,
@@ -293,38 +292,38 @@ impl InstanceLock {
             return acquired.map(|_| None);
         }
         let alive = Arc::new(AtomicBool::new(true));
+        let wallet_pools = Arc::new(Mutex::new(Vec::new()));
         let (stop_tx, stop_rx) = oneshot::channel();
-        let renew_task = spawn_renew_loop(
-            pool.clone(),
+        let keeper = LeaseLoop {
+            pool: pool.clone(),
             xact_key,
-            holder,
-            app_name.clone(),
+            holder: holder.clone(),
+            app_name: app_name.clone(),
             ttl,
-            Arc::clone(&alive),
-            stop_rx,
-        );
+            alive: Arc::clone(&alive),
+            wallet_pools: Arc::clone(&wallet_pools),
+        };
+        let renew_task = spawn_renew_loop(keeper, stop_rx);
         Ok(Some(Self {
             pool,
             database_url: String::from(database_url),
+            holder,
             app_name,
             xact_key,
             alive,
+            wallet_pools,
             stop_tx: Some(stop_tx),
             renew_task: Some(renew_task),
         }))
     }
     /// 使用本租约绑定的数据库连接配置构造受围栏保护的 [`FencedWallet`]。
-    ///
     /// # Errors
-    ///
     /// 连接字符串无效、连接/迁移失败或安装租约触发器失败时返回 [`BillingError`]。
     pub async fn connect_wallet(&self) -> Result<FencedWallet<SystemClock>, BillingError> {
         self.connect_wallet_with_clock(SystemClock).await
     }
     /// 使用本租约绑定的数据库连接配置和指定时钟构造受围栏保护的 [`FencedWallet`]。
-    ///
     /// # Errors
-    ///
     /// 连接字符串无效、连接/迁移失败或安装租约触发器失败时返回 [`BillingError`]。
     pub async fn connect_wallet_with_clock<C: Clock>(
         &self,
@@ -349,12 +348,25 @@ impl InstanceLock {
         PostgresWallet::<C>::migrate(&pool)
             .await
             .map_err(BillingError::Migrate)?;
-        let mut tx = lock_schema_tx(&self.pool, self.xact_key).await?;
+        let mut tx = lock_schema_tx(&self.pool, ddl_lock_key(self.xact_key)).await?;
         for ddl in FENCE_DDL {
             sqlx::query(ddl).execute(&mut *tx).await.map_err(conn_err)?;
         }
         tx.commit().await.map_err(conn_err)?;
-        Ok(FencedWallet(Arc::new(PostgresWallet::new(pool, clock))))
+        let q_h = sqlx::query_scalar::<_, bool>(CHECK_LEASE_SQL).bind(&self.holder);
+        let held = q_h.fetch_one(&self.pool).await.map_err(conn_err)?;
+        self.wallet_pools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(pool.clone());
+        if !held || !self.alive.load(Ordering::Acquire) {
+            pool.close().await;
+            return Err(BillingError::Connect(sqlx::Error::PoolClosed));
+        }
+        Ok(FencedWallet {
+            wallet: Arc::new(PostgresWallet::new(pool, clock)),
+            scan_lock: Arc::new(tokio::sync::Mutex::new(())),
+        })
     }
     /// 停止续约、终止本实例全部钱包会话并删除租约行，确保释放后已借出的事务也无法提交。
     pub async fn release(mut self) {
@@ -367,16 +379,17 @@ impl InstanceLock {
         }
     }
 }
-fn spawn_renew_loop(
+struct LeaseLoop {
     pool: sqlx::PgPool,
     xact_key: i64,
     holder: String,
     app_name: String,
     ttl: Duration,
     alive: Arc<AtomicBool>,
-    mut stop: oneshot::Receiver<()>,
-) -> JoinHandle<()> {
-    let (period, op_limit) = renew_timings(ttl);
+    wallet_pools: Arc<Mutex<Vec<sqlx::PgPool>>>,
+}
+fn spawn_renew_loop(k: LeaseLoop, mut stop: oneshot::Receiver<()>) -> JoinHandle<()> {
+    let (period, op_limit) = renew_timings(k.ttl);
     tokio::spawn(async move {
         loop {
             let renewed = tokio::select! {
@@ -384,12 +397,12 @@ fn spawn_renew_loop(
                 _ = &mut stop => break,
                 () = tokio::time::sleep(period) => {
                     let work = async {
-                        let mut tx = lock_schema_tx(&pool, xact_key).await?;
+                        let mut tx = lock_schema_tx(&k.pool, k.xact_key).await?;
                         let q = sqlx::query(RENEW_LEASE_SQL)
-                            .bind(&holder)
-                            .bind(ttl.as_secs_f64());
+                            .bind(&k.holder)
+                            .bind(k.ttl.as_secs_f64());
                         let done = q.execute(&mut *tx).await.map_err(conn_err)?;
-                        if done.rows_affected() != 1 || !alive.load(Ordering::Acquire) {
+                        if done.rows_affected() != 1 || !k.alive.load(Ordering::Acquire) {
                             let _ = tx.rollback().await;
                             return Ok::<bool, BillingError>(false);
                         }
@@ -403,16 +416,16 @@ fn spawn_renew_loop(
                 break;
             }
         }
-        alive.store(false, Ordering::Release);
-        let _ =
-            tokio::time::timeout(ttl, cleanup_own_lease(&pool, xact_key, &holder, &app_name)).await;
-        pool.close().await;
+        k.alive.store(false, Ordering::Release);
+        for p in take_pools(&k.wallet_pools) {
+            let _ = tokio::time::timeout(op_limit, p.close()).await;
+        }
+        let _ = tokio::time::timeout(k.ttl, cleanup_own_lease(&k)).await;
+        k.pool.close().await;
     })
 }
 /// 在单实例租约围栏下执行一轮挂起冻结扫描（跳过 `active` 中处理中的请求），仅查持久化上下文。
-///
 /// # Errors
-///
 /// 无法列出未结束冻结时返回 [`PostgresError`]。
 pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
     fenced: &FencedWallet<C>,
@@ -423,9 +436,7 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
     scan_holds_once_with_lookup(fenced, active, &NoExternalUsageLookup, now, report).await
 }
 /// 在单实例租约围栏下执行一轮挂起冻结扫描，本地无已确认金额时先调用 `lookup` 查询外部用量再决定补结或过期释放。
-///
 /// # Errors
-///
 /// 无法列出未结束冻结时返回 [`PostgresError`]。
 pub async fn scan_holds_once_with_lookup<C, L, R>(
     fenced: &FencedWallet<C>,
@@ -439,7 +450,8 @@ where
     L: HoldUsageLookup,
     R: Report,
 {
-    let wallet = &*fenced.0;
+    let _scan = fenced.scan_lock.lock().await;
+    let wallet = &*fenced.wallet;
     let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
     let holds = wallet
         .open_holds_created_before(cutoff)
@@ -732,8 +744,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        dispatch_alert, is_overdue_24h, record_outcome, renew_timings, schema_lock_key, short_hex,
-        ActiveHolds, HoldOutcome, InstanceLock,
+        ddl_lock_key, dispatch_alert, is_overdue_24h, record_outcome, renew_timings,
+        schema_lock_key, short_hex, take_pools, ActiveHolds, HoldOutcome, InstanceLock,
     };
     #[derive(Default)]
     struct Sink(Mutex<Vec<HoldExpiredReleased>>, Mutex<Vec<Fault>>);
@@ -753,18 +765,23 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn active_holds_refcount_and_dispatch_alert_cover_all_variants() {
+    async fn dropping_instance_lock_invalidates_alive_and_helpers_hold() {
         let alive = Arc::new(AtomicBool::new(true));
         let (stop_tx, mut stop_rx) = oneshot::channel();
         let Ok(pool) = sqlx::PgPool::connect_lazy("postgres://127.0.0.1/u") else {
             panic!("lazy pool");
         };
+        let pools = Arc::new(Mutex::new(vec![pool.clone()]));
+        assert!(take_pools(&pools).len() == 1 && take_pools(&pools).is_empty());
+        assert_ne!(ddl_lock_key(7), 7);
         let lock = InstanceLock {
             pool,
             database_url: String::new(),
+            holder: String::new(),
             app_name: String::new(),
             xact_key: 0,
             alive: Arc::clone(&alive),
+            wallet_pools: pools,
             stop_tx: Some(stop_tx),
             renew_task: None,
         };
@@ -775,6 +792,9 @@ mod tests {
         assert_eq!(renew_timings(Duration::from_secs(60)).1.as_secs(), 5);
         assert_ne!(schema_lock_key("s1"), schema_lock_key("s2"));
         assert!(short_hex("a").len() == 16 && short_hex("a") != short_hex("b"));
+    }
+    #[test]
+    fn active_holds_refcount_and_dispatch_alert_cover_all_variants() {
         let active = ActiveHolds::default();
         let (acct, req) = (AccountId("a".into()), RequestId("r".into()));
         assert!(!active.contains(&acct, &req));
