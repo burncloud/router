@@ -3,48 +3,55 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
-use std::collections::VecDeque;
 use std::future::{ready, Future};
-use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::{error::Error, path::PathBuf, process::Command, time::Duration};
-
-use kernel::model::{ChannelId, Currency, ModelId, Money, UnixMillis};
-use kernel::ports::Clock;
-use pricing_fetch::{stop_channel, ScheduleError, StopController, Timer};
-use pricing_openai::{OPENAI_PRICING_URL, OPENAI_SOURCE_ID};
-use pricing_postgres::NO_DISCOUNT_VERSION_ID;
-use relay_gateway::PriceSource;
-use relay_server::fetcher::{
-    fetch_http, load_config, run_with, FetcherError, PricingConfig, SettingsError, TokioTimer,
-    DEFAULT_CHANNEL, DEFAULT_INTERVAL_SECS,
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::VecDeque, error::Error, fs::OpenOptions, io::Write, path::PathBuf,
+    process::Command, sync::Mutex,
 };
-use relay_server::migrate::{load_database, run_with_log, MigrateError};
-use relay_server::pricing::{connect as connect_pricing, PostgresPrices};
-use relay_server::{Config, ConfigError};
+
+use billing::model as bm;
+use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
+use kernel::ports::Clock;
+use pricing_fetch::{stop_channel, ScheduleError::ClockOverflow, StopController, Timer};
+use pricing_openai as po;
+use pricing_postgres::{self as pp, PostgresPriceVersions as Store};
+use relay_gateway::PriceSource;
+use relay_server::{fetcher as rf, migrate as rm, pricing as rp, Config, ConfigError as Ce};
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::{io::AsyncReadExt, io::AsyncWriteExt, net::TcpListener};
 
 type Res<T = ()> = Result<T, Box<dyn Error>>;
+type Stats = (u64, u64, u64, u64);
+type Item<'a> = Result<&'a str, &'a str>;
 const MIG_EXE: &str = env!("CARGO_BIN_EXE_relay-migrate");
 const PRC_EXE: &str = env!("CARGO_BIN_EXE_relay-pricing");
+const P4O: bm::TokenPrices = tp(2_500_000_000, 1_250_000_000, 10_000_000_000);
 const HEAD: &str = "Flagship models\nPrices per 1M tokens.\nStandard\n### Standard pricing data\n\n| Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n";
 const TIERED: &str = "Flagship models\nPrices per 1M tokens.\nStandard\n### Standard pricing data\n\n| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Short context 12h write | Long context input | Long context output | Long context cached input | Long context 30m write | Long context 12h write |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| gpt-5.4 | $2.50 | $15.00 | $0.25 | - | - | $5.00 | $22.50 | $0.50 | - | - |\n";
 
 fn uid(tag: &str) -> String {
     static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    format!("{tag}_{}_{n}", std::process::id())
+    let seq = N.fetch_add(1, Ordering::Relaxed);
+    format!("{tag}_{}_{seq}", std::process::id())
 }
 struct Tmp(PathBuf);
 impl Tmp {
     fn new(tag: &str, body: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("{}.toml", uid(tag)));
-        std::fs::write(&p, body).unwrap();
-        Self(p)
+        let dt = SystemTime::now().duration_since(UNIX_EPOCH);
+        let ns = dt.map_or(0, Duration::as_nanos);
+        let path = std::env::temp_dir().join(format!("{}_{ns}.toml", uid(tag)));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&path).unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        Self(path)
     }
 }
 impl Drop for Tmp {
@@ -52,79 +59,63 @@ impl Drop for Tmp {
         let _ = std::fs::remove_file(&self.0);
     }
 }
-#[derive(Clone, Default)]
-struct BufLog(Arc<Mutex<Vec<u8>>>);
-impl Write for BufLog {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        lock(&self.0).extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-struct FakeTimer(Mutex<u64>, u64, StopController);
+struct FakeTimer(AtomicU64, u64, StopController);
 impl Clock for FakeTimer {
     fn now(&self) -> UnixMillis {
-        UnixMillis(*lock(&self.0))
+        UnixMillis(self.0.load(Ordering::Relaxed))
     }
 }
 impl Timer for FakeTimer {
     fn sleep_until(&self, dl: UnixMillis) -> impl Future<Output = ()> + Send {
-        let mut g = lock(&self.0);
-        *g = dl.0;
+        self.0.store(dl.0, Ordering::Relaxed);
         if dl.0 >= self.1 {
             self.2.stop();
         }
-        drop(g);
         ready(())
     }
 }
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 fn db_url() -> Option<String> {
-    let u = std::env::var("DATABASE_URL").ok().filter(|s| !s.is_empty());
-    let ok = u.is_some() || std::env::var_os("CI").is_none();
+    let url = std::env::var("DATABASE_URL").ok().filter(|s| !s.is_empty());
+    let ok = url.is_some() || std::env::var_os("CI").is_none();
     assert!(ok, "DATABASE_URL required");
-    u
+    url
 }
 fn sc_url(base: &str, sc: &str) -> String {
     let sep = if base.contains('?') { '&' } else { '?' };
     format!("{base}{sep}options=-c%20search_path%3D{sc}")
 }
 async fn exec(base: &str, sql: String) -> Res {
-    let mut c = PgConnection::connect(base).await?;
-    sqlx::query(AssertSqlSafe(sql)).execute(&mut c).await?;
-    c.close().await?;
+    let mut cn = PgConnection::connect(base).await?;
+    sqlx::query(AssertSqlSafe(sql)).execute(&mut cn).await?;
+    cn.close().await?;
     Ok(())
 }
-async fn inspect_mig(base: &str, sb: &str, si: &str) -> Res<(Vec<String>, Vec<String>, [i64; 4])> {
-    let mut c = PgConnection::connect(base).await?;
+async fn open_db(tag: &str) -> Res<Option<(String, String, Store, String)>> {
+    let Some(base) = db_url() else {
+        return Ok(None);
+    };
+    let sc = uid(tag);
+    exec(&base, format!("CREATE SCHEMA {sc}")).await?;
+    let url = sc_url(&base, &sc);
+    let st = rp::connect(&url).await?.store().clone();
+    Ok(Some((base, sc, st, url)))
+}
+async fn inspect_mig(base: &str, sb: &str, si: &str) -> Res<(Vec<String>, Vec<String>, Vec<i64>)> {
+    let mut cn = PgConnection::connect(base).await?;
     let q = "SELECT table_name FROM information_schema.tables WHERE table_schema=$1 ORDER BY 1";
-    let tm: Vec<String> = sqlx::query_scalar(q).bind(sb).fetch_all(&mut c).await?;
-    let ti: Vec<String> = sqlx::query_scalar(q).bind(si).fetch_all(&mut c).await?;
-    let mut cnt = [0_i64; 4];
-    let specs = [
-        (sb, "_sqlx_migrations"),
-        (si, "_sqlx_migrations"),
-        (sb, "_supply_sqlx_migrations"),
-        (sb, "_pricing_sqlx_migrations"),
-    ];
-    for (s, (sc, t)) in cnt.iter_mut().zip(specs) {
-        let sql = AssertSqlSafe(format!("SELECT COUNT(*) FROM {sc}.{t}"));
-        *s = sqlx::query_scalar(sql).fetch_one(&mut c).await?;
-    }
-    c.close().await?;
+    let tm = sqlx::query_scalar(q).bind(sb).fetch_all(&mut cn).await?;
+    let ti = sqlx::query_scalar(q).bind(si).fetch_all(&mut cn).await?;
+    let cq = AssertSqlSafe(format!("SELECT c FROM (SELECT 1 o,COUNT(*) c FROM {sb}._sqlx_migrations UNION ALL SELECT 2,COUNT(*) FROM {si}._sqlx_migrations UNION ALL SELECT 3,COUNT(*) FROM {sb}._supply_sqlx_migrations UNION ALL SELECT 4,COUNT(*) FROM {sb}._pricing_sqlx_migrations) t ORDER BY o"));
+    let cnt = sqlx::query_scalar(cq).fetch_all(&mut cn).await?;
+    cn.close().await?;
     Ok((tm, ti, cnt))
 }
-fn md(i: &str, o: &str) -> String {
-    format!("{HEAD}| gpt-4o | {i} | {o} | $1.25 |\n| gpt-4o-mini | $0.15 | $0.60 | - |\n")
+fn md(inp: &str, out: &str) -> String {
+    format!("{HEAD}| gpt-4o | {inp} | {out} | $1.25 |\n| gpt-4o-mini | $0.15 | $0.60 | - |\n")
 }
 fn logs(raw: &str) -> Vec<Value> {
-    raw.lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
+    let parse = |line| serde_json::from_str(line).unwrap();
+    raw.lines().map(parse).collect()
 }
 const fn usd(minor_units: u64) -> Money {
     Money {
@@ -132,92 +123,117 @@ const fn usd(minor_units: u64) -> Money {
         minor_units,
     }
 }
-fn ch(s: &str) -> ChannelId {
-    ChannelId(s.to_owned())
+const fn tp(inp: u64, cached: u64, out: u64) -> bm::TokenPrices {
+    bm::TokenPrices {
+        input: usd(inp),
+        cached_input: usd(cached),
+        output: usd(out),
+    }
 }
-fn mid(s: &str) -> ModelId {
-    ModelId(s.to_owned())
+const fn ratio(numerator: u64, denominator: u64) -> bm::DiscountRatio {
+    bm::DiscountRatio {
+        numerator,
+        denominator,
+    }
 }
-async fn http_once(st: &str, body: String) -> Res<(u16, tokio::task::JoinHandle<()>)> {
+async fn snap(st: &Store, ch: &str, mdl: &str, at: u64) -> Res<bm::SellingPriceVersion> {
+    let (ch, mid) = (ChannelId(ch.to_owned()), ModelId(mdl.to_owned()));
+    let p = rp::PostgresPrices::new(st.clone());
+    let got = p.snapshot(&ch, &mid, UnixMillis(at)).await?;
+    Ok(got.version().clone())
+}
+async fn seed_cand(st: &Store, chan: &str, promote: bool) -> Res {
+    let plat = PlatformId(po::OPENAI_PLATFORM_ID.into());
+    let at = UnixMillis(10_000);
+    let (ch, mid) = (ChannelId(chan.into()), ModelId("gpt-4o".into()));
+    let cid = bm::SellingPriceVersionId(format!("cand-{chan}"));
+    let fut = st.propose_selling(&ch, &plat, &mid, ratio(1, 1), at, cid);
+    fut.await?;
+    if promote {
+        let th = pricing_guard::ChangeThreshold::default();
+        st.promote_candidate(&ch, &mid, at, th).await?;
+    }
+    Ok(())
+}
+async fn ticks(st: &Store, ch: &str, t0: u64, it: &[Item<'_>], want: Stats) -> Res<String> {
+    let end = t0 + u64::try_from(it.len())? * 60_000;
+    let cfg = rf::PricingConfig::new(ch, 60, po::OPENAI_PRICING_URL)?;
+    let own = |r: &Item<'_>| r.map(str::to_owned).map_err(str::to_owned);
+    let queue = Mutex::new(it.iter().map(own).collect::<VecDeque<_>>());
+    let (ctrl, stop) = stop_channel();
+    let timer = FakeTimer(AtomicU64::new(t0), end, ctrl);
+    let mut log = Vec::new();
+    let fetch = || ready(queue.lock().unwrap().pop_front().unwrap());
+    let r = rf::run_with(st.clone(), &cfg, fetch, &timer, &stop, &mut log).await?;
+    assert!((r.runs, r.written_runs, r.unchanged_runs, r.failed_runs) == want);
+    Ok(String::from_utf8(log)?)
+}
+async fn http_once(st: &str, body: &str) -> Res<(u16, tokio::task::JoinHandle<()>)> {
     let ln = TcpListener::bind("127.0.0.1:0").await?;
-    let (port, st) = (ln.local_addr()?.port(), st.to_owned());
-    let h = tokio::spawn(async move {
+    let n = body.len();
+    let r = format!("HTTP/1.1 {st}\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{body}");
+    let port = ln.local_addr()?.port();
+    let handle = tokio::spawn(async move {
         let got = tokio::time::timeout(Duration::from_secs(10), ln.accept()).await;
-        if let Ok(Ok((mut s, _))) = got {
-            let _ = s.read(&mut [0_u8; 1024]).await;
-            let n = body.len();
-            let r =
-                format!("HTTP/1.1 {st}\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{body}");
-            let _ = s.write_all(r.as_bytes()).await;
-            let _ = s.shutdown().await;
+        if let Ok(Ok((mut sock, _))) = got {
+            let _ = sock.read(&mut [0_u8; 1024]).await;
+            let _ = sock.write_all(r.as_bytes()).await;
+            let _ = sock.shutdown().await;
         }
     });
-    Ok((port, h))
+    Ok((port, handle))
 }
 
 #[test]
 fn config_loading_validates_and_redacts() -> Res {
-    let (pw, url) = ("secret-db-pass-9876", OPENAI_PRICING_URL);
+    use rf::SettingsError as Se;
+    let (pw, url) = ("secret-db-pass-9876", po::OPENAI_PRICING_URL);
+    let loc = "http://127.0.0.1:9000/p.md";
     let db = format!("[database]\nurl = \"postgres://u:{pw}@127.0.0.1:1/db\"\nidentity_url = \"postgres://u:{pw}@127.0.0.1:1/id\"\n");
     let min = Tmp::new("min", &db);
-    let (ldb, (fdb, def)) = (load_database(&min.0)?, load_config(&min.0)?);
-    assert_eq!(fdb, ldb);
-    assert_eq!(def.channel().0, DEFAULT_CHANNEL);
-    assert_eq!(def.interval().as_millis(), DEFAULT_INTERVAL_SECS * 1_000);
-    assert_eq!(def.official_url(), url);
-    assert_eq!(format!("{def:?}"), "PricingConfig(..)");
+    #[cfg(unix)]
+    assert!(std::fs::metadata(&min.0)?.permissions().mode() & 0o777 == 0o600);
+    let (ldb, (fdb, def)) = (rm::load_database(&min.0)?, rf::load_config(&min.0)?);
+    assert!(fdb == ldb && def.channel().0 == rf::DEFAULT_CHANNEL && def.official_url() == url);
+    let ms = rf::DEFAULT_INTERVAL_SECS * 1_000;
+    assert!(def.interval().as_millis() == ms && format!("{def:?}") == "PricingConfig(..)");
     let plain = Tmp::new("plain", "[server]\nlisten = \"127.0.0.1:0\"\n");
-    assert!(Config::load(&plain.0)?.pricing().is_none());
-    let full_s = format!("[server]\nlisten = \"127.0.0.1:0\"\n{db}[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[channels]]\nchannel = \"qiniu\"\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[models]]\nid = \"gpt-4o\"\nmax_output_tokens = 4096\ninput_minor = 1\ncached_minor = 0\noutput_minor = 2\n[pricing]\nchannel = \"qiniu\"\ninterval_secs = 120\nofficial_url = \"http://127.0.0.1:9000/p.md\"\n");
+    let full_s = format!("[server]\nlisten = \"127.0.0.1:0\"\n{db}[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[channels]]\nchannel = \"qiniu\"\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[models]]\nid = \"gpt-4o\"\nmax_output_tokens = 4096\ninput_minor = 1\ncached_minor = 0\noutput_minor = 2\n[pricing]\nchannel = \"qiniu\"\ninterval_secs = 120\nofficial_url = \"{loc}\"\n");
     let full = Tmp::new("full", &full_s);
-    let loaded = Config::load(&full.0)?;
-    let p_dbg = format!("{:?}", loaded.pricing().unwrap());
-    assert_eq!(p_dbg, "PricingConfig(..)");
-    let cur = load_config(&full.0)?.1;
-    assert_eq!(cur.interval().as_millis(), 120_000);
-    assert_eq!(cur.official_url(), "http://127.0.0.1:9000/p.md");
-    let bad = |c, iv, u| PricingConfig::new(c, iv, u).unwrap_err();
-    for c in ["", "  ", "a\0b"] {
-        assert_eq!(bad(c, 60, url), SettingsError::InvalidChannel);
-    }
-    for iv in [0, u64::MAX] {
-        assert_eq!(bad("qiniu", iv, url), SettingsError::InvalidInterval);
-    }
+    let (loaded, cur) = (Config::load(&full.0)?, rf::load_config(&full.0)?.1);
+    let ok_f = cur.interval().as_millis() == 120_000 && cur.official_url() == loc;
+    assert!(Config::load(&plain.0)?.pricing().is_none() && ok_f);
+    assert!(format!("{:?}", loaded.pricing().unwrap()) == "PricingConfig(..)");
+    let bad = |chan, iv, raw| rf::PricingConfig::new(chan, iv, raw).unwrap_err();
     let bad_u = "ftp://a https:// https:///a https://?a=1 https://u:p@h/a https://h/\x7f";
-    for u in bad_u.split(' ').chain(["https://h/a b", "https://h/a\nb"]) {
-        assert_eq!(bad("qiniu", 60, u), SettingsError::InvalidUrl);
-    }
-    let typo = format!("{db}[pricng]\ninterval_secs = 10\n");
-    let bad_t = [
-        "[server]\nlisten = \"127.0.0.1:0\"\n",
-        "[database]\nurl = \"\"\nidentity_url = \"x\"\n",
-        "[database]\nurl = \"x\"\nidentity_url = \" \"\n",
-        typo.as_str(),
-    ];
-    for raw in bad_t {
-        let f = Tmp::new("bad", raw);
-        assert!(!load_database(&f.0).unwrap_err().to_string().contains(pw));
-        assert!(!load_config(&f.0).unwrap_err().to_string().contains(pw));
+    let mut bad_urls = bad_u.split(' ').chain(["https://h/a b", "https://h/a\nb"]);
+    assert!(["", "  ", "a\0b"].map(|ch| bad(ch, 60, url)) == [Se::InvalidChannel; 3]);
+    assert!([0, u64::MAX].map(|iv| bad("qiniu", iv, url)) == [Se::InvalidInterval; 2]);
+    assert!(bad_urls.all(|raw| bad("qiniu", 60, raw) == Se::InvalidUrl));
+    let bad_raw = format!("[server]\nlisten = \"127.0.0.1:0\"\n|[database]\nurl = \"\"\nidentity_url = \"x\"\n|[database]\nurl = \"x\"\nidentity_url = \" \"\n|{db}[pricng]\ninterval_secs = 10\n");
+    for raw in bad_raw.split('|') {
+        let tmp = Tmp::new("bad", raw);
+        let e1 = rm::load_database(&tmp.0).unwrap_err().to_string();
+        let e2 = rf::load_config(&tmp.0).unwrap_err().to_string();
+        assert!(!e1.contains(pw) && !e2.contains(pw));
     }
     let bp_s = format!("[server]\nlisten = \"127.0.0.1:0\"\n{db}[pricing]\ninterval_secs = 0\n");
     let bp = Tmp::new("bp", &bp_s);
-    assert!(matches!(
-        Config::load(&bp.0),
-        Err(ConfigError::Parse { .. })
-    ));
-    assert!(matches!(load_config(&bp.0), Err(ConfigError::Parse { .. })));
+    assert!(matches!(Config::load(&bp.0), Err(Ce::Parse { .. })));
+    assert!(matches!(rf::load_config(&bp.0), Err(Ce::Parse { .. })));
     let abs = std::env::temp_dir().join(format!("{}.toml", uid("none")));
-    assert!(matches!(load_database(&abs), Err(ConfigError::Read { .. })));
+    assert!(matches!(rm::load_database(&abs), Err(Ce::Read { .. })));
     Ok(())
 }
 
 #[tokio::test]
 async fn migrate_runs_in_order_is_idempotent_and_fails_fast() -> Res {
-    let mut bad = Vec::new();
-    let r0 = run_with_log("postgres://u:pw@127.0.0.1:1/db", "x", &mut bad).await;
-    let e = r0.unwrap_err();
-    assert!(matches!(e, MigrateError::Billing(_)) && bad.is_empty());
-    assert_eq!(e.to_string(), "billing migration failed");
+    use rm::MigrateError as Me;
+    let mut buf = Vec::new();
+    let r0 = rm::run_with_log("postgres://u:pw@127.0.0.1:1/db", "x", &mut buf).await;
+    let err = r0.unwrap_err();
+    assert!(matches!(err, Me::Billing(_)) && buf.is_empty());
+    assert_eq!(err.to_string(), "billing migration failed");
     let Some(base) = db_url() else {
         return Ok(());
     };
@@ -225,24 +241,22 @@ async fn migrate_runs_in_order_is_idempotent_and_fails_fast() -> Res {
     for sc in [&sb, &si, &sf] {
         exec(&base, format!("CREATE SCHEMA {sc}")).await?;
     }
-    let mut flog = Vec::new();
-    let ie = run_with_log(&sc_url(&base, &sf), "bad", &mut flog).await;
-    assert!(matches!(ie, Err(MigrateError::Identity(_))));
-    let fe = logs(&String::from_utf8(flog)?);
-    assert_eq!((fe.len(), fe[0]["stage"].as_str()), (1, Some("billing")));
+    let ie = rm::run_with_log(&sc_url(&base, &sf), "bad", &mut buf).await;
+    let fe = logs(std::str::from_utf8(&buf)?);
+    assert!(matches!(ie, Err(Me::Identity(_))) && fe.len() == 1 && fe[0]["stage"] == "billing");
     let (mu, iu) = (sc_url(&base, &sb), sc_url(&base, &si));
-    let mut log1 = Vec::new();
-    run_with_log(&mu, &iu, &mut log1).await?;
-    let ev = logs(&String::from_utf8(log1)?);
-    let stages: Vec<&str> = ev.iter().map(|v| v["stage"].as_str().unwrap()).collect();
-    assert_eq!(stages, ["billing", "identity", "supply", "pricing"]);
-    let ok_ev = |v: &Value| v["event"] == "migration_stage" && v["status"] == "ok";
-    assert!(ev.iter().all(ok_ev));
+    buf.clear();
+    rm::run_with_log(&mu, &iu, &mut buf).await?;
+    let ev = logs(&String::from_utf8(buf)?);
+    let stg = |val: &Value| val["stage"].as_str().unwrap();
+    let stages: Vec<&str> = ev.iter().map(stg).collect();
+    let ok_ev = |val: &Value| val["event"] == "migration_stage" && val["status"] == "ok";
+    assert!(stages == ["billing", "identity", "supply", "pricing"] && ev.iter().all(ok_ev));
     let first = inspect_mig(&base, &sb, &si).await?;
     let need = "_sqlx_migrations _supply_sqlx_migrations _pricing_sqlx_migrations balances holds catalog official_price_versions selling_price_versions";
-    assert!(need.split(' ').all(|r| first.0.iter().any(|t| t == r)));
-    assert!(first.1.iter().any(|t| t == "api_keys"));
-    run_with_log(&mu, &iu, &mut Vec::new()).await?;
+    let has = |req: &str| first.0.iter().any(|tbl| tbl == req);
+    assert!(need.split(' ').all(has) && first.1.iter().any(|tbl| tbl == "api_keys"));
+    rm::run_with_log(&mu, &iu, &mut Vec::new()).await?;
     assert_eq!(inspect_mig(&base, &sb, &si).await?, first);
     let cfg_s = format!("[database]\nurl = \"{mu}\"\nidentity_url = \"{iu}\"\n");
     let cfg = Tmp::new("mbin", &cfg_s);
@@ -256,120 +270,134 @@ async fn migrate_runs_in_order_is_idempotent_and_fails_fast() -> Res {
 
 #[tokio::test]
 async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
-    let Some(base) = db_url() else {
+    use rf::FetcherError::Schedule;
+    let Some((base, sc, store, _)) = open_db("prc_r").await? else {
         return Ok(());
     };
-    let sc = uid("prc_r");
-    exec(&base, format!("CREATE SCHEMA {sc}")).await?;
-    let store = connect_pricing(&sc_url(&base, &sc)).await?.store().clone();
-    let cfg = PricingConfig::new("qiniu", 60, OPENAI_PRICING_URL)?;
-    let queue = Arc::new(Mutex::new(VecDeque::from([
-        Ok(md("$2.50", "$10.00")),
-        Ok(md("$2.50", "$10.00")),
-        Ok(md("$2.75", "$11.00")),
-        Ok(md("$11.00", "$44.00")),
-        Ok(md("$11.00", "$44.00")),
-        Err(String::from("secret-upstream-token-xyz")),
-        Ok(String::from("not valid markdown")),
-        Ok(TIERED.to_owned()),
-    ])));
-    let (ctrl, stop) = stop_channel();
-    let ft = FakeTimer(Mutex::new(10_000), 490_000, ctrl);
-    let (log, qr) = (BufLog::default(), Arc::clone(&queue));
-    let fetch = move || ready(lock(&qr).pop_front().unwrap());
-    let rep = run_with(store.clone(), &cfg, fetch, &ft, &stop, log.clone()).await?;
-    assert_eq!(rep.runs, 8);
-    let stats = (rep.written_runs, rep.unchanged_runs, rep.failed_runs);
-    assert_eq!(stats, (3, 2, 3));
-    let raw = String::from_utf8(lock(&log.0).clone())?;
+    let (p1, p2) = (md("$2.50", "$10.00"), md("$2.75", "$11.00"));
+    let p3 = md("$11.00", "$44.00");
+    let mut it = vec![Ok(p1.as_str()), Ok(&p1), Ok(&p2), Ok(&p3), Ok(&p3)];
+    it.push(Err("secret-upstream-token-xyz"));
+    it.extend([Ok("not valid markdown"), Ok(TIERED)]);
+    let raw = ticks(&store, "qiniu", 10_000, &it, (8, 4, 1, 3)).await?;
     assert!(!raw.contains("secret-upstream-token-xyz"));
     let ev = logs(&raw);
-    assert_eq!(ev[0]["event"], "pricing_fetch_started");
-    assert_eq!(ev[0]["source"], OPENAI_SOURCE_ID);
-    assert_eq!(ev[0]["channel"], "qiniu");
-    assert_eq!(ev[0]["interval_ms"], 60_000);
+    assert!(ev[0]["event"] == "pricing_fetch_started" && ev[0]["source"] == po::OPENAI_SOURCE_ID);
+    assert!(ev[0]["channel"] == "qiniu" && ev[0]["interval_ms"] == 60_000);
     let last = ev.last().ok_or("empty")?;
-    assert_eq!(last["event"], "pricing_fetch_stopped");
-    assert_eq!(last["runs"], 8);
-    let cnt = |k, v| ev.iter().filter(|e| e[k] == v).count();
-    assert_eq!(cnt("event", "pricing_price_updated"), 4);
-    assert_eq!((cnt("status", "promoted"), cnt("status", "queued")), (3, 1));
-    assert_eq!(cnt("event", "pricing_confirmation_pending"), 1);
+    assert!(last["event"] == "pricing_fetch_stopped" && last["runs"] == 8);
+    let cnt = |key, val| ev.iter().filter(|entry| entry[key] == val).count();
+    assert!(cnt("event", "pricing_price_updated") == 5 && cnt("status", "promoted") == 3);
+    assert!(cnt("status", "queued") == 2 && cnt("event", "pricing_confirmation_pending") == 2);
     let fail = ev.iter().filter(|e| e["event"] == "pricing_fetch_failed");
     let kinds: Vec<&str> = fail.map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["fetch", "parse", "store"]);
-    let prices = PostgresPrices::new(store.clone());
-    let (channel, model) = (ch("qiniu"), mid("gpt-4o"));
-    let snap = prices
-        .snapshot(&channel, &model, UnixMillis(500_000))
-        .await?;
-    let version = snap.version();
-    assert_eq!(version.discount.0, NO_DISCOUNT_VERSION_ID);
-    assert_eq!(version.selling, version.cost);
-    assert_eq!(version.selling.input, usd(2_750_000_000));
-    assert_eq!(version.selling.cached_input, usd(1_250_000_000));
-    assert_eq!(version.selling.output, usd(11_000_000_000));
-    let (c2, s2) = stop_channel();
-    let ov = FakeTimer(Mutex::new(u64::MAX - 10), u64::MAX, c2);
-    let f2 = || ready(Ok(md("$2.75", "$11.00")));
-    let r2 = run_with(store, &cfg, f2, &ov, &s2, BufLog::default()).await;
-    assert!(matches!(
-        r2,
-        Err(FetcherError::Schedule(ScheduleError::ClockOverflow { .. }))
-    ));
+    let ver = snap(&store, "qiniu", "gpt-4o", 500_000).await?;
+    let want = tp(2_750_000_000, 1_250_000_000, 11_000_000_000);
+    assert!(ver.selling == want && ver.cost == want);
+    assert_eq!(ver.discount.0, pp::NO_DISCOUNT_VERSION_ID);
+    let cfg = rf::PricingConfig::new("qiniu", 60, po::OPENAI_PRICING_URL)?;
+    let (ctrl, stop) = stop_channel();
+    let ov = FakeTimer(AtomicU64::new(u64::MAX - 10), u64::MAX, ctrl);
+    let f2 = || ready(Ok(p2.clone()));
+    let res = rf::run_with(store, &cfg, f2, &ov, &stop, &mut Vec::new()).await;
+    assert!(matches!(res, Err(Schedule(ClockOverflow { .. }))));
+    exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
+}
+
+#[tokio::test]
+async fn fetcher_writes_missing_selling_and_enforces_full_price_coefficient() -> Res {
+    let Some((base, sc, store, _)) = open_db("prc_p1").await? else {
+        return Ok(());
+    };
+    let ver = bm::OfficialPriceVersion {
+        id: bm::OfficialPriceVersionId(String::from("ov-pre-4o")),
+        platform: PlatformId(po::OPENAI_PLATFORM_ID.to_owned()),
+        model: ModelId(String::from("gpt-4o")),
+        prices: P4O,
+        effective_at: UnixMillis(10_000),
+        origin: bm::VersionOrigin(String::from("seed")),
+    };
+    store.insert_official(ver).await?;
+    let one = format!("{HEAD}| gpt-4o | $2.50 | $10.00 | $1.25 |\n");
+    let raw = ticks(&store, "q1", 10_000, &[Ok(&one), Ok(&one)], (2, 1, 1, 0)).await?;
+    let ev = logs(&raw);
+    let prom = ev.iter().filter(|val| val["status"] == "promoted").count();
+    let got = snap(&store, "q1", "gpt-4o", 80_000).await?;
+    assert!(prom == 1 && got.official.0 == "ov-pre-4o" && got.selling == P4O);
+    seed_cand(&store, "alt", false).await?;
+    ticks(&store, "alt", 70_000, &[Ok(&one)], (1, 1, 0, 0)).await?;
+    assert_eq!(snap(&store, "alt", "gpt-4o", 80_000).await?.selling, P4O);
+    let put_c = |id: &str, chan: &str, at: u64| {
+        let (ch, orig) = (ChannelId(chan.into()), bm::VersionOrigin("ops".into()));
+        let cv = pp::SaleCoefficientVersion::new(id.into(), ch, ratio(8, 10), UnixMillis(at), orig);
+        store.insert_sale_coefficient(cv)
+    };
+    put_c("coef-q", "q2", 5_000).await?;
+    let page = md("$2.50", "$10.00");
+    let two = [Ok(page.as_str()), Ok(&page)];
+    ticks(&store, "q2", 10_000, &two, (2, 1, 1, 0)).await?;
+    let v4 = snap(&store, "q2", "gpt-4o", 80_000).await?;
+    let mini = snap(&store, "q2", "gpt-4o-mini", 80_000).await?;
+    let q_ch = ChannelId("q2".into());
+    let gc = store.sale_coefficient_at(&q_ch, UnixMillis(80_000)).await?;
+    assert!(v4.selling == P4O && v4.cost == P4O && mini.selling == tp(150_000_000, 0, 600_000_000));
+    assert!(gc.coefficient.numerator == 1 && gc.coefficient.denominator == 1);
+    put_c("coef-d", "disc", 5_000).await?;
+    seed_cand(&store, "disc", true).await?;
+    assert!(snap(&store, "disc", "gpt-4o", 10_000).await?.selling.input == usd(2_000_000_000));
+    ticks(&store, "disc", 70_000, &[Ok(&page)], (1, 1, 0, 0)).await?;
+    assert_eq!(snap(&store, "disc", "gpt-4o", 80_000).await?.selling, P4O);
+    put_c("coef-same", "same", 70_000).await?;
+    ticks(&store, "same", 70_000, &two, (2, 1, 0, 1)).await?;
+    let s0 = snap(&store, "same", "gpt-4o", 70_000).await;
+    assert!(s0.is_err() && snap(&store, "same", "gpt-4o", 140_000).await?.selling == P4O);
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
 
 #[tokio::test]
 async fn binaries_cli_help_exit_codes_and_local_http_fetch() -> Res {
-    let t = TokioTimer;
-    let t0 = t.now().0;
-    assert!(t0 > 1_000_000_000_000);
-    t.sleep_until(UnixMillis(t0 + 30)).await;
-    assert!(t.now().0 >= t0 + 25);
+    let t0 = rf::TokioTimer.now().0;
+    rf::TokioTimer.sleep_until(UnixMillis(t0 + 30)).await;
+    assert!(t0 > 1_000_000_000_000 && rf::TokioTimer.now().0 >= t0 + 25);
     let bad = Tmp::new("bb", "bad = true\n");
     let bad_s = bad.0.to_str().unwrap();
-    for (exe, u) in [
+    for (exe, usage) in [
         (MIG_EXE, "usage: relay-migrate <config>"),
         (PRC_EXE, "usage: relay-pricing <config>"),
     ] {
-        let run = |a: &[&str]| Command::new(exe).args(a).output().unwrap();
+        let run = |args: &[&str]| Command::new(exe).args(args).output().unwrap();
         for flag in ["--help", "-h"] {
             let out = run(&[flag]);
-            assert!(out.status.success() && String::from_utf8(out.stdout)?.trim() == u);
+            assert!(out.status.success() && String::from_utf8(out.stdout)?.trim() == usage);
         }
-        let no_arg = run(&[]);
-        assert_eq!(no_arg.status.code(), Some(2));
-        assert_eq!(String::from_utf8(no_arg.stderr)?.trim(), u);
-        assert_eq!(run(&["a", "b"]).status.code(), Some(2));
-        assert_eq!(run(&[bad_s]).status.code(), Some(1));
+        let na = run(&[]);
+        assert!(na.status.code() == Some(2) && String::from_utf8(na.stderr)?.trim() == usage);
+        let c2 = (run(&["a", "b"]).status.code(), run(&[bad_s]).status.code());
+        assert_eq!(c2, (Some(2), Some(1)));
     }
     let body = md("$2.50", "$10.00");
-    let (p1, s1) = http_once("200 OK", body.clone()).await?;
-    let got = fetch_http(format!("http://127.0.0.1:{p1}/p.md")).await?;
-    s1.await?;
-    assert_eq!(got, body);
-    let (p2, s2) = http_once("503 Service Unavailable", String::from("err")).await?;
-    let r2 = fetch_http(format!("http://127.0.0.1:{p2}/secret-path")).await;
-    s2.await?;
-    assert!(!r2.unwrap_err().contains("secret-path"));
+    let (p1, s1) = http_once("200 OK", &body).await?;
+    let got = rf::fetch_http(format!("http://127.0.0.1:{p1}/p.md")).await?;
+    let (p_dst, s_dst) = http_once("200 OK", &body).await?;
+    let redir = format!("302 Found\r\nLocation: http://127.0.0.1:{p_dst}/p.md");
+    let (p_red, s_red) = http_once(&redir, "").await?;
+    let got_r = rf::fetch_http(format!("http://127.0.0.1:{p_red}/old")).await?;
+    let (p2, s2) = http_once("503 Service Unavailable", "err").await?;
+    let res = rf::fetch_http(format!("http://127.0.0.1:{p2}/secret-path")).await;
+    let ((), (), (), ()) = (s1.await?, s_dst.await?, s_red.await?, s2.await?);
+    assert!(got == body && got_r == body && !res.unwrap_err().contains("secret-path"));
     Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn relay_pricing_binary_fetches_local_http_and_stops_on_sigterm() -> Res {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
-    use std::time::Instant;
-
-    let Some(base) = db_url() else {
+    use std::{io::BufRead, io::BufReader, process::Stdio, time::Instant};
+    let Some((base, sc, store, url)) = open_db("prc_b").await? else {
         return Ok(());
     };
-    let sc = uid("prc_b");
-    exec(&base, format!("CREATE SCHEMA {sc}")).await?;
-    let url = sc_url(&base, &sc);
-    let (port, srv) = http_once("200 OK", md("$2.50", "$10.00")).await?;
+    let (port, srv) = http_once("200 OK", &md("$2.50", "$10.00")).await?;
     let cfg_s = format!("[database]\nurl = \"{url}\"\nidentity_url = \"{url}\"\n[pricing]\nchannel = \"qiniu\"\ninterval_secs = 60\nofficial_url = \"http://127.0.0.1:{port}/p.md\"\n");
     let cfg = Tmp::new("plive", &cfg_s);
     let mut cmd = Command::new(PRC_EXE);
@@ -378,34 +406,34 @@ async fn relay_pricing_binary_fetches_local_http_and_stops_on_sigterm() -> Res {
     let stderr = child.stderr.take().ok_or("no stderr")?;
     let pid = child.id().to_string();
     let reader = tokio::task::spawn_blocking(move || {
-        let (mut out, mut sent, dl) = (Vec::new(), false, Instant::now() + Duration::from_secs(10));
-        let sig = |s: &str| Command::new("kill").args([s, pid.as_str()]).status();
-        for line in BufReader::new(stderr).lines() {
-            let line = line.unwrap();
-            let hit = line.contains("_updated\"") || line.contains("_failed\"");
-            out.push(line);
-            if hit && !sent {
-                let _ = sig("-TERM");
+        let (mut out, mut sent) = (Vec::new(), false);
+        for line in BufReader::new(stderr).lines().map(Result::unwrap) {
+            if !sent && (line.contains("_updated\"") || line.contains("_failed\"")) {
+                let _ = Command::new("kill").args(["-TERM", &pid]).status();
                 sent = true;
             }
-            if Instant::now() > dl {
-                let _ = sig("-KILL");
-                break;
-            }
+            out.push(line);
         }
         out
     });
-    let st = tokio::task::spawn_blocking(move || child.wait()).await??;
-    let lines = reader.await?;
+    let dl = Instant::now() + Duration::from_secs(10);
+    let st = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= dl {
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     srv.abort();
+    let lines = tokio::time::timeout(Duration::from_secs(5), reader).await??;
     assert_eq!(st.code(), Some(0), "{lines:?}");
     let ev = logs(&lines.join("\n"));
-    let has = |name| ev.iter().any(|e| e["event"] == name);
+    let has = |name| ev.iter().any(|entry| entry["event"] == name);
     assert!(has("pricing_fetch_started") && has("pricing_price_updated"));
-    assert!(has("pricing_fetch_stopped"));
-    let p = connect_pricing(&url).await?;
-    let (c, m) = (ch("qiniu"), mid("gpt-4o"));
-    let snap = p.snapshot(&c, &m, UnixMillis(u64::MAX / 2)).await?;
-    assert_eq!(snap.version().selling.input, usd(2_500_000_000));
+    let ver = snap(&store, "qiniu", "gpt-4o", u64::MAX / 2).await?;
+    assert!(has("pricing_fetch_stopped") && ver.selling.input == P4O.input);
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }

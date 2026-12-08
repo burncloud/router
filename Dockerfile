@@ -29,7 +29,7 @@ EXPOSE 8080
 USER 65532:65532
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD out=$(curl -sS --noproxy '*' --max-time 2 -w ':%{http_code}' http://127.0.0.1:8080/healthz) && [ "$out" = 'ok:200' ] || exit 1
+    CMD [ "$(cat /proc/1/comm 2>/dev/null)" = 'relay-pricing' ] && exit 0; out=$(curl -sS --noproxy '*' --max-time 2 -w ':%{http_code}' http://127.0.0.1:8080/healthz) && [ "$out" = 'ok:200' ] || exit 1
 
 ENTRYPOINT ["/usr/local/bin/relay-server"]
 CMD ["/etc/relay-server/config.toml"]

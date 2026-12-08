@@ -1,23 +1,18 @@
-//! 定时抓价执行器：复用 `pricing-fetch` 与 `pricing-openai`，以七牛官网全价（`1/1`，不抓折扣）更新售价并写结构化 `JSON` 日志。
+//! 定时抓价执行器：复用 `pricing-fetch` 与 `pricing-openai`，强制按官网全价（`1/1`，不抓折扣）更新目标渠道售价并写结构化 `JSON` 日志。
 
 use std::sync::{Mutex, PoisonError};
 use std::{fmt, future::Future, io::Write, path::Path, process::Command, time::Duration};
 
+use ::billing::errors::{PriceVersionError as PvErr, PriceVersionRejection as PvRej};
 use ::billing::model::{DiscountRatio, SellingPriceVersionId, VersionOrigin};
 use kernel::model::{ChannelId, PlatformId, UnixMillis};
 use kernel::ports::Clock;
-use pricing_fetch::{
-    run_scheduled, FailureReason, FailureSink, FetchFailure, FetchInterval, ScheduleError,
-    ScheduleReport, SourceError, SourceId, StopSignal, Timer, VersionSink,
-};
+use pricing_fetch::{self as pf, FetchInterval, ScheduleError, ScheduleReport, StopSignal, Timer};
 use pricing_guard::{ChangeThreshold, FetchStatus, MappingStatus};
 use pricing_openai::{
-    OfficialPriceSink, OpenAiModelKey, OpenAiPricingSource, OpenAiTokenPrices, OPENAI_PLATFORM_ID,
-    OPENAI_PRICING_URL, OPENAI_SOURCE_ID,
+    self as po, OpenAiModelKey as MKey, OpenAiTokenPrices as Prices, OPENAI_PRICING_URL,
 };
-use pricing_postgres::{
-    AlertSink, CandidateCheck, PendingConfirmation, PostgresPriceVersions, ReviewOutcome,
-};
+use pricing_postgres::{self as pp, PostgresPriceVersions};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -29,8 +24,13 @@ pub const DEFAULT_CHANNEL: &str = "qiniu";
 /// 默认抓取间隔（秒）。
 pub const DEFAULT_INTERVAL_SECS: u64 = 3600;
 const FETCH_ERR: &str = "http fetch failed";
+const OFFICIAL_ORIGIN: &str = "relay-pricing:openai";
+const FULL_RATIO: DiscountRatio = DiscountRatio {
+    numerator: 1,
+    denominator: 1,
+};
 const CURL_ARGS: &str =
-    "-fsS --noproxy localhost,127.0.0.1 --max-time 30 --proto =http,https --proto-redir =http,https --";
+    "-fsSL --max-redirs 5 --noproxy localhost,127.0.0.1 --max-time 30 --proto =http,https --proto-redir =http,https --";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,17 +142,15 @@ pub fn load_config(path: &Path) -> Result<(DatabaseConfig, PricingConfig), Confi
     };
     Ok((db, pricing.unwrap_or_default().resolve().map_err(pe)?))
 }
-/// 通过 `curl` 拉取公开的 `HTTP`/`HTTPS` 价格文档（仅允许 `http`/`https` 协议与重定向，不传凭据）。
+/// 通过 `curl` 拉取公开的 `HTTP`/`HTTPS` 价格文档（跟随 `http`/`https` 重定向，最多 5 次，不传凭据）。
 ///
 /// # Errors
 /// 进程启动失败、远端返回非 2xx、超时或正文不是合法 `UTF-8` 时返回脱敏错误说明。
 pub async fn fetch_http(url: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        let out = Command::new("curl")
-            .args(CURL_ARGS.split_whitespace())
-            .arg(&url)
-            .output()
-            .map_err(|_| FETCH_ERR.to_owned())?;
+        let args = CURL_ARGS.split_whitespace();
+        let out = Command::new("curl").args(args).arg(&url).output();
+        let out = out.map_err(|_| FETCH_ERR.to_owned())?;
         if !out.status.success() {
             return Err(FETCH_ERR.to_owned());
         }
@@ -161,11 +159,13 @@ pub async fn fetch_http(url: String) -> Result<String, String> {
     .await
     .map_err(|_| FETCH_ERR.to_owned())?
 }
-/// 按计划定时抓取官网价、以官网全价（`1/1`，不抓折扣）更新目标渠道售价，并写结构化 `JSON` 日志。
+/// 按计划定时抓取官网价、强制按官网全价（`1/1`，不抓折扣）更新目标渠道售价，并写结构化 `JSON` 日志。
+///
+/// 仅当官网价未变且目标渠道当前已生效售价与官网全价一致时才跳过写入；若渠道已有非 `1/1` 售价系数，写候选前先按当前时刻写入 `1/1` 系数版本（同毫秒已有非 `1/1` 系数则本轮失败，绝不沿用非 `1/1` 系数）。
 ///
 /// # Errors
 /// 内置源配置非法返回 [`FetcherError::Config`]；调度时钟溢出返回 [`FetcherError::Schedule`]。
-pub async fn run_with<F, Fut, Tmr, W>(
+pub async fn run_with<F, Fut, Tmr: Timer, W: Write + Send>(
     store: PostgresPriceVersions,
     cfg: &PricingConfig,
     fetcher: F,
@@ -176,22 +176,20 @@ pub async fn run_with<F, Fut, Tmr, W>(
 where
     F: Fn() -> Fut + Send + Sync,
     Fut: Future<Output = Result<String, String>> + Send,
-    Tmr: Timer,
-    W: Write + Send,
 {
-    let sid = SourceId::new(OPENAI_SOURCE_ID).map_err(|_| FetcherError::Config)?;
-    let origin = VersionOrigin(String::from("relay-pricing:openai"));
-    let official = OfficialPriceSink::new(store, origin).map_err(|_| FetcherError::Config)?;
+    let sid = pf::SourceId::new(po::OPENAI_SOURCE_ID).map_err(|_| FetcherError::Config)?;
+    let origin = VersionOrigin(String::from(OFFICIAL_ORIGIN));
+    let official = po::OfficialPriceSink::new(store, origin).map_err(|_| FetcherError::Config)?;
     let log = JsonLog(Mutex::new(log));
     let (ch, ms) = (&cfg.channel.0, cfg.interval.as_millis());
     log.emit(&json!({"event":"pricing_fetch_started","source":sid.as_str(),"channel":ch,"interval_ms":ms}));
-    let src = OpenAiPricingSource::new(sid, fetcher);
+    let src = po::OpenAiPricingSource::new(sid, fetcher);
     let sink = FullPriceSink {
         official,
         channel: &cfg.channel,
         log: &log,
     };
-    let rep = run_scheduled(&src, &sink, &log, timer, cfg.interval, stop)
+    let rep = pf::run_scheduled(&src, &sink, &log, timer, cfg.interval, stop)
         .await
         .map_err(FetcherError::Schedule)?;
     log.emit(&json!({"event":"pricing_fetch_stopped","channel":ch,"runs":rep.runs,"written_runs":rep.written_runs,"unchanged_runs":rep.unchanged_runs,"failed_runs":rep.failed_runs}));
@@ -218,73 +216,75 @@ impl<W: Write> JsonLog<W> {
         let _ = g.flush();
     }
 }
-impl<W: Write + Send> FailureSink<SinkError> for JsonLog<W> {
-    fn report(&self, f: FetchFailure<SinkError>) -> impl Future<Output = ()> + Send {
-        let sk = |s: &SourceError| {
-            if matches!(s, SourceError::Fetch(_)) {
-                "fetch"
-            } else {
-                "parse"
-            }
-        };
-        let kind = if let FailureReason::Source(s) = &f.reason {
-            sk(s)
-        } else {
-            "store"
-        };
+impl<W: Write + Send> pf::FailureSink<SinkError> for JsonLog<W> {
+    fn report(&self, f: pf::FetchFailure<SinkError>) -> impl Future<Output = ()> + Send {
+        let mut kind = "store";
+        if let pf::FailureReason::Source(src) = &f.reason {
+            let is_fetch = matches!(src, pf::SourceError::Fetch(_));
+            kind = if is_fetch { "fetch" } else { "parse" };
+        }
         self.emit(&json!({"event":"pricing_fetch_failed","source":f.source.as_str(),"at":f.at.0,"kind":kind}));
         std::future::ready(())
     }
 }
-impl<W: Write + Send> AlertSink for JsonLog<W> {
-    fn alert(&self, e: &PendingConfirmation) {
+impl<W: Write + Send> pp::AlertSink for JsonLog<W> {
+    fn alert(&self, e: &pp::PendingConfirmation) {
         let cat = e.candidate_at.map(|ts| ts.0);
         self.emit(&json!({"event":"pricing_confirmation_pending","id":e.id,"channel":e.channel.0,"model":e.model.0,"at":e.created_at.0,"candidate_at":cat,"reasons":e.reasons}));
     }
 }
 struct FullPriceSink<'a, W> {
-    official: OfficialPriceSink<PostgresPriceVersions>,
+    official: po::OfficialPriceSink<PostgresPriceVersions>,
     channel: &'a ChannelId,
     log: &'a JsonLog<W>,
 }
-impl<W: Write + Send> VersionSink<OpenAiModelKey, OpenAiTokenPrices> for FullPriceSink<'_, W> {
+impl<W: Write + Send> pf::VersionSink<MKey, Prices> for FullPriceSink<'_, W> {
     type Error = SinkError;
-    fn current(
-        &self,
-        key: &OpenAiModelKey,
-        at: UnixMillis,
-    ) -> impl Future<Output = Result<Option<OpenAiTokenPrices>, SinkError>> + Send {
-        let fut = self.official.current(key, at);
-        async move { fut.await.map_err(|_| SinkError) }
+    async fn current(&self, key: &MKey, at: UnixMillis) -> Result<Option<Prices>, SinkError> {
+        let cur = self.official.current(key, at).await;
+        let Some(cur) = cur.map_err(|_| SinkError)? else {
+            return Ok(None);
+        };
+        let off = cur.to_token_prices().map_err(|_| SinkError)?;
+        let (model, st) = (key.to_model_id(), self.official.store());
+        match st.selling_at(self.channel, &model, at).await {
+            Ok(ver) => Ok((ver.selling == off).then_some(cur)),
+            Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => Ok(None),
+            Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => Err(SinkError),
+        }
     }
-    async fn write(
-        &self,
-        key: OpenAiModelKey,
-        val: OpenAiTokenPrices,
-        at: UnixMillis,
-    ) -> Result<(), SinkError> {
-        let w = self.official.write(key.clone(), val, at).await;
-        w.map_err(|_| SinkError)?;
-        let (m, st) = (key.to_model_id(), self.official.store());
-        let plat = PlatformId(OPENAI_PLATFORM_ID.to_owned());
+    async fn write(&self, key: MKey, val: Prices, at: UnixMillis) -> Result<(), SinkError> {
+        let cur = self.official.current(&key, at).await;
+        if cur.map_err(|_| SinkError)?.as_ref() != Some(&val) {
+            let written = self.official.write(key.clone(), val, at).await;
+            written.map_err(|_| SinkError)?;
+        }
+        let (model, st) = (key.to_model_id(), self.official.store());
+        match st.sale_coefficient_at(self.channel, at).await {
+            Ok(ver) if ver.coefficient.numerator == ver.coefficient.denominator => {}
+            Ok(_ver) => {
+                let id = format!("fetch:coef:{}:{}", self.channel.0, at.0);
+                let orig = VersionOrigin(String::from(OFFICIAL_ORIGIN));
+                let ch = self.channel.clone();
+                let coef = pp::SaleCoefficientVersion::new(id, ch, FULL_RATIO, at, orig);
+                let inserted = st.insert_sale_coefficient(coef).await;
+                inserted.map_err(|_| SinkError)?;
+            }
+            Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => {}
+            Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => {
+                return Err(SinkError);
+            }
+        }
+        let plat = PlatformId(po::OPENAI_PLATFORM_ID.to_owned());
         let tag = format!("{}:{}:{}", self.channel.0, key.as_str(), at.0);
         let cid = SellingPriceVersionId(format!("fetch:{tag}"));
-        let full = DiscountRatio {
-            numerator: 1,
-            denominator: 1,
-        };
-        let p = st.propose_selling(self.channel, &plat, &m, full, at, cid);
-        let _c = p.await.map_err(|_| SinkError)?;
-        let rid = format!("fetch:review:{tag}");
-        let (c, fs, ms, th) = (
-            self.channel.clone(),
-            FetchStatus::Succeeded,
-            MappingStatus::Mapped,
-            ChangeThreshold::default(),
-        );
-        let chk = CandidateCheck::new(rid, c, m, at, fs, ms, th);
+        let proposed = st.propose_selling(self.channel, &plat, &model, FULL_RATIO, at, cid);
+        let _cand = proposed.await.map_err(|_| SinkError)?;
+        let (rid, th) = (format!("fetch:review:{tag}"), ChangeThreshold::default());
+        let (fs, ms) = (FetchStatus::Succeeded, MappingStatus::Mapped);
+        let chk = pp::CandidateCheck::new(rid, self.channel.clone(), model, at, fs, ms, th);
         let out = st.review_candidate(&chk, self.log).await;
-        let promoted = matches!(out.map_err(|_| SinkError)?, ReviewOutcome::Promoted(_));
+        let promoted = matches!(out.map_err(|_| SinkError)?, pp::ReviewOutcome::Promoted(_));
         let status = if promoted { "promoted" } else { "queued" };
         self.log.emit(&json!({"event":"pricing_price_updated","channel":self.channel.0,"model":key.as_str(),"at":at.0,"status":status}));
         Ok(())
