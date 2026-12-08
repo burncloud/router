@@ -875,20 +875,13 @@ mod tests {
             let (tx_p, rx_p) = tokio::sync::oneshot::channel::<()>();
             scope_active_hold(async { assert!(tw.hold(&a, &rp, &k, None, usd(30)).await.is_ok() && act.contains(&a, &rp)); TokioSpawn.spawn(async move { drop(rx_p.await) }); }).await;
             assert!(act.contains(&a, &rp) && tx_p.send(()).is_ok()); act.drain().await; assert!(!act.contains(&a, &rp));
-            let ha = scope_active_hold(async {
-                let ha = tw.hold(&a, &ra, &k, None, usd(40)).await.unwrap();
-                assert_eq!((tw.held(&a, &ra).await.unwrap(), tw.spent(&k, cur, UnixMillis(0)).await.unwrap(), tw.open_holds_created_before(UnixMillis(100)).await.unwrap().len()), (usd(40), usd(70), 2));
-                TokioSpawn.spawn(std::future::pending()); ha
-            }).await;
+            let ha = scope_active_hold(async { let ha = tw.hold(&a, &ra, &k, None, usd(40)).await.unwrap(); assert_eq!((tw.held(&a, &ra).await.unwrap(), tw.spent(&k, cur, UnixMillis(0)).await.unwrap(), tw.open_holds_created_before(UnixMillis(100)).await.unwrap().len()), (usd(40), usd(70), 2)); TokioSpawn.spawn(std::future::pending()); ha }).await;
             assert!(act.contains(&a, &ra)); act.abort_all(); act.drain().await; assert!(!act.contains(&a, &ra));
             scope_active_hold(async { assert!(tw.hold(&a, &rl, &k, None, usd(10)).await.is_ok()); TokioSpawn.spawn(std::future::pending()); }).await;
-            let (u, at, ch) = (usd(1), UnixMillis(10), ChannelId("ch".into()));
+            let ((u, at, ch), (buf, r, held)) = ((usd(1), UnixMillis(10), ChannelId("ch".into())), (SharedBuf::default(), RequestId("r".into()), usd(10)));
             let tp = TokenPrices { input: u, cached_input: u, output: u };
-            let bas = PricingBasis { channel: ch.clone(), model: ModelId("m".into()), price: SellingPriceVersionId("p".into()), cost: tp, selling: tp, customer: CustomerType::Stable, at };
-            assert!(!act.contains(&a, &rl) && tw.settle(&a, &ra, &ha, usd(20), &bas).await.is_ok());
-            let (buf, r, held) = (SharedBuf::default(), RequestId("r".into()), usd(10));
-            let (rep, dbg) = (JsonReport::with_writer(buf.clone()), |v: &dyn std::fmt::Debug| format!("{v:?}") == "JsonReport(..)");
-            assert!(dbg(&rep.clone()) && dbg(&StderrReport::stderr()));
+            let (rep, dbg, bas) = (JsonReport::with_writer(buf.clone()), |v: &dyn std::fmt::Debug| format!("{v:?}") == "JsonReport(..)", PricingBasis { channel: ch.clone(), model: ModelId("m".into()), price: SellingPriceVersionId("p".into()), cost: tp, selling: tp, customer: CustomerType::Stable, at });
+            assert!(!act.contains(&a, &rl) && tw.settle(&a, &ra, &ha, usd(20), &bas).await.is_ok() && dbg(&rep.clone()) && dbg(&StderrReport::stderr()));
             macro_rules! emit { ($($m:ident => $e:expr $(, $x:expr)?;)*) => { $(rep.$m(&$e $(, $x)?);)* }; }
             emit! {
                 usage_unreadable => runtime::events::UsageUnreadable { request: r.clone(), account: a.clone(), key: k.clone(), held, at };
