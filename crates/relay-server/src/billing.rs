@@ -903,10 +903,10 @@ mod tests {
         cleanup_ok, ddl_lock_key, fence_res, guard_ok, is_before, is_overdue_24h, join_lock,
         lease_ok, oneshot, renew_timings, retry_pause, schema_lock_key, scope_active_hold,
         short_hex, stmt_timeout_ms, take_pending_hold_guard, take_pools, wait_failed, watch,
-        AccountId, ActiveHolds, ActiveWallet, Arc, BillingRejection, Currency, Duration, Fault,
-        HoldExpiredReleased, HoldId, InstanceLock, Instant, KeyId, LeaseGuard, LeaseMeta, Money,
-        Mutex, PendingHold, PostgresError, Report, RequestId, Riu, ScanAcc, ScanReport, Stage,
-        UnixMillis, Wallet, WalletError, EXPIRE_AGE_MILLIS,
+        AccountId, ActiveHolds, ActiveWallet, Arc, AtomicBool, BillingRejection, Currency,
+        Duration, Fault, HoldExpiredReleased, HoldId, InstanceLock, Instant, KeyId, LeaseGuard,
+        LeaseMeta, Money, Mutex, Ordering, PendingHold, PostgresError, Report, RequestId, Riu,
+        ScanAcc, ScanReport, Stage, UnixMillis, Wallet, WalletError, EXPIRE_AGE_MILLIS,
     };
     fn usd(minor_units: u64) -> Money {
         Money {
@@ -968,10 +968,22 @@ mod tests {
         assert_eq!(format!("{lock:?}"), "InstanceLock(..)");
         drop(lock);
         assert!(!g2.is_valid() && rx.try_recv().is_ok());
-        let (m2, f2) = (mk_m(pool), watch::channel(false).0);
-        let (sl2, p2, t2) = (Arc::default(), Arc::default(), (tm.0, tm.1, lrx));
-        drop(InstanceLock(m2, g3.clone(), sl2, p2, t2, None, None, f2));
+        let mk_lock = |tk| {
+            let (lm, ft) = (mk_m(pool.clone()), watch::channel(false).0);
+            let (s3, p3, t3) = (Arc::default(), Arc::default(), (tm.0, tm.1, lrx.clone()));
+            InstanceLock(lm, g3.clone(), s3, p3, t3, None, tk, ft)
+        };
+        drop(mk_lock(None));
         assert!(g3.is_valid());
+        let done = Arc::new(AtomicBool::new(false));
+        let d2 = Arc::clone(&done);
+        let tk = tokio::spawn(async move {
+            tokio::time::sleep(ms(15)).await;
+            d2.store(true, Ordering::SeqCst);
+            Ok::<(), super::BillingError>(())
+        });
+        mk_lock(Some(tk)).release().await;
+        assert!(!g3.is_valid() && done.load(Ordering::SeqCst));
         assert_eq!(renew_timings(ms(600)), (ms(200), ms(120)));
         assert_eq!(renew_timings(Duration::from_secs(60)).1.as_secs(), 5);
         assert!(schema_lock_key("s1") != schema_lock_key("s2") && short_hex("a").len() == 16);
