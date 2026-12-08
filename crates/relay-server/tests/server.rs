@@ -563,22 +563,23 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
         use billing::ports::{Funding, Wallet};
         use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
         let clk = billing_memory::ManualClock::new(UnixMillis(1_000));
-        let w = lock.connect_wallet_with_clock(clk).await?.wallet();
-        let (a, k, r) = (AccountId("b".into()), KeyId("k".into()), RequestId("e".into()));
-        let m = Money {
+        let wl = lock.connect_wallet_with_clock(clk).await?.wallet();
+        let acc = AccountId("b".into());
+        let (key, req) = (KeyId("k".into()), RequestId("e".into()));
+        let amt = Money {
             currency: Currency::Usd,
             minor_units: 50,
         };
-        w.open_account(&a, Currency::Usd).await?;
-        w.credit(&a, &CreditId("c".into()), m).await?;
-        w.hold(&a, &r, &k, None, m).await?;
+        wl.open_account(&acc, Currency::Usd).await?;
+        wl.credit(&acc, &CreditId("c".into()), amt).await?;
+        wl.hold(&acc, &req, &key, None, amt).await?;
         lock.release().await;
         let mut child2 = Reap::pipe(Command::new(EXE).arg(&cfg.0));
         let _ = child2.addr().await;
         let sq = format!("SELECT state FROM {sb}.holds WHERE request_id = 'e'");
         for _ in 0..200 {
-            let q = sqlx::query_scalar::<_, String>(AssertSqlSafe(sq.clone()));
-            if q.fetch_one(&mut c).await.unwrap_or_default() == "released" {
+            let qry = sqlx::query_scalar::<_, String>(AssertSqlSafe(sq.clone()));
+            if qry.fetch_one(&mut c).await.unwrap_or_default() == "released" {
                 swept = true;
                 break;
             }

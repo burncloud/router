@@ -881,7 +881,8 @@ async fn check_watch_healthy_and_advisory_fence(
     let (mut lost_ok, h_ok) = lock_ok.watch(s_rx);
     tokio::time::sleep(Duration::from_millis(1_400)).await;
     assert!(lost_ok.try_recv().is_err());
-    let (acct, cid) = (AccountId("fenced".into()), CreditId("watch-renew-ok".into()));
+    let acct = AccountId("fenced".into());
+    let cid = CreditId("watch-renew-ok".into());
     let one = Money {
         currency: Currency::Usd,
         minor_units: 1,
@@ -906,7 +907,6 @@ async fn check_watch_healthy_and_advisory_fence(
     timeout(Duration::from_millis(2_500), lock_adv.release()).await?;
     assert!(t0.elapsed() < Duration::from_millis(2_400));
     assert!(sqlx::query("COMMIT").execute(&mut inflight).await.is_err());
-    sqlx::query("ROLLBACK").execute(&mut adv).await?;
     adv.close().await?;
     Ok(())
 }
