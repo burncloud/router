@@ -68,7 +68,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
     let mut held = None;
     let res = listen_inner(config, &mut held).await;
     if let Some(l) = held {
-        let _ = tokio::time::timeout(LEASE_LOSS_DRAIN, l.try_release()).await;
+        let _ = l.try_release().await;
     }
     res
 }
@@ -114,6 +114,9 @@ async fn listen_inner(
     } else {
         None
     };
+    if held.as_ref().is_some_and(|l| !l.guard().is_valid()) {
+        return Err(ie(io::Error::other("lease lost")));
+    }
     let bound = Bound::bind(config.listen())
         .await
         .map_err(MainError::Serve)?;
@@ -257,11 +260,8 @@ mod tests {
             let (act, f_ok, f_hg) = (ActiveHolds::default(), |rx| ws(rx, None, false), |rx| ws(rx, None, true)); let ((c50, c20), (drop_tx, mut drop_rx), mut r2, (bg_h, mut bg_rx)) = (((&act, ms(50), ms(50)), (&act, ms(20), ms(20))), oneshot::channel(), mk_lost!(Ok(())), hang_act()); let (ok, t0, lost) = (lim!(serve_with_lease(f_ok, async {}, pending(), &mut r0, c50)), Instant::now(), lim!(serve_with_lease(|rx| ws(rx, Some(drop_tx), true), pending(), pending(), &mut r2, (&bg_h, ms(30), ms(30)))));
             assert!(ok.0.is_ok() && !ok.1 && ok.2.is_none() && lost.0.is_ok() && lost.1 && lost.2 == Some(true) && t0.elapsed() < ms(400) && drop_rx.try_recv() == Err(TryRecvError::Closed) && bg_rx.try_recv() == Err(TryRecvError::Closed)); let (race, ((gl_h, mut gl_rx), (_l6, mut r6)), ((dup_h, mut dup_rx), (l8, mut r8))) = (lim!(serve_with_lease(f_hg, async {}, pending(), &mut mk_lost!(Err(be())), c20)), (hang_act(), oneshot::channel()), (hang_act(), oneshot::channel())); tokio::spawn(async move { tokio::time::sleep(ms(15)).await; let _ = l8.send(Ok(())); });
             let (t_gl, gl_res) = (Instant::now(), lim!(serve_with_lease(f_ok, pending(), async {}, &mut r6, (&gl_h, ms(400), ms(400))))); let (gl_dt, t_sh, sh_gl) = (t_gl.elapsed(), Instant::now(), lim!(serve_with_lease(f_hg, async {}, tokio::time::sleep(ms(10)), &mut r6, (&ActiveHolds::default(), ms(20), ms(300))))); let (sh_dt, dup_res, (ntx, mut nrx)) = (t_sh.elapsed(), lim!(serve_with_lease(f_hg, pending(), async {}, &mut r8, (&dup_h, ms(200), ms(200)))), oneshot::channel::<()>()); gl_h.spawn(async move { let _ = ntx.send(()); });
-            let (buf, (btx, brx)) = (Arc::new(Mutex::new(Vec::new())), std::sync::mpsc::channel()); let (w_ok, t_w, w_to) = (write_err(SharedBuf(Arc::clone(&buf)), "err".into(), ms(200)), Instant::now(), write_err(BlockW(brx), "x".into(), ms(20))); let w_dt = t_w.elapsed(); drop(btx);
-            assert!(w_ok && *buf.lock().unwrap() == b"err\n" && !w_to && w_dt < ms(250) && race.0.is_ok() && race.1 && race.2 == Some(false) && gl_res.0.is_ok() && gl_res.1 && gl_res.2.is_none() && gl_dt < ms(250) && gl_rx.try_recv() == Err(TryRecvError::Closed) && nrx.try_recv() == Err(TryRecvError::Closed) && sh_gl.0.is_ok() && sh_gl.1 && sh_gl.2.is_none() && sh_dt < ms(250) && dup_res.0.is_ok() && dup_res.1 && dup_res.2 == Some(true) && dup_rx.try_recv() == Err(TryRecvError::Closed));
-            let ((stop_h, mut stop_rx), (l4, mut r4), (gate_tx, gate_rx)) = (hang_act(), oneshot::channel(), oneshot::channel::<()>()); tokio::spawn(async move { drop((gate_rx.await, l4.send(Ok(())))) }); let (stop_res, mid) = (lim!(serve_with_lease(f_hg, async {}, pending(), &mut r0, (&stop_h, ms(20), ms(25)))), lim!(serve_with_lease(|rx| async move { let _ = (ws(rx, None, false).await, gate_tx.send(())); pending().await }, async {}, pending(), &mut r4, c20)));
-            let ((drain_h, mut end_rx), (l7, mut r7), (cls_tx, mut cls_rx)) = (hang_act(), oneshot::channel(), oneshot::channel()); drop(cls_tx); tokio::spawn(async move { tokio::time::sleep(ms(10)).await; let _ = l7.send(Ok(())); }); let (end_res, cls_res, err) = (lim!(serve_with_lease(f_ok, async {}, pending(), &mut r7, (&drain_h, ms(200), ms(200)))), lim!(serve_with_lease(f_ok, pending(), pending(), &mut cls_rx, c20)), lim!(serve_with_lease(|_| async { Err(se()) }, pending(), pending(), &mut r0, c20)));
-            assert!(stop_res.0.is_ok() && !stop_res.1 && stop_res.2.is_none() && stop_rx.try_recv() == Err(TryRecvError::Closed) && mid.0.is_ok() && mid.1 && mid.2 == Some(true) && end_res.0.is_ok() && end_res.1 && end_res.2 == Some(true) && end_rx.try_recv() == Err(TryRecvError::Closed) && cls_res.0.is_ok() && cls_res.1 && cls_res.2.is_none() && err.0.is_err() && !err.1 && err.2.is_none());
+            let (buf, (btx, brx)) = (Arc::new(Mutex::new(Vec::new())), std::sync::mpsc::channel()); let (w_ok, t_w, w_to) = (write_err(SharedBuf(Arc::clone(&buf)), "err".into(), ms(200)), Instant::now(), write_err(BlockW(brx), "x".into(), ms(20))); let w_dt = t_w.elapsed(); drop(btx); assert!(w_ok && *buf.lock().unwrap() == b"err\n" && !w_to && w_dt < ms(250) && race.0.is_ok() && race.1 && race.2 == Some(false) && gl_res.0.is_ok() && gl_res.1 && gl_res.2.is_none() && gl_dt < ms(250) && gl_rx.try_recv() == Err(TryRecvError::Closed) && nrx.try_recv() == Err(TryRecvError::Closed) && sh_gl.0.is_ok() && sh_gl.1 && sh_gl.2.is_none() && sh_dt < ms(250) && dup_res.0.is_ok() && dup_res.1 && dup_res.2 == Some(true) && dup_rx.try_recv() == Err(TryRecvError::Closed));
+            let ((stop_h, mut stop_rx), (l4, mut r4), (gate_tx, gate_rx)) = (hang_act(), oneshot::channel(), oneshot::channel::<()>()); tokio::spawn(async move { drop((gate_rx.await, l4.send(Ok(())))) }); let (stop_res, mid) = (lim!(serve_with_lease(f_hg, async {}, pending(), &mut r0, (&stop_h, ms(20), ms(25)))), lim!(serve_with_lease(|rx| async move { let _ = (ws(rx, None, false).await, gate_tx.send(())); pending().await }, async {}, pending(), &mut r4, c20))); let ((drain_h, mut end_rx), (l7, mut r7), (cls_tx, mut cls_rx)) = (hang_act(), oneshot::channel(), oneshot::channel()); drop(cls_tx); tokio::spawn(async move { tokio::time::sleep(ms(10)).await; let _ = l7.send(Ok(())); }); let (end_res, cls_res, err) = (lim!(serve_with_lease(f_ok, async {}, pending(), &mut r7, (&drain_h, ms(200), ms(200)))), lim!(serve_with_lease(f_ok, pending(), pending(), &mut cls_rx, c20)), lim!(serve_with_lease(|_| async { Err(se()) }, pending(), pending(), &mut r0, c20))); assert!(stop_res.0.is_ok() && !stop_res.1 && stop_res.2.is_none() && stop_rx.try_recv() == Err(TryRecvError::Closed) && mid.0.is_ok() && mid.1 && mid.2 == Some(true) && end_res.0.is_ok() && end_res.1 && end_res.2 == Some(true) && end_rx.try_recv() == Err(TryRecvError::Closed) && cls_res.0.is_ok() && cls_res.1 && cls_res.2.is_none() && err.0.is_err() && !err.1 && err.2.is_none());
         }
     }
 }
