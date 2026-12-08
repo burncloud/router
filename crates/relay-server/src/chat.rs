@@ -488,7 +488,7 @@ raw_item! {
     fn open_private(path: &Path, read: bool, create_new: bool) -> io::Result<fs::File> { let mut o = fs::OpenOptions::new(); o.read(read).write(true); if create_new { o.create_new(true); } else { o.create(true).truncate(false); } #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt as _; o.mode(0o600); } o.open(path) }
     fn create_unique_tmp(dir: &Path, stem: &str) -> io::Result<(PathBuf, fs::File)> { let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()); let pid = std::process::id(); for _ in 0..1_024 { let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed); let p = dir.join(format!("{stem}.{pid}.{ns}.{seq}.tmp")); match open_private(&p, false, true) { Ok(f) => return Ok((p, f)), Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {} Err(e) => return Err(e) } } Err(io::Error::new(io::ErrorKind::AlreadyExists, "spool temp collision")) }
     #[cfg(unix)] type DirPin = (PathBuf, Option<fs::File>, (u64, u64));
-    #[cfg(not(unix))] type DirPin = (PathBuf, Option<fs::File>, ());
+    #[cfg(not(unix))] type DirPin = (PathBuf, Option<fs::File>, u8);
     #[cfg(unix)] fn pin_spool_dir(dir: PathBuf) -> io::Result<DirPin> { use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _}; let err = |m| io::Error::new(io::ErrorKind::PermissionDenied, m); let lm = fs::symlink_metadata(&dir)?; if !lm.file_type().is_dir() || lm.permissions().mode() & 0o7777 != 0o700 { return Err(err("spool dir permissions invalid")); } let df = fs::File::open(&dir)?; let fm = df.metadata()?; if fm.dev() != lm.dev() || fm.ino() != lm.ino() || fm.permissions().mode() & 0o7777 != 0o700 { return Err(err("spool dir changed")); } let canon = fs::canonicalize(&dir)?; let cm = fs::symlink_metadata(&canon)?; if !cm.file_type().is_dir() || cm.dev() != fm.dev() || cm.ino() != fm.ino() || cm.permissions().mode() & 0o7777 != 0o700 { return Err(err("spool dir canonical mismatch")); } #[cfg(target_os = "linux")] let base = { use std::os::unix::io::AsRawFd as _; drop(dir); PathBuf::from(format!("/proc/self/fd/{}", df.as_raw_fd())) }; #[cfg(not(target_os = "linux"))] let base = { drop(dir); canon.clone() }; let (probe, f) = create_unique_tmp(&base, ".uid")?; let my_uid = f.metadata()?.uid(); drop(f); let _ = fs::remove_file(&probe); if fm.uid() != my_uid { return Err(err("spool dir ownership invalid")); } let trusted = |u: u32| u == 0 || u == my_uid; let chain: Vec<&Path> = canon.ancestors().collect(); for w in chain.windows(2) { let (ch, pa) = (fs::symlink_metadata(w[0])?, fs::symlink_metadata(w[1])?); let pm = pa.permissions().mode(); if !pa.file_type().is_dir() || !trusted(pa.uid()) { return Err(err("spool ancestor untrusted")); } else if pm & 0o1000 != 0 { if !trusted(ch.uid()) { return Err(err("spool sticky child untrusted")); } } else if pm & 0o022 != 0 { return Err(err("spool ancestor writable by others")); } } Ok((base, Some(df), (fm.dev(), fm.ino()))) }
     #[cfg(all(unix, not(target_os = "linux")))] fn check_dir_pin(dir: &Path, id: (u64, u64)) -> io::Result<()> { use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _}; let m = fs::symlink_metadata(dir)?; if m.file_type().is_dir() && (m.dev(), m.ino()) == id && m.permissions().mode() & 0o7777 == 0o700 { Ok(()) } else { Err(io::Error::new(io::ErrorKind::PermissionDenied, "spool dir changed")) } }
     fn create_dir_durable_with(dir: &Path, mut sync: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> { #[cfg(windows)] let (created, top_parent) = { let (mut created, mut cur) = (Vec::new(), dir); while !cur.try_exists()? { created.push(cur.to_path_buf()); let Some(p) = cur.parent().filter(|q| !q.as_os_str().is_empty()) else { break; }; cur = p; } let tp = created.last().map(PathBuf::as_path).and_then(Path::parent).map(|q| if q.as_os_str().is_empty() { PathBuf::from(".") } else { q.to_path_buf() }); (created, tp) }; #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt as _; fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?; } #[cfg(not(unix))] fs::create_dir_all(dir)?; let mut dirs: Vec<&Path> = dir.ancestors().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).collect(); dirs.reverse(); for d in dirs { #[cfg(not(windows))] sync(d)?; #[cfg(windows)] if let Err(e) = sync(d) { if e.kind() == io::ErrorKind::PermissionDenied && d != dir && top_parent.as_deref() != Some(d) && !created.iter().any(|c| c.as_path() == d) { continue; } return Err(e); } } Ok(()) }
@@ -533,7 +533,7 @@ raw_item! {
     fn alert_unpersisted(st: &Mutex<PendingState>, key: &PendingKey, amt: Money, err: &io::Error) { let alert = { let mut g = st.lock().unwrap_or_else(PoisonError::into_inner); let r = format!("unpersisted_settlement:{err}"); if g.0.contains_key(key) { g.2 .2.insert(key.clone(), r.clone()); } g.2 .1.clone().map(|tx| (tx, mk_unflushed(key, amt, r))) }; let _ = send_alerts(alert, None); }
     fn is_spool_unhealthy(st: &Mutex<PendingState>) -> bool { let g = st.lock().unwrap_or_else(PoisonError::into_inner); g.0.len() >= SPOOL_BACKPRESSURE || g.0.keys().any(|k| g.2 .2.contains_key(k)) || match &g.2 .0 { SpoolHandle::None => false, SpoolHandle::Open(w) => w.exited.borrow().is_some() || w.queued.load(Ordering::Relaxed) >= SPOOL_BACKPRESSURE, SpoolHandle::Closing(_, _) => true } }
     fn proto_err(msg: &str) -> WalletError<PostgresError> { WalletError::Storage(PostgresError::Database(Box::new(sqlx::Error::Protocol(msg.to_owned())))) }
-    fn open_spool_st(dir: PathBuf, active: &ActiveHolds, attempts: u32, marker: Option<(&str, bool)>) -> io::Result<PendingState> { if marker.is_some_and(|(_, req)| req) && !dir.try_exists()? { return Err(io::Error::new(io::ErrorKind::NotFound, "missing existing spool volume")); } create_dir_durable(&dir)?; #[cfg(unix)] let pin = pin_spool_dir(dir)?; #[cfg(not(unix))] let pin = (dir, None, ()); #[cfg(all(unix, not(target_os = "linux")))] check_dir_pin(&pin.0, pin.2)?; let lock = lock_spool(&pin.0, attempts)?; #[cfg(all(unix, not(target_os = "linux")))] check_dir_pin(&pin.0, pin.2)?; if let Some((tag, req)) = marker { verify_spool_marker(&pin.0, tag, req)?; } let entries = read_spool_entries(&pin.0, true)?; let mut st = PendingState::default(); st.2 .0 = SpoolHandle::Open(SpoolWorker::start(pin, lock)?); load_into(&mut st.0, &st.2 .3, active, entries); Ok(st) }
+    fn open_spool_st(dir: PathBuf, active: &ActiveHolds, attempts: u32, marker: Option<(&str, bool)>) -> io::Result<PendingState> { if marker.is_some_and(|(_, req)| req) && !dir.try_exists()? { return Err(io::Error::new(io::ErrorKind::NotFound, "missing existing spool volume")); } create_dir_durable(&dir)?; #[cfg(unix)] let pin = pin_spool_dir(dir)?; #[cfg(not(unix))] let pin = (dir, None, 0); #[cfg(all(unix, not(target_os = "linux")))] check_dir_pin(&pin.0, pin.2)?; let lock = lock_spool(&pin.0, attempts)?; #[cfg(all(unix, not(target_os = "linux")))] check_dir_pin(&pin.0, pin.2)?; if let Some((tag, req)) = marker { verify_spool_marker(&pin.0, tag, req)?; } let entries = read_spool_entries(&pin.0, true)?; let mut st = PendingState::default(); st.2 .0 = SpoolHandle::Open(SpoolWorker::start(pin, lock)?); load_into(&mut st.0, &st.2 .3, active, entries); Ok(st) }
     async fn drain_spool_st(st: &Arc<Mutex<PendingState>>, dl: tokio::time::Instant, clear_on_to: bool) -> io::Result<()> { let Some((mut exited, alerts, over)) = begin_close_st(st, dl).await? else { return Ok(()); }; if over || send_alerts(alerts, Some(dl)) { return drain_timeout(st, clear_on_to); } let waited = tokio::time::timeout_at(dl, exited.wait_for(Option::is_some)).await.ok().map(|res| res.map_or(true, |v| *v != Some(true))); match waited { None => drain_timeout(st, clear_on_to), Some(broken) => finish_close_st(st, broken, dl).await } }
     async fn run_batch_st(st: &Arc<Mutex<PendingState>>, only: Option<&PendingKey>, is_rm: bool, notify: Option<&UTx>) -> io::Result<()> { let Some((jobs, alerts, mut first_err)) = prep_batch(st, only, is_rm, notify) else { return Ok(()); }; let _ = send_alerts(alerts, None); for (key, amt, rx) in jobs { let res = rx.await.unwrap_or_else(|_| { let e = broken_spool(); let al = fail_locked(&mut st.lock().unwrap_or_else(PoisonError::into_inner), &key, amt, is_rm, &e, notify); let _ = send_alerts(al, None); Err(e) }); first_err = first_err.or(res.err()); } first_err.map_or(Ok(()), Err) }
     type FinPrep = (Option<SpoolRx<io::Result<()>>>, Money, Vec<Alert>, UOpt);
@@ -550,6 +550,7 @@ raw_item! {
         async fn drain_until(&self, dl: tokio::time::Instant, clear_on_to: bool) -> io::Result<()> { drain_spool_st(&self.0, dl, clear_on_to).await }
         async fn finish_entry(&self, active: &ActiveHolds, key: &PendingKey, rejected: Option<(Money, BillingRejection)>, notify: Option<&UTx>) -> UOpt { let (rx, amt, alerts, out) = prep_finish(&self.0, active, key, rejected, notify)?; let _ = send_alerts(alerts, None); if let Some(r) = rx { if r.await.is_err() { let _ = self.fail_now(key, amt, true, notify); } } out }
         async fn import_spool(&self, active: &ActiveHolds) { if let Some(rx) = prep_import(&self.0, active) { let _ = rx.await; } }
+        async fn flush_inner<C: kernel::ports::Clock + Send + Sync>(&self, wallet: &PostgresWallet<C>, active: &ActiveHolds, lease: Option<&LeaseGuard>, notify: Option<&UTx>) { let _ = spool_step(self.retry_tombstones(notify)).await; if lease.is_some_and(|lg| !lg.is_valid()) { let _ = self.persist_bounded(None, notify).await; return; } let _ = spool_step(self.import_spool(active)).await; let snap: Vec<_> = self.lock().0.iter().map(|(k, v)| (k.clone(), v.clone())).collect(); let mut ready_settle = Vec::new(); for (key, (amt, basis)) in snap { if lease.is_some_and(|lg| !lg.is_valid()) { let _ = self.persist_bounded(None, notify).await; return; } match wallet.record_hold_settlement(&key.0, &key.1, &key.2, amt, &basis).await { Ok(ctx) => { let _ = spool_step(self.finish_entry(active, &key, None, notify)).await; ready_settle.push((key, ctx.resolved_amount.unwrap_or(amt), ctx.basis)); } Err(WalletError::Storage(_)) => { let _ = self.persist_bounded(Some(&key), notify).await; } Err(WalletError::Rejected(rej)) => { let _ = spool_step(self.finish_entry(active, &key, Some((amt, rej)), notify)).await; } } } for (key, amt, basis) in ready_settle { if lease.is_some_and(|lg| !lg.is_valid()) { break; } else if let Err(err) = wallet.settle(&key.0, &key.1, &key.2, amt, &basis).await { if !matches!(err, WalletError::Rejected(BillingRejection::AlreadySettled)) { let tx = notify.cloned().or_else(|| self.lock().2 .1.clone()); let _ = send_alerts(tx.map(|t| (t, mk_unflushed(&key, amt, format!("settle_deferred:{err:?}")))), None); } } } }
     }
 }
 /// 停机时未能落库或被永久拒绝的单笔已知结算摘要。
@@ -656,43 +657,7 @@ impl PendingSettlements {
         lease: Option<&LeaseGuard>,
         notify: Option<&UTx>,
     ) {
-        let _ = spool_step(self.retry_tombstones(notify)).await;
-        if lease.is_some_and(|lg| !lg.is_valid()) {
-            let _ = self.persist_bounded(None, notify).await;
-            return;
-        }
-        let _ = spool_step(self.import_spool(active)).await;
-        let snap: Vec<_> = self
-            .lock()
-            .0
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (key, (amt, basis)) in snap {
-            if lease.is_some_and(|lg| !lg.is_valid()) {
-                let _ = self.persist_bounded(None, notify).await;
-                return;
-            }
-            let res = wallet
-                .record_hold_settlement(&key.0, &key.1, &key.2, amt, &basis)
-                .await;
-            match res {
-                Ok(ctx) => {
-                    let _ = spool_step(self.finish_entry(active, &key, None, notify)).await;
-                    if lease.is_none_or(LeaseGuard::is_valid) {
-                        let a = ctx.resolved_amount.unwrap_or(amt);
-                        let _ = wallet.settle(&key.0, &key.1, &key.2, a, &ctx.basis).await;
-                    }
-                }
-                Err(WalletError::Storage(_)) => {
-                    let _ = self.persist_bounded(Some(&key), notify).await;
-                }
-                Err(WalletError::Rejected(rej)) => {
-                    let _ =
-                        spool_step(self.finish_entry(active, &key, Some((amt, rej)), notify)).await;
-                }
-            }
-        }
+        self.flush_inner(wallet, active, lease, notify).await;
     }
     /// 启动后台任务立即并按 `interval` 补写待落库上下文；收到 `stop` 可中断进行中的补写并在 `shutdown_timeout` 内完成最终补写后返回未落库清单。
     #[must_use]
