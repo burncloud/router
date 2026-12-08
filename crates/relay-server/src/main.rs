@@ -53,8 +53,17 @@ async fn listen(config: Config) -> Result<(), MainError> {
     let mut interrupt = signal(SignalKind::interrupt()).map_err(MainError::Signal)?;
     #[cfg(windows)]
     let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
+    let bound = Bound::bind(config.listen())
+        .await
+        .map_err(MainError::Serve)?;
     let chat = if let Some((db, up)) = config.database().zip(config.upstream()) {
-        let wl = Arc::new(billing::connect(db.url()).await.map_err(ie)?);
+        let lock = billing::InstanceLock::try_acquire(db.url(), billing::InstanceLock::DEFAULT_TTL)
+            .await
+            .map_err(ie)?
+            .ok_or_else(|| ie(io::Error::other("billing instance lease already held")))?;
+        let fenced = lock.connect_wallet().await.map_err(ie)?;
+        let active = billing::ActiveHolds::default();
+        let wl = fenced.wallet();
         let w2 = Arc::clone(&wl);
         let (ks, ct) = identity::connect_with_customers(db.identity_url(), w2)
             .await
@@ -70,14 +79,16 @@ async fn listen(config: Config) -> Result<(), MainError> {
         );
         let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport)
             .with_listings(list)
-            .with_customer_types(ct);
-        Some((rt, RelayGateway::new(svc)))
+            .with_customer_types(ct)
+            .with_active_holds(active.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = async move { drop(rx.await) };
+        let (clk, iv) = (billing::SystemClock, billing_postgres::DEFAULT_SCAN_INTERVAL);
+        let scan = billing::spawn_hold_scanner(fenced, active, clk, NoLimitReport, iv, stop);
+        Some((rt, RelayGateway::new(svc), lock, tx, scan))
     } else {
         None
     };
-    let bound = Bound::bind(config.listen())
-        .await
-        .map_err(MainError::Serve)?;
     let admin = config.admin().cloned();
     let shutdown = async move {
         #[cfg(unix)]
@@ -89,7 +100,13 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let _pressed = ctrl_c.recv().await;
     };
     match chat {
-        Some((r, g)) => bound.serve_chat(admin, r, g, shutdown).await,
+        Some((r, g, lock, stop_tx, scan)) => {
+            let res = bound.serve_chat(admin, r, g, shutdown).await;
+            let _ = stop_tx.send(());
+            let _ = scan.await;
+            lock.release().await;
+            res
+        }
         None => bound.serve(admin, shutdown).await,
     }
     .map_err(MainError::Serve)
