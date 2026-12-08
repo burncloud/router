@@ -43,7 +43,7 @@ struct Tmp(PathBuf);
 impl Tmp {
     fn new(tag: &str, body: &str) -> Self {
         let dt = SystemTime::now().duration_since(UNIX_EPOCH);
-        let ns = dt.map_or(0, Duration::as_nanos);
+        let ns = dt.map_or(0, |dur| dur.as_nanos());
         let path = std::env::temp_dir().join(format!("{}_{ns}.toml", uid(tag)));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -248,8 +248,7 @@ async fn migrate_runs_in_order_is_idempotent_and_fails_fast() -> Res {
     buf.clear();
     rm::run_with_log(&mu, &iu, &mut buf).await?;
     let ev = logs(&String::from_utf8(buf)?);
-    let stg = |val: &Value| val["stage"].as_str().unwrap();
-    let stages: Vec<&str> = ev.iter().map(stg).collect();
+    let stages: Vec<&str> = ev.iter().map(|v| v["stage"].as_str().unwrap()).collect();
     let ok_ev = |val: &Value| val["event"] == "migration_stage" && val["status"] == "ok";
     assert!(stages == ["billing", "identity", "supply", "pricing"] && ev.iter().all(ok_ev));
     let first = inspect_mig(&base, &sb, &si).await?;
@@ -277,8 +276,8 @@ async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
     let (p1, p2) = (md("$2.50", "$10.00"), md("$2.75", "$11.00"));
     let p3 = md("$11.00", "$44.00");
     let mut it = vec![Ok(p1.as_str()), Ok(&p1), Ok(&p2), Ok(&p3), Ok(&p3)];
-    it.push(Err("secret-upstream-token-xyz"));
-    it.extend([Ok("not valid markdown"), Ok(TIERED)]);
+    let err = Err("secret-upstream-token-xyz");
+    it.extend([err, Ok("not valid markdown"), Ok(TIERED)]);
     let raw = ticks(&store, "qiniu", 10_000, &it, (8, 4, 1, 3)).await?;
     assert!(!raw.contains("secret-upstream-token-xyz"));
     let ev = logs(&raw);
@@ -318,7 +317,8 @@ async fn fetcher_writes_missing_selling_and_enforces_full_price_coefficient() ->
         effective_at: UnixMillis(10_000),
         origin: bm::VersionOrigin(String::from("seed")),
     };
-    store.insert_official(ver).await?;
+    let pv = |err| format!("{err:?}");
+    store.insert_official(ver).await.map_err(pv)?;
     let one = format!("{HEAD}| gpt-4o | $2.50 | $10.00 | $1.25 |\n");
     let raw = ticks(&store, "q1", 10_000, &[Ok(&one), Ok(&one)], (2, 1, 1, 0)).await?;
     let ev = logs(&raw);
@@ -333,22 +333,23 @@ async fn fetcher_writes_missing_selling_and_enforces_full_price_coefficient() ->
         let cv = pp::SaleCoefficientVersion::new(id.into(), ch, ratio(8, 10), UnixMillis(at), orig);
         store.insert_sale_coefficient(cv)
     };
-    put_c("coef-q", "q2", 5_000).await?;
+    put_c("coef-q", "q2", 5_000).await.map_err(pv)?;
     let page = md("$2.50", "$10.00");
     let two = [Ok(page.as_str()), Ok(&page)];
     ticks(&store, "q2", 10_000, &two, (2, 1, 1, 0)).await?;
     let v4 = snap(&store, "q2", "gpt-4o", 80_000).await?;
     let mini = snap(&store, "q2", "gpt-4o-mini", 80_000).await?;
     let q_ch = ChannelId("q2".into());
-    let gc = store.sale_coefficient_at(&q_ch, UnixMillis(80_000)).await?;
+    let gc = store.sale_coefficient_at(&q_ch, UnixMillis(80_000)).await;
+    let gc = gc.map_err(pv)?;
     assert!(v4.selling == P4O && v4.cost == P4O && mini.selling == tp(150_000_000, 0, 600_000_000));
     assert!(gc.coefficient.numerator == 1 && gc.coefficient.denominator == 1);
-    put_c("coef-d", "disc", 5_000).await?;
+    put_c("coef-d", "disc", 5_000).await.map_err(pv)?;
     seed_cand(&store, "disc", true).await?;
     assert!(snap(&store, "disc", "gpt-4o", 10_000).await?.selling.input == usd(2_000_000_000));
     ticks(&store, "disc", 70_000, &[Ok(&page)], (1, 1, 0, 0)).await?;
     assert_eq!(snap(&store, "disc", "gpt-4o", 80_000).await?.selling, P4O);
-    put_c("coef-same", "same", 70_000).await?;
+    put_c("coef-same", "same", 70_000).await.map_err(pv)?;
     ticks(&store, "same", 70_000, &two, (2, 1, 0, 1)).await?;
     let s0 = snap(&store, "same", "gpt-4o", 70_000).await;
     assert!(s0.is_err() && snap(&store, "same", "gpt-4o", 140_000).await?.selling == P4O);
@@ -379,13 +380,13 @@ async fn binaries_cli_help_exit_codes_and_local_http_fetch() -> Res {
     let body = md("$2.50", "$10.00");
     let (p1, s1) = http_once("200 OK", &body).await?;
     let got = rf::fetch_http(format!("http://127.0.0.1:{p1}/p.md")).await?;
-    let (p_dst, s_dst) = http_once("200 OK", &body).await?;
-    let redir = format!("302 Found\r\nLocation: http://127.0.0.1:{p_dst}/p.md");
-    let (p_red, s_red) = http_once(&redir, "").await?;
-    let got_r = rf::fetch_http(format!("http://127.0.0.1:{p_red}/old")).await?;
+    let (p3, s3) = http_once("200 OK", &body).await?;
+    let redir = format!("302 Found\r\nLocation: http://127.0.0.1:{p3}/p.md");
+    let (p4, s4) = http_once(&redir, "").await?;
+    let got_r = rf::fetch_http(format!("http://127.0.0.1:{p4}/old")).await?;
     let (p2, s2) = http_once("503 Service Unavailable", "err").await?;
     let res = rf::fetch_http(format!("http://127.0.0.1:{p2}/secret-path")).await;
-    let ((), (), (), ()) = (s1.await?, s_dst.await?, s_red.await?, s2.await?);
+    let ((), (), (), ()) = (s1.await?, s3.await?, s4.await?, s2.await?);
     assert!(got == body && got_r == body && !res.unwrap_err().contains("secret-path"));
     Ok(())
 }
