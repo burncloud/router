@@ -578,7 +578,6 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let _ = ok(ok(ok(timeout(d5, s1).await)));
     let _ = ok(ok(ok(timeout(d5, s2).await)));
     assert_eq!(hold_state(&pool, &acct, &r_ov).await, "settled");
-    ok(wallet.credit(&acct, &cid("sc-2"), big).await);
     let cm = || ManualClock::new(UnixMillis(t25.0 + hour));
     let (f0, a0) = (fenced.clone(), active.clone());
     let s0 = spawn_hold_scanner(f0, a0, cm(), Nr, Duration::ZERO, std::future::ready(()));
@@ -586,6 +585,9 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let (ms, wait) = (Duration::from_millis(10), async move { drop(rx.await) });
     let bg = spawn_hold_scanner(fenced, active, cm(), Nr, ms, wait);
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    assert_eq!(hold_state(&pool, &acct, ro).await, "open");
+    ok(wallet.credit(&acct, &cid("sc-2"), big).await);
     for _ in 0..200 {
         if hold_state(&pool, &acct, ro).await == "settled" {
             break;
