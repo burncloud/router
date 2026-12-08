@@ -1,7 +1,6 @@
 //! `OpenAI` `POST /v1/chat/completions` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
@@ -44,7 +43,8 @@ use serde::Serialize;
 use supply::ports::Listings;
 use supply_postgres::PostgresCatalog;
 
-use crate::billing::{ActiveHolds, LeaseGuard, SystemClock};
+pub(crate) use crate::billing::{scope_active_hold, take_pending_hold_guard};
+use crate::billing::{ActiveHolds, ActiveWallet, LeaseGuard, SystemClock};
 use crate::catalog::{RouteError, Routes};
 use crate::{admin, identity::KeyService, ModelConfig};
 
@@ -136,40 +136,11 @@ impl<W: Write + Send + 'static> Report for JsonReport<W> {
         emit_json!(self; "event": "hold_expired_released", "hold_id": e.hold.0, "request": e.request.0, "account": e.account.0, "held": e.held.minor_units, "created_at": e.created_at.0, "released_at": e.released_at.0);
     }
 }
-pub(crate) struct ActiveGuard {
-    active: ActiveHolds,
-    key: Option<(AccountId, RequestId)>,
-}
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        if let Some((account, request)) = self.key.take() {
-            self.active.remove(&account, &request);
-        }
-    }
-}
-tokio::task_local! {
-    static PENDING_HOLD: RefCell<Option<ActiveGuard>>;
-}
-pub(crate) async fn scope_active_hold<F: Future>(future: F) -> F::Output {
-    PENDING_HOLD.scope(RefCell::new(None), future).await
-}
-pub(crate) fn take_pending_hold_guard() -> Option<ActiveGuard> {
-    PENDING_HOLD
-        .try_with(|slot| slot.borrow_mut().take())
-        .ok()
-        .flatten()
-}
 /// 在钱包端口外层登记进程内处理中的冻结，并通过作用域把 RAII 守卫移交给后台任务。
-pub struct TrackedWallet<W> {
-    wallet: Arc<W>,
-    active: ActiveHolds,
-}
+pub struct TrackedWallet<W>(ActiveWallet<W>);
 impl<W> Clone for TrackedWallet<W> {
     fn clone(&self) -> Self {
-        Self {
-            wallet: Arc::clone(&self.wallet),
-            active: self.active.clone(),
-        }
+        Self(ActiveWallet(Arc::clone(&self.0 .0), self.0 .1.clone()))
     }
 }
 impl<W> fmt::Debug for TrackedWallet<W> {
@@ -181,74 +152,28 @@ impl<W> TrackedWallet<W> {
     /// 创建带进程内活跃冻结追踪的钱包包装器。
     #[must_use]
     pub const fn new(wallet: Arc<W>, active: ActiveHolds) -> Self {
-        Self { wallet, active }
+        Self(ActiveWallet(wallet, active))
     }
 }
-impl<W: Wallet + Send + Sync> Wallet for TrackedWallet<W> {
+type WRes<T, E> = Result<T, WalletError<E>>;
+macro_rules! fwd_tw {
+    ($($m:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => {
+        $(fn $m(&self, $($a: $t),*) -> impl Future<Output = WRes<$r, Self::Error>> + Send {
+            self.0.$m($($a),*)
+        })*
+    };
+}
+impl<W: Wallet<Error: Send> + Send + Sync> Wallet for TrackedWallet<W> {
     type Error = W::Error;
-    async fn balance(
-        &self,
-        acct: &AccountId,
-        cur: Currency,
-    ) -> Result<SignedMoney, WalletError<Self::Error>> {
-        self.wallet.balance(acct, cur).await
-    }
-    async fn hold(
-        &self,
-        acct: &AccountId,
-        req: &RequestId,
-        key: &KeyId,
-        cap: Option<KeyCap>,
-        amt: Money,
-    ) -> Result<HoldId, WalletError<Self::Error>> {
-        self.active.insert(acct.clone(), req.clone());
-        let guard = ActiveGuard {
-            active: self.active.clone(),
-            key: Some((acct.clone(), req.clone())),
-        };
-        let id = self.wallet.hold(acct, req, key, cap, amt).await?;
-        let _ = PENDING_HOLD.try_with(|slot| *slot.borrow_mut() = Some(guard));
-        Ok(id)
-    }
-    async fn settle(
-        &self,
-        acct: &AccountId,
-        req: &RequestId,
-        hold: &HoldId,
-        amt: Money,
-        basis: &PricingBasis,
-    ) -> Result<(), WalletError<Self::Error>> {
-        self.wallet.settle(acct, req, hold, amt, basis).await
-    }
-    async fn release(
-        &self,
-        acct: &AccountId,
-        req: &RequestId,
-        hold: &HoldId,
-    ) -> Result<(), WalletError<Self::Error>> {
-        self.wallet.release(acct, req, hold).await
-    }
-    async fn held(
-        &self,
-        acct: &AccountId,
-        req: &RequestId,
-    ) -> Result<Money, WalletError<Self::Error>> {
-        self.wallet.held(acct, req).await
-    }
-    async fn spent(
-        &self,
-        key: &KeyId,
-        cur: Currency,
-        since: UnixMillis,
-    ) -> Result<Money, WalletError<Self::Error>> {
-        self.wallet.spent(key, cur, since).await
-    }
-    async fn open_holds_created_before(
-        &self,
-        cutoff: UnixMillis,
-    ) -> Result<Vec<PendingHold>, WalletError<Self::Error>> {
-        self.wallet.open_holds_created_before(cutoff).await
-    }
+    fwd_tw!(
+        balance(a: &AccountId, c: Currency) -> SignedMoney;
+        hold(a: &AccountId, r: &RequestId, k: &KeyId, c: Option<KeyCap>, m: Money) -> HoldId;
+        settle(a: &AccountId, r: &RequestId, h: &HoldId, m: Money, b: &PricingBasis) -> ();
+        release(a: &AccountId, r: &RequestId, h: &HoldId) -> ();
+        held(a: &AccountId, r: &RequestId) -> Money;
+        spent(k: &KeyId, c: Currency, s: UnixMillis) -> Money;
+        open_holds_created_before(cutoff: UnixMillis) -> Vec<PendingHold>;
+    );
 }
 /// 基于配置表的 USD 整数最小单位（`10^-9`）内存价格源。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -413,7 +338,7 @@ pub struct ChatServices<L, P, R> {
     adapter: OpenAiChat,
     upstream: HttpUpstream,
     prices: P,
-    wallet: Arc<PostgresWallet<SystemClock>>,
+    wallet: ActiveWallet<PostgresWallet<SystemClock>>,
     ids: AtomicRequestIds,
     report: R,
     config: GatewayConfig,
@@ -444,6 +369,7 @@ impl<L, P, R> ChatServices<L, P, R> {
             unreadable_threshold: relay_gateway::UnreadableThreshold::DEFAULT,
         };
         let (keys, ids) = (ChatKeys(keys), AtomicRequestIds::new());
+        let wallet = ActiveWallet(wallet, ActiveHolds::default());
         Self {
             keys,
             limiter,
@@ -462,6 +388,12 @@ impl<L, P, R> ChatServices<L, P, R> {
     #[must_use]
     pub fn with_listings(mut self, listings: PostgresCatalog) -> Self {
         self.listings = Some(listings);
+        self
+    }
+    /// 注入共享 [`ActiveHolds`]，在网关冻结/结算/释放期间登记处理中的请求，避免扫描器误释。
+    #[must_use]
+    pub fn with_active_holds(mut self, active: ActiveHolds) -> Self {
+        self.wallet = ActiveWallet(Arc::clone(&self.wallet.0), active);
         self
     }
     /// 注入实现 [`CustomerTypes`] 的账户存储，按账户读取客户类型用于选渠排序与计价依据。
@@ -964,7 +896,7 @@ where
     type Adapter = OpenAiChat;
     type Upstream = HttpUpstream;
     type Prices = P;
-    type Wallet = PostgresWallet<SystemClock>;
+    type Wallet = ActiveWallet<PostgresWallet<SystemClock>>;
     type Clock = SystemClock;
     type Spawn = TokioSpawn;
     type Ids = AtomicRequestIds;
@@ -1075,9 +1007,8 @@ where
             }
         }
     }
-    let outcome =
-        scope_active_hold(runtime::ports::Gateway::handle(gateway, key, idem, &body)).await;
-    match outcome {
+    let handled = scope_active_hold(runtime::ports::Gateway::handle(gateway, key, idem, &body));
+    match handled.await {
         Ok(reply) => reply_resp(reply),
         Err(error) => {
             let (s, c, p) = error_mapping(&error);
