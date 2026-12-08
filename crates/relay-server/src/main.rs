@@ -82,9 +82,6 @@ async fn listen_inner(
     let mut interrupt = signal(SignalKind::interrupt()).map_err(MainError::Signal)?;
     #[cfg(windows)]
     let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
-    let bound = Bound::bind(config.listen())
-        .await
-        .map_err(MainError::Serve)?;
     let chat = if let Some((db, up)) = config.database().zip(config.upstream()) {
         let lock = held.insert(
             billing::InstanceLock::try_acquire(db.url(), billing::InstanceLock::DEFAULT_TTL)
@@ -113,17 +110,13 @@ async fn listen_inner(
             .with_listings(list)
             .with_customer_types(ct)
             .with_active_holds(active.clone());
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let (clk, iv) = (
-            billing::SystemClock,
-            billing_postgres::DEFAULT_SCAN_INTERVAL,
-        );
-        let stop = async move { drop(rx.await) };
-        let scan = billing::spawn_hold_scanner(fenced, active.clone(), clk, rep, iv, stop);
-        Some((rt, RelayGateway::new(svc), active, tx, scan))
+        Some((rt, RelayGateway::new(svc), fenced, active, rep))
     } else {
         None
     };
+    let bound = Bound::bind(config.listen())
+        .await
+        .map_err(MainError::Serve)?;
     let admin = config.admin().cloned();
     let shutdown = async move {
         #[cfg(unix)]
@@ -134,7 +127,14 @@ async fn listen_inner(
         #[cfg(windows)]
         let _pressed = ctrl_c.recv().await;
     };
-    if let (Some((r, g, active, stop_tx, scan)), Some(lock)) = (chat, held.take()) {
+    if let (Some((r, g, fenced, active, rep)), Some(lock)) = (chat, held.take()) {
+        let (stop_tx, rx) = oneshot::channel::<()>();
+        let (clk, iv) = (
+            billing::SystemClock,
+            billing_postgres::DEFAULT_SCAN_INTERVAL,
+        );
+        let stop = async move { drop(rx.await) };
+        let scan = billing::spawn_hold_scanner(fenced, active.clone(), clk, rep, iv, stop);
         let (guard, (l_tx, l_rx)) = (lock.guard(), oneshot::channel());
         let (mut lost_rx, lock_task) = lock.watch(l_rx);
         let srv = |rx: oneshot::Receiver<()>| {
