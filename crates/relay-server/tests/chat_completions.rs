@@ -381,17 +381,31 @@ async fn pg_exec(c: &mut PgConnection, sql: &str) -> Res {
         .await?;
     Ok(())
 }
-async fn tx_conn(opts: &sqlx::postgres::PgConnectOptions, sql: &str) -> Res<PgConnection> {
-    let mut c = PgConnection::connect_with(opts).await?;
+async fn tx_start(mut c: PgConnection, sql: &str) -> Res<PgConnection> {
     pg_exec(&mut c, "BEGIN").await?;
     pg_exec(&mut c, sql).await?;
     Ok(c)
 }
+async fn tx_conn(opts: &sqlx::postgres::PgConnectOptions, sql: &str) -> Res<PgConnection> {
+    tx_start(PgConnection::connect_with(opts).await?, sql).await
+}
 async fn tx_url(url: &str, sql: &str) -> Res<PgConnection> {
-    let mut c = PgConnection::connect(url).await?;
-    pg_exec(&mut c, "BEGIN").await?;
-    pg_exec(&mut c, sql).await?;
-    Ok(c)
+    tx_start(PgConnection::connect(url).await?, sql).await
+}
+async fn wait_wq(adm: &mut PgConnection, want: bool, lim: Duration) -> Res {
+    const Q: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE relay_instance_lease%')";
+    timeout(lim, async {
+        while sqlx::query_scalar::<_, bool>(Q)
+            .fetch_one(&mut *adm)
+            .await?
+            != want
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<(), sqlx::Error>(())
+    })
+    .await??;
+    Ok(())
 }
 async fn acq(scoped: &str, ms: u64) -> Res<InstanceLock> {
     let l = ok(InstanceLock::try_acquire(scoped, Duration::from_millis(ms)).await)?;
@@ -422,11 +436,8 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         assert!(pg_exec(&mut trigger_tx, "COMMIT").await.is_err());
         assert!(lock1.connect_wallet().await.is_err());
         pg_exec(&mut inflight, "BEGIN").await?;
-        pg_exec(
-            &mut inflight,
-            "SELECT 1 FROM balances WHERE account = 'fenced' FOR UPDATE",
-        )
-        .await?;
+        let sel_fu = "SELECT 1 FROM balances WHERE account = 'fenced' FOR UPDATE";
+        pg_exec(&mut inflight, sel_fu).await?;
         assert!(!lock1.renew().await && !guard1.is_valid());
         ok(lock1.try_release().await)?;
         assert!(pg_exec(&mut inflight, "COMMIT").await.is_err());
@@ -453,32 +464,24 @@ async fn armed_tx(l: &InstanceLock) -> Res<(relay_server::billing::FencedWallet,
     let fw = ok(l.connect_wallet().await)?;
     Ok((fw, tx_conn(&ok(l.connect_options())?, UPD0).await?))
 }
-async fn check_watch_and_fencing(
-    scoped: &str,
-    schema: &str,
-    del: &str,
-    adm: &mut PgConnection,
-) -> Res {
-    let lock_sh = acq(scoped, 5_000).await?;
-    let sel = format!("SELECT app_name FROM {schema}.relay_instance_lease WHERE id = 1");
-    let app: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sel))
-        .fetch_one(&mut *adm)
-        .await?;
+async fn check_watch_and_fencing(url: &str, sc: &str, del: &str, adm: &mut PgConnection) -> Res {
+    let lock_sh = acq(url, 5_000).await?;
+    let sel = format!("SELECT app_name FROM {sc}.relay_instance_lease WHERE id = 1");
+    let q = sqlx::AssertSqlSafe(sel);
+    let app: String = sqlx::query_scalar(q).fetch_one(&mut *adm).await?;
     let opts_sh = ok(lock_sh.connect_options())?;
     ok(lock_sh.try_release().await)?;
-    let ins = format!("INSERT INTO {schema}.relay_instance_lease (id, holder, app_name, expires_at) VALUES (1, 'dead', $1, clock_timestamp() - interval '1 second')");
-    sqlx::query(sqlx::AssertSqlSafe(ins))
-        .bind(&app)
-        .execute(&mut *adm)
-        .await?;
+    let ins = format!("INSERT INTO {sc}.relay_instance_lease (id, holder, app_name, expires_at) VALUES (1, 'dead', $1, clock_timestamp() - interval '1 second')");
+    let qi = sqlx::AssertSqlSafe(ins);
+    sqlx::query(qi).bind(&app).execute(&mut *adm).await?;
     let sh = "SELECT 1 FROM relay_instance_lease WHERE id = 1 FOR SHARE";
     let mut stalled = tx_conn(&opts_sh, sh).await?;
-    let took = acq(scoped, 5_000).await?;
+    let took = acq(url, 5_000).await?;
     assert!(pg_exec(&mut stalled, "SELECT 1").await.is_err());
     ok(took.try_release().await)?;
-    let lock_lost = acq(scoped, 1_200).await?;
+    let lock_lost = acq(url, 1_200).await?;
     let (_w_lost, mut inflight) = armed_tx(&lock_lost).await?;
-    let mut blocker = tx_url(scoped, FOR_UPD).await?;
+    let mut blocker = tx_url(url, FOR_UPD).await?;
     let (_sl_tx, sl_rx) = oneshot::channel();
     let (lost_rx, hl) = lock_lost.watch(sl_rx);
     ok(timeout(LIM, lost_rx).await??)?;
@@ -487,38 +490,25 @@ async fn check_watch_and_fencing(
     assert!(pg_exec(&mut inflight, "COMMIT").await.is_err());
     ok(timeout(LIM, hl).await??)?;
     pg_exec(adm, del).await?;
-    let lock_blk = acq(scoped, 4_000).await?;
-    let mut locker = tx_url(scoped, FOR_UPD).await?;
+    let lock_blk = acq(url, 4_000).await?;
+    let mut locker = tx_url(url, FOR_UPD).await?;
     let (s2_tx, s2_rx) = oneshot::channel();
     let (lost2_rx, h2) = lock_blk.watch(s2_rx);
-    let wq = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE relay_instance_lease%')";
-    timeout(LIM, async {
-        while !sqlx::query_scalar::<_, bool>(wq)
-            .fetch_one(&mut *adm)
-            .await?
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Ok::<(), sqlx::Error>(())
-    })
-    .await??;
+    wait_wq(adm, true, LIM).await?;
+    wait_wq(adm, false, LIM).await?;
+    wait_wq(adm, true, Duration::from_millis(900)).await?;
     let t0 = std::time::Instant::now();
     let _ = s2_tx.send(());
     assert!(timeout(Duration::from_millis(2500), h2).await??.is_err());
     assert!(t0.elapsed() < Duration::from_millis(2400) && lost2_rx.await.is_err());
     pg_exec(&mut locker, "ROLLBACK").await?;
     locker.close().await?;
-    check_watch_ok_and_adv(scoped, schema, del, adm).await
+    check_watch_ok_and_adv(url, sc, del, adm).await
 }
-async fn check_watch_ok_and_adv(
-    scoped: &str,
-    schema: &str,
-    del: &str,
-    adm: &mut PgConnection,
-) -> Res {
+async fn check_watch_ok_and_adv(url: &str, sc: &str, del: &str, adm: &mut PgConnection) -> Res {
     use sha2::{Digest as _, Sha256};
     pg_exec(adm, del).await?;
-    let lock_ok = acq(scoped, 1_200).await?;
+    let lock_ok = acq(url, 1_200).await?;
     let w_ok = ok(lock_ok.connect_wallet().await)?.wallet();
     let (s_tx, s_rx) = oneshot::channel();
     let (mut lost_ok, h_ok) = lock_ok.watch(s_rx);
@@ -531,11 +521,18 @@ async fn check_watch_ok_and_adv(
     ok(w_ok.credit(&ac, &ci, usd(1)).await)?;
     let _ = s_tx.send(());
     ok(timeout(LIM, h_ok).await??)?;
-    let lock_adv = acq(scoped, 4_000).await?;
+    pg_exec(adm, del).await?;
+    let lock_del = acq(url, 4_200).await?;
+    let (_sd_tx, sd_rx) = oneshot::channel();
+    let (lost_del, h_del) = lock_del.watch(sd_rx);
+    pg_exec(adm, del).await?;
+    ok(timeout(Duration::from_millis(2_500), lost_del).await??)?;
+    ok(timeout(LIM, h_del).await??)?;
+    let lock_adv = acq(url, 4_000).await?;
     let (_w_adv, mut inflight) = armed_tx(&lock_adv).await?;
-    let dig = Sha256::digest(schema.as_bytes());
+    let dig = Sha256::digest(sc.as_bytes());
     let key = i64::from_be_bytes(dig[..8].try_into().unwrap_or([0; 8]));
-    let adv = tx_url(scoped, &format!("SELECT pg_advisory_xact_lock({key})")).await?;
+    let adv = tx_url(url, &format!("SELECT pg_advisory_xact_lock({key})")).await?;
     let t0 = std::time::Instant::now();
     let rel = timeout(Duration::from_millis(2_500), lock_adv.try_release()).await?;
     assert!(rel.is_err() && t0.elapsed() < Duration::from_millis(2_400));
