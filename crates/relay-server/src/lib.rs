@@ -504,14 +504,18 @@ mod tests {
             def.client_with_channels(&[]).unwrap().url(),
             def.client().unwrap().url()
         );
-        let db_s = "url = \"postgres://a\"\nidentity_url = \"postgres://b\"\n";
-        let db0: super::DatabaseConfig = toml::from_str(db_s).unwrap();
-        assert!(db0.pending_settlements_dir().is_none());
-        let raw_db = format!("{db_s}pending_settlements_dir = \"spool\"\n");
-        let db1: super::DatabaseConfig = toml::from_str(&raw_db).unwrap();
+        let cfg_p = std::env::temp_dir().join(format!("relay-cfg-ut-{}.toml", std::process::id()));
+        let mk_cfg = |ex: &str| {
+            format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"postgres://a\"\nidentity_url = \"postgres://b\"\n{ex}[upstream]\nurl = \"http://127.0.0.1:9001/v1\"\nkey = \"k\"\n[[channels]]\n{ch_raw}[[models]]\nid = \"m\"\nmax_output_tokens = 8\ninput_minor = 1\ncached_minor = 1\noutput_minor = 1\n")
+        };
+        std::fs::write(&cfg_p, mk_cfg("pending_settlements_dir = \"spool\"\n")).unwrap();
+        let loaded = super::Config::load(&cfg_p).unwrap();
         assert_eq!(
-            db1.pending_settlements_dir(),
-            Some(std::path::Path::new("spool"))
+            loaded.database().unwrap().pending_settlements_dir(),
+            Some(std::env::temp_dir().join("spool").as_path())
         );
+        std::fs::write(&cfg_p, mk_cfg("pending_settlements_dir = \"\"\n")).unwrap();
+        assert!(super::Config::load(&cfg_p).is_err());
+        let _ = std::fs::remove_file(&cfg_p);
     }
 }
