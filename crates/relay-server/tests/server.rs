@@ -551,14 +551,12 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let mig: bool = sqlx::query_scalar(AssertSqlSafe(mq))
         .fetch_one(&mut c)
         .await?;
-    let (ttl, dup) = (Duration::from_secs(5), run(&[cfg.0.as_os_str()]));
+    let (ttl, dup, mut swept) = (Duration::from_secs(5), run(&[cfg.0.as_os_str()]), false);
     let busy = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl).await?;
     let cpid = child.0.as_ref().ok_or("child")?.id().to_string();
     drop(Command::new("kill").args(["-TERM", &cpid]).status());
     let st = wait_exit(&mut child).await;
-    let next = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl).await?;
-    let mut swept = false;
-    if let Some(lock) = next {
+    if let Some(lock) = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl).await? {
         use billing::ports::Wallet;
         use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
         let clk = billing_memory::ManualClock::new(UnixMillis(1_000));

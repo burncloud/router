@@ -530,19 +530,17 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     tokio::time::sleep(Duration::from_millis(1_950)).await;
     ok(wallet.credit(&acct, &cid("sc-1"), usd(800)).await);
     let reqs = ["act", "act-res", "exp", "od", "ext", "zero", "err"].map(|s| RequestId(s.into()));
-    let mut hs = Vec::new();
+    let (mut hs, basis) = (Vec::new(), test_basis());
     for rq in &reqs {
         hs.push(ok(wallet.hold(&acct, rq, &key, None, usd(100)).await));
     }
-    let basis = test_basis();
     let rec = wallet.record_hold_settlement(&acct, &reqs[1], &hs[1], usd(50), &basis);
     ok(rec.await);
-    let (active, ro) = (ActiveHolds::default(), &reqs[3]);
+    let (active, ro, log) = (ActiveHolds::default(), &reqs[3], ScanLog::default());
     active.insert(acct.clone(), reqs[0].clone());
     active.insert(acct.clone(), reqs[1].clone());
     let od = wallet.settle(&acct, ro, &hs[3], big, &basis).await;
     assert!(matches!(od, Err(WalletError::Rejected(Ode))));
-    let log = ScanLog::default();
     let r2 = ok(scan_holds_once(&fenced, &active, UnixMillis(t0 + 2 * hour), &log).await);
     assert_eq!((r2.scanned, r2.settled, r2.released_expired), (7, 0, 0));
     assert_eq!((r2.kept_pending, log.0.lock().unwrap().len()), (5, 0));
