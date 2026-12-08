@@ -497,13 +497,15 @@ raw_item! {
     fn spool_file(dir: &Path, (acc, req, hold): &PendingKey) -> PathBuf { let raw = serde_json::to_vec(&[&acc.0, &req.0, &hold.0]).unwrap_or_default(); let mut name = String::with_capacity(37); for b in &Sha256::digest(&raw)[..16] { let _ = fmt::Write::write_fmt(&mut name, format_args!("{b:02x}")); } dir.join(format!("{name}.json")) }
     fn write_spool_file(path: &Path, entry: &SpoolEntry) -> io::Result<()> { if path.try_exists()? { return path.parent().map_or(Ok(()), sync_dir); } else if let Some(p) = path.parent() { if !p.try_exists()? { create_dir_durable(p)?; } } let bytes = serde_json::to_vec(entry).map_err(io::Error::other)?; let (dir, stem) = (path.parent().unwrap_or_else(|| Path::new(".")), path.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("entry")); let (tmp, mut f) = create_unique_tmp(dir, stem)?; let res = (|| -> io::Result<()> { f.write_all(&bytes)?; f.sync_all()?; drop(f); fs::rename(&tmp, path)?; path.parent().map_or(Ok(()), sync_dir) })(); if res.is_err() { let _ = fs::remove_file(&tmp); } res }
     fn read_spool_entries(dir: &Path, strict: bool) -> io::Result<Vec<(PendingKey, PendingVal)>> { let mut out = Vec::new(); for item in fs::read_dir(dir)? { let parsed = item.and_then(|e| { let p = e.path(); if p.extension().and_then(std::ffi::OsStr::to_str) != Some("json") { return Ok(None); } let v: SpoolEntry = serde_json::from_slice(&fs::read(&p)?).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?; Ok(Some(v.into_parts())) }); match parsed { Ok(Some(v)) => out.push(v), Err(err) if strict => return Err(err), Ok(None) | Err(_) => {} } } Ok(out) }
+    fn verify_spool_marker(dir: &Path, tag: &str, require_existing: bool) -> io::Result<()> { let mp = dir.join(".spool.id"); match fs::symlink_metadata(&mp) { Ok(m) if !m.file_type().is_file() => Err(io::Error::new(io::ErrorKind::PermissionDenied, "spool marker invalid")), Ok(_) => if fs::read(&mp)?.as_slice() == tag.as_bytes() { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "spool marker mismatch")) }, Err(e) if e.kind() == io::ErrorKind::NotFound => { if require_existing { return Err(io::Error::new(io::ErrorKind::NotFound, "missing existing spool volume marker")); } let (tmp, mut f) = create_unique_tmp(dir, ".spool.id")?; let res = (|| -> io::Result<()> { f.write_all(tag.as_bytes())?; f.sync_all()?; drop(f); fs::rename(&tmp, &mp)?; sync_dir(dir) })(); if res.is_err() { let _ = fs::remove_file(&tmp); } res } Err(e) => Err(e) } }
     fn remove_spool_file(path: &Path) -> io::Result<()> { if let Err(e) = fs::remove_file(path) { if e.kind() != io::ErrorKind::NotFound { return Err(e); } } path.parent().map_or(Ok(()), sync_dir) }
+    const SPOOL_QUEUE_CAP: usize = 4_096;
     type SpoolRx<T> = tokio::sync::oneshot::Receiver<T>; type SpoolJob = Box<dyn FnOnce(&Path) + Send>; type PendingMap = HashMap<PendingKey, PendingVal>; type SpoolErrs = HashMap<PendingKey, String>; type Tombstones = HashMap<PendingKey, Money>; type Alert = (UTx, UnflushedSettlement); type ExitRx = tokio::sync::watch::Receiver<Option<bool>>;
     struct ExitGuard(Option<fs::File>, Option<fs::File>, bool, tokio::sync::watch::Sender<Option<bool>>); impl Drop for ExitGuard { fn drop(&mut self) { drop((self.0.take(), self.1.take())); let _ = self.3.send(Some(self.2)); } }
-    struct SpoolWorker { tx: std::sync::mpsc::Sender<SpoolJob>, exited: ExitRx }
+    struct SpoolWorker { tx: std::sync::mpsc::SyncSender<SpoolJob>, exited: ExitRx }
     impl SpoolWorker {
-        fn start((dir, df, id): DirPin, lock: fs::File) -> io::Result<Self> { let ((tx, rx), (done_tx, exited)) = (std::sync::mpsc::channel::<SpoolJob>(), tokio::sync::watch::channel(None)); std::thread::Builder::new().name(String::from("relay-spool")).spawn(move || { let mut g = ExitGuard(Some(lock), df, false, done_tx); let _ = id; while let Ok(job) = rx.recv() { #[cfg(all(unix, not(target_os = "linux")))] if check_dir_pin(&dir, id).is_err() { return; } job(&dir); } g.2 = true; })?; Ok(Self { tx, exited }) }
-        fn run<T: Send + 'static>(&self, f: impl FnOnce(&Path) -> T + Send + 'static) -> Option<SpoolRx<T>> { let (tx, rx) = tokio::sync::oneshot::channel(); self.tx.send(Box::new(move |d| drop(tx.send(f(d))))).ok()?; Some(rx) }
+        fn start((dir, df, id): DirPin, lock: fs::File) -> io::Result<Self> { let ((tx, rx), (done_tx, exited)) = (std::sync::mpsc::sync_channel::<SpoolJob>(SPOOL_QUEUE_CAP), tokio::sync::watch::channel(None)); std::thread::Builder::new().name(String::from("relay-spool")).spawn(move || { let mut g = ExitGuard(Some(lock), df, false, done_tx); let _ = id; while let Ok(job) = rx.recv() { #[cfg(all(unix, not(target_os = "linux")))] if check_dir_pin(&dir, id).is_err() { return; } job(&dir); } g.2 = true; })?; Ok(Self { tx, exited }) }
+        fn run<T: Send + 'static>(&self, f: impl FnOnce(&Path) -> T + Send + 'static) -> Option<SpoolRx<T>> { let (tx, rx) = tokio::sync::oneshot::channel(); self.tx.try_send(Box::new(move |d| drop(tx.send(f(d))))).ok()?; Some(rx) }
     }
     #[derive(Default)] enum SpoolHandle { #[default] None, Open(SpoolWorker), Closing(ExitRx, bool) }
     fn broken_spool() -> io::Error { io::Error::new(io::ErrorKind::BrokenPipe, "spool closed") }
@@ -527,6 +529,9 @@ raw_item! {
     fn mark_spool_timeout(st: &Mutex<PendingState>, key: Option<&PendingKey>) { let mut g = st.lock().unwrap_or_else(PoisonError::into_inner); let ks: Vec<_> = match key { Some(k) => g.0.contains_key(k).then(|| k.clone()).into_iter().collect(), None => g.0.keys().cloned().collect() }; for k in ks { g.2 .2.entry(k).or_insert_with(|| String::from("spool_failed:timed out")); } }
     fn is_spool_unhealthy(st: &Mutex<PendingState>) -> bool { let g = st.lock().unwrap_or_else(PoisonError::into_inner); g.0.keys().any(|k| g.2 .2.contains_key(k)) || match &g.2 .0 { SpoolHandle::None => false, SpoolHandle::Open(w) => w.exited.borrow().is_some(), SpoolHandle::Closing(_, _) => true } }
     fn proto_err(msg: &str) -> WalletError<PostgresError> { WalletError::Storage(PostgresError::Database(Box::new(sqlx::Error::Protocol(msg.to_owned())))) }
+    fn open_spool_st(dir: PathBuf, active: &ActiveHolds, attempts: u32, marker: Option<(&str, bool)>) -> io::Result<PendingState> { if marker.is_some_and(|(_, req)| req) && !dir.try_exists()? { return Err(io::Error::new(io::ErrorKind::NotFound, "missing existing spool volume")); } create_dir_durable(&dir)?; #[cfg(unix)] let pin = pin_spool_dir(dir)?; #[cfg(not(unix))] let pin = (dir, None, ()); #[cfg(all(unix, not(target_os = "linux")))] check_dir_pin(&pin.0, pin.2)?; let lock = lock_spool(&pin.0, attempts)?; #[cfg(all(unix, not(target_os = "linux")))] check_dir_pin(&pin.0, pin.2)?; if let Some((tag, req)) = marker { verify_spool_marker(&pin.0, tag, req)?; } let entries = read_spool_entries(&pin.0, true)?; let mut st = PendingState::default(); st.2 .0 = SpoolHandle::Open(SpoolWorker::start(pin, lock)?); load_into(&mut st.0, &st.2 .3, active, entries); Ok(st) }
+    async fn drain_spool_st(st: &Arc<Mutex<PendingState>>, dl: tokio::time::Instant, clear_on_to: bool) -> io::Result<()> { let Some((mut exited, alerts, over)) = begin_close_st(st, dl).await? else { return Ok(()); }; if over || send_alerts(alerts, Some(dl)) { return drain_timeout(st, clear_on_to); } let waited = tokio::time::timeout_at(dl, exited.wait_for(Option::is_some)).await.ok().map(|res| res.map_or(true, |v| *v != Some(true))); match waited { None => drain_timeout(st, clear_on_to), Some(broken) => finish_close_st(st, broken, dl).await } }
+    async fn run_batch_st(st: &Arc<Mutex<PendingState>>, only: Option<&PendingKey>, is_rm: bool, notify: Option<&UTx>) -> io::Result<()> { let Some((jobs, alerts, closed)) = prep_batch(st, only, is_rm, notify) else { return Ok(()); }; let _ = send_alerts(alerts, None); let mut first_err = closed.then(broken_spool); for (key, amt, rx) in jobs { let res = rx.await.unwrap_or_else(|_| { let e = broken_spool(); let al = fail_locked(&mut st.lock().unwrap_or_else(PoisonError::into_inner), &key, amt, is_rm, &e, notify); let _ = send_alerts(al, None); Err(e) }); first_err = first_err.or(res.err()); } first_err.map_or(Ok(()), Err) }
     type FinPrep = (Option<SpoolRx<io::Result<()>>>, Money, Vec<Alert>, UOpt);
     fn prep_finish(st: &Arc<Mutex<PendingState>>, active: &ActiveHolds, key: &PendingKey, rejected: Option<(Money, BillingRejection)>, notify: Option<&UTx>) -> Option<FinPrep> { let mut g = st.lock().unwrap_or_else(PoisonError::into_inner); let (amt, _) = g.0.remove(key)?; g.2 .4 = g.2 .4.wrapping_add(1); g.2 .2.remove(key); active.remove(&key.0, &key.1); let mut alerts = Vec::new(); let out = rejected.filter(|(_, r)| !matches!(r, BillingRejection::AlreadySettled)).map(|(m, rej)| { let item = mk_unflushed(key, m, format!("{rej:?}")); push_bounded(&mut g.1, item.clone(), MAX_REJECTED_HISTORY); if let Some(tx) = notify.cloned().or_else(|| g.2 .1.clone()) { alerts.push((tx, item.clone())); } item }); let rx = if matches!(g.2 .0, SpoolHandle::None) { None } else { g.2 .3.insert(key.clone(), amt); if matches!(g.2 .0, SpoolHandle::Open(_)) { if let Some(tx) = notify { g.2 .1 = Some(tx.clone()); } } let rx = match &g.2 .0 { SpoolHandle::Open(w) => enqueue_op(st, w, key, amt, None), SpoolHandle::Closing(_, _) | SpoolHandle::None => None }; if rx.is_none() { alerts.extend(fail_locked(&mut g, key, amt, true, &broken_spool(), notify)); } rx }; Some((rx, amt, alerts, out)) }
 }
@@ -553,24 +558,34 @@ impl PendingSettlements {
     /// # Errors
     /// 无法创建、同步、加锁、读取目录，启动刷盘线程或发现损坏的待补结记录文件时返回 [`io::Error`]。
     pub fn open(dir: PathBuf, active: &ActiveHolds) -> io::Result<Self> {
-        Self::open_with_attempts(dir, active, SPOOL_LOCK_ATTEMPTS)
+        Self::open_with_attempts(dir, active, SPOOL_LOCK_ATTEMPTS, None)
     }
-    fn open_with_attempts(dir: PathBuf, active: &ActiveHolds, attempts: u32) -> io::Result<Self> {
-        create_dir_durable(&dir)?;
-        #[cfg(unix)]
-        let pin = pin_spool_dir(dir)?;
-        #[cfg(not(unix))]
-        let pin = (dir, None, ());
-        #[cfg(all(unix, not(target_os = "linux")))]
-        check_dir_pin(&pin.0, pin.2)?;
-        let lock = lock_spool(&pin.0, attempts)?;
-        #[cfg(all(unix, not(target_os = "linux")))]
-        check_dir_pin(&pin.0, pin.2)?;
-        let entries = read_spool_entries(&pin.0, true)?;
-        let mut st = PendingState::default();
-        st.2 .0 = SpoolHandle::Open(SpoolWorker::start(pin, lock)?);
-        load_into(&mut st.0, &st.2 .3, active, entries);
-        Ok(Self(Arc::new(Mutex::new(st))))
+    /// 打开并与数据库绑定的持久化目录标记 `.spool.id` 校验；若 `require_existing` 为真且标记缺失或不匹配则拒绝接管。
+    ///
+    /// # Errors
+    /// 目录或卷标记缺失/不匹配、权限不安全、加锁或恢复失败时返回 [`io::Error`]。
+    pub fn open_bound(
+        dir: PathBuf,
+        active: &ActiveHolds,
+        tag: &str,
+        require_existing: bool,
+    ) -> io::Result<Self> {
+        Self::open_with_attempts(
+            dir,
+            active,
+            SPOOL_LOCK_ATTEMPTS,
+            Some((tag, require_existing)),
+        )
+    }
+    fn open_with_attempts(
+        dir: PathBuf,
+        active: &ActiveHolds,
+        attempts: u32,
+        marker: Option<(&str, bool)>,
+    ) -> io::Result<Self> {
+        Ok(Self(Arc::new(Mutex::new(open_spool_st(
+            dir, active, attempts, marker,
+        )?))))
     }
     fn lock(&self) -> MutexGuard<'_, PendingState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -609,18 +624,7 @@ impl PendingSettlements {
         is_rm: bool,
         notify: Option<&UTx>,
     ) -> io::Result<()> {
-        let Some((jobs, alerts, closed)) = prep_batch(&self.0, only, is_rm, notify) else {
-            return Ok(());
-        };
-        let _ = send_alerts(alerts, None);
-        let mut first_err = closed.then(broken_spool);
-        for (key, amt, rx) in jobs {
-            let res = rx
-                .await
-                .unwrap_or_else(|_| Err(self.fail_now(&key, amt, is_rm, notify)));
-            first_err = first_err.or(res.err());
-        }
-        first_err.map_or(Ok(()), Err)
+        run_batch_st(&self.0, only, is_rm, notify).await
     }
     async fn persist_spool(
         &self,
@@ -638,23 +642,7 @@ impl PendingSettlements {
         let _ = self.run_spool_batch(None, true, notify).await;
     }
     async fn drain_until(&self, dl: tokio::time::Instant, clear_on_to: bool) -> io::Result<()> {
-        let Some((mut exited, alerts, over)) = begin_close_st(&self.0, dl).await? else {
-            return Ok(());
-        };
-        if over {
-            return drain_timeout(&self.0, clear_on_to);
-        }
-        if send_alerts(alerts, Some(dl)) {
-            return drain_timeout(&self.0, clear_on_to);
-        }
-        let waited = tokio::time::timeout_at(dl, exited.wait_for(Option::is_some))
-            .await
-            .ok()
-            .map(|res| res.map_or(true, |v| *v != Some(true)));
-        match waited {
-            None => drain_timeout(&self.0, clear_on_to),
-            Some(broken) => finish_close_st(&self.0, broken, dl).await,
-        }
+        drain_spool_st(&self.0, dl, clear_on_to).await
     }
     /// 将内存中尚未落盘的待补结记录全部刷入持久化目录，重试未完成的删除并等待刷盘线程退出释放目录锁。
     ///
@@ -1446,11 +1434,12 @@ mod tests {
             let (tw, account, key, usd) = (TrackedWallet::new(Arc::clone(&raw), holds.clone()), AccountId("a".into()), KeyId("k".into()), |m| Money { currency: Currency::Usd, minor_units: m }); raw.open_account(&account, Currency::Usd).await.unwrap(); assert!(raw.credit(&account, &CreditId("c-at".into()), usd(20)).await.is_ok()); let ([r1, r2], blk, late) = (["r-ab", "r-cl"].map(|s| RequestId(s.into())), tasks.clone(), Arc::new(AtomicBool::new(false))); let lf = Arc::clone(&late); scope_active_hold(async { assert!(tw.hold(&account, &r1, &key, None, usd(10)).await.is_ok() && holds.contains(&account, &r1)); tasks.spawn(async move { blk.sleep(Duration::from_secs(60)).await; }); }).await; assert!(holds.contains(&account, &r1)); tasks.abort_all(); tokio::time::timeout(Duration::from_millis(200), tasks.drain()).await.unwrap(); assert!(!holds.contains(&account, &r1));
             scope_active_hold(async { assert!(tw.hold(&account, &r2, &key, None, usd(10)).await.is_ok() && holds.contains(&account, &r2)); tasks.spawn(async move { lf.store(true, SeqCst); }); assert!(!holds.contains(&account, &r2)); }).await; tasks.drain().await; assert!(!late.load(SeqCst) && !holds.contains(&account, &r2));
             let root = std::env::temp_dir().join(format!("relay-spool-ut-{}-{}", std::process::id(), super::SPOOL_SEQ.fetch_add(1, SeqCst))); let dir = root.join("nested").join("spool"); let mut synced = Vec::new(); super::create_dir_durable_with(&dir, |p| { synced.push(p.to_path_buf()); Ok(()) }).unwrap(); assert!(synced.ends_with(&[std::env::temp_dir(), root.clone(), root.join("nested"), dir.clone()])); synced.clear(); super::create_dir_durable_with(&dir, |p| { synced.push(p.to_path_buf()); Ok(()) }).unwrap(); assert!(synced.ends_with(&[std::env::temp_dir(), root.clone(), root.join("nested"), dir.clone()]) && super::create_dir_durable_with(&dir, |_| Err(std::io::Error::other("sync"))).is_err());
-            let ((a1, a2), p1) = ((ActiveHolds::default(), ActiveHolds::default()), PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap()); assert_eq!(PendingSettlements::open_with_attempts(dir.clone(), &a2, 2).unwrap_err().kind(), std::io::ErrorKind::WouldBlock); let mk_b = |cur, cust| { let m = Money { currency: cur, minor_units: 3 }; let tp = TokenPrices { input: m, cached_input: m, output: m }; PricingBasis { channel: ChannelId("ch".into()), model: ModelId("m".into()), price: SellingPriceVersionId("v1".into()), cost: tp, selling: tp, customer: cust, at: UnixMillis(9) } }; let cases = [((AccountId("a1".into()), RequestId("r1".into()), HoldId("h1".into())), usd(7), mk_b(Currency::Usd, CustomerType::Cheapest)), ((AccountId("a2".into()), RequestId("r2".into()), HoldId("h2".into())), Money { currency: Currency::Cny, minor_units: 11 }, mk_b(Currency::Cny, CustomerType::Quality)), ((AccountId("a3".into()), RequestId("r3".into()), HoldId("h3".into())), usd(13), mk_b(Currency::Usd, CustomerType::Stable))]; for (k, m, b) in &cases { p1.record(&a1, k.clone(), (*m, b.clone())); p1.persist_bounded(Some(k), None).await; assert!(!super::is_spool_unhealthy(&p1.0)); } assert!(p1.drain_spool_until(tokio::time::Instant::now() + Duration::from_secs(2)).await.is_ok() && p1.wait_spool_exit_until(tokio::time::Instant::now() + Duration::from_secs(1)).await.is_ok() && p1.persist_spool(Some(&cases[0].0), None).await.is_err());
+            let ((a1, a2), p1) = ((ActiveHolds::default(), ActiveHolds::default()), PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap()); assert_eq!(PendingSettlements::open_with_attempts(dir.clone(), &a2, 2, None).unwrap_err().kind(), std::io::ErrorKind::WouldBlock); let mk_b = |cur, cust| { let m = Money { currency: cur, minor_units: 3 }; let tp = TokenPrices { input: m, cached_input: m, output: m }; PricingBasis { channel: ChannelId("ch".into()), model: ModelId("m".into()), price: SellingPriceVersionId("v1".into()), cost: tp, selling: tp, customer: cust, at: UnixMillis(9) } }; let cases = [((AccountId("a1".into()), RequestId("r1".into()), HoldId("h1".into())), usd(7), mk_b(Currency::Usd, CustomerType::Cheapest)), ((AccountId("a2".into()), RequestId("r2".into()), HoldId("h2".into())), Money { currency: Currency::Cny, minor_units: 11 }, mk_b(Currency::Cny, CustomerType::Quality)), ((AccountId("a3".into()), RequestId("r3".into()), HoldId("h3".into())), usd(13), mk_b(Currency::Usd, CustomerType::Stable))]; for (k, m, b) in &cases { p1.record(&a1, k.clone(), (*m, b.clone())); p1.persist_bounded(Some(k), None).await; assert!(!super::is_spool_unhealthy(&p1.0)); } assert!(p1.drain_spool_until(tokio::time::Instant::now() + Duration::from_secs(2)).await.is_ok() && p1.wait_spool_exit_until(tokio::time::Instant::now() + Duration::from_secs(1)).await.is_ok() && p1.persist_spool(Some(&cases[0].0), None).await.is_err());
             std::fs::write(dir.join("ignore.tmp"), b"not-json").unwrap(); let p2 = PendingSettlements::open(dir.clone(), &a2).unwrap(); assert_eq!(p2.len(), 3); for (k, m, b) in &cases { assert!(a2.contains(&k.0, &k.1) && p2.lock().0.get(k) == Some(&(*m, b.clone()))); let _ = p2.finish_entry(&a2, k, None, None).await; assert!(!a2.contains(&k.0, &k.1)); } assert!(p2.drain_spool(Duration::from_secs(2)).await.is_ok() && p2.is_empty()); let p3 = PendingSettlements::open(dir.clone(), &a2).unwrap(); assert!(p3.is_empty());
             let (k0, m0, b0) = &cases[0]; let fp0 = super::spool_file(&dir, k0); super::write_spool_file(&fp0, &super::SpoolEntry::from_parts(k0, *m0, b0)).unwrap(); p3.import_spool(&a2).await; assert!(p3.len() == 1 && a2.contains(&k0.0, &k0.1) && super::remove_spool_file(&dir.join("nope.json")).is_ok() && (!cfg!(unix) || super::remove_spool_file(&dir.join("missing/nope.json")).is_err()) && super::remove_spool_file(&dir).is_err() && (!cfg!(unix) || super::sync_dir(&dir.join("missing")).is_err())); let (ntx, mut nrx) = tokio::sync::mpsc::unbounded_channel(); std::fs::remove_file(&fp0).unwrap(); std::fs::create_dir(&fp0).unwrap(); std::fs::write(fp0.join("x"), b"1").unwrap(); let _ = p3.finish_entry(&a2, k0, None, Some(&ntx)).await; assert!(nrx.try_recv().unwrap().reason.starts_with("spool_remove_failed:") && p3.unflushed().iter().any(|u| u.reason.starts_with("spool_remove_failed:"))); p3.import_spool(&a2).await; assert!(p3.is_empty()); std::fs::remove_dir_all(&fp0).unwrap(); p3.retry_tombstones(Some(&ntx)).await; assert_eq!(p3.unflushed().len(), 0);
             let _ = std::fs::remove_dir_all(&dir); std::fs::write(&dir, b"file-blocks-dir").unwrap(); p3.record(&a2, k0.clone(), (*m0, b0.clone())); let p3c = p3.clone(); let k0c = k0.clone(); let ntxc = ntx.clone(); let ab = tokio::spawn(async move { let _ = p3c.persist_spool(Some(&k0c), Some(&ntxc)).await; }); tokio::task::yield_now().await; ab.abort(); let _ = ab.await; assert!(p3.drain_spool(Duration::from_secs(2)).await.is_err() && p3.drain_spool_until(tokio::time::Instant::now() + Duration::from_secs(1)).await.is_err() && p3.wait_spool_exit_until(tokio::time::Instant::now() + Duration::from_secs(1)).await.is_err() && nrx.try_recv().unwrap().reason.starts_with("spool_failed:") && p3.unflushed()[0].reason.starts_with("spool_failed:")); let lazy = sqlx::PgPool::connect_lazy("postgres://u:p@127.0.0.1:1/db").unwrap(); let pw_bad = super::PersistingWallet::new(Arc::new(billing_postgres::PostgresWallet::new(lazy, crate::billing::SystemClock)), a2.clone(), p3.clone()); assert!(super::is_spool_unhealthy(&p3.0) && !super::is_spool_unhealthy(&PendingSettlements::default().0) && format!("{:?}", pw_bad.hold(&account, &r1, &key, None, usd(1)).await.unwrap_err()).contains("pending settlement spool unavailable")); let _ = std::fs::remove_file(&dir); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _; std::fs::create_dir_all(&dir).unwrap(); std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1700)).unwrap(); assert_eq!(PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied); let _ = std::fs::remove_dir_all(&dir); } super::create_dir_durable(&dir).unwrap();
             let p4 = PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap(); p4.record(&a2, k0.clone(), (*m0, b0.clone())); let (p4h, (htx, hrx), (rtx, rrx)) = (p4.clone(), std::sync::mpsc::channel(), std::sync::mpsc::channel()); let h_to = std::thread::spawn(move || { let _g = p4h.lock(); let _ = htx.send(()); let _ = rrx.recv(); }); hrx.recv().unwrap(); assert_eq!(p4.drain_spool_until(tokio::time::Instant::now()).await.unwrap_err().kind(), std::io::ErrorKind::TimedOut); let _ = rtx.send(()); h_to.join().unwrap(); let (mut al, (atx, mut arx)) = (Vec::new(), tokio::sync::mpsc::unbounded_channel()); assert!(super::fail_batch(&mut p4.lock(), vec![(k0.clone(), *m0)], false, Some(&atx), &mut al, Some(tokio::time::Instant::now())) && al.is_empty() && super::send_alerts(vec![(atx, super::mk_unflushed(k0, *m0, "x".into()))], Some(tokio::time::Instant::now())) && arx.try_recv().is_err()); assert_eq!(p4.drain_spool_until(tokio::time::Instant::now()).await.unwrap_err().kind(), std::io::ErrorKind::TimedOut); let (p4c, (ltx, lrx)) = (p4.clone(), std::sync::mpsc::channel()); let h_lk = std::thread::spawn(move || { let _g = p4c.lock(); let _ = ltx.send(()); std::thread::sleep(Duration::from_millis(15)); }); lrx.recv().unwrap(); assert_eq!(p4.wait_spool_exit_until(tokio::time::Instant::now() + Duration::from_secs(2)).await.unwrap_err().kind(), std::io::ErrorKind::TimedOut); h_lk.join().unwrap(); drop(p4);
+            let bd = root.join("bound"); assert_eq!(PendingSettlements::open_bound(bd.clone(), &a2, "tg1", true).unwrap_err().kind(), std::io::ErrorKind::NotFound); let pb = PendingSettlements::open_bound(bd.clone(), &a2, "tg1", false).unwrap(); assert!(pb.drain_spool(Duration::from_secs(1)).await.is_ok()); drop(pb); assert_eq!(PendingSettlements::open_bound(bd.clone(), &a2, "tg2", true).unwrap_err().kind(), std::io::ErrorKind::InvalidData); let pb2 = PendingSettlements::open_bound(bd.clone(), &a2, "tg1", true).unwrap(); assert!(pb2.drain_spool(Duration::from_secs(1)).await.is_ok()); drop(pb2); std::fs::remove_file(bd.join(".spool.id")).unwrap(); assert_eq!(PendingSettlements::open_bound(bd, &a2, "tg1", true).unwrap_err().kind(), std::io::ErrorKind::NotFound);
             std::fs::write(dir.join("bad.json"), b"{bad").unwrap(); assert!(super::read_spool_entries(&dir, false).unwrap().is_empty() && PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap_err().kind() == std::io::ErrorKind::InvalidData); let _ = std::fs::remove_dir_all(&root);
         }
     }

@@ -243,7 +243,7 @@ fn short_hex(s: &str) -> String {
     }
     out
 }
-const CREATE_SPOOL_ID_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_spool_identity (id SMALLINT PRIMARY KEY CHECK (id = 1), tag TEXT NOT NULL)";
+const CREATE_SPOOL_ID_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_spool_identity (id SMALLINT PRIMARY KEY CHECK (id = 1), tag TEXT NOT NULL, bound BOOLEAN NOT NULL DEFAULT FALSE)";
 const fn ddl_lock_key(k: i64) -> i64 {
     k.wrapping_add(1)
 }
@@ -392,7 +392,7 @@ async fn acquire_in_tx(
     (pool, key): (&sqlx::PgPool, i64),
     (holder, prefix, app): (&str, &str, &str),
     (ttl, op_limit): (Duration, Duration),
-) -> Result<Option<(Instant, String)>, BillingError> {
+) -> Result<Option<(Instant, String, bool)>, BillingError> {
     let mut tx = lock_tx_lim(pool, key, op_limit).await?;
     exec_tx(&mut tx, CREATE_LEASE_SQL).await?;
     let qp = sqlx::query_scalar::<_, bool>(PEEK_LEASE_SQL);
@@ -418,15 +418,16 @@ async fn acquire_in_tx(
         "INSERT INTO relay_spool_identity (id, tag) VALUES (1, $1) ON CONFLICT (id) DO NOTHING",
     );
     let _ = qi.bind(holder).execute(&mut *tx).await.map_err(conn_err)?;
-    let raw_tag: String = sqlx::query_scalar("SELECT tag FROM relay_spool_identity WHERE id = 1")
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(conn_err)?;
+    let (raw_tag, bound): (String, bool) =
+        sqlx::query_as("SELECT tag, bound FROM relay_spool_identity WHERE id = 1")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(conn_err)?;
     if !is_before(Instant::now(), dl) {
         return Err(conn_err(sqlx::Error::PoolTimedOut));
     }
     tx.commit().await.map_err(conn_err)?;
-    Ok(Some((dl, short_hex(&raw_tag))))
+    Ok(Some((dl, short_hex(&raw_tag), bound)))
 }
 async fn fence_own_sessions(pool: &sqlx::PgPool, app: &str, op_limit: Duration) -> bool {
     let work = async {
@@ -553,7 +554,7 @@ pub struct InstanceLock(
     Option<oneshot::Sender<()>>,
     Option<LockTask>,
     watch::Sender<bool>,
-    String,
+    (String, bool),
 );
 impl fmt::Debug for InstanceLock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -597,7 +598,7 @@ impl InstanceLock {
             }
             Err(conn_err(sqlx::Error::PoolTimedOut))
         };
-        let Ok(Some((deadline, tag))) = won else {
+        let Ok(Some((deadline, tag, bound))) = won else {
             pool.close().await;
             return won.map(|_| None);
         };
@@ -611,22 +612,39 @@ impl InstanceLock {
             Arc::default(),
             (ttl, op_limit, lr),
         );
-        Ok(Some(Self(
-            m,
-            g,
-            sl,
-            w,
-            tm,
-            Some(tx),
-            Some(tk),
-            fail_tx,
-            tag,
-        )))
+        let lock = Self(m, g, sl, w, tm, Some(tx), Some(tk), fail_tx, (tag, bound));
+        Ok(Some(lock))
     }
-    /// 返回与本租约实际连接的数据库及 `current_schema()` 绑定的本地持久化目录短标识。
+    /// 返回与本租约所在数据库 schema 绑定的跨主机/地址稳定的持久化目录短标识。
     #[must_use]
     pub fn spool_tag(&self) -> &str {
-        &self.8
+        &self.8 .0
+    }
+    /// 返回当前数据库 schema 是否已完成首次待补结持久化目录绑定。
+    #[must_use]
+    pub fn spool_bound(&self) -> bool {
+        self.8 .1
+    }
+    /// 在仍持有租约时标记当前数据库 schema 已绑定共享持久化目录；后续接管实例必须校验同一目录标记。
+    /// # Errors
+    /// 租约已失效、超时或数据库更新失败时返回 [`BillingError::Connect`]。
+    pub async fn mark_spool_bound(&self) -> Result<(), BillingError> {
+        let (LeaseMeta(p, _, h, _, k), lim) = (&self.0, self.4 .1);
+        let work = async {
+            let mut tx = lock_tx_lim(p, *k, lim).await?;
+            if !lease_ok(check_holder(&mut tx, h).await?, self.1.is_valid()) {
+                return Err(conn_err(sqlx::Error::PoolClosed));
+            }
+            exec_tx(
+                &mut tx,
+                "UPDATE relay_spool_identity SET bound = TRUE WHERE id = 1",
+            )
+            .await?;
+            tx.commit().await.map_err(conn_err)
+        };
+        tokio::time::timeout(lim, work)
+            .await
+            .unwrap_or(Err(conn_err(sqlx::Error::PoolTimedOut)))
     }
     /// 返回共享的本地租约有效性围栏句柄。
     #[must_use]
@@ -1100,7 +1118,7 @@ mod tests {
             let (ftx, mut frx) = watch::channel(false); let _ = ftx.send(true); wait_failed(&mut frx).await; assert!(stmt_timeout_ms(ms(20)) == "25" && stmt_timeout_ms(ms(200)) == "100" && retry_pause(ms(20)) == ms(20) && retry_pause(ms(100)) == ms(50) && cleanup_ok(true, true, Ok(false)) && cleanup_ok(false, true, Ok(true)) && !cleanup_ok(false, true, Ok(false)) && !cleanup_ok(true, true, Err(())) && !cleanup_ok(true, false, Ok(true)) && fence_res(true).is_ok() && fence_res(false).is_err() && join_lock(None).await.is_ok() && !is_before(now, now) && is_before(now, now + ms(1)) && super::renew_ended_lost(false) && !super::renew_ended_lost(true));
             let (g, exp, soon, gs) = (LeaseGuard::new(now + Duration::from_secs(1)), LeaseGuard::new(now), LeaseGuard::new(Instant::now() + ms(15)), LeaseGuard::new(now + Duration::from_secs(1))); assert!(g.is_valid() && format!("{g:?}") == "LeaseGuard(..)" && guard_ok(&g, 1).is_ok() && g.extend(now + Duration::from_secs(10)) && g.extend(now) && g.is_valid() && !g.is_stopped() && !g.mark_stopped() && g.is_stopped() && !g.is_valid() && !g.extend(now + Duration::from_secs(20)) && !gs.mark_stopped() && tokio::time::timeout(ms(20), gs.wait_lost()).await.is_err()); g.mark_lost(); assert!(!g.is_stopped() && g.mark_stopped() && guard_ok(&g, 1).is_err() && !exp.extend(now + Duration::from_secs(5)) && !exp.is_valid() && exp.mark_stopped() && tokio::time::timeout(ms(200), g.wait_lost()).await.is_ok() && tokio::time::timeout(ms(200), exp.wait_lost()).await.is_ok() && tokio::time::timeout(ms(200), soon.wait_lost()).await.is_ok() && !soon.extend(Instant::now() + Duration::from_secs(5)) && !soon.is_valid());
             let ((_, lrx), (tx, mut rx), (f1, _), url) = (watch::channel(None), oneshot::channel(), watch::channel(false), "postgres://user:secret@127.0.0.1/u"); let pool = sqlx::PgPool::connect_lazy(url).unwrap(); let pools = Arc::new(Mutex::new(vec![pool.clone()])); assert!(take_pools(&pools).len() == 1 && take_pools(&pools).is_empty() && ddl_lock_key(7) != 7 && lease_ok(true, true) && !lease_ok(true, false) && !lease_ok(false, true));
-            let (s5, emp, g2, g3, tm) = (Duration::from_secs(5), String::new, LeaseGuard::new(now + Duration::from_secs(5)), LeaseGuard::new(now + Duration::from_secs(5)), (ms(1000), ms(200))); let (mk_m, mk_lock) = (|p| LeaseMeta(p, url.into(), emp(), emp(), 0), |g, lr, st, tk| InstanceLock(LeaseMeta(pool.clone(), url.into(), emp(), emp(), 0), g, Arc::default(), Arc::default(), (tm.0, tm.1, lr), st, tk, watch::channel(false).0, emp())); let lock = InstanceLock(mk_m(pool.clone()), g2.clone(), Arc::default(), pools, (tm.0, tm.1, lrx.clone()), Some(tx), None, f1, "t1".into()); assert!(format!("{lock:?}") == "InstanceLock(..)" && lock.spool_tag() == "t1"); drop(lock); assert!(!g2.is_valid() && rx.try_recv().is_ok()); drop(mk_lock(g3.clone(), lrx.clone(), None, None)); assert!(g3.is_valid());
+            let (s5, emp, g2, g3, tm) = (Duration::from_secs(5), String::new, LeaseGuard::new(now + Duration::from_secs(5)), LeaseGuard::new(now + Duration::from_secs(5)), (ms(1000), ms(200))); let (mk_m, mk_lock) = (|p| LeaseMeta(p, url.into(), emp(), emp(), 0), |g, lr, st, tk| InstanceLock(LeaseMeta(pool.clone(), url.into(), emp(), emp(), 0), g, Arc::default(), Arc::default(), (tm.0, tm.1, lr), st, tk, watch::channel(false).0, (emp(), false))); let lock = InstanceLock(mk_m(pool.clone()), g2.clone(), Arc::default(), pools, (tm.0, tm.1, lrx.clone()), Some(tx), None, f1, ("t1".into(), true)); assert!(format!("{lock:?}") == "InstanceLock(..)" && lock.spool_tag() == "t1" && lock.spool_bound()); drop(lock); assert!(!g2.is_valid() && rx.try_recv().is_ok()); drop(mk_lock(g3.clone(), lrx.clone(), None, None)); assert!(g3.is_valid());
             let (done, ((lt, lr), (st, sr), (wt, wr))) = (Arc::new(AtomicBool::new(false)), (watch::channel(None), oneshot::channel(), oneshot::channel())); let d2 = Arc::clone(&done); mk_lock(g3.clone(), lrx, None, Some(tokio::spawn(async move { tokio::time::sleep(ms(15)).await; d2.store(true, Ordering::SeqCst); Ok::<(), super::BillingError>(()) }))).release().await; assert!(!g3.is_valid() && done.load(Ordering::SeqCst));
             let (l4, h4) = mk_lock(LeaseGuard::new(now + s5), lr, Some(st), Some(tokio::spawn(async move { let _ = (sr.await, lt.send(Some(true))); Ok(()) }))).watch(wr); assert!(wt.send(()).is_ok() && h4.await.unwrap().is_ok() && l4.await.unwrap().is_ok()); let ((_l2, w2), (l5, h5)) = { let ((t2, lr2), (w2, r2)) = (watch::channel(Some(false)), oneshot::channel()); ((t2, w2), mk_lock(LeaseGuard::new(now + s5), lr2, None, None).watch(r2)) }; assert!(w2.send(()).is_ok() && h5.await.unwrap().is_ok() && l5.await.unwrap().is_err() && renew_timings(ms(600)) == (ms(200), ms(120)) && renew_timings(Duration::from_secs(60)).1.as_secs() == 5 && schema_lock_key("s1") != schema_lock_key("s2") && short_hex("a").len() == 16 && short_hex("a") != short_hex("b"));
             let (ah, lg, (otx, orx), (ntx, mut nrx)) = (ActiveHolds::default(), LeaseGuard::new(now + s5), oneshot::channel::<()>(), oneshot::channel::<()>()); ah.bind_lease(lg.clone()); ah.spawn(async move { let _ = otx.send(()); }); assert!(tokio::time::timeout(ms(200), orx).await.unwrap().is_ok()); lg.mark_lost(); ah.spawn(async move { let _ = ntx.send(()); }); assert_eq!(nrx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
