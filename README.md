@@ -26,7 +26,7 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 
 升级说明（相对旧版单上游静态价配置为刻意破坏性变更）：升级已有 `[database]` 部署前必须完成三步——（1）在配置文件中补充非空 `[[channels]]`（否则启动在监听前按预期拒绝退出，不再回退 `default` 占位）；（2）在 `supply` 目录中为目标模型上架对应渠道及上游模型名（`Listings`）；（3）在 `pricing` 数据库售价表中写入各渠道生效中的 USD 售价快照（旧配置 `[[models]]` 中的静态单价不会自动迁移入库；无生效售价或 `input`/`output` 为 0 的渠道按 T-0045 规则拒绝，`cached_input` 允许为 0 并按 `input` 单价计费）。
 
-计费装配：`relay_server::billing::connect` 连接 Postgres、执行 billing 的迁移，返回 billing 的 `PostgresWallet`，网关服务用它做冻结、结算、释放和开户入账。只收 USD；结算超过冻结额时由网关按冻结额封顶。Postgres 测试需要 `DATABASE_URL`，本机没有时跳过，CI 通过 `postgres: true` 提供。
+计费装配：`relay_server::billing::connect` 连接 Postgres、执行 billing 的迁移，返回 billing 的 `PostgresWallet`，网关服务用它做冻结、结算、释放和开户入账。只收 USD；结算超过冻结额时由网关按冻结额封顶。单实例租约锁 `InstanceLock` 使用双参数 `pg_terminate_backend(pid, timeout)` 与账本表提交时延迟约束触发器围栏旧会话，要求 PostgreSQL 14 及以上且数据库角色具备终止同库匹配会话的权限。Postgres 测试需要 `DATABASE_URL`，本机没有时跳过，CI 通过 `postgres: true` 提供。
 
 管理接口与密钥装配：`relay_server::identity::connect` / `from_pool` 执行 `identity-postgres` 迁移并用 `WalletAccounts` 查 `PostgresWallet`（USD）判定账户是否已开户；`Bound::serve_admin` 在同一运营鉴权中间件之后注册 `POST /admin/v1/accounts`、`POST /admin/v1/credits`、`POST /admin/v1/keys`，分别接到 `Funding` 与 `KeyLifecycle`。通过 `AdminServices::with_wallet` / `with_wallet_log` 装配 `Wallet` 后，同时注册 `POST /admin/v1/holds`、`/admin/v1/holds/settle`、`/admin/v1/holds/release` 列出挂起冻结并带 `HoldId` 显式结算或释放（不做自动过期），每次 settle/release 输出一条不含凭证的结构化 JSON 日志。`Bound::serve` 保持不变。
 

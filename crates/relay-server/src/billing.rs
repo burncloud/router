@@ -1,9 +1,9 @@
 //! 计费装配：连接 Postgres、执行 billing 的迁移，把 `PostgresWallet` 交给网关服务做冻结、结算、释放和开户入账。
 
 use std::fmt::{self, Write as _};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{cell::RefCell, collections::HashMap, future::Future, pin::pin, str::FromStr as _};
 
 use billing::errors::{BillingRejection, WalletError};
@@ -18,14 +18,23 @@ use kernel::ports::Clock;
 use runtime::events::{Fault, HoldExpiredReleased, Stage};
 use runtime::ports::Report;
 use sha2::{Digest as _, Sha256};
-use tokio::{sync::oneshot, task::JoinHandle};
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
 
 fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
+type HoldCounts = Arc<Mutex<HashMap<(AccountId, RequestId), usize>>>;
+type TaskMap = Mutex<(
+    bool,
+    HashMap<u64, tokio::task::AbortHandle>,
+    Option<LeaseGuard>,
+)>;
+#[derive(Debug, Default)]
+struct TaskTracker(AtomicU64, TaskMap, tokio::sync::Notify);
 /// 进程内正在执行上游转发的未结束冻结集合（按引用计数跟踪并发调用），避免管理接口或扫描器误释处理中的请求。
 #[derive(Debug, Clone, Default)]
-pub struct ActiveHolds(Arc<Mutex<HashMap<(AccountId, RequestId), usize>>>);
+pub struct ActiveHolds(HoldCounts, Arc<TaskTracker>);
 impl ActiveHolds {
     /// 登记一笔进入冻结或上游调用的请求（同键并发登记时递增引用计数）。
     pub fn insert(&self, account: AccountId, request: RequestId) {
@@ -48,8 +57,62 @@ impl ActiveHolds {
     pub fn contains(&self, account: &AccountId, request: &RequestId) -> bool {
         lock_m(&self.0).contains_key(&(account.clone(), request.clone()))
     }
+    /// 将后台转发任务准入直接绑定到单实例租约围栏：租约失效后即使停机排空尚未调用 [`Self::abort_all`] 也立即拒绝派生并在启动前复核。
+    pub fn bind_lease(&self, lease: LeaseGuard) {
+        lock_m(&self.1 .1).2 = Some(lease);
+    }
+    /// 在当前追踪器下派生后台任务（若已关闭准入或绑定租约已失效则直接丢弃）。
+    pub fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
+        let mut g = lock_m(&self.1 .1);
+        if g.0 || g.2.as_ref().is_some_and(|l| !l.is_valid()) {
+            return;
+        }
+        let id = self.1 .0.fetch_add(1, Ordering::Relaxed);
+        let (mut run, lg) = ((Some(task), TaskDone(Arc::clone(&self.1), id)), g.2.clone());
+        let h = tokio::spawn(async move {
+            if lg.as_ref().is_none_or(LeaseGuard::is_valid) {
+                if let Some(t) = run.0.take() {
+                    t.await;
+                }
+            }
+            drop(run);
+        });
+        g.1.insert(id, h.abort_handle());
+    }
+    /// 关闭后台转发任务准入并中止所有仍在运行的转发任务。
+    pub fn abort_all(&self) {
+        let hs: Vec<_> = {
+            let mut g = lock_m(&self.1 .1);
+            g.0 = true;
+            g.1.values().cloned().collect()
+        };
+        for h in hs {
+            h.abort();
+        }
+    }
+    /// 等待所有受追踪的后台转发任务退出。
+    pub async fn drain(&self) {
+        loop {
+            let mut n = pin!(self.1 .2.notified());
+            n.as_mut().enable();
+            if lock_m(&self.1 .1).1.is_empty() {
+                return;
+            }
+            n.await;
+        }
+    }
 }
-pub(crate) struct ActiveGuard(ActiveHolds, AccountId, RequestId);
+struct TaskDone(Arc<TaskTracker>, u64);
+impl Drop for TaskDone {
+    fn drop(&mut self) {
+        let mut g = lock_m(&self.0 .1);
+        g.1.remove(&self.1);
+        if g.1.is_empty() {
+            self.0 .2.notify_waiters();
+        }
+    }
+}
+pub(crate) struct ActiveGuard(pub(crate) ActiveHolds, AccountId, RequestId);
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.0.remove(&self.1, &self.2);
@@ -65,6 +128,23 @@ pub(crate) fn take_pending_hold_guard() -> Option<ActiveGuard> {
 type WRes<T, E> = Result<T, WalletError<E>>;
 /// 将 `Wallet` 冻结与 [`ActiveHolds`] RAII 守卫绑定的包装器，避免扫描器误释转发中的冻结并在取消/panic 时自动清理。
 pub struct ActiveWallet<W>(pub(crate) Arc<W>, pub(crate) ActiveHolds);
+impl<W> Clone for ActiveWallet<W> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0), self.1.clone())
+    }
+}
+impl<W> fmt::Debug for ActiveWallet<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TrackedWallet(..)")
+    }
+}
+impl<W> ActiveWallet<W> {
+    /// 创建带进程内活跃冻结追踪的钱包包装器。
+    #[must_use]
+    pub const fn new(wallet: Arc<W>, active: ActiveHolds) -> Self {
+        Self(wallet, active)
+    }
+}
 macro_rules! fwd_w {
     ($($m:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => {
         $(fn $m(&self, $($a: $t),*) -> impl Future<Output = WRes<$r, Self::Error>> + Send { self.0.$m($($a),*) })*
@@ -135,10 +215,10 @@ const ACQUIRE_LEASE_SQL: &str = "INSERT INTO relay_instance_lease (id, holder, a
 const CHECK_LEASE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM relay_instance_lease WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp())";
 const FENCE_OLD_SQL: &str = "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND left(application_name, 26) = $1 AND application_name <> $2";
 const OLD_ALIVE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND left(application_name, 26) = $1 AND application_name <> $2)";
-const FENCE_OWN_SQL: &str = "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1";
+const FENCE_OWN_SQL: &str = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1";
 const OWN_ALIVE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1)";
 const RENEW_LEASE_SQL: &str = "UPDATE relay_instance_lease SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp()";
-const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 AND holder = $1";
+const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 AND holder = $1 RETURNING (expires_at > clock_timestamp())";
 const FENCE_DDL: [&str; 9] = [
     "CREATE OR REPLACE FUNCTION relay_enforce_instance_lease() RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$ BEGIN IF NOT EXISTS (SELECT 1 FROM relay_instance_lease WHERE id = 1 AND app_name = current_setting('application_name', true) AND expires_at > clock_timestamp() FOR SHARE) THEN RAISE EXCEPTION 'instance lease lost' USING ERRCODE = 'P0001'; END IF; RETURN NULL; END; $$",
     "DROP TRIGGER IF EXISTS relay_lease_holds ON holds",
@@ -175,9 +255,110 @@ fn renew_timings(ttl: Duration) -> (Duration, Duration) {
 fn take_pools(pools: &Mutex<Vec<sqlx::PgPool>>) -> Vec<sqlx::PgPool> {
     std::mem::take(&mut *lock_m(pools))
 }
-fn alive_ok<T>(a: &AtomicBool, v: T) -> Result<T, sqlx::Error> {
+fn stmt_timeout_ms(limit: Duration) -> String {
+    let d = (limit / 2).max(Duration::from_millis(25));
+    d.as_millis().to_string()
+}
+fn retry_pause(op_limit: Duration) -> Duration {
+    (op_limit / 2).max(Duration::from_millis(20))
+}
+fn is_before(now: Instant, deadline: Instant) -> bool {
+    now < deadline
+}
+const fn cleanup_ok(lost: bool, fenced: bool, del: Result<bool, ()>) -> bool {
+    match del {
+        Ok(true) => fenced,
+        Ok(false) => fenced && lost,
+        Err(()) => false,
+    }
+}
+fn fence_res(ok: bool) -> Result<(), BillingError> {
+    ok.then_some(())
+        .ok_or_else(|| conn_err(sqlx::Error::PoolTimedOut))
+}
+async fn join_lock(task: Option<LockTask>) -> Result<(), BillingError> {
+    let Some(h) = task else { return Ok(()) };
+    h.await
+        .unwrap_or_else(|_| Err(conn_err(sqlx::Error::PoolClosed)))
+}
+fn guard_ok<T>(g: &LeaseGuard, v: T) -> Result<T, sqlx::Error> {
     use sqlx::Error::PoolClosed;
-    a.load(Ordering::Acquire).then_some(v).ok_or(PoolClosed)
+    g.is_valid().then_some(v).ok_or(PoolClosed)
+}
+const G_ACT: u8 = 0;
+const G_STOP: u8 = 1;
+const G_LOST: u8 = 2;
+/// 单实例租约的本地有效性围栏：一旦主动释放、续约失败或超过本地安全截止时间即不可逆失效，失锁时唤醒等待方。
+#[derive(Clone)]
+pub struct LeaseGuard(Arc<(Mutex<(u8, Instant)>, tokio::sync::Notify)>);
+impl fmt::Debug for LeaseGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LeaseGuard(..)")
+    }
+}
+impl LeaseGuard {
+    fn new(deadline: Instant) -> Self {
+        let s = (Mutex::new((G_ACT, deadline)), tokio::sync::Notify::new());
+        Self(Arc::new(s))
+    }
+    fn alive(&self, g: &mut (u8, Instant)) -> bool {
+        if g.0 == G_ACT && !is_before(Instant::now(), g.1) {
+            g.0 = G_LOST;
+            self.0 .1.notify_waiters();
+        }
+        g.0 == G_ACT
+    }
+    /// 判断本实例当前是否仍持有有效租约且未到达本地安全截止时间（超期后不可逆失效）。
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.alive(&mut lock_m(&self.0 .0))
+    }
+    fn extend(&self, next: Instant) -> bool {
+        let mut g = lock_m(&self.0 .0);
+        if !self.alive(&mut g) {
+            return false;
+        }
+        g.1 = g.1.max(next);
+        true
+    }
+    fn mark_lost(&self) {
+        let mut g = lock_m(&self.0 .0);
+        if g.0 != G_LOST {
+            g.0 = G_LOST;
+            self.0 .1.notify_waiters();
+        }
+    }
+    fn is_stopped(&self) -> bool {
+        lock_m(&self.0 .0).0 == G_STOP
+    }
+    fn mark_stopped(&self) -> bool {
+        let mut g = lock_m(&self.0 .0);
+        if self.alive(&mut g) {
+            g.0 = G_STOP;
+        }
+        g.0 == G_LOST
+    }
+    /// 等待租约进入失锁或本地安全截止时间到期状态（用于失锁瞬间立即开始停收与排空）。
+    pub async fn wait_lost(&self) {
+        loop {
+            let mut n = pin!(self.0 .1.notified());
+            n.as_mut().enable();
+            let wait = {
+                let mut g = lock_m(&self.0 .0);
+                if self.alive(&mut g) {
+                    Some(g.1.saturating_duration_since(Instant::now()))
+                } else if g.0 == G_STOP {
+                    None
+                } else {
+                    return;
+                }
+            };
+            match wait {
+                Some(rem) => tokio::select! { () = n => {} () = tokio::time::sleep(rem) => {} },
+                None => n.await,
+            }
+        }
+    }
 }
 const fn conn_err(e: sqlx::Error) -> BillingError {
     BillingError::Connect(e)
@@ -197,17 +378,25 @@ async fn check_holder(tx: &mut PgTx<'_>, holder: &str) -> Result<bool, BillingEr
     let q = sqlx::query_scalar::<_, bool>(CHECK_LEASE_SQL).bind(holder);
     q.fetch_one(&mut **tx).await.map_err(conn_err)
 }
+async fn lock_tx_lim(p: &sqlx::PgPool, k: i64, l: Duration) -> Result<PgTx<'_>, BillingError> {
+    let mut tx = p.begin().await.map_err(conn_err)?;
+    let st = "SELECT set_config('statement_timeout', $1, true)";
+    let qs = sqlx::query_scalar::<_, Option<String>>(st).bind(stmt_timeout_ms(l));
+    let _ = qs.fetch_one(&mut *tx).await.map_err(conn_err)?;
+    let q = sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(k);
+    let _ = q.execute(&mut *tx).await.map_err(conn_err)?;
+    Ok(tx)
+}
 async fn acquire_in_tx(
-    pool: &sqlx::PgPool,
-    key: i64,
+    (pool, key): (&sqlx::PgPool, i64),
     (holder, prefix, app): (&str, &str, &str),
-    ttl: Duration,
-) -> Result<bool, BillingError> {
-    let mut tx = lock_schema_tx(pool, key).await?;
+    (ttl, op_limit): (Duration, Duration),
+) -> Result<Option<Instant>, BillingError> {
+    let mut tx = lock_tx_lim(pool, key, op_limit).await?;
     exec_tx(&mut tx, CREATE_LEASE_SQL).await?;
     let qp = sqlx::query_scalar::<_, bool>(PEEK_LEASE_SQL);
     if qp.fetch_optional(&mut *tx).await.map_err(conn_err)? == Some(false) {
-        return Ok(false);
+        return Ok(None);
     }
     let qo = sqlx::query(FENCE_OLD_SQL).bind(prefix).bind(app);
     let _ = qo.fetch_all(&mut *tx).await.map_err(conn_err)?;
@@ -216,26 +405,88 @@ async fn acquire_in_tx(
     if qa.bind(app).fetch_one(&mut *tx).await.map_err(conn_err)? {
         return Err(conn_err(sqlx::Error::PoolTimedOut));
     }
+    let dl = Instant::now() + ttl.saturating_sub(op_limit);
     let qw = sqlx::query_scalar::<_, String>(ACQUIRE_LEASE_SQL).bind(holder);
     let qw = qw.bind(app).bind(ttl.as_secs_f64());
     let won = qw.fetch_optional(&mut *tx).await.map_err(conn_err)?;
-    if won.as_deref() == Some(holder) {
-        tx.commit().await.map_err(conn_err)?;
-        return Ok(true);
+    if won.as_deref() != Some(holder) {
+        return Ok(None);
     }
-    Ok(false)
+    if !is_before(Instant::now(), dl) {
+        return Err(conn_err(sqlx::Error::PoolTimedOut));
+    }
+    tx.commit().await.map_err(conn_err)?;
+    Ok(Some(dl))
 }
-async fn cleanup_own_lease(pool: &sqlx::PgPool, key: i64, holder: &str, app: &str) {
-    let _ = sqlx::query(FENCE_OWN_SQL).bind(app).fetch_all(pool).await;
-    let qc = sqlx::query("SELECT pg_stat_clear_snapshot()");
-    let _ = qc.execute(pool).await;
-    let qa = sqlx::query_scalar::<_, bool>(OWN_ALIVE_SQL).bind(app);
-    if matches!(qa.fetch_one(pool).await, Ok(false)) {
-        if let Ok(mut tx) = lock_schema_tx(pool, key).await {
-            let qr = sqlx::query(RELEASE_LEASE_SQL).bind(holder);
-            let _ = qr.execute(&mut *tx).await;
-            let _ = tx.commit().await;
+async fn fence_own_sessions(pool: &sqlx::PgPool, app: &str, op_limit: Duration) -> bool {
+    let work = async {
+        loop {
+            let qf = sqlx::query_scalar::<_, bool>(FENCE_OWN_SQL).bind(app);
+            let _ = qf.fetch_all(pool).await.map_err(conn_err)?;
+            let cs = sqlx::query("SELECT pg_stat_clear_snapshot()");
+            let _ = cs.execute(pool).await.map_err(conn_err)?;
+            let qa = sqlx::query_scalar::<_, bool>(OWN_ALIVE_SQL).bind(app);
+            if !qa.fetch_one(pool).await.map_err(conn_err)? {
+                return Ok::<bool, BillingError>(true);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    };
+    matches!(tokio::time::timeout(op_limit, work).await, Ok(Ok(true)))
+}
+async fn delete_own_lease(p: &sqlx::PgPool, k: i64, h: &str, lim: Duration) -> Result<bool, ()> {
+    let work = async {
+        let mut tx = lock_tx_lim(p, k, lim).await?;
+        let qr = sqlx::query_scalar::<_, bool>(RELEASE_LEASE_SQL).bind(h);
+        let valid = qr.fetch_optional(&mut *tx).await.map_err(conn_err)?;
+        tx.commit().await.map_err(conn_err)?;
+        Ok::<bool, BillingError>(valid == Some(true))
+    };
+    let r = tokio::time::timeout(lim, work).await;
+    r.ok().and_then(Result::ok).ok_or(())
+}
+async fn fence_strict(k: &LeaseKeeper, budget: Duration) -> bool {
+    let LeaseMeta(pool, _, _, app, _) = &k.0;
+    let op_limit = k.1 .1;
+    let until = tokio::time::Instant::now() + budget.max(op_limit);
+    let pause = retry_pause(op_limit);
+    loop {
+        let rem = until.saturating_duration_since(tokio::time::Instant::now());
+        if fence_own_sessions(pool, app, op_limit.min(rem)).await {
+            return true;
+        }
+        let rem = until.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(pause.min(rem)).await;
+    }
+}
+async fn renew_once(
+    (pool, key, holder): (&sqlx::PgPool, i64, &str),
+    (ttl, op_limit): (Duration, Duration),
+    guard: &LeaseGuard,
+) -> Option<bool> {
+    let next_dl = Instant::now() + ttl.saturating_sub(op_limit);
+    let work = async {
+        let mut tx = lock_tx_lim(pool, key, op_limit).await?;
+        let q = sqlx::query(RENEW_LEASE_SQL).bind(holder);
+        let done = q.bind(ttl.as_secs_f64()).execute(&mut *tx).await;
+        if done.map_err(conn_err)?.rows_affected() != 1 || !guard.is_valid() {
+            let _ = tx.rollback().await;
+            return Ok::<Option<bool>, BillingError>(None);
+        }
+        if !is_before(Instant::now(), next_dl) {
+            let _ = tx.rollback().await;
+            return Ok(guard.is_valid().then_some(false));
+        }
+        tx.commit().await.map_err(conn_err)?;
+        Ok(Some(true))
+    };
+    match tokio::time::timeout(op_limit, work).await {
+        Ok(Ok(Some(true))) => guard.extend(next_dl).then_some(true),
+        Ok(Ok(None)) => None,
+        _ => guard.is_valid().then_some(false),
     }
 }
 /// 受单实例租约与数据库提交时延迟约束触发器保护的 Postgres 钱包句柄。
@@ -243,10 +494,12 @@ pub struct FencedWallet<C = SystemClock>(
     Arc<PostgresWallet<C>>,
     Arc<tokio::sync::Mutex<()>>,
     sqlx::PgPool,
+    LeaseGuard,
 );
 impl<C> Clone for FencedWallet<C> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0), Arc::clone(&self.1), self.2.clone())
+        let (w, s) = (Arc::clone(&self.0), Arc::clone(&self.1));
+        Self(w, s, self.2.clone(), self.3.clone())
     }
 }
 impl<C> fmt::Debug for FencedWallet<C> {
@@ -260,20 +513,36 @@ impl<C> FencedWallet<C> {
     pub fn wallet(&self) -> Arc<PostgresWallet<C>> {
         Arc::clone(&self.0)
     }
+    /// 返回与本钱包连接池绑定同一租约的本地围栏句柄。
+    #[must_use]
+    pub fn lease(&self) -> LeaseGuard {
+        self.3.clone()
+    }
     pub(crate) fn pool(&self) -> &sqlx::PgPool {
         &self.2
     }
 }
+/// 租约后台守护的失锁通知通道与清理任务句柄。
+pub type LeaseWatch = (
+    oneshot::Receiver<Result<(), BillingError>>,
+    JoinHandle<Result<(), BillingError>>,
+);
+type LockTask = JoinHandle<Result<(), BillingError>>;
+type Pools = Arc<Mutex<Vec<sqlx::PgPool>>>;
+type LostTx = watch::Sender<Option<bool>>;
 #[derive(Clone)]
 struct LeaseMeta(sqlx::PgPool, String, String, String, i64);
-/// Postgres 数据库级单实例租约锁：获取时先围栏旧会话再接管，持有期间后台自动续约，失锁后立刻阻断新连接并清理会话。
+type LeaseTiming = (Duration, Duration, watch::Receiver<Option<bool>>);
+/// Postgres 数据库级单实例租约锁：获取时先围栏旧会话再接管，持有期间后台自动续约，失锁时立即触发本地围栏通知并并行完成有界数据库围栏。
 pub struct InstanceLock(
     LeaseMeta,
-    Arc<AtomicBool>,
+    LeaseGuard,
     Arc<tokio::sync::Mutex<()>>,
-    Arc<Mutex<Vec<sqlx::PgPool>>>,
+    Pools,
+    LeaseTiming,
     Option<oneshot::Sender<()>>,
-    Option<JoinHandle<()>>,
+    Option<LockTask>,
+    watch::Sender<bool>,
 );
 impl fmt::Debug for InstanceLock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -282,23 +551,21 @@ impl fmt::Debug for InstanceLock {
 }
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        self.stop_lock();
+        if let Some(tx) = self.5.take() {
+            let _ = self.1.mark_stopped();
+            let _ = tx.send(());
+        }
     }
 }
 impl InstanceLock {
     /// 生产环境默认单实例租约时长（30 秒）。
     pub const DEFAULT_TTL: Duration = Duration::from_secs(30);
-    fn stop_lock(&mut self) {
-        self.1.store(false, Ordering::Release);
-        if let Some(tx) = self.4.take() {
-            let _ = tx.send(());
-        }
-    }
     /// 按指定租约时长尝试获取单实例租约：先在事务咨询锁下确认旧租约已过期并终止旧会话，再接管并启动后台自动续约。
     /// # Errors
     /// 连接数据库、建表、围栏旧会话或写入租约失败时返回 [`BillingError::Connect`]。
     pub async fn try_acquire(url: &str, ttl: Duration) -> Result<Option<Self>, BillingError> {
         let ttl = ttl.max(Duration::from_millis(300));
+        let (_, op_limit) = renew_timings(ttl);
         let pool = sqlx::PgPool::connect(url).await.map_err(conn_err)?;
         let q_sc = sqlx::query_scalar::<_, String>("SELECT current_schema()");
         let schema = q_sc.fetch_one(&pool).await.map_err(conn_err)?;
@@ -309,20 +576,44 @@ impl InstanceLock {
         let key = schema_lock_key(&schema);
         let pfx = format!("bc-relay:{}:", short_hex(&schema));
         let app = format!("{pfx}{holder}");
-        let won = acquire_in_tx(&pool, key, (&holder, &pfx, &app), ttl).await;
-        if !matches!(won, Ok(true)) {
+        let ids = (holder.as_str(), pfx.as_str(), app.as_str());
+        let fut = acquire_in_tx((&pool, key), ids, (ttl, op_limit));
+        let won = if let Ok(res) = tokio::time::timeout(op_limit, fut).await {
+            res
+        } else {
+            if fence_own_sessions(&pool, &app, op_limit).await {
+                let _ = delete_own_lease(&pool, key, &holder, op_limit).await;
+            }
+            Err(conn_err(sqlx::Error::PoolTimedOut))
+        };
+        let Ok(Some(deadline)) = won else {
             pool.close().await;
             return won.map(|_| None);
-        }
-        let alive = Arc::new(AtomicBool::new(true));
-        let wps = Arc::new(Mutex::new(vec![]));
-        let (tx, rx) = oneshot::channel();
-        let meta = LeaseMeta(pool, String::from(url), holder, app, key);
-        let st = (Arc::clone(&alive), Arc::clone(&wps));
-        let task = spawn_renew_loop(meta.clone(), ttl, st, rx);
-        let sl = Arc::default();
-        let lock = Self(meta, alive, sl, wps, Some(tx), Some(task));
-        Ok(Some(lock))
+        };
+        let (g, w) = (LeaseGuard::new(deadline), Arc::new(Mutex::new(Vec::new())));
+        let ((lr_tx, lr), (tx, rx)) = (watch::channel(None), oneshot::channel());
+        let (fail_tx, fail_rx) = watch::channel(false);
+        let m = LeaseMeta(pool, String::from(url), holder, app, key);
+        let k = LeaseKeeper(m.clone(), (ttl, op_limit), g.clone(), Arc::clone(&w), lr_tx);
+        let (tk, sl, tm) = (
+            spawn_renew_loop(k, rx, fail_rx),
+            Arc::default(),
+            (ttl, op_limit, lr),
+        );
+        Ok(Some(Self(m, g, sl, w, tm, Some(tx), Some(tk), fail_tx)))
+    }
+    /// 返回共享的本地租约有效性围栏句柄。
+    #[must_use]
+    pub fn guard(&self) -> LeaseGuard {
+        self.1.clone()
+    }
+    /// 构造与本租约绑定同一数据库与 `search_path`、且带本实例 `application_name` 的 Postgres 连接配置。
+    /// # Errors
+    /// 连接字符串无法解析时返回 [`BillingError::Connect`]。
+    pub fn connect_options(&self) -> Result<sqlx::postgres::PgConnectOptions, BillingError> {
+        sqlx::postgres::PgConnectOptions::from_str(&self.0 .1)
+            .map(|o| o.application_name(&self.0 .3))
+            .map_err(conn_err)
     }
     /// 使用本租约绑定的数据库连接配置构造受围栏保护的 [`FencedWallet`]。
     /// # Errors
@@ -337,21 +628,30 @@ impl InstanceLock {
         &self,
         clock: C,
     ) -> Result<FencedWallet<C>, BillingError> {
-        let LeaseMeta(lpool, url, holder, app, key) = &self.0;
-        let opts = sqlx::postgres::PgConnectOptions::from_str(url)
-            .map(|o| o.application_name(app))
-            .map_err(conn_err)?;
-        let (a1, a2) = (Arc::clone(&self.1), Arc::clone(&self.1));
+        let LeaseMeta(lpool, _, holder, _, key) = &self.0;
+        let opts = self.connect_options()?;
+        let (h, g1, g2) = (holder.clone(), self.1.clone(), self.1.clone());
+        let acq_limit = self.4 .1.max(Duration::from_millis(500));
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .before_acquire(move |_, _| Box::pin(std::future::ready(alive_ok(&a1, true))))
-            .after_connect(move |_, _| Box::pin(std::future::ready(alive_ok(&a2, ()))))
+            .acquire_timeout(acq_limit)
+            .before_acquire(move |_, _| Box::pin(std::future::ready(guard_ok(&g1, true))))
+            .after_connect(move |conn, _| {
+                let (h, g) = (h.clone(), g2.clone());
+                Box::pin(async move {
+                    let q = sqlx::query_scalar::<_, bool>(CHECK_LEASE_SQL).bind(&h);
+                    let held = q.fetch_one(&mut *conn).await?;
+                    lease_ok(held, g.is_valid())
+                        .then_some(())
+                        .ok_or(sqlx::Error::PoolClosed)
+                })
+            })
             .connect_with(opts)
             .await
             .map_err(conn_err)?;
         let mig = PostgresWallet::<C>::migrate(&pool);
         mig.await.map_err(BillingError::Migrate)?;
         let mut tx = lock_schema_tx(lpool, ddl_lock_key(*key)).await?;
-        let check = |held| lease_ok(held, self.1.load(Ordering::Acquire));
+        let check = |held| lease_ok(held, self.1.is_valid());
         let mut ok = check(check_holder(&mut tx, holder).await?);
         if ok {
             for ddl in FENCE_DDL {
@@ -367,52 +667,131 @@ impl InstanceLock {
         }
         tx.commit().await.map_err(conn_err)?;
         let w = Arc::new(PostgresWallet::new(pool.clone(), clock));
-        Ok(FencedWallet(w, Arc::clone(&self.2), pool))
+        Ok(FencedWallet(w, Arc::clone(&self.2), pool, self.1.clone()))
     }
-    /// 停止续约、终止本实例全部钱包会话并删除租约行，确保释放后已借出的事务也无法提交。
-    pub async fn release(mut self) {
-        self.stop_lock();
-        if let Some(task) = self.5.take() {
-            let _ = task.await;
+    /// 主动在显式事务内续约一次；失败时立即使本地围栏失效并唤醒后台清理与失锁通知。
+    pub async fn renew(&self) -> bool {
+        let LeaseMeta(pool, _, holder, _, key) = &self.0;
+        let ok =
+            renew_once((pool, *key, holder), (self.4 .0, self.4 .1), &self.1).await == Some(true);
+        if !ok {
+            self.1.mark_lost();
+            let _ = self.7.send(true);
         }
+        ok
+    }
+    /// 接管租约生命周期：在后台续约失败并完成数据库围栏后发送失锁结果（围栏失败返回 `Err`）；收到 `stop` 则停止并清理租约，任务返回值反映围栏与删行是否全部成功。
+    #[must_use]
+    pub fn watch(mut self, mut stop: oneshot::Receiver<()>) -> LeaseWatch {
+        let (lost_tx, lost_out) = oneshot::channel();
+        let (guard, stop_tx, task) = (self.1.clone(), self.5.take(), self.6.take());
+        let mut lw = self.4 .2.clone();
+        let handle = tokio::spawn(async move {
+            let mut slot = Some(lost_tx);
+            let mut got = *lw.borrow_and_update();
+            if got.is_none() {
+                tokio::select! {
+                    biased;
+                    res = lw.changed() => if res.is_ok() { got = *lw.borrow(); },
+                    _ = &mut stop => {
+                        let _ = guard.mark_stopped();
+                        if let Some(tx) = stop_tx { let _ = tx.send(()); }
+                    }
+                }
+            }
+            if let Some((f, tx)) = got.and_then(|f| Some((f, slot.take()?))) {
+                let _ = tx.send(fence_res(f));
+            }
+            let res = join_lock(task).await;
+            if let Some((f, tx)) = (*lw.borrow()).and_then(|f| Some((f, slot.take()?))) {
+                let _ = tx.send(fence_res(f));
+            }
+            res
+        });
+        (lost_out, handle)
+    }
+    /// 停止续约、终止本实例全部钱包会话并删除租约行；若会话围栏或删行未完成则返回错误。
+    /// # Errors
+    /// 会话围栏或删除租约行失败/超时时返回 [`BillingError::Connect`]。
+    pub async fn try_release(mut self) -> Result<(), BillingError> {
+        let _ = self.1.mark_stopped();
+        if let Some(tx) = self.5.take() {
+            let _ = tx.send(());
+        }
+        join_lock(self.6.take()).await
+    }
+    /// 兼容旧签名的尽力释放包装（忽略清理错误）；需感知释放或围栏失败请改用 [`Self::try_release`] 或 [`Self::watch`]。
+    pub async fn release(self) {
+        let _ = self.try_release().await;
     }
 }
+struct LeaseKeeper(LeaseMeta, (Duration, Duration), LeaseGuard, Pools, LostTx);
+async fn wait_failed(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|&f| f).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+const fn renew_ended_lost(stopped: bool) -> bool {
+    !stopped
+}
 fn spawn_renew_loop(
-    LeaseMeta(pool, _, holder, app, key): LeaseMeta,
-    ttl: Duration,
-    (alive, pools): (Arc<AtomicBool>, Arc<Mutex<Vec<sqlx::PgPool>>>),
+    k: LeaseKeeper,
     mut stop: oneshot::Receiver<()>,
-) -> JoinHandle<()> {
-    let (period, op_limit) = renew_timings(ttl);
+    mut fail: watch::Receiver<bool>,
+) -> LockTask {
+    let (ttl, lim) = k.1;
+    let (period, _) = renew_timings(ttl);
     tokio::spawn(async move {
+        let (mut lost, mut retry) = (false, false);
         loop {
-            tokio::select! {
-                biased;
-                _ = &mut stop => break,
-                () = tokio::time::sleep(period) => {}
-            }
-            let work = async {
-                let mut tx = lock_schema_tx(&pool, key).await?;
-                let q = sqlx::query(RENEW_LEASE_SQL).bind(&holder);
-                let done = q.bind(ttl.as_secs_f64()).execute(&mut *tx).await;
-                let rows = done.map_err(conn_err)?.rows_affected();
-                if !lease_ok(rows == 1, alive.load(Ordering::Acquire)) {
-                    return Ok::<bool, BillingError>(false);
-                }
-                tx.commit().await.map_err(conn_err)?;
-                Ok(true)
+            let wait = if retry { retry_pause(lim) } else { period };
+            let tick = async {
+                tokio::time::sleep(wait).await;
+                let LeaseMeta(pool, _, holder, _, key) = &k.0;
+                renew_once((pool, *key, holder), (ttl, lim), &k.2).await
             };
-            if !matches!(tokio::time::timeout(op_limit, work).await, Ok(Ok(true))) {
+            let state = tokio::select! {
+                biased;
+                () = wait_failed(&mut fail) => { lost = true; break; }
+                () = k.2.wait_lost() => { lost = true; break; }
+                st = tick => st,
+                _ = &mut stop => {
+                    if k.2.mark_stopped() { lost = true; }
+                    break;
+                }
+            };
+            let Some(ok) = state else {
+                lost = renew_ended_lost(k.2.is_stopped());
                 break;
-            }
+            };
+            retry = !ok;
         }
-        alive.store(false, Ordering::Release);
-        let clean = cleanup_own_lease(&pool, key, &holder, &app);
-        let _ = tokio::time::timeout(ttl, clean).await;
-        for p in take_pools(&pools) {
-            let _ = tokio::time::timeout(op_limit, p.close()).await;
+        if lost {
+            k.2.mark_lost();
+        } else if k.2.mark_stopped() {
+            lost = true;
         }
-        pool.close().await;
+        let cap = ttl.min(Duration::from_secs(5));
+        let budget = if lost { cap } else { lim };
+        let fenced = fence_strict(&k, budget).await;
+        if lost {
+            let _ = k.4.send(Some(fenced));
+        }
+        let del = if fenced {
+            delete_own_lease(&k.0 .0, k.0 .4, &k.0 .2, lim).await
+        } else {
+            Err(())
+        };
+        if !lost && del == Ok(false) {
+            lost = true;
+            k.2.mark_lost();
+            let _ = k.4.send(Some(fenced));
+        }
+        for p in take_pools(&k.3) {
+            let _ = tokio::time::timeout(lim, p.close()).await;
+        }
+        let _ = tokio::time::timeout(lim, k.0 .0.close()).await;
+        fence_res(cleanup_ok(lost, fenced, del))
     })
 }
 /// 在单实例租约围栏下执行一轮挂起冻结扫描（跳过 `active` 中处理中的请求），仅查持久化上下文。
@@ -607,8 +986,7 @@ pub fn spawn_hold_scanner<
             tokio::select! {
                 biased;
                 () = &mut stop => break,
-                Err(err) = scan => emit_fault(&report, Stage::Settle, None, msg(err)),
-                else => {}
+                res = scan => if let Err(err) = res { emit_fault(&report, Stage::Settle, None, msg(err)); },
             }
         }
     })
@@ -650,6 +1028,8 @@ fn dispatch_alert<R: Report>(alert: &ScanAlert, report: &R) {
 }
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use billing::ports::Funding;
     use billing_memory::{ManualClock, MemoryWallet};
     use kernel::model::CreditId;
@@ -657,12 +1037,13 @@ mod tests {
     use runtime::events::{SettlementCapped, UsageUnreadable};
 
     use super::{
-        alive_ok, ddl_lock_key, is_overdue_24h, lease_ok, oneshot, renew_timings, schema_lock_key,
-        scope_active_hold, short_hex, take_pending_hold_guard, take_pools, AccountId, ActiveHolds,
-        ActiveWallet, Arc, AtomicBool, BillingRejection, Currency, Duration, Fault,
-        HoldExpiredReleased, HoldId, InstanceLock, KeyId, LeaseMeta, Money, Mutex, PendingHold,
-        PostgresError, Report, RequestId, Riu, ScanAcc, ScanReport, Stage, UnixMillis, Wallet,
-        WalletError, EXPIRE_AGE_MILLIS,
+        cleanup_ok, ddl_lock_key, fence_res, guard_ok, is_before, is_overdue_24h, join_lock,
+        lease_ok, oneshot, renew_timings, retry_pause, schema_lock_key, scope_active_hold,
+        short_hex, stmt_timeout_ms, take_pending_hold_guard, take_pools, wait_failed, watch,
+        AccountId, ActiveHolds, ActiveWallet, Arc, BillingRejection, Currency, Duration, Fault,
+        HoldExpiredReleased, HoldId, InstanceLock, Instant, KeyId, LeaseGuard, LeaseMeta, Money,
+        Mutex, Ordering, PendingHold, PostgresError, Report, RequestId, Riu, ScanAcc, ScanReport,
+        Stage, UnixMillis, Wallet, WalletError, EXPIRE_AGE_MILLIS,
     };
     fn usd(minor_units: u64) -> Money {
         Money {
@@ -685,26 +1066,19 @@ mod tests {
             self.0.lock().unwrap().push(e.clone());
         }
     }
+    macro_rules! chk_lock { ($($tt:tt)*) => { $($tt)* }; }
     #[tokio::test]
     async fn instance_lock_and_active_wallet_work() {
-        let (alive, (tx, mut rx)) = (Arc::new(AtomicBool::new(true)), oneshot::channel());
-        let url = "postgres://user:secret@127.0.0.1/u";
-        let pool = sqlx::PgPool::connect_lazy(url).unwrap();
-        let pools = Arc::new(Mutex::new(vec![pool.clone()]));
-        assert!(take_pools(&pools).len() == 1 && take_pools(&pools).is_empty());
-        assert!(ddl_lock_key(7) != 7 && lease_ok(true, true) && alive_ok(&alive, 1).is_ok());
-        assert!(!lease_ok(true, false) && !lease_ok(false, true));
-        let meta = LeaseMeta(pool, String::from(url), String::new(), String::new(), 0);
-        let (al, sl) = (Arc::clone(&alive), Arc::default());
-        let lock = InstanceLock(meta, al, sl, pools, Some(tx), None);
-        assert_eq!(format!("{lock:?}"), "InstanceLock(..)");
-        drop(lock);
-        assert!(alive_ok(&alive, 1).is_err() && rx.try_recv().is_ok());
-        let ms = Duration::from_millis;
-        assert_eq!(renew_timings(ms(600)), (ms(200), ms(120)));
-        assert_eq!(renew_timings(Duration::from_secs(60)).1.as_secs(), 5);
-        assert!(schema_lock_key("s1") != schema_lock_key("s2") && short_hex("a").len() == 16);
-        assert_ne!(short_hex("a"), short_hex("b"));
+        let (ms, now) = (Duration::from_millis, Instant::now());
+        chk_lock! {
+            let (ftx, mut frx) = watch::channel(false); let _ = ftx.send(true); wait_failed(&mut frx).await; assert!(stmt_timeout_ms(ms(20)) == "25" && stmt_timeout_ms(ms(200)) == "100" && retry_pause(ms(20)) == ms(20) && retry_pause(ms(100)) == ms(50) && cleanup_ok(true, true, Ok(false)) && cleanup_ok(false, true, Ok(true)) && !cleanup_ok(false, true, Ok(false)) && !cleanup_ok(true, true, Err(())) && !cleanup_ok(true, false, Ok(true)) && fence_res(true).is_ok() && fence_res(false).is_err() && join_lock(None).await.is_ok() && !is_before(now, now) && is_before(now, now + ms(1)) && super::renew_ended_lost(false) && !super::renew_ended_lost(true));
+            let (g, exp, soon, gs) = (LeaseGuard::new(now + Duration::from_secs(1)), LeaseGuard::new(now), LeaseGuard::new(Instant::now() + ms(15)), LeaseGuard::new(now + Duration::from_secs(1))); assert!(g.is_valid() && format!("{g:?}") == "LeaseGuard(..)" && guard_ok(&g, 1).is_ok() && g.extend(now + Duration::from_secs(10)) && g.extend(now) && g.is_valid() && !g.is_stopped() && !g.mark_stopped() && g.is_stopped() && !g.is_valid() && !g.extend(now + Duration::from_secs(20)) && !gs.mark_stopped() && tokio::time::timeout(ms(20), gs.wait_lost()).await.is_err()); g.mark_lost(); assert!(!g.is_stopped() && g.mark_stopped() && guard_ok(&g, 1).is_err() && !exp.extend(now + Duration::from_secs(5)) && !exp.is_valid() && exp.mark_stopped() && tokio::time::timeout(ms(200), g.wait_lost()).await.is_ok() && tokio::time::timeout(ms(200), exp.wait_lost()).await.is_ok() && tokio::time::timeout(ms(200), soon.wait_lost()).await.is_ok() && !soon.extend(Instant::now() + Duration::from_secs(5)) && !soon.is_valid());
+            let ((_, lrx), (tx, mut rx), (f1, _), url) = (watch::channel(None), oneshot::channel(), watch::channel(false), "postgres://user:secret@127.0.0.1/u"); let pool = sqlx::PgPool::connect_lazy(url).unwrap(); let pools = Arc::new(Mutex::new(vec![pool.clone()])); assert!(take_pools(&pools).len() == 1 && take_pools(&pools).is_empty() && ddl_lock_key(7) != 7 && lease_ok(true, true) && !lease_ok(true, false) && !lease_ok(false, true));
+            let (s5, emp, g2, g3, tm) = (Duration::from_secs(5), String::new, LeaseGuard::new(now + Duration::from_secs(5)), LeaseGuard::new(now + Duration::from_secs(5)), (ms(1000), ms(200))); let (mk_m, mk_lock) = (|p| LeaseMeta(p, url.into(), emp(), emp(), 0), |g, lr, st, tk| InstanceLock(LeaseMeta(pool.clone(), url.into(), emp(), emp(), 0), g, Arc::default(), Arc::default(), (tm.0, tm.1, lr), st, tk, watch::channel(false).0)); let lock = InstanceLock(mk_m(pool.clone()), g2.clone(), Arc::default(), pools, (tm.0, tm.1, lrx.clone()), Some(tx), None, f1); assert_eq!(format!("{lock:?}"), "InstanceLock(..)"); drop(lock); assert!(!g2.is_valid() && rx.try_recv().is_ok()); drop(mk_lock(g3.clone(), lrx.clone(), None, None)); assert!(g3.is_valid());
+            let (done, ((lt, lr), (st, sr), (wt, wr))) = (Arc::new(AtomicBool::new(false)), (watch::channel(None), oneshot::channel(), oneshot::channel())); let d2 = Arc::clone(&done); mk_lock(g3.clone(), lrx, None, Some(tokio::spawn(async move { tokio::time::sleep(ms(15)).await; d2.store(true, Ordering::SeqCst); Ok::<(), super::BillingError>(()) }))).release().await; assert!(!g3.is_valid() && done.load(Ordering::SeqCst));
+            let (l4, h4) = mk_lock(LeaseGuard::new(now + s5), lr, Some(st), Some(tokio::spawn(async move { let _ = (sr.await, lt.send(Some(true))); Ok(()) }))).watch(wr); assert!(wt.send(()).is_ok() && h4.await.unwrap().is_ok() && l4.await.unwrap().is_ok()); let ((_l2, w2), (l5, h5)) = { let ((t2, lr2), (w2, r2)) = (watch::channel(Some(false)), oneshot::channel()); ((t2, w2), mk_lock(LeaseGuard::new(now + s5), lr2, None, None).watch(r2)) }; assert!(w2.send(()).is_ok() && h5.await.unwrap().is_ok() && l5.await.unwrap().is_err() && renew_timings(ms(600)) == (ms(200), ms(120)) && renew_timings(Duration::from_secs(60)).1.as_secs() == 5 && schema_lock_key("s1") != schema_lock_key("s2") && short_hex("a").len() == 16 && short_hex("a") != short_hex("b"));
+            let (ah, lg, (otx, orx), (ntx, mut nrx)) = (ActiveHolds::default(), LeaseGuard::new(now + s5), oneshot::channel::<()>(), oneshot::channel::<()>()); ah.bind_lease(lg.clone()); ah.spawn(async move { let _ = otx.send(()); }); assert!(tokio::time::timeout(ms(200), orx).await.unwrap().is_ok()); lg.mark_lost(); ah.spawn(async move { let _ = ntx.send(()); }); assert_eq!(nrx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        }
         let (active, cur) = (ActiveHolds::default(), Currency::Usd);
         let mem = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(1))));
         let (a, k) = (AccountId("a".into()), KeyId("k".into()));
