@@ -1,0 +1,69 @@
+//! 按固定顺序执行 `billing`、`identity`、`supply`、`pricing` 四个模块的数据库迁移。
+
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::json;
+
+use crate::billing::{self, BillingError};
+use crate::catalog::{self, CatalogConnectError};
+use crate::identity::{self, IdentityError};
+use crate::pricing::{self, PricingConnectError};
+use crate::{load_db_section, ConfigError, DatabaseConfig};
+
+/// 迁移执行失败，错误文本不含数据库连接串或口令。
+///
+/// 四个变体依次对应 `billing`、`identity`、`supply`、`pricing` 阶段的连接或迁移失败。
+#[allow(missing_docs, reason = "变体说明写在枚举文档里")]
+#[derive(Debug, thiserror::Error)]
+pub enum MigrateError {
+    #[error("billing migration failed")]
+    Billing(#[source] BillingError),
+    #[error("identity migration failed")]
+    Identity(#[source] IdentityError),
+    #[error("supply migration failed")]
+    Supply(#[source] CatalogConnectError),
+    #[error("pricing migration failed")]
+    Pricing(#[source] PricingConnectError),
+}
+/// 从配置文件读取 `[database]` 配置，解析失败不回显连接串或口令。
+///
+/// # Errors
+/// 文件不可读、`TOML` 不合法、缺少 `[database]` 或连接串为空白时返回 [`ConfigError`]。
+pub fn load_database(path: &Path) -> Result<DatabaseConfig, ConfigError> {
+    Ok(load_db_section(path)?.0)
+}
+/// 按 `billing` → `identity` → `supply` → `pricing` 顺序执行全部迁移，并向 `stderr` 写结构化 `JSON` 日志。
+///
+/// # Errors
+/// 任一阶段连接或迁移失败时立即中止并返回对应的 [`MigrateError`]。
+pub async fn run(url: &str, identity_url: &str) -> Result<(), MigrateError> {
+    run_with_log(url, identity_url, &mut io::stderr()).await
+}
+/// 按 `billing` → `identity` → `supply` → `pricing` 顺序执行全部迁移，并将每阶段结构化 `JSON` 日志写入 `log`。
+///
+/// # Errors
+/// 任一阶段连接或迁移失败时立即中止并返回对应的 [`MigrateError`]。
+pub async fn run_with_log<W: Write + Send>(
+    url: &str,
+    identity_url: &str,
+    log: &mut W,
+) -> Result<(), MigrateError> {
+    let wallet = Arc::new(billing::connect(url).await.map_err(MigrateError::Billing)?);
+    write_stage(log, "billing");
+    let _id = identity::connect(identity_url, wallet)
+        .await
+        .map_err(MigrateError::Identity)?;
+    write_stage(log, "identity");
+    let _cat = catalog::connect(url).await.map_err(MigrateError::Supply)?;
+    write_stage(log, "supply");
+    let _pr = pricing::connect(url).await.map_err(MigrateError::Pricing)?;
+    write_stage(log, "pricing");
+    Ok(())
+}
+fn write_stage<W: Write>(log: &mut W, stage: &'static str) {
+    let line = json!({"event": "migration_stage", "stage": stage, "status": "ok"});
+    let _ = writeln!(log, "{line}");
+    let _ = log.flush();
+}

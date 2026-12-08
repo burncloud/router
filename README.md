@@ -94,11 +94,13 @@ CI 调用 [burncloud/ci](https://github.com/burncloud/ci) 的共享工作流 `ru
 
 ## Docker
 
-根 `Dockerfile` 多阶段构建 `relay-server`，以非 root（`65532:65532`）运行，默认读取镜像内 `/etc/relay-server/config.toml`（来自 `docker/config.toml`，仅监听 `0.0.0.0:8080`）。镜像不含密钥，完整配置（含数据库与上游密钥）只在运行时挂载；本镜像默认只提供 `/healthz`。
+根 `Dockerfile` 多阶段构建 `relay-server`、迁移命令 `relay-migrate` 与独立抓价进程 `relay-pricing`，以非 root（`65532:65532`）运行，默认仍启动 `relay-server` 并读取镜像内 `/etc/relay-server/config.toml`（来自 `docker/config.toml`，仅监听 `0.0.0.0:8080`）。镜像不含密钥，完整配置（含数据库、上游密钥与可选 `[pricing]` 段）只在运行时挂载；本镜像默认只提供 `/healthz`。
 
 ```bash
 docker build -t relay-server:local .
 docker run --rm -p 8080:8080 relay-server:local
 curl -i http://127.0.0.1:8080/healthz
+docker run --rm --entrypoint /usr/local/bin/relay-migrate relay-server:local --help
+docker run --rm --entrypoint /usr/local/bin/relay-pricing relay-server:local --help
 docker run --rm -p 8080:8080 -v /path/to/config.toml:/etc/relay-server/config.toml:ro relay-server:local
 ```

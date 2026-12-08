@@ -915,12 +915,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "pricing-fetch"
+version = "0.1.0"
+source = "git+https://github.com/burncloud/pricing?rev=07010ea519e806227fa3ad62c75e27b37b46e2d9#07010ea519e806227fa3ad62c75e27b37b46e2d9"
+dependencies = [
+ "kernel",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "pricing-guard"
 version = "0.1.0"
 source = "git+https://github.com/burncloud/pricing?rev=07010ea519e806227fa3ad62c75e27b37b46e2d9#07010ea519e806227fa3ad62c75e27b37b46e2d9"
 dependencies = [
  "billing",
  "kernel",
+ "thiserror",
+]
+
+[[package]]
+name = "pricing-openai"
+version = "0.1.0"
+source = "git+https://github.com/burncloud/pricing?rev=07010ea519e806227fa3ad62c75e27b37b46e2d9#07010ea519e806227fa3ad62c75e27b37b46e2d9"
+dependencies = [
+ "billing",
+ "kernel",
+ "pricing-fetch",
  "thiserror",
 ]
 
@@ -1105,6 +1126,9 @@ dependencies = [
  "identity",
  "identity-postgres",
  "kernel",
+ "pricing-fetch",
+ "pricing-guard",
+ "pricing-openai",
  "pricing-postgres",
  "relay-admin",
  "relay-gateway",
