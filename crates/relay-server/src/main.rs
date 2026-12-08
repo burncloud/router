@@ -134,7 +134,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
         #[cfg(windows)]
         let _pressed = ctrl_c.recv().await;
     };
-    if let Some((r, g, lock, tasks, BgTasks(stop_tx, scan, f_tx, flush, rep_t), rep_end)) = chat {
+    if let Some((r, g, lock, tasks, BgTasks(stop_tx, scan, fl_tx, flush, rep_t), rep_end)) = chat {
         let ((l_tx, l_rx), (d_tx, mut d_rx)) = (oneshot::channel(), oneshot::channel());
         let (lost_rx, lock_task) = lock.watch(l_rx);
         let tasks_lost = tasks.clone();
@@ -151,7 +151,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
         tasks.drain().await;
         let _ = stop_tx.send(());
         let _ = scan.await;
-        let _ = f_tx.send(());
+        let _ = fl_tx.send(());
         if let Ok(rem) = flush.await {
             report_remaining(&rep_end, &rem);
         }

@@ -289,9 +289,9 @@ async fn check_channel_wiring(
     assert_err(&pw.settle(alice, &r, &h, one, &test_basis(one)).await);
     assert!(!tracked.pending().is_empty() && tracked.pending().len() == 1);
     let late = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let lflag = Arc::clone(&late);
+    let late_f = Arc::clone(&late);
     relay_gateway::Spawn::spawn(tracked.spawner(), async move {
-        lflag.store(true, Ordering::SeqCst);
+        late_f.store(true, Ordering::SeqCst);
     });
     tracked.tasks().drain().await;
     assert!(!late.load(Ordering::SeqCst));

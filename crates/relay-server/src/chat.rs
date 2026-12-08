@@ -453,7 +453,9 @@ impl ActiveTasks {
             tbl.0 = true;
             tbl.1.values().cloned().collect()
         };
-        handles.into_iter().for_each(|h| h.abort());
+        for handle in handles {
+            handle.abort();
+        }
     }
 }
 impl Spawn for ActiveTasks {
@@ -1451,9 +1453,9 @@ mod tests {
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         let mut hist = VecDeque::new();
-        [1_u8, 2, 3]
-            .into_iter()
-            .for_each(|n| push_bounded(&mut hist, n, 2));
+        for n in [1_u8, 2, 3] {
+            push_bounded(&mut hist, n, 2);
+        }
         assert_eq!(hist.into_iter().collect::<Vec<_>>(), vec![2, 3]);
         let mut ov = VecDeque::from([1_u8, 2, 3]);
         push_bounded(&mut ov, 4, 2);
