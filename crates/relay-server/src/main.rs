@@ -5,12 +5,14 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
-use relay_gateway::RelayGateway;
+use relay_gateway::{Fault, RelayGateway, Report};
 use relay_openai::OpenAiChat;
-use relay_server::chat::{ChatServices, NoLimitReport, StderrReport};
+use relay_server::chat::{ChatServices, NoLimitReport, StderrReport, UnflushedSettlement};
 use relay_server::{billing, catalog, identity, pricing, ModelConfig};
 use relay_server::{Bound, Config, ConfigError, ServeError};
+use runtime::events::Stage;
 use tokio::runtime::Builder;
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
@@ -46,6 +48,41 @@ fn config_path() -> Result<PathBuf, MainError> {
 fn ie<E: std::error::Error + 'static>(err: E) -> MainError {
     MainError::Init(Box::new(err))
 }
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+type UnflushedJob = JoinHandle<Vec<UnflushedSettlement>>;
+struct BgTasks(
+    oneshot::Sender<()>,
+    JoinHandle<()>,
+    oneshot::Sender<()>,
+    UnflushedJob,
+    JoinHandle<()>,
+);
+fn spawn_bg(
+    fenced: billing::FencedWallet,
+    act: billing::ActiveHolds,
+    pend: &relay_server::chat::PendingSettlements,
+    rep: &StderrReport,
+) -> BgTasks {
+    let ((tx, rx), (fl_tx, fl_rx)) = (oneshot::channel::<()>(), oneshot::channel::<()>());
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let iv = (Duration::from_secs(5), Duration::from_secs(10));
+    let (wl, lg) = (fenced.wallet(), Some(fenced.lease()));
+    let fl = pend.spawn_flusher(wl, act.clone(), lg, Some(ev_tx), iv, fl_rx);
+    let ru = rep.clone();
+    let rt = tokio::spawn(async move {
+        while let Some(item) = ev_rx.recv().await {
+            emit_unflushed(&ru, &item);
+        }
+    });
+    let (clk, s_iv) = (
+        billing::SystemClock,
+        billing_postgres::DEFAULT_SCAN_INTERVAL,
+    );
+    let stop = async move { drop(rx.await) };
+    let sc = billing::spawn_hold_scanner(fenced, act, clk, rep.clone(), s_iv, stop);
+    BgTasks(tx, sc, fl_tx, fl, rt)
+}
 async fn listen(config: Config) -> Result<(), MainError> {
     #[cfg(unix)]
     let mut terminate = signal(SignalKind::terminate()).map_err(MainError::Signal)?;
@@ -78,14 +115,9 @@ async fn listen(config: Config) -> Result<(), MainError> {
             .with_listings(list)
             .with_customer_types(ct)
             .with_fenced_holds(&fenced, active.clone());
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let (clk, iv) = (
-            billing::SystemClock,
-            billing_postgres::DEFAULT_SCAN_INTERVAL,
-        );
-        let stop = async move { drop(rx.await) };
-        let scan = billing::spawn_hold_scanner(fenced, active, clk, rep, iv, stop);
-        Some((rt, RelayGateway::new(svc), lock, tx, scan))
+        let (tasks, pending) = (svc.tasks(), svc.pending());
+        let bg = spawn_bg(fenced, active, &pending, &rep);
+        Some((rt, RelayGateway::new(svc), lock, tasks, bg, rep))
     } else {
         None
     };
@@ -102,26 +134,52 @@ async fn listen(config: Config) -> Result<(), MainError> {
         #[cfg(windows)]
         let _pressed = ctrl_c.recv().await;
     };
-    if let Some((r, g, lock, stop_tx, scan)) = chat {
-        let ((l_tx, l_rx), (d_tx, mut d_rx)) = (
-            tokio::sync::oneshot::channel(),
-            tokio::sync::oneshot::channel(),
-        );
+    if let Some((r, g, lock, tasks, BgTasks(stop_tx, scan, f_tx, flush, rep_t), rep_end)) = chat {
+        let ((l_tx, l_rx), (d_tx, mut d_rx)) = (oneshot::channel(), oneshot::channel());
         let (lost_rx, lock_task) = lock.watch(l_rx);
+        let tasks_lost = tasks.clone();
         let stop_srv = async move {
             tokio::select! {
                 () = shutdown => {}
-                res = lost_rx => if let Ok(r) = res { let _ = d_tx.send(r.is_ok()); }
+                res = lost_rx => {
+                    tasks_lost.abort_all();
+                    if let Ok(r) = res { let _ = d_tx.send(r.is_ok()); }
+                }
             }
         };
         let res = bound.serve_chat(admin, r, g, stop_srv).await;
+        tasks.drain().await;
         let _ = stop_tx.send(());
         let _ = scan.await;
+        let _ = f_tx.send(());
+        if let Ok(rem) = flush.await {
+            report_remaining(&rep_end, &rem);
+        }
+        let _ = rep_t.await;
         let _ = l_tx.send(());
         let lres = lock_task.await.map_err(|e| ie(io::Error::other(e)));
         shutdown_outcome(res, d_rx.try_recv().ok(), lres)
     } else {
         bound.serve(admin, shutdown).await.map_err(MainError::Serve)
+    }
+}
+fn emit_unflushed<R: Report>(rep: &R, item: &UnflushedSettlement) {
+    let detail = format!(
+        "unflushed_settlement:{}:{}:{}",
+        item.hold.0, item.amount.minor_units, item.reason
+    );
+    let (request, account) = (Some(item.request.clone()), Some(item.account.clone()));
+    rep.fault(&Fault {
+        stage: Stage::Settle,
+        request,
+        account,
+        attempts: 1,
+        detail,
+    });
+}
+fn report_remaining<R: Report>(rep: &R, items: &[UnflushedSettlement]) {
+    for item in items.iter().filter(|u| u.reason == "storage_unavailable") {
+        emit_unflushed(rep, item);
     }
 }
 fn shutdown_outcome(
@@ -142,9 +200,24 @@ fn shutdown_outcome(
 }
 #[cfg(test)]
 mod tests {
-    use super::{ie, shutdown_outcome, MainError};
+    use super::{emit_unflushed, ie, report_remaining, shutdown_outcome, MainError};
+    use ::billing::model::HoldId;
+    use kernel::model::{AccountId, Currency, Money, RequestId};
+    use relay_server::chat::{JsonReport, UnflushedSettlement};
     use relay_server::{billing::BillingError, ServeError};
     use std::io;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
     #[test]
     fn shutdown_outcome_reports_lease_loss_and_cleanup_errors() {
         let be = || BillingError::Connect(sqlx::Error::PoolClosed);
@@ -160,6 +233,25 @@ mod tests {
             shutdown_outcome(Err(se), None, Ok(Ok(()))),
             Err(MainError::Serve(_))
         ));
+        let amt = Money {
+            currency: Currency::Usd,
+            minor_units: 7,
+        };
+        let mk = |s: &str| UnflushedSettlement {
+            account: AccountId("a".into()),
+            request: RequestId("r".into()),
+            hold: HoldId("h".into()),
+            amount: amt,
+            reason: s.into(),
+        };
+        let buf = Buf::default();
+        let rep = JsonReport::with_writer(buf.clone());
+        emit_unflushed(&rep, &mk("AlreadyReleased"));
+        report_remaining(&rep, &[mk("AlreadyReleased"), mk("storage_unavailable")]);
+        let s = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let ls: Vec<&str> = s.lines().collect();
+        assert!(ls.len() == 2 && ls[0].contains("unflushed_settlement:h:7:AlreadyReleased"));
+        assert!(ls[1].contains("unflushed_settlement:h:7:storage_unavailable"));
     }
 }
 #[derive(Debug, thiserror::Error)]
