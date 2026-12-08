@@ -1464,51 +1464,25 @@ mod tests {
         assert_eq!(missing.version().selling.input.minor_units, 0);
         assert!(missing.price(&usage).is_ok());
     }
-    #[derive(Default, Clone)]
-    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for SharedBuf {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     macro_rules! run_tw { ($($tt:tt)*) => { $($tt)* }; }
+    run_tw! {
+        #[derive(Default, Clone)] struct SharedBuf(Arc<Mutex<Vec<u8>>>); impl std::io::Write for SharedBuf { fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.lock().unwrap().extend_from_slice(b); Ok(b.len()) } fn flush(&mut self) -> std::io::Result<()> { Ok(()) } }
+    }
     #[tokio::test]
     async fn tracked_wallet_and_json_report_work() {
-        use super::{scope_active_hold, JsonReport, StderrReport, TrackedWallet};
-        use ::billing::model::{HoldId, PricingBasis, SellingPriceVersionId, TokenPrices};
-        use ::billing::ports::{Funding, Wallet};
-        use billing_memory::{ManualClock, MemoryWallet};
-        use kernel::model::{AccountId, CreditId, CustomerType, Money, RequestId};
-        use relay_gateway::{ChannelFailed, Fault, MeterFailed, Report, Shortfall};
-        use runtime::events::{ActualCost, ChannelFailure, HoldExpiredReleased, Stage};
         run_tw! {
+            use super::{scope_active_hold, JsonReport, StderrReport, TrackedWallet}; use ::billing::{model::{HoldId, PricingBasis, SellingPriceVersionId, TokenPrices}, ports::{Funding, Wallet}}; use billing_memory::{ManualClock, MemoryWallet}; use kernel::model::{AccountId, CreditId, CustomerType, Money, RequestId}; use relay_gateway::{ChannelFailed, Fault, MeterFailed, Report, Shortfall}; use runtime::events::{ActualCost, ChannelFailure, HoldExpiredReleased, Stage};
             let ((raw, act, cur), [ru, rp, ra, rl]) = ((Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10)))), crate::billing::ActiveHolds::default(), Currency::Usd), ["u", "p", "a", "l"].map(|s| RequestId(s.into())));
             let (tw, a, k, usd) = (TrackedWallet::new(Arc::clone(&raw), act.clone()), AccountId("a".into()), KeyId("k".into()), |m| Money { currency: cur, minor_units: m });
             raw.open_account(&a, cur).await.unwrap(); assert!(raw.credit(&a, &CreditId("c1".into()), usd(200)).await.is_ok() && format!("{:?}", tw.clone()) == "TrackedWallet(..)" && tw.balance(&a, cur).await.unwrap().minor_units == 200);
             let hu = tw.hold(&a, &ru, &k, None, usd(10)).await.unwrap(); assert!(!act.contains(&a, &ru) && tw.release(&a, &ru, &hu).await.is_ok());
-            let (tx_p, rx_p) = tokio::sync::oneshot::channel::<()>(); scope_active_hold(async { assert!(tw.hold(&a, &rp, &k, None, usd(30)).await.is_ok() && act.contains(&a, &rp)); TokioSpawn.spawn(async move { drop(rx_p.await) }); }).await;
-            assert!(act.contains(&a, &rp) && tx_p.send(()).is_ok()); act.drain().await; assert!(!act.contains(&a, &rp));
-            let ha = scope_active_hold(async { let ha = tw.hold(&a, &ra, &k, None, usd(40)).await.unwrap(); assert_eq!((tw.held(&a, &ra).await.unwrap(), tw.spent(&k, cur, UnixMillis(0)).await.unwrap(), tw.open_holds_created_before(UnixMillis(100)).await.unwrap().len()), (usd(40), usd(70), 2)); TokioSpawn.spawn(std::future::pending()); ha }).await;
-            assert!(act.contains(&a, &ra)); act.abort_all(); act.drain().await; assert!(!act.contains(&a, &ra)); scope_active_hold(async { assert!(tw.hold(&a, &rl, &k, None, usd(10)).await.is_ok()); TokioSpawn.spawn(std::future::pending()); }).await;
-            let ((buf, b2, r, held), (u, at, ch)) = ((SharedBuf::default(), SharedBuf::default(), RequestId("r".into()), usd(10)), (usd(1), UnixMillis(10), ChannelId("ch".into())));
-            let (rep, bg_log, tp, dbg) = (JsonReport::with_writer(buf.clone()), JsonReport::spawn_writer(b2.clone()), TokenPrices { input: u, cached_input: u, output: u }, |v: &dyn std::fmt::Debug| format!("{v:?}") == "JsonReport(..)");
-            let bas = PricingBasis { channel: ch.clone(), model: ModelId("m".into()), price: SellingPriceVersionId("p".into()), cost: tp, selling: tp, customer: CustomerType::Stable, at };
-            assert!(!act.contains(&a, &rl) && tw.settle(&a, &ra, &ha, usd(20), &bas).await.is_ok() && dbg(&rep.clone()) && dbg(&StderrReport::stderr()));
+            let (tx_p, rx_p) = tokio::sync::oneshot::channel::<()>(); scope_active_hold(async { assert!(tw.hold(&a, &rp, &k, None, usd(30)).await.is_ok() && act.contains(&a, &rp)); TokioSpawn.spawn(async move { drop(rx_p.await) }); }).await; assert!(act.contains(&a, &rp) && tx_p.send(()).is_ok()); act.drain().await; assert!(!act.contains(&a, &rp));
+            let ha = scope_active_hold(async { let ha = tw.hold(&a, &ra, &k, None, usd(40)).await.unwrap(); assert_eq!((tw.held(&a, &ra).await.unwrap(), tw.spent(&k, cur, UnixMillis(0)).await.unwrap(), tw.open_holds_created_before(UnixMillis(100)).await.unwrap().len()), (usd(40), usd(70), 2)); TokioSpawn.spawn(std::future::pending()); ha }).await; assert!(act.contains(&a, &ra)); act.abort_all(); tokio::time::timeout(Duration::from_millis(200), act.drain()).await.unwrap(); assert!(!act.contains(&a, &ra)); scope_active_hold(async { assert!(tw.hold(&a, &rl, &k, None, usd(10)).await.is_ok()); TokioSpawn.spawn(std::future::pending()); }).await;
+            let ((buf, b2, r, held), (u, at, ch)) = ((SharedBuf::default(), SharedBuf::default(), RequestId("r".into()), usd(10)), (usd(1), UnixMillis(10), ChannelId("ch".into()))); let (rep, bg_log, tp, dbg) = (JsonReport::with_writer(buf.clone()), JsonReport::spawn_writer(b2.clone()), TokenPrices { input: u, cached_input: u, output: u }, |v: &dyn std::fmt::Debug| format!("{v:?}") == "JsonReport(..)");
+            let bas = PricingBasis { channel: ch.clone(), model: ModelId("m".into()), price: SellingPriceVersionId("p".into()), cost: tp, selling: tp, customer: CustomerType::Stable, at }; assert!(!act.contains(&a, &rl) && tw.settle(&a, &ra, &ha, usd(20), &bas).await.is_ok() && dbg(&rep.clone()) && dbg(&StderrReport::stderr()));
             bg_log.fault(&Fault { stage: Stage::Settle, request: Some(r.clone()), account: Some(a.clone()), attempts: 1, detail: "a".into() }); drop(bg_log); for _ in 0..50 { if !b2.0.lock().unwrap().is_empty() { break; } tokio::time::sleep(Duration::from_millis(5)).await; } assert!(String::from_utf8(b2.0.lock().unwrap().clone()).unwrap().contains("\"fault\""));
             macro_rules! emit { ($($m:ident => $e:expr $(, $x:expr)?;)*) => { $(rep.$m(&$e $(, $x)?);)* }; }
-            emit! {
-                usage_unreadable => runtime::events::UsageUnreadable { request: r.clone(), account: a.clone(), key: k.clone(), held, at };
-                usage_unreadable_ratio => relay_gateway::UsageUnreadableRatio { decided: 10, unreadable: 2, window: 60_000, ratio_num: 1, ratio_den: 10, at };
-                settlement_capped => runtime::events::SettlementCapped { request: r.clone(), account: a.clone(), key: k.clone(), held, actual: ActualCost::Overflow, at }, Shortfall::Overflow;
-                meter_failed => MeterFailed { request: r.clone(), account: a.clone(), key: k.clone(), held, at };
-                channel_failed => ChannelFailed { request: r.clone(), channel: ch, failure: ChannelFailure::ConnectFailed, at };
-                fault => Fault { stage: Stage::Settle, request: Some(r.clone()), account: Some(a.clone()), attempts: 1, detail: "d".into() };
-                hold_expired_released => HoldExpiredReleased { request: r, account: a, key: k, hold: HoldId("h-1".into()), held, created_at: at, released_at: UnixMillis(9) };
-            }
+            emit! { usage_unreadable => runtime::events::UsageUnreadable { request: r.clone(), account: a.clone(), key: k.clone(), held, at }; usage_unreadable_ratio => relay_gateway::UsageUnreadableRatio { decided: 10, unreadable: 2, window: 60_000, ratio_num: 1, ratio_den: 10, at }; settlement_capped => runtime::events::SettlementCapped { request: r.clone(), account: a.clone(), key: k.clone(), held, actual: ActualCost::Overflow, at }, Shortfall::Overflow; meter_failed => MeterFailed { request: r.clone(), account: a.clone(), key: k.clone(), held, at }; channel_failed => ChannelFailed { request: r.clone(), channel: ch, failure: ChannelFailure::ConnectFailed, at }; fault => Fault { stage: Stage::Settle, request: Some(r.clone()), account: Some(a.clone()), attempts: 1, detail: "d".into() }; hold_expired_released => HoldExpiredReleased { request: r, account: a, key: k, hold: HoldId("h-1".into()), held, created_at: at, released_at: UnixMillis(9) }; }
             let raw_s = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap(); assert_eq!(raw_s.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].to_string()).collect::<Vec<_>>().join(","), "\"usage_unreadable\",\"usage_unreadable_ratio\",\"settlement_capped\",\"meter_failed\",\"channel_failed\",\"fault\",\"hold_expired_released\"");
         }
     }

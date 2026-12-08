@@ -25,7 +25,11 @@ fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 type HoldCounts = Arc<Mutex<HashMap<(AccountId, RequestId), usize>>>;
-type TaskMap = Mutex<(bool, HashMap<u64, tokio::task::AbortHandle>)>;
+type TaskMap = Mutex<(
+    bool,
+    HashMap<u64, tokio::task::AbortHandle>,
+    Option<LeaseGuard>,
+)>;
 #[derive(Debug, Default)]
 struct TaskTracker(AtomicU64, TaskMap, tokio::sync::Notify);
 /// 进程内正在执行上游转发的未结束冻结集合（按引用计数跟踪并发调用），避免管理接口或扫描器误释处理中的请求。
@@ -53,17 +57,25 @@ impl ActiveHolds {
     pub fn contains(&self, account: &AccountId, request: &RequestId) -> bool {
         lock_m(&self.0).contains_key(&(account.clone(), request.clone()))
     }
-    /// 在当前追踪器下派生后台任务（若已调用 [`Self::abort_all`] 关闭准入则直接丢弃）。
+    /// 将后台转发任务准入直接绑定到单实例租约围栏：租约失效后即使停机排空尚未调用 [`Self::abort_all`] 也立即拒绝派生并在启动前复核。
+    pub fn bind_lease(&self, lease: LeaseGuard) {
+        lock_m(&self.1 .1).2 = Some(lease);
+    }
+    /// 在当前追踪器下派生后台任务（若已关闭准入或绑定租约已失效则直接丢弃）。
     pub fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
         let mut g = lock_m(&self.1 .1);
-        if g.0 {
+        if g.0 || g.2.as_ref().is_some_and(|l| !l.is_valid()) {
             return;
         }
         let id = self.1 .0.fetch_add(1, Ordering::Relaxed);
-        let done = TaskDone(Arc::clone(&self.1), id);
+        let (mut run, lg) = ((Some(task), TaskDone(Arc::clone(&self.1), id)), g.2.clone());
         let h = tokio::spawn(async move {
-            let _done = done;
-            task.await;
+            if lg.as_ref().is_none_or(LeaseGuard::is_valid) {
+                if let Some(t) = run.0.take() {
+                    t.await;
+                }
+            }
+            drop(run);
         });
         g.1.insert(id, h.abort_handle());
     }
@@ -724,6 +736,9 @@ async fn wait_failed(rx: &mut watch::Receiver<bool>) {
         std::future::pending::<()>().await;
     }
 }
+const fn renew_ended_lost(stopped: bool) -> bool {
+    !stopped
+}
 fn spawn_renew_loop(
     k: LeaseKeeper,
     mut stop: oneshot::Receiver<()>,
@@ -751,9 +766,7 @@ fn spawn_renew_loop(
                 }
             };
             let Some(ok) = state else {
-                if !k.2.is_stopped() {
-                    lost = true;
-                }
+                lost = renew_ended_lost(k.2.is_stopped());
                 break;
             };
             retry = !ok;
@@ -1062,23 +1075,14 @@ mod tests {
     #[tokio::test]
     async fn instance_lock_and_active_wallet_work() {
         let (ms, now) = (Duration::from_millis, Instant::now());
-        let (ftx, mut frx) = watch::channel(false);
-        let _ = ftx.send(true);
-        wait_failed(&mut frx).await;
         chk_lock! {
-            assert!(stmt_timeout_ms(ms(20)) == "25" && stmt_timeout_ms(ms(200)) == "100" && retry_pause(ms(20)) == ms(20) && retry_pause(ms(100)) == ms(50) && cleanup_ok(true, true, Ok(false)) && cleanup_ok(false, true, Ok(true)) && !cleanup_ok(false, true, Ok(false)) && !cleanup_ok(true, true, Err(())) && !cleanup_ok(true, false, Ok(true)) && fence_res(true).is_ok() && fence_res(false).is_err() && join_lock(None).await.is_ok() && !is_before(now, now) && is_before(now, now + ms(1)));
-            let (g, exp, soon) = (LeaseGuard::new(now + Duration::from_secs(1)), LeaseGuard::new(now), LeaseGuard::new(Instant::now() + ms(15)));
-            assert!(g.is_valid() && format!("{g:?}") == "LeaseGuard(..)" && guard_ok(&g, 1).is_ok() && g.extend(now + Duration::from_secs(10)) && g.extend(now) && g.is_valid() && !g.is_stopped() && !g.mark_stopped() && g.is_stopped() && !g.is_valid() && !g.extend(now + Duration::from_secs(20)));
-            g.mark_lost(); assert!(!g.is_stopped() && g.mark_stopped() && guard_ok(&g, 1).is_err() && !exp.extend(now + Duration::from_secs(5)) && !exp.is_valid() && exp.mark_stopped()); g.wait_lost().await; exp.wait_lost().await; soon.wait_lost().await; assert!(!soon.extend(Instant::now() + Duration::from_secs(5)) && !soon.is_valid());
-            let ((_, lrx), (tx, mut rx), (f1, _), url) = (watch::channel(None), oneshot::channel(), watch::channel(false), "postgres://user:secret@127.0.0.1/u");
-            let pool = sqlx::PgPool::connect_lazy(url).unwrap(); let pools = Arc::new(Mutex::new(vec![pool.clone()])); assert!(take_pools(&pools).len() == 1 && take_pools(&pools).is_empty() && ddl_lock_key(7) != 7 && lease_ok(true, true) && !lease_ok(true, false) && !lease_ok(false, true));
-            let (s5, emp, g2, g3, tm) = (Duration::from_secs(5), String::new, LeaseGuard::new(now + Duration::from_secs(5)), LeaseGuard::new(now + Duration::from_secs(5)), (ms(1000), ms(200)));
-            let (mk_m, mk_lock) = (|p| LeaseMeta(p, url.into(), emp(), emp(), 0), |g, lr, st, tk| InstanceLock(LeaseMeta(pool.clone(), url.into(), emp(), emp(), 0), g, Arc::default(), Arc::default(), (tm.0, tm.1, lr), st, tk, watch::channel(false).0));
-            let lock = InstanceLock(mk_m(pool.clone()), g2.clone(), Arc::default(), pools, (tm.0, tm.1, lrx.clone()), Some(tx), None, f1); assert_eq!(format!("{lock:?}"), "InstanceLock(..)"); drop(lock); assert!(!g2.is_valid() && rx.try_recv().is_ok()); drop(mk_lock(g3.clone(), lrx.clone(), None, None)); assert!(g3.is_valid());
-            let (done, ((lt, lr), (st, sr), (wt, wr))) = (Arc::new(AtomicBool::new(false)), (watch::channel(None), oneshot::channel(), oneshot::channel())); let d2 = Arc::clone(&done);
-            mk_lock(g3.clone(), lrx, None, Some(tokio::spawn(async move { tokio::time::sleep(ms(15)).await; d2.store(true, Ordering::SeqCst); Ok::<(), super::BillingError>(()) }))).release().await; assert!(!g3.is_valid() && done.load(Ordering::SeqCst));
-            let (l4, h4) = mk_lock(LeaseGuard::new(now + s5), lr, Some(st), Some(tokio::spawn(async move { let _ = (sr.await, lt.send(Some(true))); Ok(()) }))).watch(wr); assert!(wt.send(()).is_ok() && h4.await.unwrap().is_ok() && l4.await.unwrap().is_ok());
-            let ((_l2, w2), (l5, h5)) = { let ((t2, lr2), (w2, r2)) = (watch::channel(Some(false)), oneshot::channel()); ((t2, w2), mk_lock(LeaseGuard::new(now + s5), lr2, None, None).watch(r2)) }; assert!(w2.send(()).is_ok() && h5.await.unwrap().is_ok() && l5.await.unwrap().is_err() && renew_timings(ms(600)) == (ms(200), ms(120)) && renew_timings(Duration::from_secs(60)).1.as_secs() == 5 && schema_lock_key("s1") != schema_lock_key("s2") && short_hex("a").len() == 16 && short_hex("a") != short_hex("b"));
+            let (ftx, mut frx) = watch::channel(false); let _ = ftx.send(true); wait_failed(&mut frx).await; assert!(stmt_timeout_ms(ms(20)) == "25" && stmt_timeout_ms(ms(200)) == "100" && retry_pause(ms(20)) == ms(20) && retry_pause(ms(100)) == ms(50) && cleanup_ok(true, true, Ok(false)) && cleanup_ok(false, true, Ok(true)) && !cleanup_ok(false, true, Ok(false)) && !cleanup_ok(true, true, Err(())) && !cleanup_ok(true, false, Ok(true)) && fence_res(true).is_ok() && fence_res(false).is_err() && join_lock(None).await.is_ok() && !is_before(now, now) && is_before(now, now + ms(1)) && super::renew_ended_lost(false) && !super::renew_ended_lost(true));
+            let (g, exp, soon, gs) = (LeaseGuard::new(now + Duration::from_secs(1)), LeaseGuard::new(now), LeaseGuard::new(Instant::now() + ms(15)), LeaseGuard::new(now + Duration::from_secs(1))); assert!(g.is_valid() && format!("{g:?}") == "LeaseGuard(..)" && guard_ok(&g, 1).is_ok() && g.extend(now + Duration::from_secs(10)) && g.extend(now) && g.is_valid() && !g.is_stopped() && !g.mark_stopped() && g.is_stopped() && !g.is_valid() && !g.extend(now + Duration::from_secs(20)) && !gs.mark_stopped() && tokio::time::timeout(ms(20), gs.wait_lost()).await.is_err()); g.mark_lost(); assert!(!g.is_stopped() && g.mark_stopped() && guard_ok(&g, 1).is_err() && !exp.extend(now + Duration::from_secs(5)) && !exp.is_valid() && exp.mark_stopped() && tokio::time::timeout(ms(200), g.wait_lost()).await.is_ok() && tokio::time::timeout(ms(200), exp.wait_lost()).await.is_ok() && tokio::time::timeout(ms(200), soon.wait_lost()).await.is_ok() && !soon.extend(Instant::now() + Duration::from_secs(5)) && !soon.is_valid());
+            let ((_, lrx), (tx, mut rx), (f1, _), url) = (watch::channel(None), oneshot::channel(), watch::channel(false), "postgres://user:secret@127.0.0.1/u"); let pool = sqlx::PgPool::connect_lazy(url).unwrap(); let pools = Arc::new(Mutex::new(vec![pool.clone()])); assert!(take_pools(&pools).len() == 1 && take_pools(&pools).is_empty() && ddl_lock_key(7) != 7 && lease_ok(true, true) && !lease_ok(true, false) && !lease_ok(false, true));
+            let (s5, emp, g2, g3, tm) = (Duration::from_secs(5), String::new, LeaseGuard::new(now + Duration::from_secs(5)), LeaseGuard::new(now + Duration::from_secs(5)), (ms(1000), ms(200))); let (mk_m, mk_lock) = (|p| LeaseMeta(p, url.into(), emp(), emp(), 0), |g, lr, st, tk| InstanceLock(LeaseMeta(pool.clone(), url.into(), emp(), emp(), 0), g, Arc::default(), Arc::default(), (tm.0, tm.1, lr), st, tk, watch::channel(false).0)); let lock = InstanceLock(mk_m(pool.clone()), g2.clone(), Arc::default(), pools, (tm.0, tm.1, lrx.clone()), Some(tx), None, f1); assert_eq!(format!("{lock:?}"), "InstanceLock(..)"); drop(lock); assert!(!g2.is_valid() && rx.try_recv().is_ok()); drop(mk_lock(g3.clone(), lrx.clone(), None, None)); assert!(g3.is_valid());
+            let (done, ((lt, lr), (st, sr), (wt, wr))) = (Arc::new(AtomicBool::new(false)), (watch::channel(None), oneshot::channel(), oneshot::channel())); let d2 = Arc::clone(&done); mk_lock(g3.clone(), lrx, None, Some(tokio::spawn(async move { tokio::time::sleep(ms(15)).await; d2.store(true, Ordering::SeqCst); Ok::<(), super::BillingError>(()) }))).release().await; assert!(!g3.is_valid() && done.load(Ordering::SeqCst));
+            let (l4, h4) = mk_lock(LeaseGuard::new(now + s5), lr, Some(st), Some(tokio::spawn(async move { let _ = (sr.await, lt.send(Some(true))); Ok(()) }))).watch(wr); assert!(wt.send(()).is_ok() && h4.await.unwrap().is_ok() && l4.await.unwrap().is_ok()); let ((_l2, w2), (l5, h5)) = { let ((t2, lr2), (w2, r2)) = (watch::channel(Some(false)), oneshot::channel()); ((t2, w2), mk_lock(LeaseGuard::new(now + s5), lr2, None, None).watch(r2)) }; assert!(w2.send(()).is_ok() && h5.await.unwrap().is_ok() && l5.await.unwrap().is_err() && renew_timings(ms(600)) == (ms(200), ms(120)) && renew_timings(Duration::from_secs(60)).1.as_secs() == 5 && schema_lock_key("s1") != schema_lock_key("s2") && short_hex("a").len() == 16 && short_hex("a") != short_hex("b"));
+            let (ah, lg, (otx, orx), (ntx, mut nrx)) = (ActiveHolds::default(), LeaseGuard::new(now + s5), oneshot::channel::<()>(), oneshot::channel::<()>()); ah.bind_lease(lg.clone()); ah.spawn(async move { let _ = otx.send(()); }); assert!(tokio::time::timeout(ms(200), orx).await.unwrap().is_ok()); lg.mark_lost(); ah.spawn(async move { let _ = ntx.send(()); }); assert_eq!(nrx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
         }
         let (active, cur) = (ActiveHolds::default(), Currency::Usd);
         let mem = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(1))));
