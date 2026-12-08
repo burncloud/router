@@ -555,18 +555,20 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     for (rq, want) in reqs.iter().zip(states.split(',')) {
         assert_eq!(hold_state(&pool, &acct, rq).await, want);
     }
-    let (exp, fs) = (log.0.lock().unwrap(), log.1.lock().unwrap());
-    assert_eq!((exp.len(), &exp[0].hold), (1, &hs[2]));
-    let no_act = |fl: &Fault| fl.request.as_ref().is_none_or(|rq| !reqs[..2].contains(rq));
-    assert!(fs.iter().all(no_act));
-    let has = |i: usize, s: &str| {
-        let r = Some(&reqs[i]);
-        let ok_f =
-            |f: &Fault| f.stage == Stage::Settle && f.request.as_ref() == r && f.detail.contains(s);
-        fs.iter().any(ok_f)
-    };
-    assert!(has(6, "lookup:") && has(3, "overdraft:6000000000:overdue=true"));
-    drop((exp, fs));
+    {
+        let (exp, fs) = (log.0.lock().unwrap(), log.1.lock().unwrap());
+        assert_eq!((exp.len(), &exp[0].hold), (1, &hs[2]));
+        let no_act = |fl: &Fault| fl.request.as_ref().is_none_or(|rq| !reqs[..2].contains(rq));
+        assert!(fs.iter().all(no_act));
+        let has = |i: usize, s: &str| {
+            let r = Some(&reqs[i]);
+            let ok_f = |f: &Fault| {
+                f.stage == Stage::Settle && f.request.as_ref() == r && f.detail.contains(s)
+            };
+            fs.iter().any(ok_f)
+        };
+        assert!(has(6, "lookup:") && has(3, "overdraft:6000000000:overdue=true"));
+    }
     let (d5, r_ov) = (Duration::from_secs(5), RequestId("ov".into()));
     let _ = ok(wallet.hold(&acct, &r_ov, &key, None, usd(100)).await);
     let f2 = ok(lock.connect_wallet_with_clock(c0()).await);
