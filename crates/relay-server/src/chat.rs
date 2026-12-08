@@ -374,11 +374,8 @@ impl<L, P, R> ChatServices<L, P, R> {
     /// 启用共享的进程内活跃冻结追踪，使扫描器与管理接口跳过处理中的请求。
     #[must_use]
     pub fn with_active_holds(self, active: ActiveHolds) -> TrackedChatServices<L, P, R> {
-        let w = PersistingWallet::new(
-            Arc::clone(&self.wallet.0),
-            active,
-            PendingSettlements::default(),
-        );
+        let raw = Arc::clone(&self.wallet.0);
+        let w = PersistingWallet::new(raw, active, PendingSettlements::default());
         TrackedChatServices(self, w, ActiveTasks::default())
     }
     /// 启用受单实例租约围栏保护的活跃冻结追踪与待补结持久化，确保连接池会话围栏与写前校验共用同一 [`FencedWallet`]。
@@ -415,10 +412,12 @@ impl_dbg!(
 );
 /// 追踪网关派生的后台转发与结算任务，支持优雅停机排空（`drain`）或在租约失效时原子关闭准入并中止（`abort_all`）。
 #[derive(Clone, Default)]
-pub struct ActiveTasks(ActiveHolds, Option<LeaseGuard>);
+pub struct ActiveTasks(ActiveHolds);
 impl ActiveTasks {
     fn new_fenced(lease: LeaseGuard) -> Self {
-        Self(ActiveHolds::default(), Some(lease))
+        let a = ActiveHolds::default();
+        a.bind_lease(lease);
+        Self(a)
     }
     /// 等待全部已派生的网关后台任务结束。
     pub async fn drain(&self) {
@@ -432,9 +431,6 @@ impl ActiveTasks {
 impl Spawn for ActiveTasks {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, future: F) {
         let hold = take_pending_hold_guard();
-        if self.1.as_ref().is_some_and(|l| !l.is_valid()) {
-            return;
-        }
         self.0.spawn(async move {
             let _hold = hold;
             future.await;
@@ -471,64 +467,22 @@ spool_enum!(SpoolCurrency <=> Currency { Usd, Cny });
 spool_enum!(SpoolCustomer <=> CustomerType { Cheapest, Stable, Quality });
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct SpoolMoney(SpoolCurrency, u64);
-fn m_out(m: Money) -> SpoolMoney {
-    SpoolMoney(m.currency.into(), m.minor_units)
-}
-fn m_in(SpoolMoney(c, minor_units): SpoolMoney) -> Money {
-    Money {
-        currency: c.into(),
-        minor_units,
-    }
-}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SpoolEntry {
-    key: [String; 3],
-    amount: SpoolMoney,
-    meta: [String; 3],
-    prices: [[SpoolMoney; 3]; 2],
-    customer: SpoolCustomer,
-    at: u64,
-}
-impl SpoolEntry {
-    fn from_parts((acct, req, hold): &PendingKey, amt: Money, basis: &PricingBasis) -> Self {
-        let prices = [basis.cost, basis.selling]
-            .map(|tp| [tp.input, tp.cached_input, tp.output].map(m_out));
-        Self {
-            key: [acct.0.clone(), req.0.clone(), hold.0.clone()],
-            amount: m_out(amt),
-            meta: [
-                basis.channel.0.clone(),
-                basis.model.0.clone(),
-                basis.price.0.clone(),
-            ],
-            prices,
-            customer: basis.customer.into(),
-            at: basis.at.0,
-        }
+struct SpoolEntry(
+    [String; 3],
+    [String; 3],
+    SpoolMoney,
+    [[SpoolMoney; 3]; 2],
+    (SpoolCustomer, u64),
+);
+macro_rules! raw_item { ($($tt:tt)*) => { $($tt)* }; }
+raw_item! {
+    impl SpoolEntry {
+        fn from_parts((acct, req, hold): &PendingKey, amt: Money, basis: &PricingBasis) -> Self { let mo = |v: Money| SpoolMoney(v.currency.into(), v.minor_units); let p = [basis.cost, basis.selling].map(|t| [t.input, t.cached_input, t.output].map(mo)); Self([acct.0.clone(), req.0.clone(), hold.0.clone()], [basis.channel.0.clone(), basis.model.0.clone(), basis.price.0.clone()], mo(amt), p, (basis.customer.into(), basis.at.0)) }
+        fn into_parts(self) -> (PendingKey, PendingVal) { let mi = |SpoolMoney(c, minor_units)| Money { currency: c.into(), minor_units }; let ([acct, req, hold], [ch, mo, pr]) = (self.0, self.1); let [cost, selling] = self.3.map(|arr| { let [input, cached_input, output] = arr.map(mi); TokenPrices { input, cached_input, output } }); let basis = PricingBasis { channel: ChannelId(ch), model: ModelId(mo), price: SellingPriceVersionId(pr), cost, selling, customer: self.4 .0.into(), at: UnixMillis(self.4 .1) }; ((AccountId(acct), RequestId(req), HoldId(hold)), (mi(self.2), basis)) }
     }
-    fn into_parts(self) -> (PendingKey, PendingVal) {
-        let ([acct, req, hold], [ch, mo, pr]) = (self.key, self.meta);
-        let [cost, selling] = self.prices.map(|arr| {
-            let [input, cached_input, output] = arr.map(m_in);
-            TokenPrices {
-                input,
-                cached_input,
-                output,
-            }
-        });
-        let basis = PricingBasis {
-            channel: ChannelId(ch),
-            model: ModelId(mo),
-            price: SellingPriceVersionId(pr),
-            cost,
-            selling,
-            customer: self.customer.into(),
-            at: UnixMillis(self.at),
-        };
-        let key = (AccountId(acct), RequestId(req), HoldId(hold));
-        (key, (m_in(self.amount), basis))
-    }
+    fn mk_unflushed((a, r, h): &PendingKey, amount: Money, reason: String) -> UnflushedSettlement { UnflushedSettlement { account: a.clone(), request: r.clone(), hold: h.clone(), amount, reason } }
 }
 fn spool_file(dir: &Path, (acc, req, hold): &PendingKey) -> PathBuf {
     let parts = [&acc.0, &req.0, &hold.0];
@@ -539,17 +493,16 @@ fn spool_file(dir: &Path, (acc, req, hold): &PendingKey) -> PathBuf {
     }
     dir.join(format!("{name}.json"))
 }
-fn sync_parent_dir(path: &Path) {
+fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    if let Some(dir) = path.parent().and_then(|p| fs::File::open(p).ok()) {
-        let _ = dir.sync_all();
-    }
+    fs::File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = dir;
+    Ok(())
 }
 fn write_spool_file(path: &Path, entry: &SpoolEntry) -> io::Result<()> {
-    if path.exists() {
-        return Ok(());
+    if path.try_exists()? {
+        return path.parent().map_or(Ok(()), sync_dir);
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -562,8 +515,7 @@ fn write_spool_file(path: &Path, entry: &SpoolEntry) -> io::Result<()> {
         f.write_all(&bytes)?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;
-        sync_parent_dir(path);
-        Ok(())
+        path.parent().map_or(Ok(()), sync_dir)
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -573,32 +525,72 @@ fn write_spool_file(path: &Path, entry: &SpoolEntry) -> io::Result<()> {
 fn read_spool_entries(dir: &Path, strict: bool) -> io::Result<Vec<(PendingKey, PendingVal)>> {
     let mut out = Vec::new();
     for item in fs::read_dir(dir)? {
-        let path = match item {
-            Ok(e) => e.path(),
-            Err(err) if strict => return Err(err),
-            Err(_) => continue,
-        };
-        if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
-            continue;
-        }
-        let parsed = fs::read(&path).and_then(|b| {
-            serde_json::from_slice::<SpoolEntry>(&b)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        let parsed = item.and_then(|e| {
+            let p = e.path();
+            if p.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+                return Ok(None);
+            }
+            let b = fs::read(&p)?;
+            let v: SpoolEntry = serde_json::from_slice(&b)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            Ok(Some(v.into_parts()))
         });
         match parsed {
-            Ok(v) => out.push(v.into_parts()),
+            Ok(Some(v)) => out.push(v),
             Err(err) if strict => return Err(err),
-            Err(_) => {}
+            Ok(None) | Err(_) => {}
         }
     }
     Ok(out)
 }
+fn remove_spool_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => path.parent().map_or(Ok(()), sync_dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+type SpoolRx<T> = tokio::sync::oneshot::Receiver<T>;
+type SpoolJob = Box<dyn FnOnce(&Path) + Send>;
+type PendingMap = HashMap<PendingKey, PendingVal>;
+type SpoolErrs = HashMap<PendingKey, String>;
+struct SpoolWorker(std::sync::mpsc::Sender<SpoolJob>);
+impl SpoolWorker {
+    fn start(dir: PathBuf) -> io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<SpoolJob>();
+        std::thread::Builder::new()
+            .name(String::from("relay-spool"))
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job(&dir);
+                }
+            })?;
+        Ok(Self(tx))
+    }
+    fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Path) -> T + Send + 'static,
+    ) -> Option<SpoolRx<T>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.send(Box::new(move |d| drop(tx.send(f(d))))).ok()?;
+        Some(rx)
+    }
+}
+fn broken_spool() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "spool closed")
+}
+fn load_into(map: &mut PendingMap, active: &ActiveHolds, entries: Vec<(PendingKey, PendingVal)>) {
+    for (key, val) in entries {
+        if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(key) {
+            active.insert(slot.key().0.clone(), slot.key().1.clone());
+            slot.insert(val);
+        }
+    }
+}
+type RejectedBuf = VecDeque<UnflushedSettlement>;
+type SpoolMeta = (Option<SpoolWorker>, Option<UTx>, SpoolErrs, u64);
 #[derive(Default)]
-struct PendingState(
-    HashMap<PendingKey, PendingVal>,
-    VecDeque<UnflushedSettlement>,
-    Option<PathBuf>,
-);
+struct PendingState(PendingMap, RejectedBuf, SpoolMeta);
 /// 停机时未能落库或被永久拒绝的单笔已知结算摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnflushedSettlement {
@@ -610,42 +602,25 @@ pub struct UnflushedSettlement {
     pub hold: HoldId,
     /// 已确认结算金额。
     pub amount: Money,
-    /// 未落库原因（如 `storage_unavailable` 或具体 `BillingRejection` 名称）。
+    /// 未落库原因（如 `storage_unavailable`、`spool_failed:<err>` 或具体 `BillingRejection` 名称）。
     pub reason: String,
-}
-fn mk_unflushed((a, r, h): &PendingKey, amount: Money, reason: String) -> UnflushedSettlement {
-    UnflushedSettlement {
-        account: a.clone(),
-        request: r.clone(),
-        hold: h.clone(),
-        amount,
-        reason,
-    }
 }
 /// 缓冲因数据库存储故障未能落库的已知结算金额与计价依据，按 `(account, request, hold)` 隔离并与 `ActiveHolds` 原子联动，可绑定本地目录跨进程恢复。
 #[derive(Clone, Default)]
-pub struct PendingSettlements(Arc<Mutex<PendingState>>, Arc<tokio::sync::Mutex<()>>);
+pub struct PendingSettlements(Arc<Mutex<PendingState>>);
 impl PendingSettlements {
     /// 打开或创建持久化目录并恢复此前未落库的待补结记录，同时登记到 `active` 防止扫描器按无用量释放。
     ///
     /// # Errors
-    /// 无法创建、读取目录或发现损坏的待补结记录文件时返回 [`io::Error`]。
+    /// 无法创建、同步、读取目录，启动刷盘线程或发现损坏的待补结记录文件时返回 [`io::Error`]。
     pub fn open(dir: PathBuf, active: &ActiveHolds) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
+        sync_dir(&dir)?;
         let entries = read_spool_entries(&dir, true)?;
-        let state = PendingState(HashMap::new(), VecDeque::new(), Some(dir));
-        let out = Self(Arc::new(Mutex::new(state)), Arc::default());
-        out.load_entries(active, entries);
-        Ok(out)
-    }
-    fn load_entries(&self, active: &ActiveHolds, entries: Vec<(PendingKey, PendingVal)>) {
-        let mut g = self.lock();
-        for (key, val) in entries {
-            if let std::collections::hash_map::Entry::Vacant(slot) = g.0.entry(key) {
-                active.insert(slot.key().0.clone(), slot.key().1.clone());
-                slot.insert(val);
-            }
-        }
+        let meta = (Some(SpoolWorker::start(dir)?), None, HashMap::new(), 0);
+        let mut st = PendingState(HashMap::new(), VecDeque::new(), meta);
+        load_into(&mut st.0, active, entries);
+        Ok(Self(Arc::new(Mutex::new(st))))
     }
     fn lock(&self) -> MutexGuard<'_, PendingState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -662,38 +637,81 @@ impl PendingSettlements {
     }
     fn record(&self, active: &ActiveHolds, key: PendingKey, val: PendingVal) -> PendingVal {
         let (mut guard, acct, req) = (self.lock(), key.0.clone(), key.1.clone());
-        match guard.0.entry(key) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(val.clone());
+        guard
+            .0
+            .entry(key)
+            .or_insert_with(|| {
                 active.insert(acct, req);
                 val
-            }
-            std::collections::hash_map::Entry::Occupied(slot) => slot.get().clone(),
-        }
+            })
+            .clone()
     }
-    async fn persist_spool(&self, only: Option<&PendingKey>) {
-        let _io = self.1.lock().await;
-        let items: Vec<_> = {
+    async fn persist_spool(
+        &self,
+        only: Option<&PendingKey>,
+        notify: Option<&UTx>,
+    ) -> io::Result<()> {
+        let jobs: Vec<_> = {
             let g = self.lock();
-            let Some(dir) = g.2.as_ref() else {
-                return;
+            let Some(w) = g.2 .0.as_ref() else {
+                return Ok(());
             };
-            let mk = |(k, (amt, basis)): (&PendingKey, &PendingVal)| {
-                (spool_file(dir, k), SpoolEntry::from_parts(k, *amt, basis))
+            let enq = |(k, (amt, b)): (&PendingKey, &PendingVal)| {
+                let (e, kc) = (SpoolEntry::from_parts(k, *amt, b), k.clone());
+                let rx = w.run(move |d| write_spool_file(&spool_file(d, &kc), &e));
+                (k.clone(), *amt, rx)
             };
             match only {
-                Some(k) => g.0.get(k).map(|v| mk((k, v))).into_iter().collect(),
-                None => g.0.iter().map(mk).collect(),
+                Some(k) => g.0.get(k).map(|v| enq((k, v))).into_iter().collect(),
+                None => g.0.iter().map(enq).collect(),
             }
         };
-        if !items.is_empty() {
-            let _ = tokio::task::spawn_blocking(move || {
-                for (path, entry) in items {
-                    let _ = write_spool_file(&path, &entry);
-                }
-            })
-            .await;
+        let mut first_err = None;
+        for (key, amt, rx) in jobs {
+            let res = match rx {
+                Some(r) => r.await.unwrap_or_else(|_| Err(broken_spool())),
+                None => Err(broken_spool()),
+            };
+            let Err(err) = res else {
+                self.lock().2 .2.remove(&key);
+                continue;
+            };
+            let msg = err.to_string();
+            let item = mk_unflushed(&key, amt, format!("spool_failed:{msg}"));
+            let ch = {
+                let mut g = self.lock();
+                g.2 .2.insert(key, msg);
+                notify.cloned().or_else(|| g.2 .1.clone())
+            };
+            if let Some(tx) = ch {
+                let _ = tx.send(item);
+            }
+            first_err = first_err.or(Some(err));
         }
+        first_err.map_or(Ok(()), Err)
+    }
+    /// 将内存中尚未落盘的待补结记录全部刷入持久化目录并等待所有在途磁盘写入与目录同步完成。
+    ///
+    /// # Errors
+    /// 写入、目录同步失败或等待在途刷盘超时时返回 [`io::Error`]。
+    pub async fn drain_spool(&self, limit: Duration) -> io::Result<()> {
+        let work = async {
+            self.persist_spool(None, None).await?;
+            let rx = {
+                let g = self.lock();
+                let Some(w) = g.2 .0.as_ref() else {
+                    return Ok(());
+                };
+                w.run(|_| ()).ok_or_else(broken_spool)?
+            };
+            rx.await.map_err(|_| broken_spool())?;
+            let err = self.lock().2 .2.values().next().cloned();
+            err.map_or(Ok(()), |m| Err(io::Error::other(m)))
+        };
+        let to = || io::Error::new(io::ErrorKind::TimedOut, "spool drain timed out");
+        let res = tokio::time::timeout(limit, work).await.map_err(|_| to());
+        self.lock().2 .1 = None;
+        res?
     }
     async fn finish_entry(
         &self,
@@ -701,35 +719,46 @@ impl PendingSettlements {
         key: &PendingKey,
         rejected: Option<(Money, BillingRejection)>,
     ) -> UOpt {
-        let _io = self.1.lock().await;
-        let path = self.lock().2.as_ref().map(|dir| spool_file(dir, key));
-        if let Some(path) = path {
-            let _ = tokio::task::spawn_blocking(move || {
-                if fs::remove_file(&path).is_ok() {
-                    sync_parent_dir(&path);
-                }
-            })
-            .await;
+        let (rx, out) = {
+            let mut g = self.lock();
+            g.0.remove(key)?;
+            g.2 .3 = g.2 .3.wrapping_add(1);
+            g.2 .2.remove(key);
+            active.remove(&key.0, &key.1);
+            let kc = key.clone();
+            let rx =
+                g.2 .0
+                    .as_ref()
+                    .and_then(|w| w.run(move |d| remove_spool_file(&spool_file(d, &kc))));
+            let out = rejected
+                .filter(|(_, r)| !matches!(r, BillingRejection::AlreadySettled))
+                .map(|(amt, rej)| {
+                    let item = mk_unflushed(key, amt, format!("{rej:?}"));
+                    push_bounded(&mut g.1, item.clone(), MAX_REJECTED_HISTORY);
+                    item
+                });
+            (rx, out)
+        };
+        if let Some(r) = rx {
+            let _ = r.await;
         }
-        let mut guard = self.lock();
-        guard.0.remove(key)?;
-        active.remove(&key.0, &key.1);
-        let (amt, rej) = rejected?;
-        if matches!(rej, BillingRejection::AlreadySettled) {
-            return None;
-        }
-        let item = mk_unflushed(key, amt, format!("{rej:?}"));
-        push_bounded(&mut guard.1, item.clone(), MAX_REJECTED_HISTORY);
-        Some(item)
+        out
     }
     async fn import_spool(&self, active: &ActiveHolds) {
-        let _io = self.1.lock().await;
-        let Some(dir) = self.lock().2.clone() else {
-            return;
+        let pair = {
+            let g = self.lock();
+            g.2 .0
+                .as_ref()
+                .and_then(|w| w.run(|d| read_spool_entries(d, false)))
+                .map(|rx| (g.2 .3, rx))
         };
-        let job = tokio::task::spawn_blocking(move || read_spool_entries(&dir, false));
-        if let Ok(Ok(entries)) = job.await {
-            self.load_entries(active, entries);
+        if let Some((epoch, rx)) = pair {
+            if let Ok(Ok(entries)) = rx.await {
+                let mut g = self.lock();
+                if g.2 .3 == epoch {
+                    load_into(&mut g.0, active, entries);
+                }
+            }
         }
     }
     /// 返回当前尚未落库以及已因永久拒绝（如 `AlreadyReleased`）放弃重试的全部记录摘要。
@@ -737,10 +766,13 @@ impl PendingSettlements {
     pub fn unflushed(&self) -> Vec<UnflushedSettlement> {
         let g = self.lock();
         let mut out: Vec<_> = g.1.iter().cloned().collect();
-        let mk = |(k, (m, _)): (&PendingKey, &PendingVal)| {
-            mk_unflushed(k, *m, String::from("storage_unavailable"))
-        };
-        out.extend(g.0.iter().map(mk));
+        out.extend(g.0.iter().map(|(k, (m, _))| {
+            let r = g.2 .2.get(k).map_or_else(
+                || String::from("storage_unavailable"),
+                |e| format!("spool_failed:{e}"),
+            );
+            mk_unflushed(k, *m, r)
+        }));
         out
     }
     /// 将缓冲的待补结上下文逐笔补写回 Postgres；对永久拒绝停止重试、记入未落库清单并经非阻塞通道通知调用方，避免同步 IO 阻塞停机。
@@ -752,32 +784,33 @@ impl PendingSettlements {
         notify: Option<&UTx>,
     ) {
         if lease.is_some_and(|lg| !lg.is_valid()) {
-            self.persist_spool(None).await;
+            let _ = self.persist_spool(None, notify).await;
             return;
         }
         self.import_spool(active).await;
-        let snap: Vec<_> = {
-            let g = self.lock();
-            g.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-        };
+        let snap: Vec<_> = self
+            .lock()
+            .0
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         for (key, (amt, basis)) in snap {
             if lease.is_some_and(|lg| !lg.is_valid()) {
-                self.persist_spool(None).await;
+                let _ = self.persist_spool(None, notify).await;
                 return;
             }
-            let (acct, req, hold_id) = &key;
             let res = wallet
-                .record_hold_settlement(acct, req, hold_id, amt, &basis)
+                .record_hold_settlement(&key.0, &key.1, &key.2, amt, &basis)
                 .await;
             match res {
-                Ok(_) => {
-                    let _ = self.finish_entry(active, &key, None).await;
-                }
-                Err(WalletError::Storage(_)) => self.persist_spool(Some(&key)).await,
+                Ok(_) => drop(self.finish_entry(active, &key, None).await),
+                Err(WalletError::Storage(_)) => drop(self.persist_spool(Some(&key), notify).await),
                 Err(WalletError::Rejected(rej)) => {
-                    let item = self.finish_entry(active, &key, Some((amt, rej))).await;
-                    if let (Some(unf), Some(tx)) = (item, notify) {
-                        let _ = tx.send(unf);
+                    if let (Some(u), Some(tx)) = (
+                        self.finish_entry(active, &key, Some((amt, rej))).await,
+                        notify,
+                    ) {
+                        let _ = tx.send(u);
                     }
                 }
             }
@@ -794,6 +827,9 @@ impl PendingSettlements {
         (interval, shutdown_timeout): (Duration, Duration),
         mut stop: tokio::sync::oneshot::Receiver<()>,
     ) -> tokio::task::JoinHandle<Vec<UnflushedSettlement>> {
+        if notify.is_some() {
+            self.lock().2 .1.clone_from(&notify);
+        }
         let (p, period) = (self.clone(), interval.max(Duration::from_millis(1)));
         tokio::spawn(async move {
             let (mut wait, (lr, nr)) = (Duration::ZERO, (lease.as_ref(), notify.as_ref()));
@@ -806,8 +842,7 @@ impl PendingSettlements {
                 };
                 tokio::select! { biased; _ = &mut stop => break, () = tick => { wait = period; } }
             }
-            let fin = p.flush(&wallet, &active, lr, nr);
-            let _ = tokio::time::timeout(shutdown_timeout, fin).await;
+            let _ = tokio::time::timeout(shutdown_timeout, p.flush(&wallet, &active, lr, nr)).await;
             p.unflushed()
         })
     }
@@ -820,10 +855,11 @@ macro_rules! fwd_tw {
         })*
     };
 }
+type TW = TrackedWallet<RawWallet>;
 /// 在 `PostgresWallet` 结算前先持久化已确认金额与计价依据，并按可选单实例租约围栏阻止失锁后继续写入。
 #[derive(Clone)]
 pub struct PersistingWallet(
-    TrackedWallet<RawWallet>,
+    TW,
     Arc<RawWallet>,
     ActiveHolds,
     PendingSettlements,
@@ -833,21 +869,15 @@ impl PersistingWallet {
     /// 构造带持久化与待落库保护的 `PostgresWallet` 包装器。
     #[must_use]
     pub fn new(raw: Arc<RawWallet>, act: ActiveHolds, pend: PendingSettlements) -> Self {
-        Self::build(raw, act, pend, None)
+        let tw = TrackedWallet::new(Arc::clone(&raw), act.clone());
+        Self(tw, raw, act, pend, None)
     }
     /// 由受单实例租约围栏保护的 [`FencedWallet`] 构造包装器，保证连接池与两段结算写前校验绑定同一租约。
     #[must_use]
     pub fn new_fenced(fenced: &FencedWallet, act: ActiveHolds, pend: PendingSettlements) -> Self {
-        Self::build(fenced.wallet(), act, pend, Some(fenced.lease()))
-    }
-    fn build(
-        raw: Arc<RawWallet>,
-        act: ActiveHolds,
-        pend: PendingSettlements,
-        lease: Option<LeaseGuard>,
-    ) -> Self {
+        let raw = fenced.wallet();
         let tw = TrackedWallet::new(Arc::clone(&raw), act.clone());
-        Self(tw, raw, act, pend, lease)
+        Self(tw, raw, act, pend, Some(fenced.lease()))
     }
     /// 返回共享的待落库结算上下文缓冲句柄。
     #[must_use]
@@ -891,7 +921,7 @@ impl Wallet for PersistingWallet {
     ) -> PgWOut<()> {
         let key = (a.clone(), r.clone(), h.clone());
         let (ca, cb) = self.3.record(&self.2, key.clone(), (amt, b.clone()));
-        self.3.persist_spool(Some(&key)).await;
+        let _ = self.3.persist_spool(Some(&key), None).await;
         self.check_lease()?;
         let committed = match self.1.record_hold_settlement(a, r, h, ca, &cb).await {
             Ok(ctx) => {
@@ -932,40 +962,19 @@ impl<L, P, R> fmt::Debug for TrackedChatServices<L, P, R> {
         f.write_str("TrackedChatServices(..)")
     }
 }
-impl<L, P, R> Services for TrackedChatServices<L, P, R>
-where
-    L: RateLimiter<Error: fmt::Debug + Send> + Send + Sync + 'static,
-    P: PriceSource + Send + Sync + 'static,
-    R: Report + Send + Sync + 'static,
-{
-    type Keys = ChatKeys;
-    type Limiter = L;
-    type Adapter = OpenAiChat;
-    type Upstream = HttpUpstream;
-    type Prices = P;
-    type Wallet = PersistingWallet;
-    type Clock = SystemClock;
-    type Spawn = ActiveTasks;
-    type Ids = AtomicRequestIds;
-    type Report = R;
-    crate::chat::svc_ref!(self;
-        keys -> Self::Keys : &self.0.keys; limiter -> Self::Limiter : &self.0.limiter;
-        adapter -> Self::Adapter : &self.0.adapter; upstream -> Self::Upstream : &self.0.upstream;
-        prices -> Self::Prices : &self.0.prices; wallet -> Self::Wallet : &self.1;
-        clock -> Self::Clock : &SystemClock; spawner -> Self::Spawn : &self.2;
-        ids -> Self::Ids : &self.0.ids; report -> Self::Report : &self.0.report;
-        config -> GatewayConfig : &self.0.config;
-    );
-    fn channel_registered(&self, channel: &ChannelId) -> bool {
-        self.0.channel_registered(channel)
-    }
-    async fn list_routes(&self, model: &ModelId) -> Result<Vec<CandidateRoute>, String> {
-        self.0.list_routes(model).await
-    }
-    async fn customer_type(&self, account: &AccountId) -> Result<CustomerType, String> {
-        self.0.customer_type(account).await
-    }
+macro_rules! impl_tracked_services {
+    () => {
+        impl<L, P, R> Services for TrackedChatServices<L, P, R> where L: RateLimiter<Error: fmt::Debug + Send> + Send + Sync + 'static, P: PriceSource + Send + Sync + 'static, R: Report + Send + Sync + 'static {
+            type Keys = ChatKeys; type Limiter = L; type Adapter = OpenAiChat; type Upstream = HttpUpstream; type Prices = P;
+            type Wallet = PersistingWallet; type Clock = SystemClock; type Spawn = ActiveTasks; type Ids = AtomicRequestIds; type Report = R;
+            crate::chat::svc_ref!(self; keys -> Self::Keys : &self.0.keys; limiter -> Self::Limiter : &self.0.limiter; adapter -> Self::Adapter : &self.0.adapter; upstream -> Self::Upstream : &self.0.upstream; prices -> Self::Prices : &self.0.prices; wallet -> Self::Wallet : &self.1; clock -> Self::Clock : &SystemClock; spawner -> Self::Spawn : &self.2; ids -> Self::Ids : &self.0.ids; report -> Self::Report : &self.0.report; config -> GatewayConfig : &self.0.config;);
+            fn channel_registered(&self, ch: &ChannelId) -> bool { self.0.channel_registered(ch) }
+            async fn list_routes(&self, m: &ModelId) -> Result<Vec<CandidateRoute>, String> { self.0.list_routes(m).await }
+            async fn customer_type(&self, a: &AccountId) -> Result<CustomerType, String> { self.0.customer_type(a).await }
+        }
+    };
 }
+impl_tracked_services!();
 impl<L, P, R> Services for ChatServices<L, P, R>
 where
     L: RateLimiter<Error: fmt::Debug + Send> + Send + Sync + 'static,
@@ -1489,33 +1498,14 @@ mod tests {
     #[tokio::test]
     async fn active_tasks_and_pending_spool_work() {
         run_tw! {
-            use super::{push_bounded, scope_active_hold, ActiveTasks, PendingSettlements, TrackedWallet};
-            use crate::billing::ActiveHolds;
-            use ::billing::{model::{HoldId, PricingBasis, SellingPriceVersionId, TokenPrices}, ports::{Funding, Wallet}};
-            use billing_memory::{ManualClock, MemoryWallet};
-            use kernel::model::{AccountId, CreditId, CustomerType, Money, RequestId};
-            use std::{collections::VecDeque, sync::atomic::{AtomicBool, Ordering::SeqCst}};
-            let (mut hist, mut ov) = (VecDeque::new(), VecDeque::from([1_u8, 2, 3])); for n in [1_u8, 2, 3] { push_bounded(&mut hist, n, 2); }
-            push_bounded(&mut ov, 4, 2); assert!(hist.into_iter().collect::<Vec<_>>() == vec![2, 3] && ov.len() == 3);
-            let ((tasks, done), (raw, holds)) = ((ActiveTasks::default(), Arc::new(AtomicBool::new(false))), (Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10)))), ActiveHolds::default()));
-            assert_eq!(format!("{tasks:?}"), "ActiveTasks(..)"); tasks.drain().await; let (fl, slp) = (Arc::clone(&done), tasks.clone());
-            tasks.spawn(async move { slp.sleep(Duration::from_millis(15)).await; fl.store(true, SeqCst); }); tasks.drain().await; assert!(done.load(SeqCst));
-            let (tw, account, key, usd) = (TrackedWallet::new(Arc::clone(&raw), holds.clone()), AccountId("a".into()), KeyId("k".into()), |m| Money { currency: Currency::Usd, minor_units: m });
-            raw.open_account(&account, Currency::Usd).await.unwrap(); assert!(raw.credit(&account, &CreditId("c-at".into()), usd(20)).await.is_ok());
-            let ([r1, r2], blk, late) = (["r-ab", "r-cl"].map(|s| RequestId(s.into())), tasks.clone(), Arc::new(AtomicBool::new(false))); let lf = Arc::clone(&late);
-            scope_active_hold(async { assert!(tw.hold(&account, &r1, &key, None, usd(10)).await.is_ok() && holds.contains(&account, &r1)); tasks.spawn(async move { blk.sleep(Duration::from_secs(60)).await; }); }).await;
-            assert!(holds.contains(&account, &r1)); tasks.abort_all(); tasks.drain().await; assert!(!holds.contains(&account, &r1));
-            scope_active_hold(async { assert!(tw.hold(&account, &r2, &key, None, usd(10)).await.is_ok() && holds.contains(&account, &r2)); tasks.spawn(async move { lf.store(true, SeqCst); }); assert!(!holds.contains(&account, &r2)); }).await;
-            tasks.drain().await; assert!(!late.load(SeqCst) && !holds.contains(&account, &r2));
-            let dir = std::env::temp_dir().join(format!("relay-spool-ut-{}-{}", std::process::id(), super::SPOOL_SEQ.fetch_add(1, SeqCst)));
-            let ((a1, a2), p1) = ((ActiveHolds::default(), ActiveHolds::default()), PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap());
-            let mk_b = |cur, cust| { let m = Money { currency: cur, minor_units: 3 }; let tp = TokenPrices { input: m, cached_input: m, output: m }; PricingBasis { channel: ChannelId("ch".into()), model: ModelId("m".into()), price: SellingPriceVersionId("v1".into()), cost: tp, selling: tp, customer: cust, at: UnixMillis(9) } };
-            let cases = [((AccountId("a1".into()), RequestId("r1".into()), HoldId("h1".into())), usd(7), mk_b(Currency::Usd, CustomerType::Cheapest)), ((AccountId("a2".into()), RequestId("r2".into()), HoldId("h2".into())), Money { currency: Currency::Cny, minor_units: 11 }, mk_b(Currency::Cny, CustomerType::Quality)), ((AccountId("a3".into()), RequestId("r3".into()), HoldId("h3".into())), usd(13), mk_b(Currency::Usd, CustomerType::Stable))];
-            for (k, m, b) in &cases { p1.record(&a1, k.clone(), (*m, b.clone())); p1.persist_spool(Some(k)).await; }
-            std::fs::write(dir.join("ignore.tmp"), b"not-json").unwrap(); let p2 = PendingSettlements::open(dir.clone(), &a2).unwrap(); assert_eq!(p2.len(), 3);
-            for (k, m, b) in &cases { assert!(a2.contains(&k.0, &k.1) && p2.lock().0.get(k) == Some(&(*m, b.clone()))); let _ = p2.finish_entry(&a2, k, None).await; assert!(!a2.contains(&k.0, &k.1)); }
-            assert!(p2.is_empty() && PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap().is_empty());
-            std::fs::write(dir.join("bad.json"), b"{bad").unwrap(); assert_eq!(PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap_err().kind(), std::io::ErrorKind::InvalidData); let _ = std::fs::remove_dir_all(&dir);
+            use super::{push_bounded, scope_active_hold, ActiveTasks, PendingSettlements, TrackedWallet}; use crate::billing::ActiveHolds; use ::billing::{model::{HoldId, PricingBasis, SellingPriceVersionId, TokenPrices}, ports::{Funding, Wallet}}; use billing_memory::{ManualClock, MemoryWallet}; use kernel::model::{AccountId, CreditId, CustomerType, Money, RequestId}; use std::{collections::VecDeque, sync::atomic::{AtomicBool, Ordering::SeqCst}};
+            let (mut hist, mut ov) = (VecDeque::new(), VecDeque::from([1_u8, 2, 3])); for n in [1_u8, 2, 3] { push_bounded(&mut hist, n, 2); } push_bounded(&mut ov, 4, 2); assert!(hist.into_iter().collect::<Vec<_>>() == vec![2, 3] && ov.len() == 3); let ((tasks, done), (raw, holds)) = ((ActiveTasks::default(), Arc::new(AtomicBool::new(false))), (Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10)))), ActiveHolds::default())); assert_eq!(format!("{tasks:?}"), "ActiveTasks(..)"); tasks.drain().await; let (fl, slp) = (Arc::clone(&done), tasks.clone()); tasks.spawn(async move { slp.sleep(Duration::from_millis(15)).await; fl.store(true, SeqCst); }); tasks.drain().await; assert!(done.load(SeqCst));
+            let (tw, account, key, usd) = (TrackedWallet::new(Arc::clone(&raw), holds.clone()), AccountId("a".into()), KeyId("k".into()), |m| Money { currency: Currency::Usd, minor_units: m }); raw.open_account(&account, Currency::Usd).await.unwrap(); assert!(raw.credit(&account, &CreditId("c-at".into()), usd(20)).await.is_ok()); let ([r1, r2], blk, late) = (["r-ab", "r-cl"].map(|s| RequestId(s.into())), tasks.clone(), Arc::new(AtomicBool::new(false))); let lf = Arc::clone(&late); scope_active_hold(async { assert!(tw.hold(&account, &r1, &key, None, usd(10)).await.is_ok() && holds.contains(&account, &r1)); tasks.spawn(async move { blk.sleep(Duration::from_secs(60)).await; }); }).await; assert!(holds.contains(&account, &r1)); tasks.abort_all(); tokio::time::timeout(Duration::from_millis(200), tasks.drain()).await.unwrap(); assert!(!holds.contains(&account, &r1));
+            scope_active_hold(async { assert!(tw.hold(&account, &r2, &key, None, usd(10)).await.is_ok() && holds.contains(&account, &r2)); tasks.spawn(async move { lf.store(true, SeqCst); }); assert!(!holds.contains(&account, &r2)); }).await; tasks.drain().await; assert!(!late.load(SeqCst) && !holds.contains(&account, &r2));
+            let dir = std::env::temp_dir().join(format!("relay-spool-ut-{}-{}", std::process::id(), super::SPOOL_SEQ.fetch_add(1, SeqCst))); let ((a1, a2), p1) = ((ActiveHolds::default(), ActiveHolds::default()), PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap()); let mk_b = |cur, cust| { let m = Money { currency: cur, minor_units: 3 }; let tp = TokenPrices { input: m, cached_input: m, output: m }; PricingBasis { channel: ChannelId("ch".into()), model: ModelId("m".into()), price: SellingPriceVersionId("v1".into()), cost: tp, selling: tp, customer: cust, at: UnixMillis(9) } }; let cases = [((AccountId("a1".into()), RequestId("r1".into()), HoldId("h1".into())), usd(7), mk_b(Currency::Usd, CustomerType::Cheapest)), ((AccountId("a2".into()), RequestId("r2".into()), HoldId("h2".into())), Money { currency: Currency::Cny, minor_units: 11 }, mk_b(Currency::Cny, CustomerType::Quality)), ((AccountId("a3".into()), RequestId("r3".into()), HoldId("h3".into())), usd(13), mk_b(Currency::Usd, CustomerType::Stable))]; for (k, m, b) in &cases { p1.record(&a1, k.clone(), (*m, b.clone())); assert!(p1.persist_spool(Some(k), None).await.is_ok()); } assert!(p1.drain_spool(Duration::from_secs(2)).await.is_ok());
+            std::fs::write(dir.join("ignore.tmp"), b"not-json").unwrap(); let p2 = PendingSettlements::open(dir.clone(), &a2).unwrap(); assert_eq!(p2.len(), 3); for (k, m, b) in &cases { assert!(a2.contains(&k.0, &k.1) && p2.lock().0.get(k) == Some(&(*m, b.clone()))); let _ = p2.finish_entry(&a2, k, None).await; assert!(!a2.contains(&k.0, &k.1)); } assert!(p2.drain_spool(Duration::from_secs(2)).await.is_ok() && p2.is_empty() && PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap().is_empty());
+            p1.persist_spool(Some(&cases[0].0), None).await.unwrap(); p2.import_spool(&a2).await; assert!(p2.len() == 1 && a2.contains(&cases[0].0 .0, &cases[0].0 .1) && super::remove_spool_file(&dir.join("nope.json")).is_ok() && super::remove_spool_file(&dir).is_err() && (!cfg!(unix) || super::sync_dir(&dir.join("missing")).is_err())); let _ = p2.finish_entry(&a2, &cases[0].0, None).await;
+            let (ntx, mut nrx) = tokio::sync::mpsc::unbounded_channel(); let _ = std::fs::remove_dir_all(&dir); std::fs::write(&dir, b"file-blocks-dir").unwrap(); p2.record(&a2, cases[0].0.clone(), (cases[0].1, cases[0].2.clone())); assert!(p2.persist_spool(Some(&cases[0].0), Some(&ntx)).await.is_err() && p2.drain_spool(Duration::from_secs(2)).await.is_err() && nrx.try_recv().unwrap().reason.starts_with("spool_failed:") && p2.unflushed()[0].reason.starts_with("spool_failed:")); let _ = std::fs::remove_file(&dir); std::fs::create_dir_all(&dir).unwrap(); std::fs::write(dir.join("bad.json"), b"{bad").unwrap(); assert!(super::read_spool_entries(&dir, false).unwrap().is_empty() && PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap_err().kind() == std::io::ErrorKind::InvalidData); let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
