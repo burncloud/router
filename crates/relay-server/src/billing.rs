@@ -136,7 +136,7 @@ const ACQUIRE_LEASE_SQL: &str = "INSERT INTO relay_instance_lease (id, holder, a
 const CHECK_LEASE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM relay_instance_lease WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp())";
 const FENCE_OLD_SQL: &str = "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND left(application_name, 26) = $1 AND application_name <> $2";
 const OLD_ALIVE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND left(application_name, 26) = $1 AND application_name <> $2)";
-const FENCE_OWN_SQL: &str = "SELECT pg_terminate_backend(pid, $2) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1";
+const FENCE_OWN_SQL: &str = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1";
 const OWN_ALIVE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1)";
 const RENEW_LEASE_SQL: &str = "UPDATE relay_instance_lease SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp()";
 const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 AND holder = $1";
@@ -179,9 +179,6 @@ fn take_pools(pools: &Mutex<Vec<sqlx::PgPool>>) -> Vec<sqlx::PgPool> {
 fn stmt_timeout_ms(limit: Duration) -> String {
     let d = (limit / 2).max(Duration::from_millis(25));
     d.as_millis().to_string()
-}
-fn fence_term_ms(limit: Duration) -> i64 {
-    i64::try_from((limit / 4).max(Duration::from_millis(10)).as_millis()).unwrap_or(1_250)
 }
 fn retry_pause(op_limit: Duration) -> Duration {
     (op_limit / 2).max(Duration::from_millis(20))
@@ -298,14 +295,19 @@ async fn acquire_in_tx(
 }
 async fn fence_own_sessions(pool: &sqlx::PgPool, app: &str, op_limit: Duration) -> bool {
     let work = async {
-        let qf = sqlx::query_scalar::<_, bool>(FENCE_OWN_SQL)
-            .bind(app)
-            .bind(fence_term_ms(op_limit));
-        let _ = qf.fetch_all(pool).await.map_err(conn_err)?;
-        let qc = sqlx::query("SELECT pg_stat_clear_snapshot()");
-        let _ = qc.execute(pool).await.map_err(conn_err)?;
-        let qa = sqlx::query_scalar::<_, bool>(OWN_ALIVE_SQL).bind(app);
-        Ok::<bool, BillingError>(!qa.fetch_one(pool).await.map_err(conn_err)?)
+        loop {
+            let qf = sqlx::query_scalar::<_, bool>(FENCE_OWN_SQL).bind(app);
+            let _ = qf.fetch_all(pool).await.map_err(conn_err)?;
+            let _ = sqlx::query("SELECT pg_stat_clear_snapshot()")
+                .execute(pool)
+                .await
+                .map_err(conn_err)?;
+            let qa = sqlx::query_scalar::<_, bool>(OWN_ALIVE_SQL).bind(app);
+            if !qa.fetch_one(pool).await.map_err(conn_err)? {
+                return Ok::<bool, BillingError>(true);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     };
     matches!(tokio::time::timeout(op_limit, work).await, Ok(Ok(true)))
 }
@@ -931,7 +933,6 @@ mod tests {
     async fn instance_lock_and_active_wallet_work() {
         let ms = Duration::from_millis;
         assert!(stmt_timeout_ms(ms(20)) == "25" && stmt_timeout_ms(ms(200)) == "100");
-        assert_eq!((fence_term_ms(ms(10)), fence_term_ms(ms(200))), (10, 50));
         assert!(retry_pause(ms(20)) == ms(20) && retry_pause(ms(100)) == ms(50));
         assert!(cleanup_ok(true, true, false) && cleanup_ok(false, true, true));
         assert!(!cleanup_ok(false, true, false) && !cleanup_ok(true, false, true));
