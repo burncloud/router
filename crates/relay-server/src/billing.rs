@@ -174,10 +174,8 @@ fn take_pools(pools: &Mutex<Vec<sqlx::PgPool>>) -> Vec<sqlx::PgPool> {
     std::mem::take(&mut *lock_m(pools))
 }
 fn stmt_timeout_ms(limit: Duration) -> String {
-    (limit / 2)
-        .max(Duration::from_millis(25))
-        .as_millis()
-        .to_string()
+    let d = (limit / 2).max(Duration::from_millis(25));
+    d.as_millis().to_string()
 }
 fn fence_term_ms(limit: Duration) -> i64 {
     i64::try_from((limit / 4).max(Duration::from_millis(10)).as_millis()).unwrap_or(1_250)
