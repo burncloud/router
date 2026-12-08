@@ -480,9 +480,7 @@ fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::
     let srv = "[server]\nlisten = \"127.0.0.1:0\"\n";
     let base = load(srv)?;
     assert!(base.database().is_none() && base.upstream().is_none() && base.models().is_empty());
-    let db = format!(
-        "[database]\nurl = \"{url}\"\nidentity_url = \"{id}\"\npending_settlements_dir = \"spool\"\n"
-    );
+    let db = format!("[database]\nurl = \"{url}\"\nidentity_url = \"{id}\"\n");
     let up = format!("[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"{uk}\"\n");
     let ch = format!(
         "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"{uk}\"\n"
@@ -540,7 +538,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let tail = "id = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
     let ch_cfg = "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n";
     let scoped_b = format!("{url}{sep}options=-c%20search_path%3D{sb}");
-    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{scoped_b}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\npending_settlements_dir = \"spool-{pid}\"\n[upstream]\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n{ch_cfg}[[models]]\n{tail}");
+    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{scoped_b}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n[upstream]\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n{ch_cfg}[[models]]\n{tail}");
     let cfg = TempFile::write("boot", &body);
     let mut cmd = Command::new(EXE);
     cmd.arg(&cfg.0);
@@ -588,7 +586,6 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
         drop(Command::new("kill").args(["-TERM", &p2]).status());
         assert_eq!(wait_exit(&mut child2).await.code(), Some(0));
     }
-    let _ = std::fs::remove_dir_all(cfg.0.with_file_name(format!("spool-{pid}")));
     let dq = AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {si}, {sb} CASCADE"));
     sqlx::query(dq).execute(&mut c).await?;
     c.close().await?;
@@ -602,7 +599,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
 fn channel_upstream_config_validates_and_redacts_keys() -> Result<(), Box<dyn std::error::Error>> {
     let ck = secret();
     let srv = "[server]\nlisten = \"127.0.0.1:0\"\n";
-    let db = "[database]\nurl = \"postgres://u:p@127.0.0.1:1/db\"\nidentity_url = \"postgres://u:p@127.0.0.1:1/id\"\npending_settlements_dir = \"spool\"\n";
+    let db = "[database]\nurl = \"postgres://u:p@127.0.0.1:1/db\"\nidentity_url = \"postgres://u:p@127.0.0.1:1/id\"\n";
     let up = "[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-def\"\n";
     let md = "[[models]]\nid = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
     let ch = format!(

@@ -522,6 +522,9 @@ raw_item! {
     type BatchJobs = (Vec<(PendingKey, Money, SpoolRx<io::Result<()>>)>, Vec<Alert>, bool);
     fn prep_batch(st: &Arc<Mutex<PendingState>>, only: Option<&PendingKey>, is_rm: bool, notify: Option<&UTx>) -> Option<BatchJobs> { let mut g = st.lock().unwrap_or_else(PoisonError::into_inner); if matches!(g.2 .0, SpoolHandle::None) { return None; } else if matches!(g.2 .0, SpoolHandle::Open(_)) { if let Some(tx) = notify { g.2 .1 = Some(tx.clone()); } } let (mut jobs, mut failed, mut alerts) = (Vec::new(), Vec::new(), Vec::new()); let mut push = |k: &PendingKey, amt: Money, e: Option<SpoolEntry>| { if let SpoolHandle::Open(w) = &g.2 .0 { if let Some(rx) = enqueue_op(st, w, k, amt, e) { return jobs.push((k.clone(), amt, rx)); } } failed.push((k.clone(), amt)); }; if is_rm { for (k, &m) in &g.2 .3 { push(k, m, None); } } else if let Some(k) = only { if let Some((m, b)) = g.0.get(k) { push(k, *m, Some(SpoolEntry::from_parts(k, *m, b))); } } else { for (k, (m, b)) in &g.0 { push(k, *m, Some(SpoolEntry::from_parts(k, *m, b))); } } let closed = !failed.is_empty(); let _ = fail_batch(&mut g, failed, is_rm, notify, &mut alerts, None); Some((jobs, alerts, closed)) }
     fn prep_import(st: &Arc<Mutex<PendingState>>, active: &ActiveHolds) -> Option<SpoolRx<()>> { let g = st.lock().unwrap_or_else(PoisonError::into_inner); let SpoolHandle::Open(w) = &g.2 .0 else { return None; }; let (st2, act2, epoch) = (Arc::clone(st), active.clone(), g.2 .4); w.run(move |d| { if let Ok(entries) = read_spool_entries(d, false) { let mut g = st2.lock().unwrap_or_else(PoisonError::into_inner); if g.2 .4 == epoch { let tombs = g.2 .3.clone(); load_into(&mut g.0, &tombs, &act2, entries); } } }) }
+    const SPOOL_PERSIST_WAIT: Duration = Duration::from_millis(500);
+    async fn spool_step<F: Future>(f: F) -> Option<F::Output> { tokio::time::timeout(SPOOL_PERSIST_WAIT, f).await.ok() }
+    fn mark_spool_timeout(st: &Mutex<PendingState>, key: Option<&PendingKey>) { let mut g = st.lock().unwrap_or_else(PoisonError::into_inner); let ks: Vec<_> = match key { Some(k) => g.0.contains_key(k).then(|| k.clone()).into_iter().collect(), None => g.0.keys().cloned().collect() }; for k in ks { g.2 .2.entry(k).or_insert_with(|| String::from("spool_failed:timed out")); } }
     fn is_spool_unhealthy(st: &Mutex<PendingState>) -> bool { let g = st.lock().unwrap_or_else(PoisonError::into_inner); g.0.keys().any(|k| g.2 .2.contains_key(k)) || match &g.2 .0 { SpoolHandle::None => false, SpoolHandle::Open(w) => w.exited.borrow().is_some(), SpoolHandle::Closing(_, _) => true } }
     fn proto_err(msg: &str) -> WalletError<PostgresError> { WalletError::Storage(PostgresError::Database(Box::new(sqlx::Error::Protocol(msg.to_owned())))) }
     type FinPrep = (Option<SpoolRx<io::Result<()>>>, Money, Vec<Alert>, UOpt);
@@ -626,6 +629,11 @@ impl PendingSettlements {
     ) -> io::Result<()> {
         self.run_spool_batch(only, false, notify).await
     }
+    async fn persist_bounded(&self, key: Option<&PendingKey>, notify: Option<&UTx>) {
+        if spool_step(self.persist_spool(key, notify)).await.is_none() {
+            mark_spool_timeout(&self.0, key);
+        }
+    }
     async fn retry_tombstones(&self, notify: Option<&UTx>) {
         let _ = self.run_spool_batch(None, true, notify).await;
     }
@@ -715,12 +723,12 @@ impl PendingSettlements {
         lease: Option<&LeaseGuard>,
         notify: Option<&UTx>,
     ) {
-        self.retry_tombstones(notify).await;
+        let _ = spool_step(self.retry_tombstones(notify)).await;
         if lease.is_some_and(|lg| !lg.is_valid()) {
-            let _ = self.persist_spool(None, notify).await;
+            self.persist_bounded(None, notify).await;
             return;
         }
-        self.import_spool(active).await;
+        let _ = spool_step(self.import_spool(active)).await;
         let snap: Vec<_> = self
             .lock()
             .0
@@ -729,20 +737,24 @@ impl PendingSettlements {
             .collect();
         for (key, (amt, basis)) in snap {
             if lease.is_some_and(|lg| !lg.is_valid()) {
-                let _ = self.persist_spool(None, notify).await;
+                self.persist_bounded(None, notify).await;
                 return;
             }
             let res = wallet
                 .record_hold_settlement(&key.0, &key.1, &key.2, amt, &basis)
                 .await;
             match res {
-                Ok(_) => drop(self.finish_entry(active, &key, None, notify).await),
-                Err(WalletError::Storage(_)) => drop(self.persist_spool(Some(&key), notify).await),
+                Ok(ctx) => {
+                    let _ = spool_step(self.finish_entry(active, &key, None, notify)).await;
+                    if lease.is_none_or(LeaseGuard::is_valid) {
+                        let a = ctx.resolved_amount.unwrap_or(amt);
+                        let _ = wallet.settle(&key.0, &key.1, &key.2, a, &ctx.basis).await;
+                    }
+                }
+                Err(WalletError::Storage(_)) => self.persist_bounded(Some(&key), notify).await,
                 Err(WalletError::Rejected(rej)) => {
-                    drop(
-                        self.finish_entry(active, &key, Some((amt, rej)), notify)
-                            .await,
-                    );
+                    let _ =
+                        spool_step(self.finish_entry(active, &key, Some((amt, rej)), notify)).await;
                 }
             }
         }
@@ -852,19 +864,16 @@ impl Wallet for PersistingWallet {
     ) -> PgWOut<()> {
         let key = (a.clone(), r.clone(), h.clone());
         let (ca, cb) = self.3.record(&self.2, key.clone(), (amt, b.clone()));
-        let _ = self.3.persist_spool(Some(&key), None).await;
+        self.3.persist_bounded(Some(&key), None).await;
         self.check_lease()?;
         let committed = match self.1.record_hold_settlement(a, r, h, ca, &cb).await {
             Ok(ctx) => {
-                let _ = self.3.finish_entry(&self.2, &key, None, None).await;
+                let _ = spool_step(self.3.finish_entry(&self.2, &key, None, None)).await;
                 ctx
             }
             Err(WalletError::Storage(err)) => return Err(WalletError::Storage(err)),
             Err(WalletError::Rejected(rej)) => {
-                let _ = self
-                    .3
-                    .finish_entry(&self.2, &key, Some((ca, rej)), None)
-                    .await;
+                let _ = spool_step(self.3.finish_entry(&self.2, &key, Some((ca, rej)), None)).await;
                 return Err(WalletError::Rejected(rej));
             }
         };
@@ -1437,7 +1446,7 @@ mod tests {
             let (tw, account, key, usd) = (TrackedWallet::new(Arc::clone(&raw), holds.clone()), AccountId("a".into()), KeyId("k".into()), |m| Money { currency: Currency::Usd, minor_units: m }); raw.open_account(&account, Currency::Usd).await.unwrap(); assert!(raw.credit(&account, &CreditId("c-at".into()), usd(20)).await.is_ok()); let ([r1, r2], blk, late) = (["r-ab", "r-cl"].map(|s| RequestId(s.into())), tasks.clone(), Arc::new(AtomicBool::new(false))); let lf = Arc::clone(&late); scope_active_hold(async { assert!(tw.hold(&account, &r1, &key, None, usd(10)).await.is_ok() && holds.contains(&account, &r1)); tasks.spawn(async move { blk.sleep(Duration::from_secs(60)).await; }); }).await; assert!(holds.contains(&account, &r1)); tasks.abort_all(); tokio::time::timeout(Duration::from_millis(200), tasks.drain()).await.unwrap(); assert!(!holds.contains(&account, &r1));
             scope_active_hold(async { assert!(tw.hold(&account, &r2, &key, None, usd(10)).await.is_ok() && holds.contains(&account, &r2)); tasks.spawn(async move { lf.store(true, SeqCst); }); assert!(!holds.contains(&account, &r2)); }).await; tasks.drain().await; assert!(!late.load(SeqCst) && !holds.contains(&account, &r2));
             let root = std::env::temp_dir().join(format!("relay-spool-ut-{}-{}", std::process::id(), super::SPOOL_SEQ.fetch_add(1, SeqCst))); let dir = root.join("nested").join("spool"); let mut synced = Vec::new(); super::create_dir_durable_with(&dir, |p| { synced.push(p.to_path_buf()); Ok(()) }).unwrap(); assert!(synced.ends_with(&[std::env::temp_dir(), root.clone(), root.join("nested"), dir.clone()])); synced.clear(); super::create_dir_durable_with(&dir, |p| { synced.push(p.to_path_buf()); Ok(()) }).unwrap(); assert!(synced.ends_with(&[std::env::temp_dir(), root.clone(), root.join("nested"), dir.clone()]) && super::create_dir_durable_with(&dir, |_| Err(std::io::Error::other("sync"))).is_err());
-            let ((a1, a2), p1) = ((ActiveHolds::default(), ActiveHolds::default()), PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap()); assert_eq!(PendingSettlements::open_with_attempts(dir.clone(), &a2, 2).unwrap_err().kind(), std::io::ErrorKind::WouldBlock); let mk_b = |cur, cust| { let m = Money { currency: cur, minor_units: 3 }; let tp = TokenPrices { input: m, cached_input: m, output: m }; PricingBasis { channel: ChannelId("ch".into()), model: ModelId("m".into()), price: SellingPriceVersionId("v1".into()), cost: tp, selling: tp, customer: cust, at: UnixMillis(9) } }; let cases = [((AccountId("a1".into()), RequestId("r1".into()), HoldId("h1".into())), usd(7), mk_b(Currency::Usd, CustomerType::Cheapest)), ((AccountId("a2".into()), RequestId("r2".into()), HoldId("h2".into())), Money { currency: Currency::Cny, minor_units: 11 }, mk_b(Currency::Cny, CustomerType::Quality)), ((AccountId("a3".into()), RequestId("r3".into()), HoldId("h3".into())), usd(13), mk_b(Currency::Usd, CustomerType::Stable))]; for (k, m, b) in &cases { p1.record(&a1, k.clone(), (*m, b.clone())); assert!(p1.persist_spool(Some(k), None).await.is_ok()); } assert!(p1.drain_spool_until(tokio::time::Instant::now() + Duration::from_secs(2)).await.is_ok() && p1.wait_spool_exit_until(tokio::time::Instant::now() + Duration::from_secs(1)).await.is_ok() && p1.persist_spool(Some(&cases[0].0), None).await.is_err());
+            let ((a1, a2), p1) = ((ActiveHolds::default(), ActiveHolds::default()), PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap()); assert_eq!(PendingSettlements::open_with_attempts(dir.clone(), &a2, 2).unwrap_err().kind(), std::io::ErrorKind::WouldBlock); let mk_b = |cur, cust| { let m = Money { currency: cur, minor_units: 3 }; let tp = TokenPrices { input: m, cached_input: m, output: m }; PricingBasis { channel: ChannelId("ch".into()), model: ModelId("m".into()), price: SellingPriceVersionId("v1".into()), cost: tp, selling: tp, customer: cust, at: UnixMillis(9) } }; let cases = [((AccountId("a1".into()), RequestId("r1".into()), HoldId("h1".into())), usd(7), mk_b(Currency::Usd, CustomerType::Cheapest)), ((AccountId("a2".into()), RequestId("r2".into()), HoldId("h2".into())), Money { currency: Currency::Cny, minor_units: 11 }, mk_b(Currency::Cny, CustomerType::Quality)), ((AccountId("a3".into()), RequestId("r3".into()), HoldId("h3".into())), usd(13), mk_b(Currency::Usd, CustomerType::Stable))]; for (k, m, b) in &cases { p1.record(&a1, k.clone(), (*m, b.clone())); p1.persist_bounded(Some(k), None).await; assert!(!super::is_spool_unhealthy(&p1.0)); } assert!(p1.drain_spool_until(tokio::time::Instant::now() + Duration::from_secs(2)).await.is_ok() && p1.wait_spool_exit_until(tokio::time::Instant::now() + Duration::from_secs(1)).await.is_ok() && p1.persist_spool(Some(&cases[0].0), None).await.is_err());
             std::fs::write(dir.join("ignore.tmp"), b"not-json").unwrap(); let p2 = PendingSettlements::open(dir.clone(), &a2).unwrap(); assert_eq!(p2.len(), 3); for (k, m, b) in &cases { assert!(a2.contains(&k.0, &k.1) && p2.lock().0.get(k) == Some(&(*m, b.clone()))); let _ = p2.finish_entry(&a2, k, None, None).await; assert!(!a2.contains(&k.0, &k.1)); } assert!(p2.drain_spool(Duration::from_secs(2)).await.is_ok() && p2.is_empty()); let p3 = PendingSettlements::open(dir.clone(), &a2).unwrap(); assert!(p3.is_empty());
             let (k0, m0, b0) = &cases[0]; let fp0 = super::spool_file(&dir, k0); super::write_spool_file(&fp0, &super::SpoolEntry::from_parts(k0, *m0, b0)).unwrap(); p3.import_spool(&a2).await; assert!(p3.len() == 1 && a2.contains(&k0.0, &k0.1) && super::remove_spool_file(&dir.join("nope.json")).is_ok() && (!cfg!(unix) || super::remove_spool_file(&dir.join("missing/nope.json")).is_err()) && super::remove_spool_file(&dir).is_err() && (!cfg!(unix) || super::sync_dir(&dir.join("missing")).is_err())); let (ntx, mut nrx) = tokio::sync::mpsc::unbounded_channel(); std::fs::remove_file(&fp0).unwrap(); std::fs::create_dir(&fp0).unwrap(); std::fs::write(fp0.join("x"), b"1").unwrap(); let _ = p3.finish_entry(&a2, k0, None, Some(&ntx)).await; assert!(nrx.try_recv().unwrap().reason.starts_with("spool_remove_failed:") && p3.unflushed().iter().any(|u| u.reason.starts_with("spool_remove_failed:"))); p3.import_spool(&a2).await; assert!(p3.is_empty()); std::fs::remove_dir_all(&fp0).unwrap(); p3.retry_tombstones(Some(&ntx)).await; assert_eq!(p3.unflushed().len(), 0);
             let _ = std::fs::remove_dir_all(&dir); std::fs::write(&dir, b"file-blocks-dir").unwrap(); p3.record(&a2, k0.clone(), (*m0, b0.clone())); let p3c = p3.clone(); let k0c = k0.clone(); let ntxc = ntx.clone(); let ab = tokio::spawn(async move { let _ = p3c.persist_spool(Some(&k0c), Some(&ntxc)).await; }); tokio::task::yield_now().await; ab.abort(); let _ = ab.await; assert!(p3.drain_spool(Duration::from_secs(2)).await.is_err() && p3.drain_spool_until(tokio::time::Instant::now() + Duration::from_secs(1)).await.is_err() && p3.wait_spool_exit_until(tokio::time::Instant::now() + Duration::from_secs(1)).await.is_err() && nrx.try_recv().unwrap().reason.starts_with("spool_failed:") && p3.unflushed()[0].reason.starts_with("spool_failed:")); let lazy = sqlx::PgPool::connect_lazy("postgres://u:p@127.0.0.1:1/db").unwrap(); let pw_bad = super::PersistingWallet::new(Arc::new(billing_postgres::PostgresWallet::new(lazy, crate::billing::SystemClock)), a2.clone(), p3.clone()); assert!(super::is_spool_unhealthy(&p3.0) && !super::is_spool_unhealthy(&PendingSettlements::default().0) && format!("{:?}", pw_bad.hold(&account, &r1, &key, None, usd(1)).await.unwrap_err()).contains("pending settlement spool unavailable")); let _ = std::fs::remove_file(&dir); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _; std::fs::create_dir_all(&dir).unwrap(); std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1700)).unwrap(); assert_eq!(PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied); let _ = std::fs::remove_dir_all(&dir); } super::create_dir_durable(&dir).unwrap();

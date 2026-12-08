@@ -39,7 +39,8 @@ pub mod pricing;
 pub struct DatabaseConfig {
     url: String,
     identity_url: String,
-    pending_settlements_dir: PathBuf,
+    #[serde(default)]
+    pending_settlements_dir: Option<PathBuf>,
 }
 impl fmt::Debug for DatabaseConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -57,10 +58,10 @@ impl DatabaseConfig {
     pub fn identity_url(&self) -> &str {
         &self.identity_url
     }
-    /// 返回跨重启保留的待补结结算记录持久化目录（相对路径按配置文件所在目录解析）。
+    /// 返回跨重启保留的待补结结算记录持久化目录（相对路径按配置文件所在目录解析；未配置时运行时回退到持久状态目录）。
     #[must_use]
-    pub fn pending_settlements_dir(&self) -> &Path {
-        &self.pending_settlements_dir
+    pub fn pending_settlements_dir(&self) -> Option<&Path> {
+        self.pending_settlements_dir.as_deref()
     }
 }
 /// 单个固定上游 HTTP 目标与鉴权密钥配置。`Debug` 脱敏，不输出密钥。
@@ -258,9 +259,13 @@ impl Config {
             (Some(mut d), Some(u), ch, m)
                 if !d.url.trim().is_empty()
                     && !d.identity_url.trim().is_empty()
-                    && !d.pending_settlements_dir.as_os_str().is_empty() =>
+                    && d.pending_settlements_dir
+                        .as_deref()
+                        .is_none_or(|p| !p.as_os_str().is_empty()) =>
             {
-                d.pending_settlements_dir = admin::resolve(path, &d.pending_settlements_dir);
+                if let Some(dir) = d.pending_settlements_dir.as_ref() {
+                    d.pending_settlements_dir = Some(admin::resolve(path, dir));
+                }
                 u.client().map_err(|_| pe())?;
                 u.channels_client(&ch).map_err(|_| pe())?;
                 OpenAiChat::new(m.iter().map(ModelConfig::limit)).map_err(|_| pe())?;
@@ -507,12 +512,17 @@ mod tests {
         let loaded = super::Config::load(&cfg_p).unwrap();
         assert_eq!(
             loaded.database().unwrap().pending_settlements_dir(),
-            std::env::temp_dir().join("spool").as_path()
+            Some(std::env::temp_dir().join("spool").as_path())
         );
         std::fs::write(&cfg_p, mk_cfg("pending_settlements_dir = \"\"\n")).unwrap();
         assert!(super::Config::load(&cfg_p).is_err());
         std::fs::write(&cfg_p, mk_cfg("")).unwrap();
-        assert!(super::Config::load(&cfg_p).is_err());
+        assert!(super::Config::load(&cfg_p)
+            .unwrap()
+            .database()
+            .unwrap()
+            .pending_settlements_dir()
+            .is_none());
         let _ = std::fs::remove_file(&cfg_p);
     }
 }

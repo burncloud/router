@@ -96,6 +96,7 @@ main_h! {
     fn shutdown_deadline(stop_at: Option<std::time::Instant>, saw_loss: bool) -> tokio::time::Instant { let now = tokio::time::Instant::now(); let end = stop_at.map_or(now, tokio::time::Instant::from_std) + SHUTDOWN_DRAIN; if saw_loss { end.min(now + LEASE_LOSS_DRAIN) } else { end } }
     async fn finish_bg(BgTasks(stop_tx, scan, fl_tx, flush, rep_t): BgTasks, pend: &PendingSettlements, rep: &StderrReport, (l_tx, mut lock_task): LockPair, dl: tokio::time::Instant) -> (Result<(), MainError>, LockRes) { let mut l_tx = Some(l_tx); let _ = (stop_tx.send(()), stop_task(scan, LEASE_LOSS_DRAIN, dl).await, fl_tx.send(())); let rem = stop_task(flush, FLUSH_JOIN_LIMIT, dl).await.unwrap_or_else(|| pend.unflushed()); report_remaining(rep, &rem); let raw = pend.drain_spool_until(dl.min(tokio::time::Instant::now() + LEASE_LOSS_DRAIN)).await; if let Err(ref err) = raw { settle_fault(rep, None, None, format!("spool_drain_failed:{err}")); if matches!(err.kind(), io::ErrorKind::TimedOut) { let _ = l_tx.take().map(|tx| tx.send(())); if let Err(e2) = pend.wait_spool_exit_until(dl).await { settle_fault(rep, None, None, format!("spool_drain_failed:{e2}")); } } } let _ = stop_task(rep_t, LEASE_LOSS_DRAIN, dl).await; if let Some(tx) = l_tx { let _ = tx.send(()); } let lres = if let Ok(joined) = tokio::time::timeout_at(dl, &mut lock_task).await { joined.map_err(|e| ie(io::Error::other(e))) } else { lock_task.abort(); Err(ie(io::Error::new(io::ErrorKind::TimedOut, "lease timeout"))) }; (raw.map_err(ie), lres) }
     fn emit_unflushed<R: Report>(rep: &R, item: &UnflushedSettlement) { let (h, m, r) = (&item.hold.0, item.amount.minor_units, &item.reason); settle_fault(rep, Some(item.request.clone()), Some(item.account.clone()), format!("unflushed_settlement:{h}:{m}:{r}")); }
+    fn default_spool_base() -> io::Result<std::path::PathBuf> { let non_empty = |k| env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from); #[cfg(windows)] let base = non_empty("LOCALAPPDATA").map(|d| d.join("burncloud-relay").join("pending-settlements")); #[cfg(not(windows))] let base = non_empty("XDG_STATE_HOME").map(|d| d.join("burncloud-relay").join("pending-settlements")).or_else(|| non_empty("HOME").map(|d| d.join(".burncloud-relay").join("pending-settlements"))); base.ok_or_else(|| io::Error::other("missing persistent state dir")) }
     fn report_remaining<R: Report>(rep: &R, items: &[UnflushedSettlement]) { for item in items.iter().filter(|u| u.reason == "storage_unavailable" || u.reason.starts_with("spool_failed:") || u.reason.starts_with("spool_remove_failed:")) { emit_unflushed(rep, item); } }
 }
 async fn listen(config: Config, stop_at: StopAt) -> Result<(), MainError> {
@@ -141,7 +142,11 @@ async fn listen_init(
         );
         let fenced = lock.connect_wallet().await.map_err(ie)?;
         let (active, wl) = (billing::ActiveHolds::default(), fenced.wallet());
-        let spool = db.pending_settlements_dir().join(lock.spool_tag());
+        let base = match db.pending_settlements_dir() {
+            Some(d) => d.to_path_buf(),
+            None => default_spool_base().map_err(ie)?,
+        };
+        let spool = base.join(lock.spool_tag());
         let act_c = active.clone();
         let pending = tokio::task::spawn_blocking(move || PendingSettlements::open(spool, &act_c))
             .await
