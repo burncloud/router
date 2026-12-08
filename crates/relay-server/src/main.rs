@@ -59,8 +59,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
             .map_err(ie)?
             .ok_or_else(|| ie(io::Error::other("billing instance lease already held")))?;
         let fenced = lock.connect_wallet().await.map_err(ie)?;
-        let active = billing::ActiveHolds::default();
-        let wl = fenced.wallet();
+        let (active, wl) = (billing::ActiveHolds::default(), fenced.wallet());
         let w2 = Arc::clone(&wl);
         let (ks, ct) = identity::connect_with_customers(db.identity_url(), w2)
             .await
@@ -79,9 +78,11 @@ async fn listen(config: Config) -> Result<(), MainError> {
             .with_customer_types(ct)
             .with_fenced_holds(&fenced, active.clone());
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let (clk, iv) = (
+            billing::SystemClock,
+            billing_postgres::DEFAULT_SCAN_INTERVAL,
+        );
         let stop = async move { drop(rx.await) };
-        let clk = billing::SystemClock;
-        let iv = billing_postgres::DEFAULT_SCAN_INTERVAL;
         let scan = billing::spawn_hold_scanner(fenced, active, clk, NoLimitReport, iv, stop);
         Some((rt, RelayGateway::new(svc), lock, tx, scan))
     } else {

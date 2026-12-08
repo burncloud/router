@@ -551,9 +551,8 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let mig: bool = sqlx::query_scalar(AssertSqlSafe(mq))
         .fetch_one(&mut c)
         .await?;
-    let ttl = Duration::from_secs(5);
+    let (ttl, dup) = (Duration::from_secs(5), run(&[cfg.0.as_os_str()]));
     let busy = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl).await?;
-    let dup = run(&[cfg.0.as_os_str()]);
     let cpid = child.0.as_ref().ok_or("child")?.id().to_string();
     drop(Command::new("kill").args(["-TERM", &cpid]).status());
     let st = wait_exit(&mut child).await;
@@ -564,16 +563,14 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
         use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
         let clk = billing_memory::ManualClock::new(UnixMillis(1_000));
         let wl = lock.connect_wallet_with_clock(clk).await?.wallet();
-        let acc = AccountId("b".into());
-        let (key, req) = (KeyId("k".into()), RequestId("e".into()));
+        let (acc, key) = (AccountId("b".into()), KeyId("k".into()));
+        let (req, cid) = (RequestId("e".into()), CreditId("c".into()));
         let amt = Money {
             currency: Currency::Usd,
             minor_units: 50,
         };
         wl.open_account(&acc, Currency::Usd).await.expect("open");
-        wl.credit(&acc, &CreditId("c".into()), amt)
-            .await
-            .expect("credit");
+        wl.credit(&acc, &cid, amt).await.expect("credit");
         let _ = wl.hold(&acc, &req, &key, None, amt).await.expect("hold");
         lock.release().await;
         let mut child2 = Reap::pipe(Command::new(EXE).arg(&cfg.0));
