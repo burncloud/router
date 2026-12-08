@@ -486,8 +486,11 @@ raw_item! {
     const SPOOL_LOCK_ATTEMPTS: u32 = 1_000;
     fn sync_dir(dir: &Path) -> io::Result<()> { #[cfg(unix)] { fs::File::open(dir)?.sync_all() } #[cfg(windows)] { use std::os::windows::fs::OpenOptionsExt as _; fs::OpenOptions::new().read(true).write(true).custom_flags(0x0200_0000).open(dir)?.sync_all() } #[cfg(all(not(unix), not(windows)))] { let _ = dir; Err(io::Error::new(io::ErrorKind::Unsupported, "directory sync unsupported")) } }
     fn open_private(path: &Path, read: bool, create_new: bool) -> io::Result<fs::File> { let mut o = fs::OpenOptions::new(); o.read(read).write(true); if create_new { o.create_new(true); } else { o.create(true).truncate(false); } #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt as _; o.mode(0o600); } o.open(path) }
-    #[cfg(unix)] fn verify_spool_dir(dir: &Path) -> io::Result<()> { use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _}; let err = |m| io::Error::new(io::ErrorKind::PermissionDenied, m); let lm = fs::symlink_metadata(dir)?; if !lm.file_type().is_dir() || lm.permissions().mode() & 0o077 != 0 { return Err(err("spool dir permissions invalid")); } let probe = dir.join(format!(".uid.{}.{}.tmp", std::process::id(), SPOOL_SEQ.fetch_add(1, Ordering::Relaxed))); let f = open_private(&probe, false, true)?; let my_uid = f.metadata()?.uid(); drop(f); let _ = fs::remove_file(&probe); let fm = fs::File::open(dir)?.metadata()?; if fm.dev() != lm.dev() || fm.ino() != lm.ino() || fm.uid() != my_uid || fm.permissions().mode() & 0o077 != 0 { return Err(err("spool dir ownership invalid")); } Ok(()) }
-    fn create_dir_durable_with(dir: &Path, mut sync: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> { #[cfg(windows)] let (created, top_parent) = { let (mut created, mut cur) = (Vec::new(), dir); while !cur.try_exists()? { created.push(cur.to_path_buf()); let Some(p) = cur.parent().filter(|q| !q.as_os_str().is_empty()) else { break; }; cur = p; } let tp = created.last().map(PathBuf::as_path).and_then(Path::parent).map(|q| if q.as_os_str().is_empty() { PathBuf::from(".") } else { q.to_path_buf() }); (created, tp) }; #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt as _; if !dir.try_exists()? { if let Some(p) = dir.parent().filter(|q| !q.as_os_str().is_empty()) { fs::create_dir_all(p)?; } match fs::DirBuilder::new().mode(0o700).create(dir) { Ok(()) => {} Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {} Err(e) => return Err(e) } } } #[cfg(not(unix))] fs::create_dir_all(dir)?; let mut dirs: Vec<&Path> = dir.ancestors().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).collect(); dirs.reverse(); for d in dirs { #[cfg(not(windows))] sync(d)?; #[cfg(windows)] if let Err(e) = sync(d) { if e.kind() == io::ErrorKind::PermissionDenied && d != dir && top_parent.as_deref() != Some(d) && !created.iter().any(|c| c.as_path() == d) { continue; } return Err(e); } } Ok(()) }
+    #[cfg(unix)] type DirPin = (PathBuf, Option<fs::File>, (u64, u64));
+    #[cfg(not(unix))] type DirPin = (PathBuf, Option<fs::File>, ());
+    #[cfg(unix)] fn pin_spool_dir(dir: PathBuf) -> io::Result<DirPin> { use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _}; let err = |m| io::Error::new(io::ErrorKind::PermissionDenied, m); for a in dir.ancestors().skip(1) { let p = if a.as_os_str().is_empty() { Path::new(".") } else { a }; let m = fs::metadata(p)?.permissions().mode(); if m & 0o002 != 0 && m & 0o1000 == 0 { return Err(err("spool ancestor writable by others")); } } let lm = fs::symlink_metadata(&dir)?; if !lm.file_type().is_dir() || lm.permissions().mode() & 0o077 != 0 { return Err(err("spool dir permissions invalid")); } let df = fs::File::open(&dir)?; let fm = df.metadata()?; if fm.dev() != lm.dev() || fm.ino() != lm.ino() || fm.permissions().mode() & 0o077 != 0 { return Err(err("spool dir changed")); } #[cfg(target_os = "linux")] let base = { use std::os::unix::io::AsRawFd as _; drop(dir); PathBuf::from(format!("/proc/self/fd/{}", df.as_raw_fd())) }; #[cfg(not(target_os = "linux"))] let base = dir; let probe = base.join(format!(".uid.{}.{}.tmp", std::process::id(), SPOOL_SEQ.fetch_add(1, Ordering::Relaxed))); let f = open_private(&probe, false, true)?; let my_uid = f.metadata()?.uid(); drop(f); let _ = fs::remove_file(&probe); if fm.uid() != my_uid { return Err(err("spool dir ownership invalid")); } Ok((base, Some(df), (fm.dev(), fm.ino()))) }
+    #[cfg(all(unix, not(target_os = "linux")))] fn check_dir_pin(dir: &Path, id: (u64, u64)) -> io::Result<()> { use std::os::unix::fs::MetadataExt as _; let m = fs::symlink_metadata(dir)?; if m.file_type().is_dir() && (m.dev(), m.ino()) == id { Ok(()) } else { Err(io::Error::new(io::ErrorKind::PermissionDenied, "spool dir changed")) } }
+    fn create_dir_durable_with(dir: &Path, mut sync: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> { #[cfg(windows)] let (created, top_parent) = { let (mut created, mut cur) = (Vec::new(), dir); while !cur.try_exists()? { created.push(cur.to_path_buf()); let Some(p) = cur.parent().filter(|q| !q.as_os_str().is_empty()) else { break; }; cur = p; } let tp = created.last().map(PathBuf::as_path).and_then(Path::parent).map(|q| if q.as_os_str().is_empty() { PathBuf::from(".") } else { q.to_path_buf() }); (created, tp) }; #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt as _; fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?; } #[cfg(not(unix))] fs::create_dir_all(dir)?; let mut dirs: Vec<&Path> = dir.ancestors().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).collect(); dirs.reverse(); for d in dirs { #[cfg(not(windows))] sync(d)?; #[cfg(windows)] if let Err(e) = sync(d) { if e.kind() == io::ErrorKind::PermissionDenied && d != dir && top_parent.as_deref() != Some(d) && !created.iter().any(|c| c.as_path() == d) { continue; } return Err(e); } } Ok(()) }
     fn create_dir_durable(dir: &Path) -> io::Result<()> { create_dir_durable_with(dir, sync_dir) }
     fn lock_spool(dir: &Path, attempts: u32) -> io::Result<fs::File> { let f = open_private(&dir.join(".spool.lock"), true, false)?; for i in 0..attempts { match f.try_lock() { Ok(()) => return Ok(f), Err(fs::TryLockError::WouldBlock) if i + 1 < attempts => std::thread::sleep(Duration::from_millis(10)), Err(fs::TryLockError::WouldBlock) => break, Err(fs::TryLockError::Error(e)) => return Err(e) } } Err(io::Error::new(io::ErrorKind::WouldBlock, "spool directory locked")) }
     fn spool_file(dir: &Path, (acc, req, hold): &PendingKey) -> PathBuf { let raw = serde_json::to_vec(&[&acc.0, &req.0, &hold.0]).unwrap_or_default(); let mut name = String::with_capacity(37); for b in &Sha256::digest(&raw)[..16] { let _ = fmt::Write::write_fmt(&mut name, format_args!("{b:02x}")); } dir.join(format!("{name}.json")) }
@@ -495,10 +498,10 @@ raw_item! {
     fn read_spool_entries(dir: &Path, strict: bool) -> io::Result<Vec<(PendingKey, PendingVal)>> { let mut out = Vec::new(); for item in fs::read_dir(dir)? { let parsed = item.and_then(|e| { let p = e.path(); if p.extension().and_then(std::ffi::OsStr::to_str) != Some("json") { return Ok(None); } let v: SpoolEntry = serde_json::from_slice(&fs::read(&p)?).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?; Ok(Some(v.into_parts())) }); match parsed { Ok(Some(v)) => out.push(v), Err(err) if strict => return Err(err), Ok(None) | Err(_) => {} } } Ok(out) }
     fn remove_spool_file(path: &Path) -> io::Result<()> { if let Err(e) = fs::remove_file(path) { if e.kind() != io::ErrorKind::NotFound { return Err(e); } } path.parent().map_or(Ok(()), sync_dir) }
     type SpoolRx<T> = tokio::sync::oneshot::Receiver<T>; type SpoolJob = Box<dyn FnOnce(&Path) + Send>; type PendingMap = HashMap<PendingKey, PendingVal>; type SpoolErrs = HashMap<PendingKey, String>; type Tombstones = HashMap<PendingKey, Money>; type Alert = (UTx, UnflushedSettlement);
-    struct ExitGuard(Option<fs::File>, tokio::sync::watch::Sender<bool>); impl Drop for ExitGuard { fn drop(&mut self) { drop(self.0.take()); let _ = self.1.send(true); } }
+    struct ExitGuard(Option<fs::File>, Option<fs::File>, tokio::sync::watch::Sender<bool>); impl Drop for ExitGuard { fn drop(&mut self) { drop((self.0.take(), self.1.take())); let _ = self.2.send(true); } }
     struct SpoolWorker { tx: std::sync::mpsc::Sender<SpoolJob>, exited: tokio::sync::watch::Receiver<bool> }
     impl SpoolWorker {
-        fn start(dir: PathBuf, lock: fs::File) -> io::Result<Self> { let ((tx, rx), (done_tx, exited)) = (std::sync::mpsc::channel::<SpoolJob>(), tokio::sync::watch::channel(false)); std::thread::Builder::new().name(String::from("relay-spool")).spawn(move || { let _g = ExitGuard(Some(lock), done_tx); while let Ok(job) = rx.recv() { job(&dir); } })?; Ok(Self { tx, exited }) }
+        fn start((dir, df, id): DirPin, lock: fs::File) -> io::Result<Self> { let ((tx, rx), (done_tx, exited)) = (std::sync::mpsc::channel::<SpoolJob>(), tokio::sync::watch::channel(false)); std::thread::Builder::new().name(String::from("relay-spool")).spawn(move || { let _g = ExitGuard(Some(lock), df, done_tx); let _ = id; while let Ok(job) = rx.recv() { #[cfg(all(unix, not(target_os = "linux")))] if check_dir_pin(&dir, id).is_err() { break; } job(&dir); } })?; Ok(Self { tx, exited }) }
         fn run<T: Send + 'static>(&self, f: impl FnOnce(&Path) -> T + Send + 'static) -> Option<SpoolRx<T>> { let (tx, rx) = tokio::sync::oneshot::channel(); self.tx.send(Box::new(move |d| drop(tx.send(f(d))))).ok()?; Some(rx) }
     }
     #[derive(Default)] enum SpoolHandle { #[default] None, Open(SpoolWorker), Closing(tokio::sync::watch::Receiver<bool>) }
@@ -509,12 +512,14 @@ raw_item! {
     fn fail_locked(g: &mut PendingState, key: &PendingKey, amt: Money, is_rm: bool, err: &io::Error, notify: Option<&UTx>) -> Option<Alert> { if !(if is_rm { g.2 .3.contains_key(key) } else { g.0.contains_key(key) }) { return None; } let reason = format!("{}:{err}", if is_rm { "spool_remove_failed" } else { "spool_failed" }); g.2 .2.insert(key.clone(), reason.clone()); notify.cloned().or_else(|| g.2 .1.clone()).map(|tx| (tx, mk_unflushed(key, amt, reason))) }
     fn fail_batch(g: &mut PendingState, items: Vec<(PendingKey, Money)>, is_rm: bool, notify: Option<&UTx>, out: &mut Vec<Alert>) { let e = broken_spool(); for (k, amt) in items { out.extend(fail_locked(g, &k, amt, is_rm, &e, notify)); } }
     fn send_alerts(alerts: impl IntoIterator<Item = Alert>) { for (tx, u) in alerts { let _ = tx.send(u); } }
-    fn enqueue_op(st: &Arc<Mutex<PendingState>>, w: &SpoolWorker, key: &PendingKey, amt: Money, entry: Option<SpoolEntry>, notify: Option<UTx>) -> Option<SpoolRx<io::Result<()>>> { let (st2, kc, is_rm) = (Arc::clone(st), key.clone(), entry.is_none()); w.run(move |d| { let p = spool_file(d, &kc); let res = match entry { Some(e) => write_spool_file(&p, &e), None => remove_spool_file(&p) }; let alert = { let mut g = st2.lock().unwrap_or_else(PoisonError::into_inner); match &res { Ok(()) => { if is_rm && g.2 .3.remove(&kc).is_some() { g.2 .2.remove(&kc); g.2 .4 = g.2 .4.wrapping_add(1); } else if !is_rm && g.0.contains_key(&kc) { g.2 .2.remove(&kc); } None } Err(e) => fail_locked(&mut g, &kc, amt, is_rm, e, notify.as_ref()) } }; send_alerts(alert); res }) }
-    fn begin_close_st(st: &Arc<Mutex<PendingState>>) -> Option<(tokio::sync::watch::Receiver<bool>, Vec<Alert>)> { let (mut g, mut alerts) = (st.lock().unwrap_or_else(PoisonError::into_inner), Vec::new()); let exited = match std::mem::replace(&mut g.2 .0, SpoolHandle::None) { SpoolHandle::None => { g.2 .1 = None; return None; } SpoolHandle::Open(w) => { let (mut wf, mut rf) = (Vec::new(), Vec::new()); for (k, (amt, b)) in &g.0 { if enqueue_op(st, &w, k, *amt, Some(SpoolEntry::from_parts(k, *amt, b)), None).is_none() { wf.push((k.clone(), *amt)); } } for (k, &amt) in &g.2 .3 { if enqueue_op(st, &w, k, amt, None, None).is_none() { rf.push((k.clone(), amt)); } } let rx = w.exited.clone(); g.2 .0 = SpoolHandle::Closing(w.exited); fail_batch(&mut g, wf, false, None, &mut alerts); fail_batch(&mut g, rf, true, None, &mut alerts); rx } SpoolHandle::Closing(rx) => { let c = rx.clone(); g.2 .0 = SpoolHandle::Closing(rx); c } }; Some((exited, alerts)) }
+    fn enqueue_op(st: &Arc<Mutex<PendingState>>, w: &SpoolWorker, key: &PendingKey, amt: Money, entry: Option<SpoolEntry>) -> Option<SpoolRx<io::Result<()>>> { let (st2, kc, is_rm) = (Arc::clone(st), key.clone(), entry.is_none()); w.run(move |d| { let p = spool_file(d, &kc); let res = match entry { Some(e) => write_spool_file(&p, &e), None => remove_spool_file(&p) }; let alert = { let mut g = st2.lock().unwrap_or_else(PoisonError::into_inner); match &res { Ok(()) => { if is_rm && g.2 .3.remove(&kc).is_some() { g.2 .2.remove(&kc); g.2 .4 = g.2 .4.wrapping_add(1); } else if !is_rm && g.0.contains_key(&kc) { g.2 .2.remove(&kc); } None } Err(e) => fail_locked(&mut g, &kc, amt, is_rm, e, None) } }; send_alerts(alert); res }) }
+    fn begin_close_st(st: &Arc<Mutex<PendingState>>) -> Option<(tokio::sync::watch::Receiver<bool>, Vec<Alert>)> { let (mut g, mut alerts) = (st.lock().unwrap_or_else(PoisonError::into_inner), Vec::new()); let exited = match std::mem::replace(&mut g.2 .0, SpoolHandle::None) { SpoolHandle::None => { g.2 .1 = None; return None; } SpoolHandle::Open(w) => { let (mut wf, mut rf) = (Vec::new(), Vec::new()); for (k, (amt, b)) in &g.0 { if enqueue_op(st, &w, k, *amt, Some(SpoolEntry::from_parts(k, *amt, b))).is_none() { wf.push((k.clone(), *amt)); } } for (k, &amt) in &g.2 .3 { if enqueue_op(st, &w, k, amt, None).is_none() { rf.push((k.clone(), amt)); } } let rx = w.exited.clone(); g.2 .0 = SpoolHandle::Closing(w.exited); fail_batch(&mut g, wf, false, None, &mut alerts); fail_batch(&mut g, rf, true, None, &mut alerts); rx } SpoolHandle::Closing(rx) => { let c = rx.clone(); g.2 .0 = SpoolHandle::Closing(rx); c } }; Some((exited, alerts)) }
     fn finish_close_st(st: &Arc<Mutex<PendingState>>, broken: bool) -> io::Result<()> { let mut g = st.lock().unwrap_or_else(PoisonError::into_inner); g.2 .1 = None; if broken { return Err(broken_spool()); } g.2 .2.values().next().cloned().map_or_else(|| (!g.2 .3.is_empty()).then(broken_spool).map_or(Ok(()), Err), |m| Err(io::Error::other(m))) }
     type BatchJobs = (Vec<(PendingKey, Money, SpoolRx<io::Result<()>>)>, Vec<Alert>, bool);
-    fn prep_batch(st: &Arc<Mutex<PendingState>>, only: Option<&PendingKey>, is_rm: bool, notify: Option<&UTx>) -> Option<BatchJobs> { let mut g = st.lock().unwrap_or_else(PoisonError::into_inner); if matches!(g.2 .0, SpoolHandle::None) { return None; } let (mut jobs, mut failed, mut alerts) = (Vec::new(), Vec::new(), Vec::new()); let mut push = |k: &PendingKey, amt: Money, e: Option<SpoolEntry>| { if let SpoolHandle::Open(w) = &g.2 .0 { if let Some(rx) = enqueue_op(st, w, k, amt, e, notify.cloned()) { return jobs.push((k.clone(), amt, rx)); } } failed.push((k.clone(), amt)); }; if is_rm { for (k, &m) in &g.2 .3 { push(k, m, None); } } else if let Some(k) = only { if let Some((m, b)) = g.0.get(k) { push(k, *m, Some(SpoolEntry::from_parts(k, *m, b))); } } else { for (k, (m, b)) in &g.0 { push(k, *m, Some(SpoolEntry::from_parts(k, *m, b))); } } let closed = !failed.is_empty(); fail_batch(&mut g, failed, is_rm, notify, &mut alerts); Some((jobs, alerts, closed)) }
+    fn prep_batch(st: &Arc<Mutex<PendingState>>, only: Option<&PendingKey>, is_rm: bool, notify: Option<&UTx>) -> Option<BatchJobs> { let mut g = st.lock().unwrap_or_else(PoisonError::into_inner); if matches!(g.2 .0, SpoolHandle::None) { return None; } else if matches!(g.2 .0, SpoolHandle::Open(_)) { if let Some(tx) = notify { g.2 .1 = Some(tx.clone()); } } let (mut jobs, mut failed, mut alerts) = (Vec::new(), Vec::new(), Vec::new()); let mut push = |k: &PendingKey, amt: Money, e: Option<SpoolEntry>| { if let SpoolHandle::Open(w) = &g.2 .0 { if let Some(rx) = enqueue_op(st, w, k, amt, e) { return jobs.push((k.clone(), amt, rx)); } } failed.push((k.clone(), amt)); }; if is_rm { for (k, &m) in &g.2 .3 { push(k, m, None); } } else if let Some(k) = only { if let Some((m, b)) = g.0.get(k) { push(k, *m, Some(SpoolEntry::from_parts(k, *m, b))); } } else { for (k, (m, b)) in &g.0 { push(k, *m, Some(SpoolEntry::from_parts(k, *m, b))); } } let closed = !failed.is_empty(); fail_batch(&mut g, failed, is_rm, notify, &mut alerts); Some((jobs, alerts, closed)) }
     fn prep_import(st: &Arc<Mutex<PendingState>>, active: &ActiveHolds) -> Option<SpoolRx<()>> { let g = st.lock().unwrap_or_else(PoisonError::into_inner); let SpoolHandle::Open(w) = &g.2 .0 else { return None; }; let (st2, act2, epoch) = (Arc::clone(st), active.clone(), g.2 .4); w.run(move |d| { if let Ok(entries) = read_spool_entries(d, false) { let mut g = st2.lock().unwrap_or_else(PoisonError::into_inner); if g.2 .4 == epoch { let tombs = g.2 .3.clone(); load_into(&mut g.0, &tombs, &act2, entries); } } }) }
+    type FinPrep = (Option<SpoolRx<io::Result<()>>>, Money, Vec<Alert>, UOpt);
+    fn prep_finish(st: &Arc<Mutex<PendingState>>, active: &ActiveHolds, key: &PendingKey, rejected: Option<(Money, BillingRejection)>, notify: Option<&UTx>) -> Option<FinPrep> { let mut g = st.lock().unwrap_or_else(PoisonError::into_inner); let (amt, _) = g.0.remove(key)?; g.2 .4 = g.2 .4.wrapping_add(1); g.2 .2.remove(key); active.remove(&key.0, &key.1); let mut alerts = Vec::new(); let out = rejected.filter(|(_, r)| !matches!(r, BillingRejection::AlreadySettled)).map(|(m, rej)| { let item = mk_unflushed(key, m, format!("{rej:?}")); push_bounded(&mut g.1, item.clone(), MAX_REJECTED_HISTORY); if let Some(tx) = notify.cloned().or_else(|| g.2 .1.clone()) { alerts.push((tx, item.clone())); } item }); let rx = if matches!(g.2 .0, SpoolHandle::None) { None } else { g.2 .3.insert(key.clone(), amt); if matches!(g.2 .0, SpoolHandle::Open(_)) { if let Some(tx) = notify { g.2 .1 = Some(tx.clone()); } } let rx = match &g.2 .0 { SpoolHandle::Open(w) => enqueue_op(st, w, key, amt, None), SpoolHandle::Closing(_) | SpoolHandle::None => None }; if rx.is_none() { alerts.extend(fail_locked(&mut g, key, amt, true, &broken_spool(), notify)); } rx }; Some((rx, amt, alerts, out)) }
 }
 /// 停机时未能落库或被永久拒绝的单笔已知结算摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -544,11 +549,13 @@ impl PendingSettlements {
     fn open_with_attempts(dir: PathBuf, active: &ActiveHolds, attempts: u32) -> io::Result<Self> {
         create_dir_durable(&dir)?;
         #[cfg(unix)]
-        verify_spool_dir(&dir)?;
-        let lock = lock_spool(&dir, attempts)?;
-        let entries = read_spool_entries(&dir, true)?;
+        let pin = pin_spool_dir(dir)?;
+        #[cfg(not(unix))]
+        let pin = (dir, None, ());
+        let lock = lock_spool(&pin.0, attempts)?;
+        let entries = read_spool_entries(&pin.0, true)?;
         let mut st = PendingState::default();
-        st.2 .0 = SpoolHandle::Open(SpoolWorker::start(dir, lock)?);
+        st.2 .0 = SpoolHandle::Open(SpoolWorker::start(pin, lock)?);
         load_into(&mut st.0, &st.2 .3, active, entries);
         Ok(Self(Arc::new(Mutex::new(st))))
     }
@@ -654,40 +661,8 @@ impl PendingSettlements {
         rejected: Option<(Money, BillingRejection)>,
         notify: Option<&UTx>,
     ) -> UOpt {
-        let (rx, amt, alert, out, rej_tx) = {
-            let mut g = self.lock();
-            let (amt, _) = g.0.remove(key)?;
-            g.2 .4 = g.2 .4.wrapping_add(1);
-            g.2 .2.remove(key);
-            active.remove(&key.0, &key.1);
-            let out = rejected
-                .filter(|(_, r)| !matches!(r, BillingRejection::AlreadySettled))
-                .map(|(m, rej)| {
-                    let item = mk_unflushed(key, m, format!("{rej:?}"));
-                    push_bounded(&mut g.1, item.clone(), MAX_REJECTED_HISTORY);
-                    item
-                });
-            let (rx, alert) = if matches!(g.2 .0, SpoolHandle::None) {
-                (None, None)
-            } else {
-                g.2 .3.insert(key.clone(), amt);
-                let rx = match &g.2 .0 {
-                    SpoolHandle::Open(w) => enqueue_op(&self.0, w, key, amt, None, notify.cloned()),
-                    SpoolHandle::Closing(_) | SpoolHandle::None => None,
-                };
-                let alert = rx
-                    .is_none()
-                    .then(|| fail_locked(&mut g, key, amt, true, &broken_spool(), notify))
-                    .flatten();
-                (rx, alert)
-            };
-            let rej_tx = notify.cloned().or_else(|| g.2 .1.clone());
-            (rx, amt, alert, out, rej_tx)
-        };
-        if let (Some(u), Some(tx)) = (out.as_ref(), rej_tx) {
-            let _ = tx.send(u.clone());
-        }
-        send_alerts(alert);
+        let (rx, amt, alerts, out) = prep_finish(&self.0, active, key, rejected, notify)?;
+        send_alerts(alerts);
         if let Some(r) = rx {
             if r.await.is_err() {
                 let _ = self.fail_now(key, amt, true, notify);
