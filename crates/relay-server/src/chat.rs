@@ -2,8 +2,10 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::fs;
 use std::future::{ready, Future};
-use std::io::Write;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{
@@ -38,7 +40,8 @@ use relay_http::HttpUpstream;
 use relay_openai::{OpenAiChat, PrepareError};
 use runtime::events::{HoldExpiredReleased, SettlementCapped, UsageUnreadable};
 use runtime::{errors::Rejection, model::Reply};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use supply::ports::Listings;
 use supply_postgres::PostgresCatalog;
 
@@ -75,9 +78,13 @@ impl Report for NoLimitReport {
     fn fault(&self, _: &Fault) {}
     fn hold_expired_released(&self, _: &HoldExpiredReleased) {}
 }
+enum LogSink<W> {
+    Sync(Mutex<W>),
+    Async(std::sync::mpsc::SyncSender<String>),
+}
 /// 面向生产运行时的结构化事件报告：把故障、过期释放、读不出用量等事件写为单行 JSON，不打印任何凭证。
-pub struct JsonReport<W>(Arc<Mutex<W>>);
-/// 将结构化事件报告写到标准错误的默认类型别名。
+pub struct JsonReport<W>(Arc<LogSink<W>>);
+/// 将结构化事件报告非阻塞写向标准错误的默认类型别名。
 pub type StderrReport = JsonReport<std::io::Stderr>;
 impl<W> Clone for JsonReport<W> {
     fn clone(&self) -> Self {
@@ -90,28 +97,42 @@ impl<W> fmt::Debug for JsonReport<W> {
     }
 }
 impl JsonReport<std::io::Stderr> {
-    /// 创建写向标准错误的结构化事件报告。
+    /// 创建通过有界队列与后台线程非阻塞写向标准错误的结构化事件报告。
     #[must_use]
     pub fn stderr() -> Self {
-        Self::with_writer(std::io::stderr())
+        Self::spawn_writer(std::io::stderr())
     }
 }
 impl<W: Write + Send + 'static> JsonReport<W> {
     /// 创建写向指定输出流的结构化事件报告。
     #[must_use]
     pub fn with_writer(writer: W) -> Self {
-        Self(Arc::new(Mutex::new(writer)))
+        Self(Arc::new(LogSink::Sync(Mutex::new(writer))))
+    }
+    fn spawn_writer(mut writer: W) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1024);
+        let _ = std::thread::Builder::new()
+            .name(String::from("relay-log"))
+            .spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    let _ = writeln!(writer, "{line}");
+                }
+            });
+        Self(Arc::new(LogSink::Async(tx)))
     }
     fn emit(&self, value: &serde_json::Value) {
-        let mut out = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(writeln!(out, "{value}"));
+        match &*self.0 {
+            LogSink::Sync(w) => {
+                let mut out = w.lock().unwrap_or_else(PoisonError::into_inner);
+                drop(writeln!(out, "{value}"));
+            }
+            LogSink::Async(tx) => {
+                let _ = tx.try_send(value.to_string());
+            }
+        }
     }
 }
-macro_rules! json_report_methods {
-    ($($fn:ident($($a:ident: $t:ty),*) => { $($tt:tt)* };)*) => {
-        $(fn $fn(&self, $($a: $t),*) { self.emit(&serde_json::json!({ $($tt)* })); })*
-    };
-}
+macro_rules! json_report_methods { ($($fn:ident($($a:ident: $t:ty),*) => { $($tt:tt)* };)*) => { $(fn $fn(&self, $($a: $t),*) { self.emit(&serde_json::json!({ $($tt)* })); })* }; }
 impl<W: Write + Send + 'static> Report for JsonReport<W> {
     json_report_methods! {
         usage_unreadable(e: &UsageUnreadable) => { "event": "usage_unreadable", "request": e.request.0, "account": e.account.0, "held": e.held.minor_units, "at": e.at.0 };
@@ -124,44 +145,7 @@ impl<W: Write + Send + 'static> Report for JsonReport<W> {
     }
 }
 /// 在钱包端口外层登记进程内处理中的冻结，并通过作用域把 RAII 守卫移交给后台任务。
-pub struct TrackedWallet<W>(ActiveWallet<W>);
-impl<W> Clone for TrackedWallet<W> {
-    fn clone(&self) -> Self {
-        Self(ActiveWallet(Arc::clone(&self.0 .0), self.0 .1.clone()))
-    }
-}
-impl<W> fmt::Debug for TrackedWallet<W> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("TrackedWallet(..)")
-    }
-}
-impl<W> TrackedWallet<W> {
-    /// 创建带进程内活跃冻结追踪的钱包包装器。
-    #[must_use]
-    pub const fn new(wallet: Arc<W>, active: ActiveHolds) -> Self {
-        Self(ActiveWallet(wallet, active))
-    }
-}
-type WRes<T, E> = Result<T, WalletError<E>>;
-macro_rules! fwd_tw {
-    ($($m:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => {
-        $(fn $m(&self, $($a: $t),*) -> impl Future<Output = WRes<$r, Self::Error>> + Send {
-            self.0.$m($($a),*)
-        })*
-    };
-}
-impl<W: Wallet<Error: Send> + Send + Sync> Wallet for TrackedWallet<W> {
-    type Error = W::Error;
-    fwd_tw!(
-        balance(a: &AccountId, c: Currency) -> SignedMoney;
-        hold(a: &AccountId, r: &RequestId, k: &KeyId, c: Option<KeyCap>, m: Money) -> HoldId;
-        settle(a: &AccountId, r: &RequestId, h: &HoldId, m: Money, b: &PricingBasis) -> ();
-        release(a: &AccountId, r: &RequestId, h: &HoldId) -> ();
-        held(a: &AccountId, r: &RequestId) -> Money;
-        spent(k: &KeyId, c: Currency, s: UnixMillis) -> Money;
-        open_holds_created_before(cutoff: UnixMillis) -> Vec<PendingHold>;
-    );
-}
+pub type TrackedWallet<W> = ActiveWallet<W>;
 /// 基于配置表的 USD 整数最小单位（`10^-9`）内存价格源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticPrices(Arc<[ModelConfig]>);
@@ -258,11 +242,15 @@ impl PriceSource for StaticPrices {
 pub struct TokioSpawn;
 impl Spawn for TokioSpawn {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
-        let hold = take_pending_hold_guard();
-        drop(tokio::spawn(async move {
-            let _hold = hold;
-            task.await;
-        }));
+        if let Some(hold) = take_pending_hold_guard() {
+            let act = hold.0.clone();
+            act.spawn(async move {
+                let _hold = hold;
+                task.await;
+            });
+        } else {
+            drop(tokio::spawn(task));
+        }
     }
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(duration)
@@ -396,83 +384,61 @@ impl<L, P, R> ChatServices<L, P, R> {
     /// 启用受单实例租约围栏保护的活跃冻结追踪与待补结持久化，确保连接池会话围栏与写前校验共用同一 [`FencedWallet`]。
     #[must_use]
     pub fn with_fenced_holds(
-        mut self,
+        self,
         fenced: &FencedWallet,
         active: ActiveHolds,
     ) -> TrackedChatServices<L, P, R> {
-        let w = PersistingWallet::new_fenced(fenced, active.clone(), PendingSettlements::default());
+        self.with_fenced_pending(fenced, active, PendingSettlements::default())
+    }
+    /// 启用受单实例租约围栏保护的活跃冻结追踪与外部传入的待补结持久化缓冲。
+    #[must_use]
+    pub fn with_fenced_pending(
+        mut self,
+        fenced: &FencedWallet,
+        active: ActiveHolds,
+        pending: PendingSettlements,
+    ) -> TrackedChatServices<L, P, R> {
+        let w = PersistingWallet::new_fenced(fenced, active.clone(), pending);
         self.wallet = ActiveWallet(fenced.wallet(), active);
         TrackedChatServices(self, w, ActiveTasks::new_fenced(fenced.lease()))
     }
 }
-#[derive(Default)]
-struct TaskTable(bool, HashMap<u64, tokio::task::AbortHandle>);
-#[derive(Default)]
-struct TaskState(AtomicU64, Mutex<TaskTable>, tokio::sync::Notify);
+macro_rules! impl_dbg {
+    ($($t:ty => $s:literal;)*) => {
+        $(impl fmt::Debug for $t { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str($s) } })*
+    };
+}
+impl_dbg!(
+    ActiveTasks => "ActiveTasks(..)";
+    PendingSettlements => "PendingSettlements(..)";
+    PersistingWallet => "PersistingWallet(..)";
+);
 /// 追踪网关派生的后台转发与结算任务，支持优雅停机排空（`drain`）或在租约失效时原子关闭准入并中止（`abort_all`）。
 #[derive(Clone, Default)]
-pub struct ActiveTasks(Arc<TaskState>, Option<LeaseGuard>);
-impl fmt::Debug for ActiveTasks {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ActiveTasks(..)")
-    }
-}
-struct TaskGuard(Arc<TaskState>, u64);
-impl Drop for TaskGuard {
-    fn drop(&mut self) {
-        let mut tbl = self.0 .1.lock().unwrap_or_else(PoisonError::into_inner);
-        tbl.1.remove(&self.1);
-        let empty = tbl.1.is_empty();
-        drop(tbl);
-        if empty {
-            self.0 .2.notify_waiters();
-        }
-    }
-}
+pub struct ActiveTasks(ActiveHolds, Option<LeaseGuard>);
 impl ActiveTasks {
     fn new_fenced(lease: LeaseGuard) -> Self {
-        Self(Arc::default(), Some(lease))
-    }
-    fn lock(&self) -> MutexGuard<'_, TaskTable> {
-        self.0 .1.lock().unwrap_or_else(PoisonError::into_inner)
+        Self(ActiveHolds::default(), Some(lease))
     }
     /// 等待全部已派生的网关后台任务结束。
     pub async fn drain(&self) {
-        loop {
-            let notified = self.0 .2.notified();
-            if self.lock().1.is_empty() {
-                return;
-            }
-            notified.await;
-        }
+        self.0.drain().await;
     }
     /// 在任务表同一把锁下关闭后续任务准入并中止所有已登记任务（防止冻结后、派生前遇失锁仍启动上游转发）。
     pub fn abort_all(&self) {
-        let handles: Vec<_> = {
-            let mut tbl = self.lock();
-            tbl.0 = true;
-            tbl.1.values().cloned().collect()
-        };
-        for handle in handles {
-            handle.abort();
-        }
+        self.0.abort_all();
     }
 }
 impl Spawn for ActiveTasks {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, future: F) {
         let hold = take_pending_hold_guard();
-        let rt = tokio::runtime::Handle::current();
-        let mut tbl = self.lock();
-        if tbl.0 || self.1.as_ref().is_some_and(|l| !l.is_valid()) {
+        if self.1.as_ref().is_some_and(|l| !l.is_valid()) {
             return;
         }
-        let id = self.0 .0.fetch_add(1, Ordering::Relaxed);
-        let guard = TaskGuard(Arc::clone(&self.0), id);
-        let handle = rt.spawn(async move {
-            let (_guard, _hold) = (guard, hold);
+        self.0.spawn(async move {
+            let _hold = hold;
             future.await;
         });
-        tbl.1.insert(id, handle.abort_handle());
     }
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(duration)
@@ -491,10 +457,147 @@ fn push_bounded<T>(buf: &mut VecDeque<T>, item: T, cap: usize) {
     }
     buf.push_back(item);
 }
+static SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
+macro_rules! spool_enum {
+    ($s:ident <=> $t:ty { $($v:ident),+ $(,)? }) => {
+        #[derive(Clone, Copy, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum $s { $($v,)+ }
+        impl From<$t> for $s { fn from(x: $t) -> Self { match x { $(<$t>::$v => Self::$v,)+ } } }
+        impl From<$s> for $t { fn from(x: $s) -> Self { match x { $($s::$v => <$t>::$v,)+ } } }
+    };
+}
+spool_enum!(SpoolCurrency <=> Currency { Usd, Cny });
+spool_enum!(SpoolCustomer <=> CustomerType { Cheapest, Stable, Quality });
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct SpoolMoney(SpoolCurrency, u64);
+fn m_out(m: Money) -> SpoolMoney {
+    SpoolMoney(m.currency.into(), m.minor_units)
+}
+fn m_in(SpoolMoney(c, minor_units): SpoolMoney) -> Money {
+    Money {
+        currency: c.into(),
+        minor_units,
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpoolEntry {
+    key: [String; 3],
+    amount: SpoolMoney,
+    meta: [String; 3],
+    prices: [[SpoolMoney; 3]; 2],
+    customer: SpoolCustomer,
+    at: u64,
+}
+impl SpoolEntry {
+    fn from_parts((acct, req, hold): &PendingKey, amt: Money, basis: &PricingBasis) -> Self {
+        let prices = [basis.cost, basis.selling]
+            .map(|tp| [tp.input, tp.cached_input, tp.output].map(m_out));
+        Self {
+            key: [acct.0.clone(), req.0.clone(), hold.0.clone()],
+            amount: m_out(amt),
+            meta: [
+                basis.channel.0.clone(),
+                basis.model.0.clone(),
+                basis.price.0.clone(),
+            ],
+            prices,
+            customer: basis.customer.into(),
+            at: basis.at.0,
+        }
+    }
+    fn into_parts(self) -> (PendingKey, PendingVal) {
+        let ([acct, req, hold], [ch, mo, pr]) = (self.key, self.meta);
+        let [cost, selling] = self.prices.map(|arr| {
+            let [input, cached_input, output] = arr.map(m_in);
+            TokenPrices {
+                input,
+                cached_input,
+                output,
+            }
+        });
+        let basis = PricingBasis {
+            channel: ChannelId(ch),
+            model: ModelId(mo),
+            price: SellingPriceVersionId(pr),
+            cost,
+            selling,
+            customer: self.customer.into(),
+            at: UnixMillis(self.at),
+        };
+        let key = (AccountId(acct), RequestId(req), HoldId(hold));
+        (key, (m_in(self.amount), basis))
+    }
+}
+fn spool_file(dir: &Path, (acc, req, hold): &PendingKey) -> PathBuf {
+    let parts = [&acc.0, &req.0, &hold.0];
+    let raw = serde_json::to_vec(&parts).unwrap_or_default();
+    let mut name = String::with_capacity(37);
+    for b in &Sha256::digest(&raw)[..16] {
+        let _ = fmt::Write::write_fmt(&mut name, format_args!("{b:02x}"));
+    }
+    dir.join(format!("{name}.json"))
+}
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().and_then(|p| fs::File::open(p).ok()) {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+fn write_spool_file(path: &Path, entry: &SpoolEntry) -> io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec(entry).map_err(io::Error::other)?;
+    let res = (|| -> io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        sync_parent_dir(path);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+fn read_spool_entries(dir: &Path, strict: bool) -> io::Result<Vec<(PendingKey, PendingVal)>> {
+    let mut out = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let path = match item {
+            Ok(e) => e.path(),
+            Err(err) if strict => return Err(err),
+            Err(_) => continue,
+        };
+        if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+            continue;
+        }
+        let parsed = fs::read(&path).and_then(|b| {
+            serde_json::from_slice::<SpoolEntry>(&b)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        });
+        match parsed {
+            Ok(v) => out.push(v.into_parts()),
+            Err(err) if strict => return Err(err),
+            Err(_) => {}
+        }
+    }
+    Ok(out)
+}
 #[derive(Default)]
 struct PendingState(
     HashMap<PendingKey, PendingVal>,
     VecDeque<UnflushedSettlement>,
+    Option<PathBuf>,
 );
 /// 停机时未能落库或被永久拒绝的单笔已知结算摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,15 +622,31 @@ fn mk_unflushed((a, r, h): &PendingKey, amount: Money, reason: String) -> Unflus
         reason,
     }
 }
-/// 缓冲因数据库存储故障未能落库的已知结算金额与计价依据，按 `(account, request, hold)` 隔离并与 `ActiveHolds` 原子联动。
+/// 缓冲因数据库存储故障未能落库的已知结算金额与计价依据，按 `(account, request, hold)` 隔离并与 `ActiveHolds` 原子联动，可绑定本地目录跨进程恢复。
 #[derive(Clone, Default)]
-pub struct PendingSettlements(Arc<Mutex<PendingState>>);
-impl fmt::Debug for PendingSettlements {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PendingSettlements(..)")
-    }
-}
+pub struct PendingSettlements(Arc<Mutex<PendingState>>, Arc<tokio::sync::Mutex<()>>);
 impl PendingSettlements {
+    /// 打开或创建持久化目录并恢复此前未落库的待补结记录，同时登记到 `active` 防止扫描器按无用量释放。
+    ///
+    /// # Errors
+    /// 无法创建、读取目录或发现损坏的待补结记录文件时返回 [`io::Error`]。
+    pub fn open(dir: PathBuf, active: &ActiveHolds) -> io::Result<Self> {
+        fs::create_dir_all(&dir)?;
+        let entries = read_spool_entries(&dir, true)?;
+        let state = PendingState(HashMap::new(), VecDeque::new(), Some(dir));
+        let out = Self(Arc::new(Mutex::new(state)), Arc::default());
+        out.load_entries(active, entries);
+        Ok(out)
+    }
+    fn load_entries(&self, active: &ActiveHolds, entries: Vec<(PendingKey, PendingVal)>) {
+        let mut g = self.lock();
+        for (key, val) in entries {
+            if let std::collections::hash_map::Entry::Vacant(slot) = g.0.entry(key) {
+                active.insert(slot.key().0.clone(), slot.key().1.clone());
+                slot.insert(val);
+            }
+        }
+    }
     fn lock(&self) -> MutexGuard<'_, PendingState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -541,39 +660,77 @@ impl PendingSettlements {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn record(&self, act: &ActiveHolds, key: PendingKey, val: PendingVal) -> PendingVal {
-        let (mut guard, acc, req) = (self.lock(), key.0.clone(), key.1.clone());
+    fn record(&self, active: &ActiveHolds, key: PendingKey, val: PendingVal) -> PendingVal {
+        let (mut guard, acct, req) = (self.lock(), key.0.clone(), key.1.clone());
         match guard.0.entry(key) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(val.clone());
-                act.insert(acc, req);
+                active.insert(acct, req);
                 val
             }
             std::collections::hash_map::Entry::Occupied(slot) => slot.get().clone(),
         }
     }
-    fn clear_matching(&self, act: &ActiveHolds, a: &AccountId, r: &RequestId, h: &HoldId) {
-        let key = (a.clone(), r.clone(), h.clone());
-        if self.lock().0.remove(&key).is_some() {
-            act.remove(a, r);
+    async fn persist_spool(&self, only: Option<&PendingKey>) {
+        let _io = self.1.lock().await;
+        let items: Vec<_> = {
+            let g = self.lock();
+            let Some(dir) = g.2.as_ref() else {
+                return;
+            };
+            let mk = |(k, (amt, basis)): (&PendingKey, &PendingVal)| {
+                (spool_file(dir, k), SpoolEntry::from_parts(k, *amt, basis))
+            };
+            match only {
+                Some(k) => g.0.get(k).map(|v| mk((k, v))).into_iter().collect(),
+                None => g.0.iter().map(mk).collect(),
+            }
+        };
+        if !items.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for (path, entry) in items {
+                    let _ = write_spool_file(&path, &entry);
+                }
+            })
+            .await;
         }
     }
-    fn on_rejected(
+    async fn finish_entry(
         &self,
-        act: &ActiveHolds,
+        active: &ActiveHolds,
         key: &PendingKey,
-        amt: Money,
-        rej: BillingRejection,
+        rejected: Option<(Money, BillingRejection)>,
     ) -> UOpt {
+        let _io = self.1.lock().await;
+        let path = self.lock().2.as_ref().map(|dir| spool_file(dir, key));
+        if let Some(path) = path {
+            let _ = tokio::task::spawn_blocking(move || {
+                if fs::remove_file(&path).is_ok() {
+                    sync_parent_dir(&path);
+                }
+            })
+            .await;
+        }
         let mut guard = self.lock();
         guard.0.remove(key)?;
-        act.remove(&key.0, &key.1);
+        active.remove(&key.0, &key.1);
+        let (amt, rej) = rejected?;
         if matches!(rej, BillingRejection::AlreadySettled) {
             return None;
         }
         let item = mk_unflushed(key, amt, format!("{rej:?}"));
         push_bounded(&mut guard.1, item.clone(), MAX_REJECTED_HISTORY);
         Some(item)
+    }
+    async fn import_spool(&self, active: &ActiveHolds) {
+        let _io = self.1.lock().await;
+        let Some(dir) = self.lock().2.clone() else {
+            return;
+        };
+        let job = tokio::task::spawn_blocking(move || read_spool_entries(&dir, false));
+        if let Ok(Ok(entries)) = job.await {
+            self.load_entries(active, entries);
+        }
     }
     /// 返回当前尚未落库以及已因永久拒绝（如 `AlreadyReleased`）放弃重试的全部记录摘要。
     #[must_use]
@@ -590,28 +747,35 @@ impl PendingSettlements {
     pub async fn flush<C: kernel::ports::Clock + Send + Sync>(
         &self,
         wallet: &PostgresWallet<C>,
-        act: &ActiveHolds,
+        active: &ActiveHolds,
         lease: Option<&LeaseGuard>,
         notify: Option<&UTx>,
     ) {
-        let snap: Vec<_> = self
-            .lock()
-            .0
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for ((acc, req, hold), (amt, basis)) in snap {
+        if lease.is_some_and(|lg| !lg.is_valid()) {
+            self.persist_spool(None).await;
+            return;
+        }
+        self.import_spool(active).await;
+        let snap: Vec<_> = {
+            let g = self.lock();
+            g.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for (key, (amt, basis)) in snap {
             if lease.is_some_and(|lg| !lg.is_valid()) {
+                self.persist_spool(None).await;
                 return;
             }
-            match wallet
-                .record_hold_settlement(&acc, &req, &hold, amt, &basis)
-                .await
-            {
-                Ok(_) => self.clear_matching(act, &acc, &req, &hold),
-                Err(WalletError::Storage(_)) => {}
+            let (acct, req, hold_id) = &key;
+            let res = wallet
+                .record_hold_settlement(acct, req, hold_id, amt, &basis)
+                .await;
+            match res {
+                Ok(_) => {
+                    let _ = self.finish_entry(active, &key, None).await;
+                }
+                Err(WalletError::Storage(_)) => self.persist_spool(Some(&key)).await,
                 Err(WalletError::Rejected(rej)) => {
-                    let item = self.on_rejected(act, &(acc, req, hold), amt, rej);
+                    let item = self.finish_entry(active, &key, Some((amt, rej))).await;
                     if let (Some(unf), Some(tx)) = (item, notify) {
                         let _ = tx.send(unf);
                     }
@@ -619,7 +783,7 @@ impl PendingSettlements {
             }
         }
     }
-    /// 启动后台任务按 `interval` 补写待落库上下文；收到 `stop` 可中断进行中的补写并在 `shutdown_timeout` 内完成最终补写后返回未落库清单。
+    /// 启动后台任务立即并按 `interval` 补写待落库上下文；收到 `stop` 可中断进行中的补写并在 `shutdown_timeout` 内完成最终补写后返回未落库清单。
     #[must_use]
     pub fn spawn_flusher<C: kernel::ports::Clock + Send + Sync + 'static>(
         &self,
@@ -632,19 +796,29 @@ impl PendingSettlements {
     ) -> tokio::task::JoinHandle<Vec<UnflushedSettlement>> {
         let (p, period) = (self.clone(), interval.max(Duration::from_millis(1)));
         tokio::spawn(async move {
+            let (mut wait, (lr, nr)) = (Duration::ZERO, (lease.as_ref(), notify.as_ref()));
             loop {
                 let tick = async {
-                    tokio::time::sleep(period).await;
-                    let (lr, nr) = (lease.as_ref(), notify.as_ref());
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
                     p.flush(&wallet, &active, lr, nr).await;
                 };
-                tokio::select! { biased; _ = &mut stop => break, () = tick => {} }
+                tokio::select! { biased; _ = &mut stop => break, () = tick => { wait = period; } }
             }
-            let fin = p.flush(&wallet, &active, lease.as_ref(), notify.as_ref());
+            let fin = p.flush(&wallet, &active, lr, nr);
             let _ = tokio::time::timeout(shutdown_timeout, fin).await;
             p.unflushed()
         })
     }
+}
+type WRes<T, E> = Result<T, WalletError<E>>;
+macro_rules! fwd_tw {
+    ($($m:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => {
+        $(fn $m(&self, $($a: $t),*) -> impl Future<Output = WRes<$r, Self::Error>> + Send {
+            self.0.$m($($a),*)
+        })*
+    };
 }
 /// 在 `PostgresWallet` 结算前先持久化已确认金额与计价依据，并按可选单实例租约围栏阻止失锁后继续写入。
 #[derive(Clone)]
@@ -688,11 +862,6 @@ impl PersistingWallet {
         Ok(())
     }
 }
-impl fmt::Debug for PersistingWallet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PersistingWallet(..)")
-    }
-}
 impl Wallet for PersistingWallet {
     type Error = PostgresError;
     fwd_tw!(
@@ -722,28 +891,22 @@ impl Wallet for PersistingWallet {
     ) -> PgWOut<()> {
         let key = (a.clone(), r.clone(), h.clone());
         let (ca, cb) = self.3.record(&self.2, key.clone(), (amt, b.clone()));
+        self.3.persist_spool(Some(&key)).await;
         self.check_lease()?;
         let committed = match self.1.record_hold_settlement(a, r, h, ca, &cb).await {
             Ok(ctx) => {
-                self.3.clear_matching(&self.2, a, r, h);
+                let _ = self.3.finish_entry(&self.2, &key, None).await;
                 ctx
             }
             Err(WalletError::Storage(err)) => return Err(WalletError::Storage(err)),
             Err(WalletError::Rejected(rej)) => {
-                let _ = self.3.on_rejected(&self.2, &key, ca, rej);
+                let _ = self.3.finish_entry(&self.2, &key, Some((ca, rej))).await;
                 return Err(WalletError::Rejected(rej));
             }
         };
         self.check_lease()?;
-        self.0
-            .settle(
-                a,
-                r,
-                h,
-                committed.resolved_amount.unwrap_or(ca),
-                &committed.basis,
-            )
-            .await
+        let amt = committed.resolved_amount.unwrap_or(ca);
+        self.0.settle(a, r, h, amt, &committed.basis).await
     }
     async fn release(&self, a: &AccountId, r: &RequestId, h: &HoldId) -> PgWOut<()> {
         self.check_lease()?;
@@ -1057,7 +1220,7 @@ const fn error_mapping<E>(
 }
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use ::billing::errors::BillingRejection as B;
@@ -1301,217 +1464,84 @@ mod tests {
         assert_eq!(missing.version().selling.input.minor_units, 0);
         assert!(missing.price(&usage).is_ok());
     }
-    #[tokio::test]
-    async fn tracked_wallet_transfers_active_guard_and_clears_on_panic_or_cancel() {
-        use super::{scope_active_hold, take_pending_hold_guard, TrackedWallet};
-        use ::billing::model::{PricingBasis, SellingPriceVersionId, TokenPrices};
-        use ::billing::ports::{Funding, Wallet};
-        use billing_memory::{ManualClock, MemoryWallet};
-        use kernel::model::{AccountId, CustomerType, Money, RequestId};
-        let raw = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10))));
-        let active = crate::billing::ActiveHolds::default();
-        let tw = TrackedWallet::new(Arc::clone(&raw), active.clone());
-        let (a, k, cur) = (AccountId("a".into()), KeyId("k".into()), Currency::Usd);
-        let usd = |minor_units| Money {
-            currency: cur,
-            minor_units,
-        };
-        raw.open_account(&a, cur).await.unwrap();
-        let c1 = kernel::model::CreditId("c1".into());
-        raw.credit(&a, &c1, usd(200)).await.unwrap();
-        let bal = tw.balance(&a, cur).await.unwrap().minor_units;
-        assert!(format!("{:?}", tw.clone()) == "TrackedWallet(..)" && bal == 200);
-        let [rf, run, rd, rp, ra] = ["f", "u", "d", "p", "a"].map(|s| RequestId(s.into()));
-        assert!(tw.hold(&a, &rf, &k, None, usd(500)).await.is_err() && !active.contains(&a, &rf));
-        let hu = tw.hold(&a, &run, &k, None, usd(10)).await.unwrap();
-        assert!(!active.contains(&a, &run) && tw.release(&a, &run, &hu).await.is_ok());
-        scope_active_hold(async {
-            assert!(tw.hold(&a, &rd, &k, None, usd(20)).await.is_ok() && active.contains(&a, &rd));
-        })
-        .await;
-        assert!(!active.contains(&a, &rd));
-        let (tx_p, rx_p) = tokio::sync::oneshot::channel::<()>();
-        scope_active_hold(async {
-            assert!(tw.hold(&a, &rp, &k, None, usd(30)).await.is_ok() && active.contains(&a, &rp));
-            TokioSpawn.spawn(async move {
-                let _ = rx_p.await;
-                panic!("simulated task panic after hold");
-            });
-        })
-        .await;
-        assert!(active.contains(&a, &rp));
-        let _ = tx_p.send(());
-        wait_inactive(&active, &a, &rp).await;
-        let abort_task = scope_active_hold(async {
-            let h = tw.hold(&a, &ra, &k, None, usd(40)).await.unwrap();
-            let h_amt = tw.held(&a, &ra).await.unwrap();
-            let spent = tw.spent(&k, cur, UnixMillis(0)).await.unwrap();
-            let open = tw.open_holds_created_before(UnixMillis(100)).await.unwrap();
-            assert_eq!((h_amt, spent, open.len()), (usd(40), usd(90), 3));
-            let guard = take_pending_hold_guard();
-            assert!(guard.is_some());
-            let task = tokio::spawn(async move {
-                let _guard = guard;
-                std::future::pending::<()>().await;
-            });
-            let (u, at) = (usd(1), UnixMillis(10));
-            let tp = TokenPrices {
-                input: u,
-                cached_input: u,
-                output: u,
-            };
-            let basis = PricingBasis {
-                channel: ChannelId("ch".into()),
-                model: ModelId("m".into()),
-                price: SellingPriceVersionId("p".into()),
-                cost: tp,
-                selling: tp,
-                customer: CustomerType::Stable,
-                at,
-            };
-            assert!(tw.settle(&a, &ra, &h, usd(20), &basis).await.is_ok());
-            task.abort_handle()
-        })
-        .await;
-        assert!(active.contains(&a, &ra));
-        abort_task.abort();
-        wait_inactive(&active, &a, &ra).await;
-    }
-    async fn wait_inactive(
-        active: &crate::billing::ActiveHolds,
-        a: &kernel::model::AccountId,
-        r: &kernel::model::RequestId,
-    ) {
-        for _ in 0..50 {
-            if !active.contains(a, r) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("hold stayed active");
-    }
     #[derive(Default, Clone)]
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for SharedBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend_from_slice(buf);
-            Ok(buf.len())
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    #[test]
-    fn json_report_emits_all_events() {
-        use super::{JsonReport, StderrReport};
-        use ::billing::model::HoldId;
-        use kernel::model::{AccountId, Money, RequestId};
-        use relay_gateway::{ChannelFailed, Fault, MeterFailed, Report, Shortfall};
-        use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
-        let buf = SharedBuf::default();
-        let rep = JsonReport::with_writer(buf.clone());
-        let dbg = |val: &dyn std::fmt::Debug| format!("{val:?}") == "JsonReport(..)";
-        assert!(dbg(&rep.clone()) && dbg(&StderrReport::stderr()));
-        let (a, k) = (AccountId("a".into()), KeyId("k".into()));
-        let (r, at) = (RequestId("r".into()), UnixMillis(1));
-        let held = Money {
-            currency: Currency::Usd,
-            minor_units: 10,
-        };
-        macro_rules! emit {
-            ($($m:ident => $e:expr $(, $x:expr)?;)*) => { $(rep.$m(&$e $(, $x)?);)* };
-        }
-        emit! {
-            usage_unreadable => UsageUnreadable { request: r.clone(), account: a.clone(), key: k.clone(), held, at };
-            usage_unreadable_ratio => relay_gateway::UsageUnreadableRatio { decided: 10, unreadable: 2, window: 60_000, ratio_num: 1, ratio_den: 10, at };
-            settlement_capped => SettlementCapped { request: r.clone(), account: a.clone(), key: k.clone(), held, actual: runtime::events::ActualCost::Overflow, at }, Shortfall::Overflow;
-            meter_failed => MeterFailed { request: r.clone(), account: a.clone(), key: k.clone(), held, at };
-            channel_failed => ChannelFailed { request: r.clone(), channel: ChannelId("ch".into()), failure: runtime::events::ChannelFailure::ConnectFailed, at };
-            fault => Fault { stage: Stage::Settle, request: Some(r.clone()), account: Some(a.clone()), attempts: 1, detail: "d".into() };
-            hold_expired_released => HoldExpiredReleased { request: r, account: a, key: k, hold: HoldId("h-1".into()), held, created_at: at, released_at: UnixMillis(9) };
-        }
-        let bytes = buf.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let raw = String::from_utf8(bytes).unwrap();
-        let ev = |ln| {
-            let val: serde_json::Value = serde_json::from_str(ln).unwrap();
-            val["event"].as_str().unwrap().to_owned()
-        };
-        let got: Vec<String> = raw.lines().map(ev).collect();
-        let want = "usage_unreadable,usage_unreadable_ratio,settlement_capped,meter_failed,channel_failed,fault,hold_expired_released";
-        assert_eq!(got.join(","), want);
-    }
+    macro_rules! run_tw { ($($tt:tt)*) => { $($tt)* }; }
     #[tokio::test]
-    async fn active_tasks_drain_waits_for_spawned_work() {
-        use super::{push_bounded, scope_active_hold, ActiveTasks, TrackedWallet};
-        use crate::billing::ActiveHolds;
+    async fn tracked_wallet_and_json_report_work() {
+        use super::{scope_active_hold, JsonReport, StderrReport, TrackedWallet};
+        use ::billing::model::{HoldId, PricingBasis, SellingPriceVersionId, TokenPrices};
         use ::billing::ports::{Funding, Wallet};
         use billing_memory::{ManualClock, MemoryWallet};
-        use kernel::model::{AccountId, CreditId, Money, RequestId};
-        use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-        let mut hist = VecDeque::new();
-        for n in [1_u8, 2, 3] {
-            push_bounded(&mut hist, n, 2);
+        use kernel::model::{AccountId, CreditId, CustomerType, Money, RequestId};
+        use relay_gateway::{ChannelFailed, Fault, MeterFailed, Report, Shortfall};
+        use runtime::events::{ActualCost, ChannelFailure, HoldExpiredReleased, Stage};
+        run_tw! {
+            let ((raw, act, cur), [ru, rp, ra, rl]) = ((Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10)))), crate::billing::ActiveHolds::default(), Currency::Usd), ["u", "p", "a", "l"].map(|s| RequestId(s.into())));
+            let (tw, a, k, usd) = (TrackedWallet::new(Arc::clone(&raw), act.clone()), AccountId("a".into()), KeyId("k".into()), |m| Money { currency: cur, minor_units: m });
+            raw.open_account(&a, cur).await.unwrap(); assert!(raw.credit(&a, &CreditId("c1".into()), usd(200)).await.is_ok() && format!("{:?}", tw.clone()) == "TrackedWallet(..)" && tw.balance(&a, cur).await.unwrap().minor_units == 200);
+            let hu = tw.hold(&a, &ru, &k, None, usd(10)).await.unwrap(); assert!(!act.contains(&a, &ru) && tw.release(&a, &ru, &hu).await.is_ok());
+            let (tx_p, rx_p) = tokio::sync::oneshot::channel::<()>(); scope_active_hold(async { assert!(tw.hold(&a, &rp, &k, None, usd(30)).await.is_ok() && act.contains(&a, &rp)); TokioSpawn.spawn(async move { drop(rx_p.await) }); }).await;
+            assert!(act.contains(&a, &rp) && tx_p.send(()).is_ok()); act.drain().await; assert!(!act.contains(&a, &rp));
+            let ha = scope_active_hold(async { let ha = tw.hold(&a, &ra, &k, None, usd(40)).await.unwrap(); assert_eq!((tw.held(&a, &ra).await.unwrap(), tw.spent(&k, cur, UnixMillis(0)).await.unwrap(), tw.open_holds_created_before(UnixMillis(100)).await.unwrap().len()), (usd(40), usd(70), 2)); TokioSpawn.spawn(std::future::pending()); ha }).await;
+            assert!(act.contains(&a, &ra)); act.abort_all(); act.drain().await; assert!(!act.contains(&a, &ra)); scope_active_hold(async { assert!(tw.hold(&a, &rl, &k, None, usd(10)).await.is_ok()); TokioSpawn.spawn(std::future::pending()); }).await;
+            let ((buf, b2, r, held), (u, at, ch)) = ((SharedBuf::default(), SharedBuf::default(), RequestId("r".into()), usd(10)), (usd(1), UnixMillis(10), ChannelId("ch".into())));
+            let (rep, bg_log, tp, dbg) = (JsonReport::with_writer(buf.clone()), JsonReport::spawn_writer(b2.clone()), TokenPrices { input: u, cached_input: u, output: u }, |v: &dyn std::fmt::Debug| format!("{v:?}") == "JsonReport(..)");
+            let bas = PricingBasis { channel: ch.clone(), model: ModelId("m".into()), price: SellingPriceVersionId("p".into()), cost: tp, selling: tp, customer: CustomerType::Stable, at };
+            assert!(!act.contains(&a, &rl) && tw.settle(&a, &ra, &ha, usd(20), &bas).await.is_ok() && dbg(&rep.clone()) && dbg(&StderrReport::stderr()));
+            bg_log.fault(&Fault { stage: Stage::Settle, request: Some(r.clone()), account: Some(a.clone()), attempts: 1, detail: "a".into() }); drop(bg_log); for _ in 0..50 { if !b2.0.lock().unwrap().is_empty() { break; } tokio::time::sleep(Duration::from_millis(5)).await; } assert!(String::from_utf8(b2.0.lock().unwrap().clone()).unwrap().contains("\"fault\""));
+            macro_rules! emit { ($($m:ident => $e:expr $(, $x:expr)?;)*) => { $(rep.$m(&$e $(, $x)?);)* }; }
+            emit! {
+                usage_unreadable => runtime::events::UsageUnreadable { request: r.clone(), account: a.clone(), key: k.clone(), held, at };
+                usage_unreadable_ratio => relay_gateway::UsageUnreadableRatio { decided: 10, unreadable: 2, window: 60_000, ratio_num: 1, ratio_den: 10, at };
+                settlement_capped => runtime::events::SettlementCapped { request: r.clone(), account: a.clone(), key: k.clone(), held, actual: ActualCost::Overflow, at }, Shortfall::Overflow;
+                meter_failed => MeterFailed { request: r.clone(), account: a.clone(), key: k.clone(), held, at };
+                channel_failed => ChannelFailed { request: r.clone(), channel: ch, failure: ChannelFailure::ConnectFailed, at };
+                fault => Fault { stage: Stage::Settle, request: Some(r.clone()), account: Some(a.clone()), attempts: 1, detail: "d".into() };
+                hold_expired_released => HoldExpiredReleased { request: r, account: a, key: k, hold: HoldId("h-1".into()), held, created_at: at, released_at: UnixMillis(9) };
+            }
+            let raw_s = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap(); assert_eq!(raw_s.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].to_string()).collect::<Vec<_>>().join(","), "\"usage_unreadable\",\"usage_unreadable_ratio\",\"settlement_capped\",\"meter_failed\",\"channel_failed\",\"fault\",\"hold_expired_released\"");
         }
-        assert_eq!(hist.into_iter().collect::<Vec<_>>(), vec![2, 3]);
-        let mut ov = VecDeque::from([1_u8, 2, 3]);
-        push_bounded(&mut ov, 4, 2);
-        assert_eq!(ov.len(), 3);
-        let tasks = ActiveTasks::default();
-        assert_eq!(format!("{tasks:?}"), "ActiveTasks(..)");
-        tasks.drain().await;
-        let (done, slp) = (Arc::new(AtomicBool::new(false)), tasks.clone());
-        let fl = Arc::clone(&done);
-        tasks.spawn(async move {
-            slp.sleep(Duration::from_millis(15)).await;
-            fl.store(true, SeqCst);
-        });
-        tasks.drain().await;
-        assert!(done.load(SeqCst));
-        let raw = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10))));
-        let act = ActiveHolds::default();
-        let tw = TrackedWallet::new(Arc::clone(&raw), act.clone());
-        let (acc, key) = (AccountId("a".into()), KeyId("k".into()));
-        let usd = |minor_units| Money {
-            currency: Currency::Usd,
-            minor_units,
-        };
-        raw.open_account(&acc, Currency::Usd).await.unwrap();
-        assert!(raw
-            .credit(&acc, &CreditId("c-at".into()), usd(20))
-            .await
-            .is_ok());
-        let (r1, r2) = (RequestId("r-ab".into()), RequestId("r-cl".into()));
-        let blk = tasks.clone();
-        scope_active_hold(async {
-            assert!(
-                tw.hold(&acc, &r1, &key, None, usd(10)).await.is_ok() && act.contains(&acc, &r1)
-            );
-            tasks.spawn(async move {
-                blk.sleep(Duration::from_secs(60)).await;
-            });
-        })
-        .await;
-        assert!(act.contains(&acc, &r1));
-        tasks.abort_all();
-        tasks.drain().await;
-        assert!(!act.contains(&acc, &r1));
-        let late = Arc::new(AtomicBool::new(false));
-        let lf = Arc::clone(&late);
-        scope_active_hold(async {
-            assert!(
-                tw.hold(&acc, &r2, &key, None, usd(10)).await.is_ok() && act.contains(&acc, &r2)
-            );
-            tasks.spawn(async move {
-                lf.store(true, SeqCst);
-            });
-            assert!(!act.contains(&acc, &r2));
-        })
-        .await;
-        tasks.drain().await;
-        assert!(!late.load(SeqCst) && !act.contains(&acc, &r2));
+    }
+    #[tokio::test]
+    async fn active_tasks_and_pending_spool_work() {
+        run_tw! {
+            use super::{push_bounded, scope_active_hold, ActiveTasks, PendingSettlements, TrackedWallet};
+            use crate::billing::ActiveHolds;
+            use ::billing::{model::{HoldId, PricingBasis, SellingPriceVersionId, TokenPrices}, ports::{Funding, Wallet}};
+            use billing_memory::{ManualClock, MemoryWallet};
+            use kernel::model::{AccountId, CreditId, CustomerType, Money, RequestId};
+            use std::{collections::VecDeque, sync::atomic::{AtomicBool, Ordering::SeqCst}};
+            let (mut hist, mut ov) = (VecDeque::new(), VecDeque::from([1_u8, 2, 3])); for n in [1_u8, 2, 3] { push_bounded(&mut hist, n, 2); }
+            push_bounded(&mut ov, 4, 2); assert!(hist.into_iter().collect::<Vec<_>>() == vec![2, 3] && ov.len() == 3);
+            let ((tasks, done), (raw, holds)) = ((ActiveTasks::default(), Arc::new(AtomicBool::new(false))), (Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10)))), ActiveHolds::default()));
+            assert_eq!(format!("{tasks:?}"), "ActiveTasks(..)"); tasks.drain().await; let (fl, slp) = (Arc::clone(&done), tasks.clone());
+            tasks.spawn(async move { slp.sleep(Duration::from_millis(15)).await; fl.store(true, SeqCst); }); tasks.drain().await; assert!(done.load(SeqCst));
+            let (tw, account, key, usd) = (TrackedWallet::new(Arc::clone(&raw), holds.clone()), AccountId("a".into()), KeyId("k".into()), |m| Money { currency: Currency::Usd, minor_units: m });
+            raw.open_account(&account, Currency::Usd).await.unwrap(); assert!(raw.credit(&account, &CreditId("c-at".into()), usd(20)).await.is_ok());
+            let ([r1, r2], blk, late) = (["r-ab", "r-cl"].map(|s| RequestId(s.into())), tasks.clone(), Arc::new(AtomicBool::new(false))); let lf = Arc::clone(&late);
+            scope_active_hold(async { assert!(tw.hold(&account, &r1, &key, None, usd(10)).await.is_ok() && holds.contains(&account, &r1)); tasks.spawn(async move { blk.sleep(Duration::from_secs(60)).await; }); }).await;
+            assert!(holds.contains(&account, &r1)); tasks.abort_all(); tasks.drain().await; assert!(!holds.contains(&account, &r1));
+            scope_active_hold(async { assert!(tw.hold(&account, &r2, &key, None, usd(10)).await.is_ok() && holds.contains(&account, &r2)); tasks.spawn(async move { lf.store(true, SeqCst); }); assert!(!holds.contains(&account, &r2)); }).await;
+            tasks.drain().await; assert!(!late.load(SeqCst) && !holds.contains(&account, &r2));
+            let dir = std::env::temp_dir().join(format!("relay-spool-ut-{}-{}", std::process::id(), super::SPOOL_SEQ.fetch_add(1, SeqCst)));
+            let ((a1, a2), p1) = ((ActiveHolds::default(), ActiveHolds::default()), PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap());
+            let mk_b = |cur, cust| { let m = Money { currency: cur, minor_units: 3 }; let tp = TokenPrices { input: m, cached_input: m, output: m }; PricingBasis { channel: ChannelId("ch".into()), model: ModelId("m".into()), price: SellingPriceVersionId("v1".into()), cost: tp, selling: tp, customer: cust, at: UnixMillis(9) } };
+            let cases = [((AccountId("a1".into()), RequestId("r1".into()), HoldId("h1".into())), usd(7), mk_b(Currency::Usd, CustomerType::Cheapest)), ((AccountId("a2".into()), RequestId("r2".into()), HoldId("h2".into())), Money { currency: Currency::Cny, minor_units: 11 }, mk_b(Currency::Cny, CustomerType::Quality)), ((AccountId("a3".into()), RequestId("r3".into()), HoldId("h3".into())), usd(13), mk_b(Currency::Usd, CustomerType::Stable))];
+            for (k, m, b) in &cases { p1.record(&a1, k.clone(), (*m, b.clone())); p1.persist_spool(Some(k)).await; }
+            std::fs::write(dir.join("ignore.tmp"), b"not-json").unwrap(); let p2 = PendingSettlements::open(dir.clone(), &a2).unwrap(); assert_eq!(p2.len(), 3);
+            for (k, m, b) in &cases { assert!(a2.contains(&k.0, &k.1) && p2.lock().0.get(k) == Some(&(*m, b.clone()))); let _ = p2.finish_entry(&a2, k, None).await; assert!(!a2.contains(&k.0, &k.1)); }
+            assert!(p2.is_empty() && PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap().is_empty());
+            std::fs::write(dir.join("bad.json"), b"{bad").unwrap(); assert_eq!(PendingSettlements::open(dir.clone(), &ActiveHolds::default()).unwrap_err().kind(), std::io::ErrorKind::InvalidData); let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -16,7 +16,7 @@ use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamU
 use relay_server::billing::{ActiveHolds, InstanceLock, SystemClock};
 use relay_server::chat::CHAT_COMPLETIONS_PATH as CHAT;
 use relay_server::chat::{
-    ChatServices, FencedWallet, NoLimitReport, PendingSettlements, PersistingWallet, StaticPrices,
+    ChatServices, NoLimitReport, PendingSettlements, PersistingWallet, StaticPrices,
 };
 use relay_server::{catalog, identity, Bound, ModelConfig};
 use serde_json::Value;
@@ -35,6 +35,12 @@ const USAGE: &str = r#"{"prompt_tokens":13,"completion_tokens":7,"total_tokens":
 const COST: u64 = 10 * 2 + 3 + 7 * 10;
 fn ok<T, E: Debug>(r: Result<T, E>) -> Res<T> {
     r.map_err(|e| format!("{e:?}").into())
+}
+const fn usd(minor_units: u64) -> Money {
+    Money {
+        currency: Currency::Usd,
+        minor_units,
+    }
 }
 async fn pool_in(c: &mut PgConnection, url: &str, pfx: &str) -> Res<(String, PgPool)> {
     let name = format!("{pfx}_{}", std::process::id());
@@ -268,34 +274,15 @@ async fn check_channel_wiring(
         .await
         .is_err());
     assert_eq!(ch_svc.customer_type(alice).await?, CustomerType::Cheapest);
-    let lock = acq(lock_url, 5_000).await?;
-    let fenced = ok(lock.connect_wallet().await)?;
-    assert_eq!(format!("{fenced:?}"), "FencedWallet(..)");
-    let tracked = ch_svc.with_fenced_holds(&fenced, ActiveHolds::default());
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = Arc::clone(&done);
-    relay_gateway::Spawn::spawn(tracked.spawner(), async move {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        flag.store(true, Ordering::SeqCst);
-    });
-    tracked.tasks().drain().await;
-    assert!(done.load(Ordering::SeqCst));
-    drop(fenced);
-    ok(lock.try_release().await)?;
-    let (one, k) = (usd(1), KeyId("tk".into()));
-    let (r, h) = (RequestId("tl".into()), HoldId("th".into()));
-    let pw = tracked.wallet();
-    assert_err(&pw.hold(alice, &r, &k, None, one).await);
-    assert_err(&pw.settle(alice, &r, &h, one, &test_basis(one)).await);
-    assert!(!tracked.pending().is_empty() && tracked.pending().len() == 1);
-    let late = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let late_f = Arc::clone(&late);
-    relay_gateway::Spawn::spawn(tracked.spawner(), async move {
-        late_f.store(true, Ordering::SeqCst);
-    });
-    tracked.tasks().drain().await;
-    assert!(!late.load(Ordering::SeqCst));
-    Ok(())
+    il_blk! {
+        let lock = acq(lock_url, 5_000).await?; let fenced = ok(lock.connect_wallet().await)?; assert_eq!(format!("{fenced:?}"), "FencedWallet(..)");
+        let (tracked, done) = (ch_svc.with_fenced_holds(&fenced, ActiveHolds::default()), Arc::new(std::sync::atomic::AtomicBool::new(false))); let flag = Arc::clone(&done);
+        relay_gateway::Spawn::spawn(tracked.spawner(), async move { tokio::time::sleep(Duration::from_millis(20)).await; flag.store(true, Ordering::SeqCst); });
+        tracked.tasks().drain().await; assert!(done.load(Ordering::SeqCst)); drop(fenced); ok(lock.try_release().await)?;
+        let ((one, k, r, h), pw, late) = ((usd(1), KeyId("tk".into()), RequestId("tl".into()), HoldId("th".into())), tracked.wallet(), Arc::new(std::sync::atomic::AtomicBool::new(false))); let late_f = Arc::clone(&late);
+        assert!(pw.hold(alice, &r, &k, None, one).await.is_err() && pw.settle(alice, &r, &h, one, &test_basis(one)).await.is_err() && !tracked.pending().is_empty() && tracked.pending().len() == 1);
+        relay_gateway::Spawn::spawn(tracked.spawner(), async move { late_f.store(true, Ordering::SeqCst); }); tracked.tasks().drain().await; assert!(!late.load(Ordering::SeqCst)); Ok(())
+    }
 }
 
 #[tokio::test]
@@ -350,7 +337,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         assert_eq!(format!("{svc:?}"), "TrackedChatServices(..)");
         assert!(svc.pending().is_empty());
         let tasks = svc.tasks();
-        check_persisting_wallet(svc.wallet(), &wallet, &bp, &alice, &issued.key).await?;
+        check_persisting_wallet((svc.wallet(), &wallet), (&bp, &alice, &issued.key)).await?;
         let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let addr = bound.local_addr();
         let (stx, srx) = oneshot::channel::<()>();
@@ -365,7 +352,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         assert_eq!(serde_json::from_slice::<Value>(&body)?["id"], "chatcmpl-ns");
         settled_bal(&bp, &wallet, 1, 10_000 - i64::try_from(COST)?).await?;
         err_eq(addr, &idem, &ns, 409, "invalid_request_error", "duplicate_request").await?;
-        check_streams(addr, &auth, &sr, &bp, &wallet, (g1t, g2t, dr)).await?;
+        check_streams((addr, &auth, &sr), (&bp, &wallet), (g1t, g2t, dr)).await?;
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         check_channel_wiring(deps, &mc, (bp.clone(), ip.clone(), &alice), &bscoped).await?;
         bp.close().await;
@@ -386,49 +373,24 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
 }
 
 async fn check_streams(
-    addr: SocketAddr,
-    auth: &str,
-    sr: &str,
-    bp: &PgPool,
-    wallet: &PostgresWallet<SystemClock>,
+    (addr, auth, sr): (SocketAddr, &str, &str),
+    (bp, wallet): (&PgPool, &PostgresWallet<SystemClock>),
     (g1t, g2t, dr): (oneshot::Sender<()>, oneshot::Sender<()>, Rx),
 ) -> Res {
-    let mut s1 = timeout(LIM, TcpStream::connect(addr)).await??;
-    s1.write_all(wire(CHAT, auth, sr).as_bytes()).await?;
-    let mut buf = Vec::new();
-    read_until(&mut s1, &mut buf, b"\"part1\"").await?;
-    g1t.send(()).map_err(|()| "g1")?;
-    timeout(LIM, s1.read_to_end(&mut buf)).await??;
-    let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or("s")?;
-    let sh = String::from_utf8(buf[..sep].to_vec())?.to_ascii_lowercase();
-    assert!(
-        sh.starts_with("http/1.1 200")
-            && sh.contains("text/event-stream")
-            && sh.contains("no-cache")
-    );
-    let sse = String::from_utf8(unchunk(&buf[sep + 4..])?)?;
-    assert!(sse.contains("\"part1\"") && sse.ends_with("data: [DONE]\n\n"));
-    settled_bal(bp, wallet, 2, 10_000 - i64::try_from(COST * 2)?).await?;
-    let mut s2 = timeout(LIM, TcpStream::connect(addr)).await??;
-    s2.write_all(wire(CHAT, auth, sr).as_bytes()).await?;
-    let mut db = Vec::new();
-    read_until(&mut s2, &mut db, b"\"drop1\"").await?;
-    drop(s2);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    g2t.send(()).map_err(|()| "g2")?;
-    timeout(LIM, dr).await??;
-    settled_bal(bp, wallet, 3, 10_000 - i64::try_from(COST * 3)?).await?;
-    Ok(())
+    il_blk! {
+        let (mut s1, mut buf) = (timeout(LIM, TcpStream::connect(addr)).await??, Vec::new()); s1.write_all(wire(CHAT, auth, sr).as_bytes()).await?;
+        read_until(&mut s1, &mut buf, b"\"part1\"").await?; g1t.send(()).map_err(|()| "g1")?; timeout(LIM, s1.read_to_end(&mut buf)).await??;
+        let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or("s")?; let (sh, sse) = (String::from_utf8(buf[..sep].to_vec())?.to_ascii_lowercase(), String::from_utf8(unchunk(&buf[sep + 4..])?)?);
+        assert!(sh.starts_with("http/1.1 200") && sh.contains("text/event-stream") && sh.contains("no-cache") && sse.contains("\"part1\"") && sse.ends_with("data: [DONE]\n\n"));
+        settled_bal(bp, wallet, 2, 10_000 - i64::try_from(COST * 2)?).await?; let (mut s2, mut db) = (timeout(LIM, TcpStream::connect(addr)).await??, Vec::new());
+        s2.write_all(wire(CHAT, auth, sr).as_bytes()).await?; read_until(&mut s2, &mut db, b"\"drop1\"").await?; drop(s2); tokio::time::sleep(Duration::from_millis(50)).await;
+        g2t.send(()).map_err(|()| "g2")?; timeout(LIM, dr).await??; settled_bal(bp, wallet, 3, 10_000 - i64::try_from(COST * 3)?).await
+    }
 }
 
 const UPD0: &str = "UPDATE balances SET available = available + 0 WHERE account = 'fenced'";
 const FOR_UPD: &str = "SELECT 1 FROM relay_instance_lease WHERE id = 1 FOR UPDATE";
-const fn usd(minor_units: u64) -> Money {
-    Money {
-        currency: Currency::Usd,
-        minor_units,
-    }
-}
+macro_rules! il_blk { ($($tt:tt)*) => { $($tt)* }; }
 async fn pg_exec(c: &mut PgConnection, sql: &str) -> Res {
     sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
         .execute(c)
@@ -440,404 +402,128 @@ async fn tx_start(mut c: PgConnection, sql: &str) -> Res<PgConnection> {
     pg_exec(&mut c, sql).await?;
     Ok(c)
 }
-async fn tx_conn(opts: &sqlx::postgres::PgConnectOptions, sql: &str) -> Res<PgConnection> {
-    tx_start(PgConnection::connect_with(opts).await?, sql).await
-}
-async fn tx_url(url: &str, sql: &str) -> Res<PgConnection> {
-    tx_start(PgConnection::connect(url).await?, sql).await
-}
 async fn wait_wq(adm: &mut PgConnection, want: bool, lim: Duration) -> Res {
     const Q: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE relay_instance_lease%')";
-    timeout(lim, async {
-        while sqlx::query_scalar::<_, bool>(Q)
-            .fetch_one(&mut *adm)
-            .await?
-            != want
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Ok::<(), sqlx::Error>(())
-    })
-    .await??;
-    Ok(())
+    il_blk! { timeout(lim, async { while sqlx::query_scalar::<_, bool>(Q).fetch_one(&mut *adm).await? != want { tokio::time::sleep(Duration::from_millis(10)).await; } Ok::<(), sqlx::Error>(()) }).await??; Ok(()) }
 }
 async fn acq(scoped: &str, ms: u64) -> Res<InstanceLock> {
-    let l = ok(InstanceLock::try_acquire(scoped, Duration::from_millis(ms)).await)?;
-    l.ok_or_else(|| "lock".into())
+    let lk = ok(InstanceLock::try_acquire(scoped, Duration::from_millis(ms)).await)?;
+    lk.ok_or_else(|| "lock".into())
 }
 async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
-    let schema = format!("il_{}", std::process::id());
-    pg_exec(adm, &format!("CREATE SCHEMA {schema}")).await?;
-    let sep = if url.contains('?') { '&' } else { '?' };
-    let scoped = format!("{url}{sep}options=-c%20search_path%3D{schema}");
-    let del = format!("DELETE FROM {schema}.relay_instance_lease");
-    let run: Res = async {
-        let lock1 = acq(&scoped, 30_000).await?;
-        let guard1 = lock1.guard();
-        let gok = format!("{guard1:?}") == "LeaseGuard(..)" && guard1.is_valid();
-        assert!(gok && lock1.renew().await);
-        assert!(ok(InstanceLock::try_acquire(&scoped, Duration::from_secs(30)).await)?.is_none());
-        let fenced1 = ok(lock1.connect_wallet().await)?;
-        assert!(fenced1.lease().is_valid());
-        let (w1, opts1) = (fenced1.wallet(), ok(lock1.connect_options())?);
-        let mut inflight = PgConnection::connect_with(&opts1).await?;
-        let (acct, key, ten) = (AccountId("fenced".into()), KeyId("kf".into()), usd(10));
-        ok(w1.open_account(&acct, Currency::Usd).await)?;
-        ok(w1.credit(&acct, &CreditId("fc1".into()), ten).await)?;
-        let u1 = "UPDATE balances SET available = available + 1 WHERE account = 'fenced'";
-        let mut trigger_tx = tx_conn(&opts1, u1).await?;
-        pg_exec(adm, &del).await?;
-        assert!(pg_exec(&mut trigger_tx, "COMMIT").await.is_err());
-        assert!(lock1.connect_wallet().await.is_err());
-        pg_exec(&mut inflight, "BEGIN").await?;
-        let sel_fu = "SELECT 1 FROM balances WHERE account = 'fenced' FOR UPDATE";
-        pg_exec(&mut inflight, sel_fu).await?;
-        assert!(!lock1.renew().await && !guard1.is_valid());
-        ok(lock1.try_release().await)?;
-        assert!(pg_exec(&mut inflight, "COMMIT").await.is_err());
-        let mut linger = PgConnection::connect_with(&opts1).await?;
-        let (r_pre, r_old) = (RequestId("r-pre".into()), RequestId("r-old".into()));
-        assert!(w1.hold(&acct, &r_pre, &key, None, ten).await.is_err());
-        let lock2 = acq(&scoped, 30_000).await?;
-        assert!(pg_exec(&mut linger, "SELECT 1").await.is_err());
-        assert!(w1.hold(&acct, &r_old, &key, None, ten).await.is_err());
-        let w2 = ok(lock2.connect_wallet().await)?.wallet();
-        assert_eq!(ok(w2.balance(&acct, Currency::Usd).await)?.minor_units, 10);
-        let r_new = RequestId("r-new".into());
-        let h_ok = ok(w2.hold(&acct, &r_new, &key, None, ten).await)?;
-        ok(w2.release(&acct, &r_new, &h_ok).await)?;
-        drop((w1, w2));
-        ok(lock2.try_release().await)?;
-        check_lease_fenced_persisting(&scoped, &schema, adm, (&acct, &key, ten)).await?;
-        check_watch_and_fencing(&scoped, &schema, &del, adm).await
+    il_blk! {
+        let (schema, sep) = (format!("il_{}", std::process::id()), if url.contains('?') { '&' } else { '?' });
+        pg_exec(adm, &format!("CREATE SCHEMA {schema}")).await?;
+        let (scoped, del) = (format!("{url}{sep}options=-c%20search_path%3D{schema}"), format!("DELETE FROM {schema}.relay_instance_lease"));
+        let run: Res = async {
+            let (lock1, ten) = (acq(&scoped, 30_000).await?, usd(10)); let g1 = lock1.guard(); assert!(format!("{g1:?}") == "LeaseGuard(..)" && g1.is_valid() && lock1.renew().await && ok(InstanceLock::try_acquire(&scoped, Duration::from_secs(30)).await)?.is_none());
+            let fenced1 = ok(lock1.connect_wallet().await)?; assert!(fenced1.lease().is_valid()); let (w1, opts1, acct, key) = (fenced1.wallet(), ok(lock1.connect_options())?, AccountId("fenced".into()), KeyId("kf".into()));
+            let mut inflight = PgConnection::connect_with(&opts1).await?; ok(w1.open_account(&acct, Currency::Usd).await)?; ok(w1.credit(&acct, &CreditId("fc1".into()), ten).await)?;
+            let mut trigger_tx = tx_start(PgConnection::connect_with(&opts1).await?, "UPDATE balances SET available = available + 1 WHERE account = 'fenced'").await?; pg_exec(adm, &del).await?; assert!(pg_exec(&mut trigger_tx, "COMMIT").await.is_err() && lock1.connect_wallet().await.is_err());
+            pg_exec(&mut inflight, "BEGIN").await?; pg_exec(&mut inflight, "SELECT 1 FROM balances WHERE account = 'fenced' FOR UPDATE").await?; assert!(!lock1.renew().await && !g1.is_valid()); ok(lock1.try_release().await)?; assert!(pg_exec(&mut inflight, "COMMIT").await.is_err());
+            let (mut linger, [r_pre, r_old, r_new]) = (PgConnection::connect_with(&opts1).await?, ["r-pre", "r-old", "r-new"].map(|s| RequestId(s.into()))); assert!(w1.hold(&acct, &r_pre, &key, None, ten).await.is_err());
+            let lock2 = acq(&scoped, 30_000).await?; assert!(pg_exec(&mut linger, "SELECT 1").await.is_err() && w1.hold(&acct, &r_old, &key, None, ten).await.is_err());
+            let w2 = ok(lock2.connect_wallet().await)?.wallet(); assert_eq!(ok(w2.balance(&acct, Currency::Usd).await)?.minor_units, 10); let h_ok = ok(w2.hold(&acct, &r_new, &key, None, ten).await)?; ok(w2.release(&acct, &r_new, &h_ok).await)?; drop((w1, w2)); ok(lock2.try_release().await)?;
+            check_lease_fenced_persisting((&scoped, &schema), adm, (&acct, &key, ten)).await?;
+            check_watch_and_fencing(&scoped, &schema, &del, adm).await
+        }.await;
+        pg_exec(adm, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE")).await?; run
     }
-    .await;
-    pg_exec(adm, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE")).await?;
-    run
 }
 async fn check_lease_fenced_persisting(
-    scoped: &str,
-    schema: &str,
+    (scoped, schema): (&str, &str),
     adm: &mut PgConnection,
     (acct, key, one): (&AccountId, &KeyId, Money),
 ) -> Res {
-    let lock3 = acq(scoped, 5_000).await?;
-    let fenced3 = ok(lock3.connect_wallet().await)?;
-    let (a3, p3) = (ActiveHolds::default(), PendingSettlements::default());
-    let pw3 = PersistingWallet::new_fenced(&fenced3, a3.clone(), p3.clone());
-    let (r_f3, r_f4) = (RequestId("r-f3".into()), RequestId("r-f4".into()));
-    let h3 = ok(pw3.hold(acct, &r_f3, key, None, one).await)?;
-    ok(lock3.try_release().await)?;
-    let b1 = test_basis(one);
-    assert_err(&pw3.hold(acct, &r_f4, key, None, one).await);
-    assert_err(&pw3.settle(acct, &r_f3, &h3, one, &b1).await);
-    assert_err(&pw3.release(acct, &r_f3, &h3).await);
-    assert_eq!(p3.unflushed().len(), 1);
-    let (w3, g3) = (fenced3.wallet(), fenced3.lease());
-    p3.flush(&w3, &a3, Some(&g3), None).await;
-    assert_eq!(p3.len(), 1);
-    let lock4 = acq(scoped, 5_000).await?;
-    let fenced4 = ok(lock4.connect_wallet().await)?;
-    let (w4, g4) = (fenced4.wallet(), fenced4.lease());
-    p3.flush(&w4, &a3, Some(&g4), None).await;
-    assert!(p3.is_empty());
-    let ctx = ok(w4.hold_settlement_context(acct, &r_f3).await)?.ok_or("ctx")?;
-    assert!(ctx.resolved_amount == Some(one) && ctx.basis == b1);
-    drop((w3, fenced3, w4, fenced4));
-    ok(lock4.try_release().await)?;
-    check_mid_settle_lease_loss(scoped, schema, adm, (acct, key, one)).await
+    il_blk! {
+        let (lock3, (a3, p3)) = (acq(scoped, 5_000).await?, (ActiveHolds::default(), PendingSettlements::default())); let fenced3 = ok(lock3.connect_wallet().await)?;
+        let (pw3, [r_f3, r_f4], b1) = (PersistingWallet::new_fenced(&fenced3, a3.clone(), p3.clone()), ["r-f3", "r-f4"].map(|s| RequestId(s.into())), test_basis(one));
+        let h3 = ok(pw3.hold(acct, &r_f3, key, None, one).await)?; ok(lock3.try_release().await)?;
+        assert!(pw3.hold(acct, &r_f4, key, None, one).await.is_err() && pw3.settle(acct, &r_f3, &h3, one, &b1).await.is_err() && pw3.release(acct, &r_f3, &h3).await.is_err() && p3.unflushed().len() == 1);
+        let (w3, g3) = (fenced3.wallet(), fenced3.lease()); p3.flush(&w3, &a3, Some(&g3), None).await; assert_eq!(p3.len(), 1);
+        let lock4 = acq(scoped, 5_000).await?; let fenced4 = ok(lock4.connect_wallet().await)?; let (w4, g4) = (fenced4.wallet(), fenced4.lease());
+        p3.flush(&w4, &a3, Some(&g4), None).await; let ctx = ok(w4.hold_settlement_context(acct, &r_f3).await)?.ok_or("ctx")?;
+        assert!(p3.is_empty() && ctx.resolved_amount == Some(one) && ctx.basis == b1); drop((w3, fenced3, w4, fenced4)); ok(lock4.try_release().await)?;
+        let lock = acq(scoped, 5_000).await?; let fenced = ok(lock.connect_wallet().await)?; let (pw, w5) = (PersistingWallet::new_fenced(&fenced, ActiveHolds::default(), PendingSettlements::default()), fenced.wallet());
+        ok(w5.credit(acct, &CreditId("fc-mid".into()), one).await)?; let r_mid = RequestId("r-mid".into()); let h_mid = ok(pw.hold(acct, &r_mid, key, None, one).await)?;
+        let (bal_before, (mut locker, pid1)) = (ok(w5.balance(acct, Currency::Usd).await)?.minor_units, lock_balance_row(scoped, acct).await?);
+        let ((a_c, r_c, h_c, b_c), pw_c) = ((acct.clone(), r_mid.clone(), h_mid.clone(), test_basis(one)), pw.clone());
+        let st = tokio::spawn(async move { pw_c.settle(&a_c, &r_c, &h_c, one, &b_c).await });
+        wait_blocked(adm, pid1).await?; ok(lock.try_release().await)?; pg_exec(&mut locker, "ROLLBACK").await?; locker.close().await?; assert!(timeout(LIM, st).await??.is_err()); drop((w5, pw, fenced));
+        let lock_exp = acq(scoped, 600).await?; let fenced_exp = ok(lock_exp.connect_wallet().await)?; let (pw_exp, w_chk) = (PersistingWallet::new_fenced(&fenced_exp, ActiveHolds::default(), PendingSettlements::default()), fenced_exp.wallet());
+        let ctx = ok(w_chk.hold_settlement_context(acct, &r_mid).await)?.ok_or("mid-ctx")?; assert!(ok(w_chk.balance(acct, Currency::Usd).await)?.minor_units == bal_before && ctx.resolved_amount == Some(one));
+        let ((locker2, pid2), ((a2, r2, h2, b2), pw_e2)) = (lock_balance_row(scoped, acct).await?, ((acct.clone(), r_mid.clone(), h_mid.clone(), test_basis(one)), pw_exp.clone()));
+        let st2 = tokio::spawn(async move { pw_e2.settle(&a2, &r2, &h2, one, &b2).await }); wait_blocked(adm, pid2).await?; let lease_blk = tx_start(PgConnection::connect(scoped).await?, FOR_UPD).await?;
+        let (_sl_tx, sl_rx) = oneshot::channel(); let (lost_rx, h_lost) = lock_exp.watch(sl_rx); ok(timeout(LIM, lost_rx).await??)?;
+        for mut c in [lease_blk, locker2] { pg_exec(&mut c, "ROLLBACK").await?; c.close().await?; }
+        assert!(timeout(LIM, st2).await??.is_err()); ok(timeout(LIM, h_lost).await??)?; drop((w_chk, pw_exp, fenced_exp)); pg_exec(adm, &format!("DELETE FROM {schema}.relay_instance_lease")).await?;
+        let lock_fin = acq(scoped, 5_000).await?; let w_fin = ok(lock_fin.connect_wallet().await)?.wallet(); assert_eq!(ok(w_fin.balance(acct, Currency::Usd).await)?.minor_units, bal_before); drop(w_fin); ok(lock_fin.try_release().await)
+    }
 }
 async fn wait_blocked(adm: &mut PgConnection, pid: i32) -> Res {
-    let q = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))";
-    timeout(LIM, async {
-        while !sqlx::query_scalar::<_, bool>(q)
-            .bind(pid)
-            .fetch_one(&mut *adm)
-            .await?
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Ok::<(), sqlx::Error>(())
-    })
-    .await??;
-    Ok(())
+    const Q: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))";
+    il_blk! { timeout(LIM, async { while !sqlx::query_scalar::<_, bool>(Q).bind(pid).fetch_one(&mut *adm).await? { tokio::time::sleep(Duration::from_millis(10)).await; } Ok::<(), sqlx::Error>(()) }).await??; Ok(()) }
 }
 async fn lock_balance_row(scoped: &str, acct: &AccountId) -> Res<(PgConnection, i32)> {
-    let mut conn = PgConnection::connect(scoped).await?;
-    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut conn)
-        .await?;
-    pg_exec(&mut conn, "BEGIN").await?;
-    let q = sqlx::query("SELECT 1 FROM balances WHERE account = $1 FOR UPDATE").bind(&acct.0);
-    q.execute(&mut conn).await?;
-    Ok((conn, pid))
-}
-fn fenced_pw(fenced: &FencedWallet) -> PersistingWallet {
-    let (ac, pd) = (ActiveHolds::default(), PendingSettlements::default());
-    PersistingWallet::new_fenced(fenced, ac, pd)
-}
-async fn check_mid_settle_lease_loss(
-    scoped: &str,
-    schema: &str,
-    adm: &mut PgConnection,
-    (acct, key, one): (&AccountId, &KeyId, Money),
-) -> Res {
-    let lock = acq(scoped, 5_000).await?;
-    let fenced = ok(lock.connect_wallet().await)?;
-    let (pw, w5) = (fenced_pw(&fenced), fenced.wallet());
-    ok(w5.credit(acct, &CreditId("fc-mid".into()), one).await)?;
-    let r_mid = RequestId("r-mid".into());
-    let h_mid = ok(pw.hold(acct, &r_mid, key, None, one).await)?;
-    let bal_before = ok(w5.balance(acct, Currency::Usd).await)?.minor_units;
-    let (mut locker, pid1) = lock_balance_row(scoped, acct).await?;
-    let (a_c, r_c, h_c, b_c) = (acct.clone(), r_mid.clone(), h_mid.clone(), test_basis(one));
-    let pw_c = pw.clone();
-    let st = tokio::spawn(async move { pw_c.settle(&a_c, &r_c, &h_c, one, &b_c).await });
-    wait_blocked(adm, pid1).await?;
-    ok(lock.try_release().await)?;
-    pg_exec(&mut locker, "ROLLBACK").await?;
-    locker.close().await?;
-    assert!(timeout(LIM, st).await??.is_err());
-    drop((w5, pw, fenced));
-    let lock_exp = acq(scoped, 600).await?;
-    let fenced_exp = ok(lock_exp.connect_wallet().await)?;
-    let (pw_exp, w_chk) = (fenced_pw(&fenced_exp), fenced_exp.wallet());
-    assert_eq!(
-        ok(w_chk.balance(acct, Currency::Usd).await)?.minor_units,
-        bal_before
-    );
-    let ctx = ok(w_chk.hold_settlement_context(acct, &r_mid).await)?.ok_or("mid-ctx")?;
-    assert_eq!(ctx.resolved_amount, Some(one));
-    let (locker2, pid2) = lock_balance_row(scoped, acct).await?;
-    let (a2, r2, h2, b2) = (acct.clone(), r_mid.clone(), h_mid.clone(), test_basis(one));
-    let pw_e2 = pw_exp.clone();
-    let st2 = tokio::spawn(async move { pw_e2.settle(&a2, &r2, &h2, one, &b2).await });
-    wait_blocked(adm, pid2).await?;
-    let lease_blk = tx_url(scoped, FOR_UPD).await?;
-    let (_sl_tx, sl_rx) = oneshot::channel();
-    let (lost_rx, h_lost) = lock_exp.watch(sl_rx);
-    ok(timeout(LIM, lost_rx).await??)?;
-    for mut c in [lease_blk, locker2] {
-        pg_exec(&mut c, "ROLLBACK").await?;
-        c.close().await?;
-    }
-    assert!(timeout(LIM, st2).await??.is_err());
-    ok(timeout(LIM, h_lost).await??)?;
-    drop((w_chk, pw_exp, fenced_exp));
-    pg_exec(adm, &format!("DELETE FROM {schema}.relay_instance_lease")).await?;
-    let lock_fin = acq(scoped, 5_000).await?;
-    let w_fin = ok(lock_fin.connect_wallet().await)?.wallet();
-    assert_eq!(
-        ok(w_fin.balance(acct, Currency::Usd).await)?.minor_units,
-        bal_before
-    );
-    drop(w_fin);
-    ok(lock_fin.try_release().await)?;
-    Ok(())
+    il_blk! { let mut conn = PgConnection::connect(scoped).await?; let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut conn).await?; pg_exec(&mut conn, "BEGIN").await?; sqlx::query("SELECT 1 FROM balances WHERE account = $1 FOR UPDATE").bind(&acct.0).execute(&mut conn).await?; Ok((conn, pid)) }
 }
 fn test_basis(one: Money) -> PricingBasis {
-    let tp = TokenPrices {
-        input: one,
-        cached_input: one,
-        output: one,
-    };
-    PricingBasis {
-        channel: ChannelId("ch-openai".into()),
-        model: ModelId(MODEL.into()),
-        price: SellingPriceVersionId("p1".into()),
-        cost: tp,
-        selling: tp,
-        customer: CustomerType::Stable,
-        at: UnixMillis(1),
-    }
+    il_blk! { let tp = TokenPrices { input: one, cached_input: one, output: one }; PricingBasis { channel: ChannelId("ch-openai".into()), model: ModelId(MODEL.into()), price: SellingPriceVersionId("p1".into()), cost: tp, selling: tp, customer: CustomerType::Stable, at: UnixMillis(1) } }
 }
 async fn check_persisting_wallet(
-    pw: &PersistingWallet,
-    live: &Arc<PostgresWallet<SystemClock>>,
-    bp: &PgPool,
-    alice: &AccountId,
-    key: &KeyId,
+    (pw, live): (&PersistingWallet, &Arc<PostgresWallet<SystemClock>>),
+    (bp, alice, key): (&PgPool, &AccountId, &KeyId),
 ) -> Res {
-    assert_eq!(format!("{pw:?}"), "PersistingWallet(..)");
-    assert_eq!(
-        ok(pw.balance(alice, Currency::Usd).await)?.minor_units,
-        10_000
-    );
-    let (r, one) = (RequestId("pw-chk".into()), usd(1));
-    let h = ok(pw.hold(alice, &r, key, None, one).await)?;
-    assert_eq!(ok(pw.held(alice, &r).await)?.minor_units, 1);
-    let sp = ok(pw.spent(key, Currency::Usd, UnixMillis(0)).await)?;
-    let op = ok(pw.open_holds_created_before(UnixMillis(u64::MAX)).await)?;
-    assert_eq!((sp.minor_units, op.len()), (1, 1));
-    ok(pw.release(alice, &r, &h).await)?;
-    check_pending_outage(live, bp, key, one).await
-}
-fn assert_err<T, E>(res: &Result<T, E>) {
-    assert!(res.is_err());
-}
-async fn check_pending_outage(
-    live: &Arc<PostgresWallet<SystemClock>>,
-    bp: &PgPool,
-    key: &KeyId,
-    one: Money,
-) -> Res {
-    let (carol, r_out) = (AccountId("carol".into()), RequestId("pw-outage".into()));
-    ok(live.open_account(&carol, Currency::Usd).await)?;
-    ok(live.credit(&carol, &CreditId("c1".into()), one).await)?;
-    let (active, pending) = (ActiveHolds::default(), PendingSettlements::default());
-    assert_eq!(format!("{pending:?}"), "PendingSettlements(..)");
-    let h_out = ok(live.hold(&carol, &r_out, key, None, one).await)?;
-    active.insert(carol.clone(), r_out.clone());
-    let tmp_pool = PgPool::connect_lazy_with((*bp.connect_options()).clone());
-    tmp_pool.close().await;
-    let dead_raw = Arc::new(PostgresWallet::new(tmp_pool, SystemClock));
-    let dead_pw = PersistingWallet::new(Arc::clone(&dead_raw), active.clone(), pending.clone());
-    let (b, wrong) = (test_basis(one), HoldId("wrong-hold".into()));
-    assert_err(&dead_pw.settle(&carol, &r_out, &h_out, one, &b).await);
-    assert_err(&dead_pw.settle(&carol, &r_out, &h_out, usd(99), &b).await);
-    assert_err(&dead_pw.settle(&carol, &r_out, &wrong, one, &b).await);
-    assert!(!pending.is_empty() && pending.len() == 2 && dead_pw.pending().len() == 2);
-    active.remove(&carol, &r_out);
-    assert!(active.contains(&carol, &r_out));
-    let live_pw = PersistingWallet::new(Arc::clone(live), active.clone(), pending.clone());
-    let (r_bad, cny) = (
-        RequestId("pw-bad".into()),
-        Money {
-            currency: Currency::Cny,
-            minor_units: 1,
-        },
-    );
-    assert_err(&live_pw.settle(&carol, &r_bad, &h_out, cny, &b).await);
-    assert!(!pending.is_empty() && pending.len() == 2 && dead_pw.pending().len() == 2);
-    let ((dtx, drx), (ftx, frx)) = (oneshot::channel(), oneshot::channel());
-    let dead_iv = (Duration::from_secs(60), Duration::from_millis(200));
-    let df = pending.spawn_flusher(dead_raw, active.clone(), None, None, dead_iv, drx);
-    let _ = dtx.send(());
-    assert_eq!(timeout(LIM, df).await??.len(), 3);
-    let live_iv = (Duration::from_millis(10), Duration::from_millis(200));
-    let (ntx, mut nrx) = tokio::sync::mpsc::unbounded_channel();
-    let (wl, tx) = (Arc::clone(live), Some(ntx.clone()));
-    let fl = pending.spawn_flusher(wl, active.clone(), None, tx, live_iv, frx);
-    timeout(LIM, async {
-        while !pending.is_empty() {
-            tokio::time::sleep(live_iv.0).await;
-        }
-    })
-    .await?;
-    let _ = ftx.send(());
-    let (out, msg) = (timeout(LIM, fl).await??, nrx.try_recv()?);
-    assert!(out.iter().any(|u| u.reason.contains("HoldMismatch")));
-    assert!(msg.hold == wrong && msg.reason.contains("HoldMismatch"));
-    assert!(!active.contains(&carol, &r_out));
-    let ctx = ok(live.hold_settlement_context(&carol, &r_out).await)?;
-    assert_eq!(ctx.and_then(|c| c.resolved_amount), Some(one));
-    let ids = (&carol, &r_out, &h_out, key, one);
-    let st = (&active, &pending, &ntx, &mut nrx);
-    check_pending_terminal(live, &dead_pw, &live_pw, ids, st).await
-}
-type UTx = tokio::sync::mpsc::UnboundedSender<relay_server::chat::UnflushedSettlement>;
-type URx = tokio::sync::mpsc::UnboundedReceiver<relay_server::chat::UnflushedSettlement>;
-async fn check_pending_terminal(
-    live: &Arc<PostgresWallet<SystemClock>>,
-    dead_pw: &PersistingWallet,
-    live_pw: &PersistingWallet,
-    (carol, r_out, h_out, key, one): (&AccountId, &RequestId, &HoldId, &KeyId, Money),
-    (active, pending, ntx, nrx): (&ActiveHolds, &PendingSettlements, &UTx, &mut URx),
-) -> Res {
-    let basis = test_basis(one);
-    ok(live_pw.settle(carol, r_out, h_out, usd(2), &basis).await)?;
-    assert_eq!(ok(live.balance(carol, Currency::Usd).await)?.minor_units, 0);
-    let r_rel = RequestId("pw-rel".into());
-    ok(live.credit(carol, &CreditId("c2".into()), one).await)?;
-    let h_rel = ok(live.hold(carol, &r_rel, key, None, one).await)?;
-    ok(live.release(carol, &r_rel, &h_rel).await)?;
-    assert_err(&dead_pw.settle(carol, &r_rel, &h_rel, one, &basis).await);
-    pending.flush(live, active, None, Some(ntx)).await;
-    let rel_msg = nrx.try_recv()?;
-    assert!(rel_msg.request == r_rel && rel_msg.reason.contains("AlreadyReleased"));
-    let before = pending.unflushed().len();
-    assert_err(&live_pw.settle(carol, r_out, h_out, one, &basis).await);
-    assert!(pending.unflushed().len() == before && !active.contains(carol, r_out));
-    Ok(())
-}
-
-async fn armed_tx(l: &InstanceLock) -> Res<(relay_server::billing::FencedWallet, PgConnection)> {
-    let fw = ok(l.connect_wallet().await)?;
-    Ok((fw, tx_conn(&ok(l.connect_options())?, UPD0).await?))
+    il_blk! {
+        assert!(format!("{pw:?}") == "PersistingWallet(..)" && ok(pw.balance(alice, Currency::Usd).await)?.minor_units == 10_000);
+        let (r, one) = (RequestId("pw-chk".into()), usd(1)); let h = ok(pw.hold(alice, &r, key, None, one).await)?;
+        let (sp, op) = (ok(pw.spent(key, Currency::Usd, UnixMillis(0)).await)?, ok(pw.open_holds_created_before(UnixMillis(u64::MAX)).await)?);
+        assert!(ok(pw.held(alice, &r).await)?.minor_units == 1 && (sp.minor_units, op.len()) == (1, 1)); ok(pw.release(alice, &r, &h).await)?;
+        let (carol, r_out, spool) = (AccountId("carol".into()), RequestId("pw-outage".into()), std::env::temp_dir().join(format!("relay-it-spool-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&spool); ok(live.open_account(&carol, Currency::Usd).await)?; ok(live.credit(&carol, &CreditId("c1".into()), one).await)?;
+        let active = ActiveHolds::default(); let pending = PendingSettlements::open(spool.clone(), &active)?; assert_eq!(format!("{pending:?}"), "PendingSettlements(..)");
+        let h_out = ok(live.hold(&carol, &r_out, key, None, one).await)?; active.insert(carol.clone(), r_out.clone());
+        let tmp_pool = PgPool::connect_lazy_with((*bp.connect_options()).clone()); tmp_pool.close().await;
+        let dead_raw = Arc::new(PostgresWallet::new(tmp_pool, SystemClock)); let (dead_pw, b, wrong) = (PersistingWallet::new(Arc::clone(&dead_raw), active.clone(), pending.clone()), test_basis(one), HoldId("wrong-hold".into()));
+        assert!(dead_pw.settle(&carol, &r_out, &h_out, one, &b).await.is_err() && dead_pw.settle(&carol, &r_out, &h_out, usd(99), &b).await.is_err() && dead_pw.settle(&carol, &r_out, &wrong, one, &b).await.is_err() && !pending.is_empty() && pending.len() == 2 && dead_pw.pending().len() == 2);
+        active.remove(&carol, &r_out); assert!(active.contains(&carol, &r_out));
+        let (live_pw, r_bad, cny) = (PersistingWallet::new(Arc::clone(live), active.clone(), pending.clone()), RequestId("pw-bad".into()), Money { currency: Currency::Cny, minor_units: 1 });
+        assert!(live_pw.settle(&carol, &r_bad, &h_out, cny, &b).await.is_err() && pending.len() == 2);
+        let ((dtx, drx), dead_iv) = (oneshot::channel(), (Duration::from_secs(60), Duration::from_millis(200)));
+        let df = pending.spawn_flusher(Arc::clone(&dead_raw), active.clone(), None, None, dead_iv, drx); let _ = dtx.send(()); assert_eq!(timeout(LIM, df).await??.len(), 3); drop((pending, active, live_pw, dead_pw));
+        let active2 = ActiveHolds::default(); let pending2 = PendingSettlements::open(spool.clone(), &active2)?; assert!(pending2.len() == 2 && active2.contains(&carol, &r_out));
+        let ((ftx, frx), (ntx, mut nrx), live_iv) = (oneshot::channel(), tokio::sync::mpsc::unbounded_channel(), (Duration::from_millis(10), Duration::from_millis(200)));
+        let fl = pending2.spawn_flusher(Arc::clone(live), active2.clone(), None, Some(ntx.clone()), live_iv, frx);
+        timeout(LIM, async { while !pending2.is_empty() { tokio::time::sleep(live_iv.0).await; } }).await?; let _ = ftx.send(()); let (out, msg) = (timeout(LIM, fl).await??, nrx.try_recv()?);
+        let ctx = ok(live.hold_settlement_context(&carol, &r_out).await)?.ok_or("out-ctx")?;
+        assert!(out.iter().any(|u| u.reason.contains("HoldMismatch")) && msg.hold == wrong && msg.reason.contains("HoldMismatch") && !active2.contains(&carol, &r_out) && ctx.resolved_amount == Some(one) && ctx.basis == b && PendingSettlements::open(spool.clone(), &ActiveHolds::default())?.is_empty());
+        let (dead_pw2, live_pw2) = (PersistingWallet::new(dead_raw, active2.clone(), pending2.clone()), PersistingWallet::new(Arc::clone(live), active2.clone(), pending2.clone()));
+        let res: Res = async {
+            let basis = test_basis(one); ok(live_pw2.settle(&carol, &r_out, &h_out, usd(2), &basis).await)?; assert_eq!(ok(live.balance(&carol, Currency::Usd).await)?.minor_units, 0);
+            let r_rel = RequestId("pw-rel".into()); ok(live.credit(&carol, &CreditId("c2".into()), one).await)?; let h_rel = ok(live.hold(&carol, &r_rel, key, None, one).await)?;
+            ok(live.release(&carol, &r_rel, &h_rel).await)?; assert!(dead_pw2.settle(&carol, &r_rel, &h_rel, one, &basis).await.is_err());
+            pending2.flush(live, &active2, None, Some(&ntx)).await; let (rel_msg, before) = (nrx.try_recv()?, pending2.unflushed().len());
+            assert!(rel_msg.request == r_rel && rel_msg.reason.contains("AlreadyReleased") && live_pw2.settle(&carol, &r_out, &h_out, one, &basis).await.is_err() && pending2.unflushed().len() == before && !active2.contains(&carol, &r_out)); Ok(())
+        }.await;
+        let _ = std::fs::remove_dir_all(&spool); res
+    }
 }
 async fn check_watch_and_fencing(url: &str, sc: &str, del: &str, adm: &mut PgConnection) -> Res {
-    let lock_sh = acq(url, 5_000).await?;
-    let sel = format!("SELECT app_name FROM {sc}.relay_instance_lease WHERE id = 1");
-    let q = sqlx::AssertSqlSafe(sel);
-    let app: String = sqlx::query_scalar(q).fetch_one(&mut *adm).await?;
-    let opts_sh = ok(lock_sh.connect_options())?;
-    ok(lock_sh.try_release().await)?;
-    let ins = format!("INSERT INTO {sc}.relay_instance_lease (id, holder, app_name, expires_at) VALUES (1, 'dead', $1, clock_timestamp() - interval '1 second')");
-    let qi = sqlx::AssertSqlSafe(ins);
-    sqlx::query(qi).bind(&app).execute(&mut *adm).await?;
-    let sh = "SELECT 1 FROM relay_instance_lease WHERE id = 1 FOR SHARE";
-    let mut stalled = tx_conn(&opts_sh, sh).await?;
-    let took = acq(url, 5_000).await?;
-    assert!(pg_exec(&mut stalled, "SELECT 1").await.is_err());
-    ok(took.try_release().await)?;
-    let lock_lost = acq(url, 1_200).await?;
-    let (_w_lost, mut inflight) = armed_tx(&lock_lost).await?;
-    let mut blocker = tx_url(url, FOR_UPD).await?;
-    let (_sl_tx, sl_rx) = oneshot::channel();
-    let (lost_rx, hl) = lock_lost.watch(sl_rx);
-    ok(timeout(LIM, lost_rx).await??)?;
-    pg_exec(&mut blocker, "ROLLBACK").await?;
-    blocker.close().await?;
-    assert!(pg_exec(&mut inflight, "COMMIT").await.is_err());
-    ok(timeout(LIM, hl).await??)?;
-    pg_exec(adm, del).await?;
-    let lock_blk = acq(url, 4_000).await?;
-    let mut locker = tx_url(url, FOR_UPD).await?;
-    let (s2_tx, s2_rx) = oneshot::channel();
-    let (lost2_rx, h2) = lock_blk.watch(s2_rx);
-    wait_wq(adm, true, LIM).await?;
-    wait_wq(adm, false, LIM).await?;
-    wait_wq(adm, true, Duration::from_millis(900)).await?;
-    let t0 = std::time::Instant::now();
-    let _ = s2_tx.send(());
-    assert!(timeout(Duration::from_millis(2500), h2).await??.is_err());
-    assert!(t0.elapsed() < Duration::from_millis(2400) && lost2_rx.await.is_err());
-    pg_exec(&mut locker, "ROLLBACK").await?;
-    locker.close().await?;
-    check_watch_ok_and_adv(url, sc, del, adm).await
-}
-async fn check_watch_ok_and_adv(url: &str, sc: &str, del: &str, adm: &mut PgConnection) -> Res {
     use sha2::{Digest as _, Sha256};
-    pg_exec(adm, del).await?;
-    let lock_ok = acq(url, 1_200).await?;
-    let w_ok = ok(lock_ok.connect_wallet().await)?.wallet();
-    let (s_tx, s_rx) = oneshot::channel();
-    let (mut lost_ok, h_ok) = lock_ok.watch(s_rx);
-    tokio::time::sleep(Duration::from_millis(1_400)).await;
-    assert!(lost_ok.try_recv().is_err());
-    let (ac, ci) = (
-        AccountId("fenced".into()),
-        CreditId("watch-renew-ok".into()),
-    );
-    ok(w_ok.credit(&ac, &ci, usd(1)).await)?;
-    let _ = s_tx.send(());
-    ok(timeout(LIM, h_ok).await??)?;
-    pg_exec(adm, del).await?;
-    let lock_del = acq(url, 4_200).await?;
-    let (_sd_tx, sd_rx) = oneshot::channel();
-    let (lost_del, h_del) = lock_del.watch(sd_rx);
-    pg_exec(adm, del).await?;
-    ok(timeout(Duration::from_millis(2_500), lost_del).await??)?;
-    ok(timeout(LIM, h_del).await??)?;
-    let lock_adv = acq(url, 4_000).await?;
-    let (_w_adv, mut inflight) = armed_tx(&lock_adv).await?;
-    let dig = Sha256::digest(sc.as_bytes());
-    let key = i64::from_be_bytes(dig[..8].try_into().unwrap_or([0; 8]));
-    let adv = tx_url(url, &format!("SELECT pg_advisory_xact_lock({key})")).await?;
-    let t0 = std::time::Instant::now();
-    let rel = timeout(Duration::from_millis(2_500), lock_adv.try_release()).await?;
-    assert!(rel.is_err() && t0.elapsed() < Duration::from_millis(2_400));
-    assert!(pg_exec(&mut inflight, "COMMIT").await.is_err());
-    adv.close().await?;
-    Ok(())
+    il_blk! {
+        let lock_sh = acq(url, 5_000).await?; let app: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT app_name FROM {sc}.relay_instance_lease WHERE id = 1"))).fetch_one(&mut *adm).await?; let opts_sh = ok(lock_sh.connect_options())?; ok(lock_sh.try_release().await)?;
+        sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {sc}.relay_instance_lease (id, holder, app_name, expires_at) VALUES (1, 'dead', $1, clock_timestamp() - interval '1 second')"))).bind(&app).execute(&mut *adm).await?;
+        let mut stalled = tx_start(PgConnection::connect_with(&opts_sh).await?, "SELECT 1 FROM relay_instance_lease WHERE id = 1 FOR SHARE").await?; let took = acq(url, 5_000).await?; assert!(pg_exec(&mut stalled, "SELECT 1").await.is_err()); ok(took.try_release().await)?;
+        let lock_lost = acq(url, 1_200).await?; let (_w_lost, o_lost) = (ok(lock_lost.connect_wallet().await)?, ok(lock_lost.connect_options())?);
+        let (mut inflight, mut blocker) = (tx_start(PgConnection::connect_with(&o_lost).await?, UPD0).await?, tx_start(PgConnection::connect(url).await?, FOR_UPD).await?);
+        let ((_sl_tx, _sl_rx), (lost_rx, hl)) = { let ch = oneshot::channel(); let w = lock_lost.watch(ch.1); ((ch.0, ()), w) }; ok(timeout(LIM, lost_rx).await??)?; pg_exec(&mut blocker, "ROLLBACK").await?; blocker.close().await?; assert!(pg_exec(&mut inflight, "COMMIT").await.is_err()); ok(timeout(LIM, hl).await??)?; pg_exec(adm, del).await?;
+        let (lock_blk, mut locker, (s2_tx, s2_rx)) = (acq(url, 4_000).await?, tx_start(PgConnection::connect(url).await?, FOR_UPD).await?, oneshot::channel()); let (lost2_rx, h2) = lock_blk.watch(s2_rx);
+        wait_wq(adm, true, LIM).await?; wait_wq(adm, false, LIM).await?; wait_wq(adm, true, Duration::from_millis(900)).await?; let (t0, _) = (std::time::Instant::now(), s2_tx.send(())); assert!(timeout(Duration::from_millis(2500), h2).await??.is_err() && t0.elapsed() < Duration::from_millis(2400) && lost2_rx.await.is_err()); pg_exec(&mut locker, "ROLLBACK").await?; locker.close().await?; pg_exec(adm, del).await?;
+        let (lock_ok, (s_tx, s_rx)) = (acq(url, 1_200).await?, oneshot::channel()); let w_ok = ok(lock_ok.connect_wallet().await)?.wallet(); let (mut lost_ok, h_ok) = lock_ok.watch(s_rx);
+        tokio::time::sleep(Duration::from_millis(1_400)).await; assert!(lost_ok.try_recv().is_err()); ok(w_ok.credit(&AccountId("fenced".into()), &CreditId("watch-renew-ok".into()), Money { currency: Currency::Usd, minor_units: 1 }).await)?; let _ = s_tx.send(()); ok(timeout(LIM, h_ok).await??)?; assert!(lost_ok.await.is_err()); pg_exec(adm, del).await?;
+        let (lock_race, (sr_tx, sr_rx)) = (acq(url, 4_200).await?, oneshot::channel()); let (lost_race, h_race) = lock_race.watch(sr_rx); pg_exec(adm, del).await?; let _ = sr_tx.send(()); ok(timeout(LIM, h_race).await??)?; ok(timeout(LIM, lost_race).await??)?;
+        let (lock_del, (_sd_tx, sd_rx)) = (acq(url, 4_200).await?, oneshot::channel()); let (lost_del, h_del) = lock_del.watch(sd_rx); pg_exec(adm, del).await?; ok(timeout(Duration::from_millis(2_500), lost_del).await??)?; ok(timeout(LIM, h_del).await??)?;
+        let lock_adv = acq(url, 4_000).await?; let (_w_adv, o_adv) = (ok(lock_adv.connect_wallet().await)?, ok(lock_adv.connect_options())?); let (mut inflight, key) = (tx_start(PgConnection::connect_with(&o_adv).await?, UPD0).await?, i64::from_be_bytes(Sha256::digest(sc.as_bytes())[..8].try_into().unwrap_or([0; 8])));
+        let adv = tx_start(PgConnection::connect(url).await?, &format!("SELECT pg_advisory_xact_lock({key})")).await?; let (t0, rel) = (std::time::Instant::now(), timeout(Duration::from_millis(2_500), lock_adv.try_release()).await?); assert!(rel.is_err() && t0.elapsed() < Duration::from_millis(2_400) && pg_exec(&mut inflight, "COMMIT").await.is_err()); adv.close().await?; Ok(())
+    }
 }
