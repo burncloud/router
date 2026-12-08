@@ -244,6 +244,7 @@ fn short_hex(s: &str) -> String {
     out
 }
 const CREATE_SPOOL_ID_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_spool_identity (id SMALLINT PRIMARY KEY CHECK (id = 1), tag TEXT NOT NULL, bound BOOLEAN NOT NULL DEFAULT FALSE)";
+const CLEAR_SPOOL_BOUND_SQL: &str = "UPDATE relay_spool_identity SET bound = FALSE WHERE id = 1 AND EXISTS (SELECT 1 FROM relay_instance_lease WHERE id = 1 AND app_name = current_setting('application_name', true) AND expires_at > clock_timestamp() FOR SHARE)";
 const fn ddl_lock_key(k: i64) -> i64 {
     k.wrapping_add(1)
 }
@@ -531,6 +532,20 @@ impl<C> FencedWallet<C> {
     }
     pub(crate) fn pool(&self) -> &sqlx::PgPool {
         &self.2
+    }
+    /// 在仍持有单实例租约且本地待补结队列已清空时，清除数据库中的卷绑定标记以允许干净迁机或替换容器卷。
+    /// # Errors
+    /// 租约已失效、超时或数据库更新失败时返回 [`BillingError::Connect`]。
+    pub async fn clear_spool_bound(&self) -> Result<(), BillingError> {
+        guard_ok(&self.3, ()).map_err(conn_err)?;
+        let q = sqlx::query(CLEAR_SPOOL_BOUND_SQL).execute(&self.2);
+        let res = tokio::time::timeout(Duration::from_secs(2), q)
+            .await
+            .map_err(|_| conn_err(sqlx::Error::PoolTimedOut))?
+            .map_err(conn_err)?;
+        lease_ok(res.rows_affected() == 1, self.3.is_valid())
+            .then_some(())
+            .ok_or_else(|| conn_err(sqlx::Error::PoolClosed))
     }
 }
 /// 租约后台守护的失锁通知通道与清理任务句柄。

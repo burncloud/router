@@ -19,7 +19,6 @@ RUN apt-get update \
     && install -d -o 65532 -g 65532 -m 0700 /var/lib/relay-server
 
 ENV XDG_STATE_HOME=/var/lib/relay-server
-VOLUME ["/var/lib/relay-server"]
 
 COPY --from=builder --chown=0:65532 /src/target/release/relay-server /usr/local/bin/relay-server
 COPY --chown=0:65532 docker/config.toml /etc/relay-server/config.toml
