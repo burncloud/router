@@ -430,16 +430,15 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
     report: &R,
 ) -> Result<ScanReport, PostgresError> {
     let _scan = fenced.1.lock().await;
-    let w = &*fenced.0;
     let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
-    let holds = w.open_holds_created_before(cutoff).await;
+    let holds = fenced.0.open_holds_created_before(cutoff).await;
     let holds = holds.map_err(|e| match e {
         WalletError::Storage(s) => s,
         WalletError::Rejected(_) => PostgresError::UnknownEntry,
     })?;
     let mut out = ScanReport::default();
     out.scanned = holds.len();
-    let mut sc = ScanCtx(w, &mut out, report);
+    let mut sc = ScanCtx(&fenced.0, &mut out, report);
     for p in holds {
         if !active.contains(&p.account, &p.request) {
             sc.eval(lookup, now, p).await;
@@ -621,14 +620,8 @@ fn dispatch_alert<R: Report>(alert: &ScanAlert, report: &R) {
             detail: dt,
             overdue_24h: ov,
         } => (st, ph, format!("{}:{dt}", od_msg("settle", am, *ov))),
-        Sa::LookupFailed {
-            pending: ph,
-            detail: dt,
-        } => (st, ph, format!("lookup:{dt}")),
-        Sa::ReleaseFailed {
-            pending: ph,
-            detail: dt,
-        } => (rl, ph, format!("release:{dt}")),
+        Sa::LookupFailed { pending, detail } => (st, pending, format!("lookup:{detail}")),
+        Sa::ReleaseFailed { pending, detail } => (rl, pending, format!("release:{detail}")),
     };
     emit_fault(report, stage, Some(ph), detail);
 }
@@ -709,9 +702,8 @@ mod tests {
             (hd, take_pending_hold_guard())
         })
         .await;
-        assert!(guard.is_some() && active.contains(&a, &r3));
+        assert!(guard.is_some() && active.contains(&a, &r3) && aw.release(&a, &r3, &h3).await.is_ok());
         assert_eq!(aw.balance(&a, cur).await.unwrap().minor_units, 30);
-        assert!(aw.release(&a, &r3, &h3).await.is_ok());
         drop(guard);
         assert!(!active.contains(&a, &r3));
         assert!(aw.hold(&a, &r4, &k, None, usd(99)).await.is_err() && !active.contains(&a, &r4));
