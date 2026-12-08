@@ -578,7 +578,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
         lock.release().await;
         let mut child2 = Reap::pipe(Command::new(EXE).arg(&cfg.0));
         let _ = child2.addr().await;
-        let sq = format!("SELECT state FROM {sb}.holds WHERE request_id = 'e'");
+        let sq = format!("SELECT state FROM {sb}.holds WHERE account = 'b' AND request = 'e'");
         for _ in 0..200 {
             let qry = sqlx::query_scalar::<_, String>(AssertSqlSafe(sq.clone()));
             if qry.fetch_one(&mut c).await.unwrap_or_default() == "released" {
