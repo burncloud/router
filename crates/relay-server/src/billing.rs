@@ -239,10 +239,14 @@ async fn cleanup_own_lease(pool: &sqlx::PgPool, key: i64, holder: &str, app: &st
     }
 }
 /// 受单实例租约与数据库提交时延迟约束触发器保护的 Postgres 钱包句柄。
-pub struct FencedWallet<C = SystemClock>(Arc<PostgresWallet<C>>, Arc<tokio::sync::Mutex<()>>);
+pub struct FencedWallet<C = SystemClock>(
+    Arc<PostgresWallet<C>>,
+    Arc<tokio::sync::Mutex<()>>,
+    sqlx::PgPool,
+);
 impl<C> Clone for FencedWallet<C> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0), Arc::clone(&self.1))
+        Self(Arc::clone(&self.0), Arc::clone(&self.1), self.2.clone())
     }
 }
 impl<C> fmt::Debug for FencedWallet<C> {
@@ -255,6 +259,9 @@ impl<C> FencedWallet<C> {
     #[must_use]
     pub fn wallet(&self) -> Arc<PostgresWallet<C>> {
         Arc::clone(&self.0)
+    }
+    pub(crate) fn pool(&self) -> &sqlx::PgPool {
+        &self.2
     }
 }
 #[derive(Clone)]
@@ -359,8 +366,8 @@ impl InstanceLock {
             return Err(conn_err(sqlx::Error::PoolClosed));
         }
         tx.commit().await.map_err(conn_err)?;
-        let w = Arc::new(PostgresWallet::new(pool, clock));
-        Ok(FencedWallet(w, Arc::clone(&self.2)))
+        let w = Arc::new(PostgresWallet::new(pool.clone(), clock));
+        Ok(FencedWallet(w, Arc::clone(&self.2), pool))
     }
     /// 停止续约、终止本实例全部钱包会话并删除租约行，确保释放后已借出的事务也无法提交。
     pub async fn release(mut self) {
