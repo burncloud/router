@@ -257,38 +257,36 @@ impl<W: Write + Send> VersionSink<OpenAiModelKey, OpenAiTokenPrices> for FullPri
         let fut = self.official.current(key, at);
         async move { fut.await.map_err(|_| SinkError) }
     }
-    fn write(
+    async fn write(
         &self,
         key: OpenAiModelKey,
         val: OpenAiTokenPrices,
         at: UnixMillis,
-    ) -> impl Future<Output = Result<(), SinkError>> + Send {
-        async move {
-            let w = self.official.write(key.clone(), val, at).await;
-            w.map_err(|_| SinkError)?;
-            let (m, st) = (key.to_model_id(), self.official.store());
-            let plat = PlatformId(OPENAI_PLATFORM_ID.to_owned());
-            let tag = format!("{}:{}:{}", self.channel.0, key.as_str(), at.0);
-            let cid = SellingPriceVersionId(format!("fetch:{tag}"));
-            let full = DiscountRatio {
-                numerator: 1,
-                denominator: 1,
-            };
-            let p = st.propose_selling(self.channel, &plat, &m, full, at, cid);
-            let _c = p.await.map_err(|_| SinkError)?;
-            let rid = format!("fetch:review:{tag}");
-            let (c, fs, ms, th) = (
-                self.channel.clone(),
-                FetchStatus::Succeeded,
-                MappingStatus::Mapped,
-                ChangeThreshold::default(),
-            );
-            let chk = CandidateCheck::new(rid, c, m, at, fs, ms, th);
-            let out = st.review_candidate(&chk, self.log).await;
-            let promoted = matches!(out.map_err(|_| SinkError)?, ReviewOutcome::Promoted(_));
-            let status = if promoted { "promoted" } else { "queued" };
-            self.log.emit(&json!({"event":"pricing_price_updated","channel":self.channel.0,"model":key.as_str(),"at":at.0,"status":status}));
-            Ok(())
-        }
+    ) -> Result<(), SinkError> {
+        let w = self.official.write(key.clone(), val, at).await;
+        w.map_err(|_| SinkError)?;
+        let (m, st) = (key.to_model_id(), self.official.store());
+        let plat = PlatformId(OPENAI_PLATFORM_ID.to_owned());
+        let tag = format!("{}:{}:{}", self.channel.0, key.as_str(), at.0);
+        let cid = SellingPriceVersionId(format!("fetch:{tag}"));
+        let full = DiscountRatio {
+            numerator: 1,
+            denominator: 1,
+        };
+        let p = st.propose_selling(self.channel, &plat, &m, full, at, cid);
+        let _c = p.await.map_err(|_| SinkError)?;
+        let rid = format!("fetch:review:{tag}");
+        let (c, fs, ms, th) = (
+            self.channel.clone(),
+            FetchStatus::Succeeded,
+            MappingStatus::Mapped,
+            ChangeThreshold::default(),
+        );
+        let chk = CandidateCheck::new(rid, c, m, at, fs, ms, th);
+        let out = st.review_candidate(&chk, self.log).await;
+        let promoted = matches!(out.map_err(|_| SinkError)?, ReviewOutcome::Promoted(_));
+        let status = if promoted { "promoted" } else { "queued" };
+        self.log.emit(&json!({"event":"pricing_price_updated","channel":self.channel.0,"model":key.as_str(),"at":at.0,"status":status}));
+        Ok(())
     }
 }
