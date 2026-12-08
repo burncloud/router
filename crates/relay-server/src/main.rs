@@ -92,6 +92,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
             up.channels_client(config.channels()).map_err(ie)?,
         );
         let rep = StderrReport::stderr();
+        active.bind_lease(lock.guard());
         let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, rep.clone())
             .with_listings(list)
             .with_customer_types(ct)

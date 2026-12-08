@@ -25,7 +25,11 @@ fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 type HoldCounts = Arc<Mutex<HashMap<(AccountId, RequestId), usize>>>;
-type TaskMap = Mutex<(bool, HashMap<u64, tokio::task::AbortHandle>)>;
+type TaskMap = Mutex<(
+    bool,
+    HashMap<u64, tokio::task::AbortHandle>,
+    Option<LeaseGuard>,
+)>;
 #[derive(Debug, Default)]
 struct TaskTracker(AtomicU64, TaskMap, tokio::sync::Notify);
 /// 进程内正在执行上游转发的未结束冻结集合（按引用计数跟踪并发调用），避免管理接口或扫描器误释处理中的请求。
@@ -53,17 +57,23 @@ impl ActiveHolds {
     pub fn contains(&self, account: &AccountId, request: &RequestId) -> bool {
         lock_m(&self.0).contains_key(&(account.clone(), request.clone()))
     }
-    /// 在当前追踪器下派生后台任务（若已调用 [`Self::abort_all`] 关闭准入则直接丢弃）。
+    /// 将后台转发任务准入直接绑定到单实例租约围栏：租约失效后即使停机排空尚未调用 [`Self::abort_all`] 也立即拒绝派生并在启动前复核。
+    pub fn bind_lease(&self, lease: LeaseGuard) {
+        lock_m(&self.1 .1).2 = Some(lease);
+    }
+    /// 在当前追踪器下派生后台任务（若已关闭准入或绑定租约已失效则直接丢弃）。
     pub fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
         let mut g = lock_m(&self.1 .1);
-        if g.0 {
+        if g.0 || g.2.as_ref().is_some_and(|l| !l.is_valid()) {
             return;
         }
         let id = self.1 .0.fetch_add(1, Ordering::Relaxed);
-        let done = TaskDone(Arc::clone(&self.1), id);
+        let (done, lg) = (TaskDone(Arc::clone(&self.1), id), g.2.clone());
         let h = tokio::spawn(async move {
             let _done = done;
-            task.await;
+            if lg.as_ref().is_none_or(LeaseGuard::is_valid) {
+                task.await;
+            }
         });
         g.1.insert(id, h.abort_handle());
     }
@@ -1073,34 +1083,17 @@ mod tests {
             mk_lock(g3.clone(), lrx, None, Some(tokio::spawn(async move { tokio::time::sleep(ms(15)).await; d2.store(true, Ordering::SeqCst); Ok::<(), super::BillingError>(()) }))).release().await; assert!(!g3.is_valid() && done.load(Ordering::SeqCst));
             let (l4, h4) = mk_lock(LeaseGuard::new(now + s5), lr, Some(st), Some(tokio::spawn(async move { let _ = (sr.await, lt.send(Some(true))); Ok(()) }))).watch(wr); assert!(wt.send(()).is_ok() && h4.await.unwrap().is_ok() && l4.await.unwrap().is_ok());
             let ((_l2, w2), (l5, h5)) = { let ((t2, lr2), (w2, r2)) = (watch::channel(Some(false)), oneshot::channel()); ((t2, w2), mk_lock(LeaseGuard::new(now + s5), lr2, None, None).watch(r2)) }; assert!(w2.send(()).is_ok() && h5.await.unwrap().is_ok() && l5.await.unwrap().is_err() && renew_timings(ms(600)) == (ms(200), ms(120)) && renew_timings(Duration::from_secs(60)).1.as_secs() == 5 && schema_lock_key("s1") != schema_lock_key("s2") && short_hex("a").len() == 16 && short_hex("a") != short_hex("b"));
+            let (active, lg, (ok_tx, ok_rx), (no_tx, mut no_rx)) = (ActiveHolds::default(), LeaseGuard::new(now + s5), oneshot::channel::<()>(), oneshot::channel::<()>()); active.bind_lease(lg.clone());
+            active.spawn(async move { let _ = ok_tx.send(()); }); assert!(tokio::time::timeout(ms(200), ok_rx).await.unwrap().is_ok());
+            lg.mark_lost(); active.spawn(async move { let _ = no_tx.send(()); }); assert_eq!(no_rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+            let (cur, mem, (a, k)) = (Currency::Usd, Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(1)))), (AccountId("a".into()), KeyId("k".into())));
+            let [r1, r2, r3, r4] = ["r1", "r2", "r3", "r4"].map(|s| RequestId(s.into())); mem.open_account(&a, cur).await.unwrap(); assert!(mem.credit(&a, &CreditId("c".into()), usd(50)).await.is_ok());
+            let aw = ActiveWallet(mem, active.clone()); let h1 = aw.hold(&a, &r1, &k, None, usd(10)).await.unwrap(); assert!(!active.contains(&a, &r1) && aw.release(&a, &r1, &h1).await.is_ok());
+            scope_active_hold(async { assert!(aw.hold(&a, &r2, &k, None, usd(10)).await.is_ok() && active.contains(&a, &r2)); }).await; assert!(!active.contains(&a, &r2));
+            let (h3, guard) = scope_active_hold(async { let hd = aw.hold(&a, &r3, &k, None, usd(10)).await.unwrap(); assert!(active.contains(&a, &r3)); (hd, take_pending_hold_guard()) }).await;
+            assert!(aw.balance(&a, cur).await.unwrap().minor_units == 30 && guard.is_some() && active.contains(&a, &r3) && aw.release(&a, &r3, &h3).await.is_ok()); drop(guard);
+            assert!(!active.contains(&a, &r3) && aw.hold(&a, &r4, &k, None, usd(99)).await.is_err() && !active.contains(&a, &r4));
         }
-        let (active, cur) = (ActiveHolds::default(), Currency::Usd);
-        let mem = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(1))));
-        let (a, k) = (AccountId("a".into()), KeyId("k".into()));
-        let [r1, r2, r3, r4] = ["r1", "r2", "r3", "r4"].map(|s| RequestId(s.into()));
-        mem.open_account(&a, cur).await.unwrap();
-        assert!(mem.credit(&a, &CreditId("c".into()), usd(50)).await.is_ok());
-        let aw = ActiveWallet(mem, active.clone());
-        let h1 = aw.hold(&a, &r1, &k, None, usd(10)).await.unwrap();
-        assert!(!active.contains(&a, &r1) && aw.release(&a, &r1, &h1).await.is_ok());
-        scope_active_hold(async {
-            assert!(aw.hold(&a, &r2, &k, None, usd(10)).await.is_ok() && active.contains(&a, &r2));
-        })
-        .await;
-        assert!(!active.contains(&a, &r2));
-        let (h3, guard) = scope_active_hold(async {
-            let hd = aw.hold(&a, &r3, &k, None, usd(10)).await.unwrap();
-            assert!(active.contains(&a, &r3));
-            (hd, take_pending_hold_guard())
-        })
-        .await;
-        assert_eq!(aw.balance(&a, cur).await.unwrap().minor_units, 30);
-        assert!(
-            guard.is_some() && active.contains(&a, &r3) && aw.release(&a, &r3, &h3).await.is_ok()
-        );
-        drop(guard);
-        assert!(!active.contains(&a, &r3));
-        assert!(aw.hold(&a, &r4, &k, None, usd(99)).await.is_err() && !active.contains(&a, &r4));
     }
     #[test]
     fn active_holds_refcount_and_dispatch_alert_work() {
