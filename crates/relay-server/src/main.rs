@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
-use relay_server::chat::{ChatServices, NoLimitReport};
+use relay_server::chat::{ChatServices, NoLimitReport, StderrReport};
 use relay_server::{billing, catalog, identity, pricing, ModelConfig};
 use relay_server::{Bound, Config, ConfigError, ServeError};
 use tokio::runtime::Builder;
@@ -73,7 +73,8 @@ async fn listen(config: Config) -> Result<(), MainError> {
             OpenAiChat::new(lim).map_err(ie)?,
             up.channels_client(config.channels()).map_err(ie)?,
         );
-        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport)
+        let rep = StderrReport::stderr();
+        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, rep.clone())
             .with_listings(list)
             .with_customer_types(ct)
             .with_active_holds(active.clone());
@@ -83,7 +84,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
             billing_postgres::DEFAULT_SCAN_INTERVAL,
         );
         let stop = async move { drop(rx.await) };
-        let scan = billing::spawn_hold_scanner(fenced, active, clk, NoLimitReport, iv, stop);
+        let scan = billing::spawn_hold_scanner(fenced, active, clk, rep, iv, stop);
         Some((rt, RelayGateway::new(svc), lock, tx, scan))
     } else {
         None
@@ -103,15 +104,63 @@ async fn listen(config: Config) -> Result<(), MainError> {
     };
     match chat {
         Some((r, g, lock, stop_tx, scan)) => {
-            let res = bound.serve_chat(admin, r, g, shutdown).await;
+            let ((l_tx, l_rx), (d_tx, mut d_rx)) = (
+                tokio::sync::oneshot::channel(),
+                tokio::sync::oneshot::channel(),
+            );
+            let (lost_rx, lock_task) = lock.watch(l_rx);
+            let stop_srv = async move {
+                tokio::select! {
+                    () = shutdown => {}
+                    res = lost_rx => if let Ok(r) = res { let _ = d_tx.send(r.is_ok()); }
+                }
+            };
+            let res = bound.serve_chat(admin, r, g, stop_srv).await;
             let _ = stop_tx.send(());
             let _ = scan.await;
-            lock.release().await;
-            res
+            let _ = l_tx.send(());
+            let lres = lock_task.await.map_err(|e| ie(io::Error::other(e)));
+            shutdown_outcome(res, d_rx.try_recv().ok(), lres)
         }
-        None => bound.serve(admin, shutdown).await,
+        None => bound.serve(admin, shutdown).await.map_err(MainError::Serve),
     }
-    .map_err(MainError::Serve)
+}
+fn shutdown_outcome(
+    serve: Result<(), ServeError>,
+    lost_fenced: Option<bool>,
+    lock: Result<Result<(), billing::BillingError>, MainError>,
+) -> Result<(), MainError> {
+    if let Some(fenced) = lost_fenced {
+        let m = if fenced {
+            "lease lost"
+        } else {
+            "lease lost; fencing failed"
+        };
+        return Err(ie(io::Error::other(m)));
+    }
+    serve.map_err(MainError::Serve)?;
+    lock?.map_err(ie)
+}
+#[cfg(test)]
+mod tests {
+    use super::{ie, shutdown_outcome, MainError};
+    use relay_server::{billing::BillingError, ServeError};
+    use std::io;
+    #[test]
+    fn shutdown_outcome_reports_lease_loss_and_cleanup_errors() {
+        let be = || BillingError::Connect(sqlx::Error::PoolClosed);
+        assert!(shutdown_outcome(Ok(()), None, Ok(Ok(()))).is_ok());
+        let e1 = shutdown_outcome(Ok(()), Some(true), Ok(Ok(()))).unwrap_err();
+        let e2 = shutdown_outcome(Ok(()), Some(false), Ok(Ok(()))).unwrap_err();
+        assert!(e1.to_string().contains("lease lost") && e2.to_string().contains("fencing failed"));
+        assert!(shutdown_outcome(Ok(()), None, Ok(Err(be()))).is_err());
+        assert!(shutdown_outcome(Ok(()), None, Err(ie(io::Error::other("j")))).is_err());
+        let se = ServeError::Bind(io::Error::other("b"));
+        assert!(matches!(
+            shutdown_outcome(Err(se), None, Ok(Ok(()))),
+            Err(MainError::Serve(_))
+        ));
+    }
 }
 #[derive(Debug, thiserror::Error)]
 enum MainError {
