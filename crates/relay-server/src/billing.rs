@@ -68,12 +68,14 @@ impl ActiveHolds {
             return;
         }
         let id = self.1 .0.fetch_add(1, Ordering::Relaxed);
-        let (done, lg) = (TaskDone(Arc::clone(&self.1), id), g.2.clone());
+        let (mut run, lg) = ((Some(task), TaskDone(Arc::clone(&self.1), id)), g.2.clone());
         let h = tokio::spawn(async move {
-            let _done = done;
             if lg.as_ref().is_none_or(LeaseGuard::is_valid) {
-                task.await;
+                if let Some(t) = run.0.take() {
+                    t.await;
+                }
             }
+            drop(run);
         });
         g.1.insert(id, h.abort_handle());
     }
