@@ -102,27 +102,26 @@ async fn listen(config: Config) -> Result<(), MainError> {
         #[cfg(windows)]
         let _pressed = ctrl_c.recv().await;
     };
-    match chat {
-        Some((r, g, lock, stop_tx, scan)) => {
-            let ((l_tx, l_rx), (d_tx, mut d_rx)) = (
-                tokio::sync::oneshot::channel(),
-                tokio::sync::oneshot::channel(),
-            );
-            let (lost_rx, lock_task) = lock.watch(l_rx);
-            let stop_srv = async move {
-                tokio::select! {
-                    () = shutdown => {}
-                    res = lost_rx => if let Ok(r) = res { let _ = d_tx.send(r.is_ok()); }
-                }
-            };
-            let res = bound.serve_chat(admin, r, g, stop_srv).await;
-            let _ = stop_tx.send(());
-            let _ = scan.await;
-            let _ = l_tx.send(());
-            let lres = lock_task.await.map_err(|e| ie(io::Error::other(e)));
-            shutdown_outcome(res, d_rx.try_recv().ok(), lres)
-        }
-        None => bound.serve(admin, shutdown).await.map_err(MainError::Serve),
+    if let Some((r, g, lock, stop_tx, scan)) = chat {
+        let ((l_tx, l_rx), (d_tx, mut d_rx)) = (
+            tokio::sync::oneshot::channel(),
+            tokio::sync::oneshot::channel(),
+        );
+        let (lost_rx, lock_task) = lock.watch(l_rx);
+        let stop_srv = async move {
+            tokio::select! {
+                () = shutdown => {}
+                res = lost_rx => if let Ok(r) = res { let _ = d_tx.send(r.is_ok()); }
+            }
+        };
+        let res = bound.serve_chat(admin, r, g, stop_srv).await;
+        let _ = stop_tx.send(());
+        let _ = scan.await;
+        let _ = l_tx.send(());
+        let lres = lock_task.await.map_err(|e| ie(io::Error::other(e)));
+        shutdown_outcome(res, d_rx.try_recv().ok(), lres)
+    } else {
+        bound.serve(admin, shutdown).await.map_err(MainError::Serve)
     }
 }
 fn shutdown_outcome(
@@ -155,7 +154,8 @@ mod tests {
         assert!(e1.to_string().contains("lease lost") && e2.to_string().contains("fencing failed"));
         assert!(shutdown_outcome(Ok(()), None, Ok(Err(be()))).is_err());
         assert!(shutdown_outcome(Ok(()), None, Err(ie(io::Error::other("j")))).is_err());
-        let se = ServeError::Bind(io::Error::other("b"));
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let se = ServeError::Bind(addr, io::Error::other("b"));
         assert!(matches!(
             shutdown_outcome(Err(se), None, Ok(Ok(()))),
             Err(MainError::Serve(_))

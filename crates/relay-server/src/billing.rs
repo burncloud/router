@@ -402,6 +402,11 @@ impl<C> FencedWallet<C> {
         &self.2
     }
 }
+/// 租约后台守护的失锁通知通道与清理任务句柄。
+pub type LeaseWatch = (
+    oneshot::Receiver<Result<(), BillingError>>,
+    JoinHandle<Result<(), BillingError>>,
+);
 type LockTask = JoinHandle<Result<(), BillingError>>;
 #[derive(Clone)]
 struct LeaseMeta(sqlx::PgPool, String, String, String, i64);
@@ -450,14 +455,13 @@ impl InstanceLock {
         let app = format!("{pfx}{holder}");
         let ids = (holder.as_str(), pfx.as_str(), app.as_str());
         let fut = acquire_in_tx(&pool, key, ids, (ttl, op_limit));
-        let won = match tokio::time::timeout(op_limit, fut).await {
-            Ok(res) => res,
-            Err(_) => {
-                if fence_own_sessions(&pool, &app, op_limit).await {
-                    let _ = delete_own_lease(&pool, key, &holder, op_limit).await;
-                }
-                Err(conn_err(sqlx::Error::PoolTimedOut))
+        let won = if let Ok(res) = tokio::time::timeout(op_limit, fut).await {
+            res
+        } else {
+            if fence_own_sessions(&pool, &app, op_limit).await {
+                let _ = delete_own_lease(&pool, key, &holder, op_limit).await;
             }
+            Err(conn_err(sqlx::Error::PoolTimedOut))
         };
         let Ok(Some(deadline)) = won else {
             pool.close().await;
@@ -559,13 +563,7 @@ impl InstanceLock {
     }
     /// 接管租约生命周期：在后台续约失败并完成数据库围栏后发送失锁结果（围栏失败返回 `Err`）；收到 `stop` 则停止并清理租约，任务返回值反映围栏与删行是否全部成功。
     #[must_use]
-    pub fn watch(
-        mut self,
-        mut stop: oneshot::Receiver<()>,
-    ) -> (
-        oneshot::Receiver<Result<(), BillingError>>,
-        JoinHandle<Result<(), BillingError>>,
-    ) {
+    pub fn watch(mut self, mut stop: oneshot::Receiver<()>) -> LeaseWatch {
         let (lost_tx, lost_out) = oneshot::channel();
         let (guard, stop_tx, task) = (self.1.clone(), self.5.take(), self.6.take());
         let mut lw = self.4 .2.clone();
@@ -641,13 +639,11 @@ fn spawn_renew_loop(
                 () = wait_failed(&mut fail) => { lost = true; break; }
                 st = tick => st,
             };
-            match state {
-                Some(ok) => retry = !ok,
-                None => {
-                    lost = true;
-                    break;
-                }
-            }
+            let Some(ok) = state else {
+                lost = true;
+                break;
+            };
+            retry = !ok;
         }
         k.2.invalidate();
         let (fenced, deleted) = cleanup_lease_strict(&k, if lost { ttl } else { lim }).await;

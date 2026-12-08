@@ -438,7 +438,7 @@ const fn usd(minor_units: u64) -> Money {
     }
 }
 async fn pg_exec(c: &mut PgConnection, sql: &str) -> Res {
-    sqlx::query(sqlx::AssertSqlSafe(sql.into()))
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
         .execute(c)
         .await?;
     Ok(())
@@ -457,7 +457,7 @@ async fn tx_url(url: &str, sql: &str) -> Res<PgConnection> {
 }
 async fn acq(scoped: &str, ms: u64) -> Res<InstanceLock> {
     let l = ok(InstanceLock::try_acquire(scoped, Duration::from_millis(ms)).await)?;
-    Ok(l.ok_or("lock")?)
+    l.ok_or_else(|| "lock".into())
 }
 async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
     let schema = format!("il_{}", std::process::id());
@@ -875,7 +875,7 @@ async fn check_watch_ok_and_adv(
     let (_w_adv, mut inflight) = armed_tx(&lock_adv).await?;
     let dig = Sha256::digest(schema.as_bytes());
     let key = i64::from_be_bytes(dig[..8].try_into().unwrap_or([0; 8]));
-    let mut adv = tx_url(scoped, &format!("SELECT pg_advisory_xact_lock({key})")).await?;
+    let adv = tx_url(scoped, &format!("SELECT pg_advisory_xact_lock({key})")).await?;
     let t0 = std::time::Instant::now();
     let rel = timeout(Duration::from_millis(2_500), lock_adv.try_release()).await?;
     assert!(rel.is_err() && t0.elapsed() < Duration::from_millis(2_400));
