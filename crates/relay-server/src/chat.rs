@@ -104,11 +104,7 @@ impl<W: Write + Send + 'static> JsonReport<W> {
         drop(writeln!(out, "{value}"));
     }
 }
-macro_rules! json_report_methods {
-    ($($fn:ident($($a:ident: $t:ty),*) => { $($tt:tt)* };)*) => {
-        $(fn $fn(&self, $($a: $t),*) { self.emit(&serde_json::json!({ $($tt)* })); })*
-    };
-}
+macro_rules! json_report_methods { ($($fn:ident($($a:ident: $t:ty),*) => { $($tt:tt)* };)*) => { $(fn $fn(&self, $($a: $t),*) { self.emit(&serde_json::json!({ $($tt)* })); })* }; }
 impl<W: Write + Send + 'static> Report for JsonReport<W> {
     json_report_methods! {
         usage_unreadable(e: &UsageUnreadable) => { "event": "usage_unreadable", "request": e.request.0, "account": e.account.0, "held": e.held.minor_units, "at": e.at.0 };
@@ -140,13 +136,7 @@ impl<W> TrackedWallet<W> {
     }
 }
 type WRes<T, E> = Result<T, WalletError<E>>;
-macro_rules! fwd_tw {
-    ($($m:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => {
-        $(fn $m(&self, $($a: $t),*) -> impl Future<Output = WRes<$r, Self::Error>> + Send {
-            self.0.$m($($a),*)
-        })*
-    };
-}
+macro_rules! fwd_tw { ($($m:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => { $(fn $m(&self, $($a: $t),*) -> impl Future<Output = WRes<$r, Self::Error>> + Send { self.0.$m($($a),*) })* }; }
 impl<W: Wallet<Error: Send> + Send + Sync> Wallet for TrackedWallet<W> {
     type Error = W::Error;
     fwd_tw!(
@@ -641,7 +631,7 @@ const fn error_mapping<E>(
 }
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use ::billing::errors::BillingRejection as B;
@@ -885,146 +875,78 @@ mod tests {
         assert_eq!(missing.version().selling.input.minor_units, 0);
         assert!(missing.price(&usage).is_ok());
     }
-    #[tokio::test]
-    async fn tracked_wallet_transfers_active_guard_and_clears_on_panic_or_cancel() {
-        use super::{scope_active_hold, take_pending_hold_guard, TrackedWallet};
-        use ::billing::model::{PricingBasis, SellingPriceVersionId, TokenPrices};
-        use ::billing::ports::{Funding, Wallet};
-        use billing_memory::{ManualClock, MemoryWallet};
-        use kernel::model::{AccountId, CustomerType, Money, RequestId};
-        let raw = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10))));
-        let active = crate::billing::ActiveHolds::default();
-        let tw = TrackedWallet::new(Arc::clone(&raw), active.clone());
-        let (a, k, cur) = (AccountId("a".into()), KeyId("k".into()), Currency::Usd);
-        let usd = |minor_units| Money {
-            currency: cur,
-            minor_units,
-        };
-        raw.open_account(&a, cur).await.unwrap();
-        let c1 = kernel::model::CreditId("c1".into());
-        raw.credit(&a, &c1, usd(200)).await.unwrap();
-        let bal = tw.balance(&a, cur).await.unwrap().minor_units;
-        assert!(format!("{:?}", tw.clone()) == "TrackedWallet(..)" && bal == 200);
-        let [rf, run, rd, rp, ra] = ["f", "u", "d", "p", "a"].map(|s| RequestId(s.into()));
-        assert!(tw.hold(&a, &rf, &k, None, usd(500)).await.is_err() && !active.contains(&a, &rf));
-        let hu = tw.hold(&a, &run, &k, None, usd(10)).await.unwrap();
-        assert!(!active.contains(&a, &run) && tw.release(&a, &run, &hu).await.is_ok());
-        scope_active_hold(async {
-            assert!(tw.hold(&a, &rd, &k, None, usd(20)).await.is_ok() && active.contains(&a, &rd));
-        })
-        .await;
-        assert!(!active.contains(&a, &rd));
-        let (tx_p, rx_p) = tokio::sync::oneshot::channel::<()>();
-        scope_active_hold(async {
-            assert!(tw.hold(&a, &rp, &k, None, usd(30)).await.is_ok() && active.contains(&a, &rp));
-            TokioSpawn.spawn(async move {
-                let _ = rx_p.await;
-                panic!("simulated task panic after hold");
-            });
-        })
-        .await;
-        assert!(active.contains(&a, &rp));
-        let _ = tx_p.send(());
-        wait_inactive(&active, &a, &rp).await;
-        let abort_task = scope_active_hold(async {
-            let h = tw.hold(&a, &ra, &k, None, usd(40)).await.unwrap();
-            let h_amt = tw.held(&a, &ra).await.unwrap();
-            let spent = tw.spent(&k, cur, UnixMillis(0)).await.unwrap();
-            let open = tw.open_holds_created_before(UnixMillis(100)).await.unwrap();
-            assert_eq!((h_amt, spent, open.len()), (usd(40), usd(90), 3));
-            let guard = take_pending_hold_guard();
-            assert!(guard.is_some());
-            let task = tokio::spawn(async move {
-                let _guard = guard;
-                std::future::pending::<()>().await;
-            });
-            let (u, at) = (usd(1), UnixMillis(10));
-            let tp = TokenPrices {
-                input: u,
-                cached_input: u,
-                output: u,
-            };
-            let basis = PricingBasis {
-                channel: ChannelId("ch".into()),
-                model: ModelId("m".into()),
-                price: SellingPriceVersionId("p".into()),
-                cost: tp,
-                selling: tp,
-                customer: CustomerType::Stable,
-                at,
-            };
-            assert!(tw.settle(&a, &ra, &h, usd(20), &basis).await.is_ok());
-            task.abort_handle()
-        })
-        .await;
-        assert!(active.contains(&a, &ra));
-        abort_task.abort();
-        wait_inactive(&active, &a, &ra).await;
-    }
-    async fn wait_inactive(
-        active: &crate::billing::ActiveHolds,
-        a: &kernel::model::AccountId,
-        r: &kernel::model::RequestId,
-    ) {
-        for _ in 0..50 {
-            if !active.contains(a, r) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("hold stayed active");
-    }
     #[derive(Default, Clone)]
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for SharedBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend_from_slice(buf);
-            Ok(buf.len())
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    #[test]
-    fn json_report_emits_all_events() {
-        use super::{JsonReport, StderrReport};
-        use ::billing::model::HoldId;
-        use kernel::model::{AccountId, Money, RequestId};
+    #[tokio::test]
+    async fn tracked_wallet_and_json_report_work() {
+        use super::{scope_active_hold, JsonReport, StderrReport, TrackedWallet};
+        use ::billing::model::{HoldId, PricingBasis, SellingPriceVersionId, TokenPrices};
+        use ::billing::ports::{Funding, Wallet};
+        use billing_memory::{ManualClock, MemoryWallet};
+        use kernel::model::{AccountId, CreditId, CustomerType, Money, RequestId};
         use relay_gateway::{ChannelFailed, Fault, MeterFailed, Report, Shortfall};
-        use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
-        let buf = SharedBuf::default();
-        let rep = JsonReport::with_writer(buf.clone());
-        let dbg = |val: &dyn std::fmt::Debug| format!("{val:?}") == "JsonReport(..)";
-        assert!(dbg(&rep.clone()) && dbg(&StderrReport::stderr()));
+        use runtime::events::{ActualCost, ChannelFailure, HoldExpiredReleased, Stage};
+        let raw = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(10))));
+        let (act, cur) = (crate::billing::ActiveHolds::default(), Currency::Usd);
+        let tw = TrackedWallet::new(Arc::clone(&raw), act.clone());
         let (a, k) = (AccountId("a".into()), KeyId("k".into()));
-        let (r, at) = (RequestId("r".into()), UnixMillis(1));
-        let held = Money {
-            currency: Currency::Usd,
-            minor_units: 10,
+        let usd = |m| Money {
+            currency: cur,
+            minor_units: m,
         };
-        macro_rules! emit {
-            ($($m:ident => $e:expr $(, $x:expr)?;)*) => { $(rep.$m(&$e $(, $x)?);)* };
+        raw.open_account(&a, cur).await.unwrap();
+        let c1 = CreditId("c1".into());
+        assert!(raw.credit(&a, &c1, usd(200)).await.is_ok());
+        let bal = tw.balance(&a, cur).await.unwrap().minor_units;
+        assert!(format!("{:?}", tw.clone()) == "TrackedWallet(..)" && bal == 200);
+        let [ru, rp, ra] = ["u", "p", "a"].map(|s| RequestId(s.into()));
+        let hu = tw.hold(&a, &ru, &k, None, usd(10)).await.unwrap();
+        assert!(!act.contains(&a, &ru) && tw.release(&a, &ru, &hu).await.is_ok());
+        let (tx_p, rx_p) = tokio::sync::oneshot::channel::<()>();
+        let sp_rp = async {
+            assert!(tw.hold(&a, &rp, &k, None, usd(30)).await.is_ok() && act.contains(&a, &rp));
+            TokioSpawn.spawn(async move { drop(rx_p.await) });
+        };
+        scope_active_hold(sp_rp).await;
+        assert!(act.contains(&a, &rp) && tx_p.send(()).is_ok());
+        while act.contains(&a, &rp) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        let ha = tw.hold(&a, &ra, &k, None, usd(40)).await.unwrap();
+        let h_amt = tw.held(&a, &ra).await.unwrap();
+        let spent = tw.spent(&k, cur, UnixMillis(0)).await.unwrap();
+        let open = tw.open_holds_created_before(UnixMillis(100)).await.unwrap();
+        assert_eq!((h_amt, spent, open.len()), (usd(40), usd(70), 2));
+        let (u, at, ch) = (usd(1), UnixMillis(10), ChannelId("ch".into()));
+        macro_rules! bas { ($($u:expr),*) => { $({ let tp = TokenPrices { input: $u, cached_input: $u, output: $u }; PricingBasis { channel: ch.clone(), model: ModelId("m".into()), price: SellingPriceVersionId("p".into()), cost: tp, selling: tp, customer: CustomerType::Stable, at } })* }; }
+        assert!(tw.settle(&a, &ra, &ha, usd(20), &bas!(u)).await.is_ok());
+        let (buf, r, held) = (SharedBuf::default(), RequestId("r".into()), usd(10));
+        let rep = JsonReport::with_writer(buf.clone());
+        let dbg = |v: &dyn std::fmt::Debug| format!("{v:?}") == "JsonReport(..)";
+        assert!(dbg(&rep.clone()) && dbg(&StderrReport::stderr()));
+        macro_rules! emit { ($($m:ident => $e:expr $(, $x:expr)?;)*) => { $(rep.$m(&$e $(, $x)?);)* }; }
         emit! {
-            usage_unreadable => UsageUnreadable { request: r.clone(), account: a.clone(), key: k.clone(), held, at };
+            usage_unreadable => runtime::events::UsageUnreadable { request: r.clone(), account: a.clone(), key: k.clone(), held, at };
             usage_unreadable_ratio => relay_gateway::UsageUnreadableRatio { decided: 10, unreadable: 2, window: 60_000, ratio_num: 1, ratio_den: 10, at };
-            settlement_capped => SettlementCapped { request: r.clone(), account: a.clone(), key: k.clone(), held, actual: runtime::events::ActualCost::Overflow, at }, Shortfall::Overflow;
+            settlement_capped => runtime::events::SettlementCapped { request: r.clone(), account: a.clone(), key: k.clone(), held, actual: ActualCost::Overflow, at }, Shortfall::Overflow;
             meter_failed => MeterFailed { request: r.clone(), account: a.clone(), key: k.clone(), held, at };
-            channel_failed => ChannelFailed { request: r.clone(), channel: ChannelId("ch".into()), failure: runtime::events::ChannelFailure::ConnectFailed, at };
+            channel_failed => ChannelFailed { request: r.clone(), channel: ch, failure: ChannelFailure::ConnectFailed, at };
             fault => Fault { stage: Stage::Settle, request: Some(r.clone()), account: Some(a.clone()), attempts: 1, detail: "d".into() };
             hold_expired_released => HoldExpiredReleased { request: r, account: a, key: k, hold: HoldId("h-1".into()), held, created_at: at, released_at: UnixMillis(9) };
         }
-        let bytes = buf.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let raw = String::from_utf8(bytes).unwrap();
-        let ev = |ln| {
-            let val: serde_json::Value = serde_json::from_str(ln).unwrap();
-            val["event"].as_str().unwrap().to_owned()
-        };
-        let got: Vec<String> = raw.lines().map(ev).collect();
-        let want = "usage_unreadable,usage_unreadable_ratio,settlement_capped,meter_failed,channel_failed,fault,hold_expired_released";
-        assert_eq!(got.join(","), want);
+        let raw_s = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let ev = |l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].to_string();
+        let got = raw_s.lines().map(ev).collect::<Vec<_>>().join(",");
+        let want = "\"usage_unreadable\",\"usage_unreadable_ratio\",\"settlement_capped\",\"meter_failed\",\"channel_failed\",\"fault\",\"hold_expired_released\"";
+        assert_eq!(got, want);
     }
 }

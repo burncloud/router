@@ -376,9 +376,8 @@ const fn usd(minor_units: u64) -> Money {
     }
 }
 async fn pg_exec(c: &mut PgConnection, sql: &str) -> Res {
-    sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
-        .execute(c)
-        .await?;
+    let q = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()));
+    q.execute(c).await?;
     Ok(())
 }
 async fn tx_start(mut c: PgConnection, sql: &str) -> Res<PgConnection> {
@@ -394,7 +393,7 @@ async fn tx_url(url: &str, sql: &str) -> Res<PgConnection> {
 }
 async fn wait_wq(adm: &mut PgConnection, want: bool, lim: Duration) -> Res {
     const Q: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE relay_instance_lease%')";
-    timeout(lim, async {
+    let f = async {
         while sqlx::query_scalar::<_, bool>(Q)
             .fetch_one(&mut *adm)
             .await?
@@ -403,8 +402,8 @@ async fn wait_wq(adm: &mut PgConnection, want: bool, lim: Duration) -> Res {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Ok::<(), sqlx::Error>(())
-    })
-    .await??;
+    };
+    timeout(lim, f).await??;
     Ok(())
 }
 async fn acq(scoped: &str, ms: u64) -> Res<InstanceLock> {
@@ -419,9 +418,8 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
     let del = format!("DELETE FROM {schema}.relay_instance_lease");
     let run: Res = async {
         let lock1 = acq(&scoped, 30_000).await?;
-        let guard1 = lock1.guard();
-        let gok = format!("{guard1:?}") == "LeaseGuard(..)" && guard1.is_valid();
-        assert!(gok && lock1.renew().await);
+        let g1 = lock1.guard();
+        assert!(format!("{g1:?}") == "LeaseGuard(..)" && g1.is_valid() && lock1.renew().await);
         assert!(ok(InstanceLock::try_acquire(&scoped, Duration::from_secs(30)).await)?.is_none());
         let fenced1 = ok(lock1.connect_wallet().await)?;
         assert!(fenced1.lease().is_valid());
@@ -438,7 +436,7 @@ async fn check_instance_lock(url: &str, adm: &mut PgConnection) -> Res {
         pg_exec(&mut inflight, "BEGIN").await?;
         let sel_fu = "SELECT 1 FROM balances WHERE account = 'fenced' FOR UPDATE";
         pg_exec(&mut inflight, sel_fu).await?;
-        assert!(!lock1.renew().await && !guard1.is_valid());
+        assert!(!lock1.renew().await && !g1.is_valid());
         ok(lock1.try_release().await)?;
         assert!(pg_exec(&mut inflight, "COMMIT").await.is_err());
         let mut linger = PgConnection::connect_with(&opts1).await?;
@@ -497,8 +495,7 @@ async fn check_watch_and_fencing(url: &str, sc: &str, del: &str, adm: &mut PgCon
     wait_wq(adm, true, LIM).await?;
     wait_wq(adm, false, LIM).await?;
     wait_wq(adm, true, Duration::from_millis(900)).await?;
-    let t0 = std::time::Instant::now();
-    let _ = s2_tx.send(());
+    let (t0, _) = (std::time::Instant::now(), s2_tx.send(()));
     assert!(timeout(Duration::from_millis(2500), h2).await??.is_err());
     assert!(t0.elapsed() < Duration::from_millis(2400) && lost2_rx.await.is_err());
     pg_exec(&mut locker, "ROLLBACK").await?;
