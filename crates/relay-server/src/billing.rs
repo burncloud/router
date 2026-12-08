@@ -246,16 +246,28 @@ fn short_hex(s: &str) -> String {
 /// 返回按数据库连接目标（剔除账号密码）生成的脱敏短标识，用于隔离本地待补结持久化目录，轮换凭证不改路径。
 #[must_use]
 pub fn spool_tag(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let (base, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let (auth, path) = base.split_once('/').unwrap_or((base, ""));
-    let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
-    let mut kept: Vec<_> = query
-        .split('&')
-        .filter(|p| p.starts_with("options=") || p.starts_with("currentSchema="))
-        .collect();
-    kept.sort_unstable();
-    short_hex(&format!("{host}/{path}?{}", kept.join("&")))
+    use sqlx::{postgres::PgConnectOptions, ConnectOptions as _};
+    use std::str::FromStr as _;
+    let Ok(opts) = PgConnectOptions::from_str(url) else {
+        return short_hex(url);
+    };
+    let rendered = opts.to_url_lossy();
+    let hostaddr = rendered
+        .query_pairs()
+        .find_map(|(k, v)| (k == "hostaddr").then(|| v.into_owned()))
+        .unwrap_or_default();
+    let sock = opts
+        .get_socket()
+        .map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+    let (db, pg_opts) = (
+        opts.get_database().unwrap_or(""),
+        opts.get_options().unwrap_or(""),
+    );
+    short_hex(&format!(
+        "{}:{}:{sock}:{hostaddr}:{db}:{pg_opts}",
+        opts.get_host(),
+        opts.get_port()
+    ))
 }
 const fn ddl_lock_key(k: i64) -> i64 {
     k.wrapping_add(1)
@@ -1085,7 +1097,7 @@ mod tests {
     async fn instance_lock_and_active_wallet_work() {
         let (ms, now) = (Duration::from_millis, Instant::now());
         chk_lock! {
-            let (ftx, mut frx) = watch::channel(false); let _ = ftx.send(true); wait_failed(&mut frx).await; assert!(stmt_timeout_ms(ms(20)) == "25" && stmt_timeout_ms(ms(200)) == "100" && retry_pause(ms(20)) == ms(20) && retry_pause(ms(100)) == ms(50) && cleanup_ok(true, true, Ok(false)) && cleanup_ok(false, true, Ok(true)) && !cleanup_ok(false, true, Ok(false)) && !cleanup_ok(true, true, Err(())) && !cleanup_ok(true, false, Ok(true)) && fence_res(true).is_ok() && fence_res(false).is_err() && join_lock(None).await.is_ok() && !is_before(now, now) && is_before(now, now + ms(1)) && super::renew_ended_lost(false) && !super::renew_ended_lost(true) && super::spool_tag("postgres://u1:p1@h:5432/d?options=-c%20search_path%3Ds1&&password=a") == super::spool_tag("postgres://u2:p2@h:5432/d?user=u2&options=-c%20search_path%3Ds1") && super::spool_tag("postgres://u1:p1@h:5432/d?options=-c%20search_path%3Ds1") != super::spool_tag("postgres://u1:p1@h:5432/d?options=-c%20search_path%3Ds2") && super::spool_tag("postgres://h/db1?application_name=relay@prod") != super::spool_tag("postgres://h/db2?application_name=relay@prod") && super::spool_tag("postgres://h/db1?application_name=a") == super::spool_tag("postgres://h/db1?application_name=b") && super::spool_tag("postgres://h/db1?currentSchema=s1") != super::spool_tag("postgres://h/db1?currentSchema=s2"));
+            let (ftx, mut frx) = watch::channel(false); let _ = ftx.send(true); wait_failed(&mut frx).await; assert!(stmt_timeout_ms(ms(20)) == "25" && stmt_timeout_ms(ms(200)) == "100" && retry_pause(ms(20)) == ms(20) && retry_pause(ms(100)) == ms(50) && cleanup_ok(true, true, Ok(false)) && cleanup_ok(false, true, Ok(true)) && !cleanup_ok(false, true, Ok(false)) && !cleanup_ok(true, true, Err(())) && !cleanup_ok(true, false, Ok(true)) && fence_res(true).is_ok() && fence_res(false).is_err() && join_lock(None).await.is_ok() && !is_before(now, now) && is_before(now, now + ms(1)) && super::renew_ended_lost(false) && !super::renew_ended_lost(true) && super::spool_tag("postgres://u1:p1@h:5432/d?options=-c%20search_path%3Ds1&password=a") == super::spool_tag("postgres://u2:p2@h:5432/d?user=u2&options=-c%20search_path%3Ds1&application_name=relay@prod&sslmode=disable") && super::spool_tag("postgres://u1:p1@h:5432/d?options=-c%20search_path%3Ds1") != super::spool_tag("postgres://u1:p1@h:5432/d?options=-c%20search_path%3Ds2") && super::spool_tag("postgres://h/db1?application_name=relay@prod") != super::spool_tag("postgres://h/db2?application_name=relay@prod") && super::spool_tag("postgres://h/d?dbname=d1") != super::spool_tag("postgres://h/d?dbname=d2") && super::spool_tag("postgres://h/d?hostaddr=127.0.0.1") != super::spool_tag("postgres://h/d?hostaddr=127.0.0.2") && super::spool_tag("postgres://h/d?options[search_path]=s1") != super::spool_tag("postgres://h/d?options[search_path]=s2") && super::spool_tag("postgres://h/d?options=-c%20search_path%3Ds1&options=-c%20search_path%3Ds2") != super::spool_tag("postgres://h/d?options=-c%20search_path%3Ds2&options=-c%20search_path%3Ds1") && !super::spool_tag("not a url").is_empty());
             let (g, exp, soon, gs) = (LeaseGuard::new(now + Duration::from_secs(1)), LeaseGuard::new(now), LeaseGuard::new(Instant::now() + ms(15)), LeaseGuard::new(now + Duration::from_secs(1))); assert!(g.is_valid() && format!("{g:?}") == "LeaseGuard(..)" && guard_ok(&g, 1).is_ok() && g.extend(now + Duration::from_secs(10)) && g.extend(now) && g.is_valid() && !g.is_stopped() && !g.mark_stopped() && g.is_stopped() && !g.is_valid() && !g.extend(now + Duration::from_secs(20)) && !gs.mark_stopped() && tokio::time::timeout(ms(20), gs.wait_lost()).await.is_err()); g.mark_lost(); assert!(!g.is_stopped() && g.mark_stopped() && guard_ok(&g, 1).is_err() && !exp.extend(now + Duration::from_secs(5)) && !exp.is_valid() && exp.mark_stopped() && tokio::time::timeout(ms(200), g.wait_lost()).await.is_ok() && tokio::time::timeout(ms(200), exp.wait_lost()).await.is_ok() && tokio::time::timeout(ms(200), soon.wait_lost()).await.is_ok() && !soon.extend(Instant::now() + Duration::from_secs(5)) && !soon.is_valid());
             let ((_, lrx), (tx, mut rx), (f1, _), url) = (watch::channel(None), oneshot::channel(), watch::channel(false), "postgres://user:secret@127.0.0.1/u"); let pool = sqlx::PgPool::connect_lazy(url).unwrap(); let pools = Arc::new(Mutex::new(vec![pool.clone()])); assert!(take_pools(&pools).len() == 1 && take_pools(&pools).is_empty() && ddl_lock_key(7) != 7 && lease_ok(true, true) && !lease_ok(true, false) && !lease_ok(false, true));
             let (s5, emp, g2, g3, tm) = (Duration::from_secs(5), String::new, LeaseGuard::new(now + Duration::from_secs(5)), LeaseGuard::new(now + Duration::from_secs(5)), (ms(1000), ms(200))); let (mk_m, mk_lock) = (|p| LeaseMeta(p, url.into(), emp(), emp(), 0), |g, lr, st, tk| InstanceLock(LeaseMeta(pool.clone(), url.into(), emp(), emp(), 0), g, Arc::default(), Arc::default(), (tm.0, tm.1, lr), st, tk, watch::channel(false).0)); let lock = InstanceLock(mk_m(pool.clone()), g2.clone(), Arc::default(), pools, (tm.0, tm.1, lrx.clone()), Some(tx), None, f1); assert_eq!(format!("{lock:?}"), "InstanceLock(..)"); drop(lock); assert!(!g2.is_valid() && rx.try_recv().is_ok()); drop(mk_lock(g3.clone(), lrx.clone(), None, None)); assert!(g3.is_valid());

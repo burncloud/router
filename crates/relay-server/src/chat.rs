@@ -672,7 +672,7 @@ impl PendingSettlements {
         rejected: Option<(Money, BillingRejection)>,
         notify: Option<&UTx>,
     ) -> UOpt {
-        let (rx, amt, alert, out) = {
+        let (rx, amt, alert, out, rej_tx) = {
             let mut g = self.lock();
             let (amt, _) = g.0.remove(key)?;
             g.2 .4 = g.2 .4.wrapping_add(1);
@@ -699,9 +699,10 @@ impl PendingSettlements {
                     .flatten();
                 (rx, alert)
             };
-            (rx, amt, alert, out)
+            let rej_tx = notify.cloned().or_else(|| g.2 .1.clone());
+            (rx, amt, alert, out, rej_tx)
         };
-        if let (Some(u), Some(tx)) = (out.as_ref(), notify) {
+        if let (Some(u), Some(tx)) = (out.as_ref(), rej_tx) {
             let _ = tx.send(u.clone());
         }
         send_alerts(alert);
