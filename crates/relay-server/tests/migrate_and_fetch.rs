@@ -263,7 +263,7 @@ async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
     exec(&base, format!("CREATE SCHEMA {sc}")).await?;
     let store = connect_pricing(&sc_url(&base, &sc)).await?.store().clone();
     let cfg = PricingConfig::new("qiniu", 60, OPENAI_PRICING_URL)?;
-    let q = Arc::new(Mutex::new(VecDeque::from([
+    let queue = Arc::new(Mutex::new(VecDeque::from([
         Ok(md("$2.50", "$10.00")),
         Ok(md("$2.50", "$10.00")),
         Ok(md("$2.75", "$11.00")),
@@ -275,7 +275,7 @@ async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
     ])));
     let (ctrl, stop) = stop_channel();
     let ft = FakeTimer(Mutex::new(10_000), 490_000, ctrl);
-    let (log, qr) = (BufLog::default(), Arc::clone(&q));
+    let (log, qr) = (BufLog::default(), Arc::clone(&queue));
     let fetch = move || ready(lock(&qr).pop_front().unwrap());
     let rep = run_with(store.clone(), &cfg, fetch, &ft, &stop, log.clone()).await?;
     assert_eq!(rep.runs, 8);
@@ -298,15 +298,17 @@ async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
     let fail = ev.iter().filter(|e| e["event"] == "pricing_fetch_failed");
     let kinds: Vec<&str> = fail.map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["fetch", "parse", "store"]);
-    let p = PostgresPrices::new(store.clone());
-    let (c, m) = (ch("qiniu"), mid("gpt-4o"));
-    let snap = p.snapshot(&c, &m, UnixMillis(500_000)).await?;
-    let v = snap.version();
-    assert_eq!(v.discount.0, NO_DISCOUNT_VERSION_ID);
-    assert_eq!(v.selling, v.cost);
-    assert_eq!(v.selling.input, usd(2_750_000_000));
-    assert_eq!(v.selling.cached_input, usd(1_250_000_000));
-    assert_eq!(v.selling.output, usd(11_000_000_000));
+    let prices = PostgresPrices::new(store.clone());
+    let (channel, model) = (ch("qiniu"), mid("gpt-4o"));
+    let snap = prices
+        .snapshot(&channel, &model, UnixMillis(500_000))
+        .await?;
+    let version = snap.version();
+    assert_eq!(version.discount.0, NO_DISCOUNT_VERSION_ID);
+    assert_eq!(version.selling, version.cost);
+    assert_eq!(version.selling.input, usd(2_750_000_000));
+    assert_eq!(version.selling.cached_input, usd(1_250_000_000));
+    assert_eq!(version.selling.output, usd(11_000_000_000));
     let (c2, s2) = stop_channel();
     let ov = FakeTimer(Mutex::new(u64::MAX - 10), u64::MAX, c2);
     let f2 = || ready(Ok(md("$2.75", "$11.00")));
