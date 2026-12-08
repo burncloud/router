@@ -70,9 +70,13 @@ impl Report for NoLimitReport {
     fn fault(&self, _: &Fault) {}
     fn hold_expired_released(&self, _: &HoldExpiredReleased) {}
 }
+enum LogSink<W> {
+    Sync(Mutex<W>),
+    Async(std::sync::mpsc::SyncSender<String>),
+}
 /// 面向生产运行时的结构化事件报告：把故障、过期释放、读不出用量等事件写为单行 JSON，不打印任何凭证。
-pub struct JsonReport<W>(Arc<Mutex<W>>);
-/// 将结构化事件报告写到标准错误的默认类型别名。
+pub struct JsonReport<W>(Arc<LogSink<W>>);
+/// 将结构化事件报告非阻塞写向标准错误的默认类型别名。
 pub type StderrReport = JsonReport<std::io::Stderr>;
 impl<W> Clone for JsonReport<W> {
     fn clone(&self) -> Self {
@@ -85,21 +89,39 @@ impl<W> fmt::Debug for JsonReport<W> {
     }
 }
 impl JsonReport<std::io::Stderr> {
-    /// 创建写向标准错误的结构化事件报告。
+    /// 创建通过有界队列与后台线程非阻塞写向标准错误的结构化事件报告。
     #[must_use]
     pub fn stderr() -> Self {
-        Self::with_writer(std::io::stderr())
+        Self::spawn_writer(std::io::stderr())
     }
 }
 impl<W: Write + Send + 'static> JsonReport<W> {
     /// 创建写向指定输出流的结构化事件报告。
     #[must_use]
     pub fn with_writer(writer: W) -> Self {
-        Self(Arc::new(Mutex::new(writer)))
+        Self(Arc::new(LogSink::Sync(Mutex::new(writer))))
+    }
+    fn spawn_writer(mut writer: W) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1024);
+        let _ = std::thread::Builder::new()
+            .name(String::from("relay-log"))
+            .spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    let _ = writeln!(writer, "{line}");
+                }
+            });
+        Self(Arc::new(LogSink::Async(tx)))
     }
     fn emit(&self, value: &serde_json::Value) {
-        let mut out = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(writeln!(out, "{value}"));
+        match &*self.0 {
+            LogSink::Sync(w) => {
+                let mut out = w.lock().unwrap_or_else(PoisonError::into_inner);
+                drop(writeln!(out, "{value}"));
+            }
+            LogSink::Async(tx) => {
+                let _ = tx.try_send(value.to_string());
+            }
+        }
     }
 }
 macro_rules! json_report_methods { ($($fn:ident($($a:ident: $t:ty),*) => { $($tt:tt)* };)*) => { $(fn $fn(&self, $($a: $t),*) { self.emit(&serde_json::json!({ $($tt)* })); })* }; }
@@ -872,16 +894,15 @@ mod tests {
             let (tw, a, k, usd) = (TrackedWallet::new(Arc::clone(&raw), act.clone()), AccountId("a".into()), KeyId("k".into()), |m| Money { currency: cur, minor_units: m });
             raw.open_account(&a, cur).await.unwrap(); assert!(raw.credit(&a, &CreditId("c1".into()), usd(200)).await.is_ok() && format!("{:?}", tw.clone()) == "TrackedWallet(..)" && tw.balance(&a, cur).await.unwrap().minor_units == 200);
             let hu = tw.hold(&a, &ru, &k, None, usd(10)).await.unwrap(); assert!(!act.contains(&a, &ru) && tw.release(&a, &ru, &hu).await.is_ok());
-            let (tx_p, rx_p) = tokio::sync::oneshot::channel::<()>();
-            scope_active_hold(async { assert!(tw.hold(&a, &rp, &k, None, usd(30)).await.is_ok() && act.contains(&a, &rp)); TokioSpawn.spawn(async move { drop(rx_p.await) }); }).await;
+            let (tx_p, rx_p) = tokio::sync::oneshot::channel::<()>(); scope_active_hold(async { assert!(tw.hold(&a, &rp, &k, None, usd(30)).await.is_ok() && act.contains(&a, &rp)); TokioSpawn.spawn(async move { drop(rx_p.await) }); }).await;
             assert!(act.contains(&a, &rp) && tx_p.send(()).is_ok()); act.drain().await; assert!(!act.contains(&a, &rp));
             let ha = scope_active_hold(async { let ha = tw.hold(&a, &ra, &k, None, usd(40)).await.unwrap(); assert_eq!((tw.held(&a, &ra).await.unwrap(), tw.spent(&k, cur, UnixMillis(0)).await.unwrap(), tw.open_holds_created_before(UnixMillis(100)).await.unwrap().len()), (usd(40), usd(70), 2)); TokioSpawn.spawn(std::future::pending()); ha }).await;
-            assert!(act.contains(&a, &ra)); act.abort_all(); act.drain().await; assert!(!act.contains(&a, &ra));
-            scope_active_hold(async { assert!(tw.hold(&a, &rl, &k, None, usd(10)).await.is_ok()); TokioSpawn.spawn(std::future::pending()); }).await;
-            let ((u, at, ch), (buf, r, held)) = ((usd(1), UnixMillis(10), ChannelId("ch".into())), (SharedBuf::default(), RequestId("r".into()), usd(10)));
-            let tp = TokenPrices { input: u, cached_input: u, output: u };
-            let (rep, dbg, bas) = (JsonReport::with_writer(buf.clone()), |v: &dyn std::fmt::Debug| format!("{v:?}") == "JsonReport(..)", PricingBasis { channel: ch.clone(), model: ModelId("m".into()), price: SellingPriceVersionId("p".into()), cost: tp, selling: tp, customer: CustomerType::Stable, at });
+            assert!(act.contains(&a, &ra)); act.abort_all(); act.drain().await; assert!(!act.contains(&a, &ra)); scope_active_hold(async { assert!(tw.hold(&a, &rl, &k, None, usd(10)).await.is_ok()); TokioSpawn.spawn(std::future::pending()); }).await;
+            let ((buf, b2, r, held), (u, at, ch)) = ((SharedBuf::default(), SharedBuf::default(), RequestId("r".into()), usd(10)), (usd(1), UnixMillis(10), ChannelId("ch".into())));
+            let (rep, bg_log, tp, dbg) = (JsonReport::with_writer(buf.clone()), JsonReport::spawn_writer(b2.clone()), TokenPrices { input: u, cached_input: u, output: u }, |v: &dyn std::fmt::Debug| format!("{v:?}") == "JsonReport(..)");
+            let bas = PricingBasis { channel: ch.clone(), model: ModelId("m".into()), price: SellingPriceVersionId("p".into()), cost: tp, selling: tp, customer: CustomerType::Stable, at };
             assert!(!act.contains(&a, &rl) && tw.settle(&a, &ra, &ha, usd(20), &bas).await.is_ok() && dbg(&rep.clone()) && dbg(&StderrReport::stderr()));
+            bg_log.fault(&Fault { stage: Stage::Settle, request: Some(r.clone()), account: Some(a.clone()), attempts: 1, detail: "a".into() }); drop(bg_log); for _ in 0..50 { if !b2.0.lock().unwrap().is_empty() { break; } tokio::time::sleep(Duration::from_millis(5)).await; } assert!(String::from_utf8(b2.0.lock().unwrap().clone()).unwrap().contains("\"fault\""));
             macro_rules! emit { ($($m:ident => $e:expr $(, $x:expr)?;)*) => { $(rep.$m(&$e $(, $x)?);)* }; }
             emit! {
                 usage_unreadable => runtime::events::UsageUnreadable { request: r.clone(), account: a.clone(), key: k.clone(), held, at };
@@ -892,9 +913,7 @@ mod tests {
                 fault => Fault { stage: Stage::Settle, request: Some(r.clone()), account: Some(a.clone()), attempts: 1, detail: "d".into() };
                 hold_expired_released => HoldExpiredReleased { request: r, account: a, key: k, hold: HoldId("h-1".into()), held, created_at: at, released_at: UnixMillis(9) };
             }
-            let raw_s = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-            let got = raw_s.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].to_string()).collect::<Vec<_>>().join(",");
-            assert_eq!(got, "\"usage_unreadable\",\"usage_unreadable_ratio\",\"settlement_capped\",\"meter_failed\",\"channel_failed\",\"fault\",\"hold_expired_released\"");
+            let raw_s = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap(); assert_eq!(raw_s.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].to_string()).collect::<Vec<_>>().join(","), "\"usage_unreadable\",\"usage_unreadable_ratio\",\"settlement_capped\",\"meter_failed\",\"channel_failed\",\"fault\",\"hold_expired_released\"");
         }
     }
 }
