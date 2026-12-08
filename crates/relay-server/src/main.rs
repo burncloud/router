@@ -236,12 +236,17 @@ async fn finish_bg(
         .await
         .unwrap_or_else(|| pend.unflushed());
     report_remaining(rep, &rem);
-    let spool_res = pend.drain_spool(LEASE_LOSS_DRAIN).await.map_err(ie);
-    if let Err(ref err) = spool_res {
+    let raw = pend.drain_spool(LEASE_LOSS_DRAIN).await;
+    if let Err(ref err) = raw {
         settle_fault(rep, None, None, format!("spool_drain_failed:{err}"));
+        if matches!(err.kind(), io::ErrorKind::TimedOut) {
+            if let Err(e2) = pend.wait_spool_exit().await {
+                settle_fault(rep, None, None, format!("spool_drain_failed:{e2}"));
+            }
+        }
     }
     let _ = stop_task(rep_t, LEASE_LOSS_DRAIN).await;
-    spool_res
+    raw.map_err(ie)
 }
 fn emit_unflushed<R: Report>(rep: &R, item: &UnflushedSettlement) {
     let (h, m, r) = (&item.hold.0, item.amount.minor_units, &item.reason);
