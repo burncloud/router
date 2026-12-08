@@ -5,7 +5,11 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::{future::Future, pin::pin, time::Duration};
+use std::{
+    future::Future,
+    pin::{pin, Pin},
+    time::Duration,
+};
 
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
@@ -149,62 +153,52 @@ async fn serve_with_lease<
     (active, limit, stop_limit): (&billing::ActiveHolds, Duration, Duration),
 ) -> (Result<(), ServeError>, bool, Option<bool>) {
     let (srv_tx, srv_rx) = oneshot::channel();
-    let (mut srv_tx, mut stopping) = (Some(srv_tx), false);
+    let (mut srv_tx, mut stopping, mut saw_loss) = (Some(srv_tx), false, false);
+    let (mut srv_out, mut armed) = (None, false);
     let (mut srv, mut shutdown, mut gl) = (pin!(serve(srv_rx)), pin!(shutdown), pin!(guard_lost));
-    let out = loop {
-        let lost = tokio::select! {
-            biased;
-            res = &mut *lost_rx => Some(res.ok().map(|r| r.is_ok())),
-            () = gl.as_mut() => Some(None),
-            out = srv.as_mut() => break out,
-            () = shutdown.as_mut(), if !stopping => {
-                stopping = true;
-                if let Some(tx) = srv_tx.take() { let _ = tx.send(()); }
-                None
-            }
-        };
-        if let Some(known) = lost {
-            if let Some(tx) = srv_tx.take() {
-                let _ = tx.send(());
-            }
-            let (dl, mut srv_out) = (tokio::time::Instant::now() + limit, None);
-            let mut dr = pin!(active.drain());
-            let end = if known.is_some() {
-                Ok(known)
-            } else {
-                loop {
-                    tokio::select! {
-                        biased;
-                        res = &mut *lost_rx => break Ok(res.ok().map(|v| v.is_ok())),
-                        r = srv.as_mut(), if srv_out.is_none() => srv_out = Some(r),
-                        () = dr.as_mut(), if srv_out.is_some() => return (srv_out.unwrap_or(Ok(())), true, merge_lost(None, lost_rx)),
-                        () = tokio::time::sleep_until(dl) => break Err(()),
-                    }
-                }
-            };
-            abort_and_wait(active).await;
-            let (r, k) = match (srv_out, end) {
-                (Some(r), Ok(k)) => (r, k),
-                (Some(r), Err(())) => (r, merge_lost(None, lost_rx)),
-                (None, Ok(k)) => (tokio::time::timeout_at(dl, srv).await.unwrap_or(Ok(())), k),
-                (None, Err(())) => (Ok(()), merge_lost(None, lost_rx)),
-            };
-            return (r, true, k);
+    let (mut dr, mut dl) = (pin!(active.drain()), pin!(tokio::time::sleep(stop_limit)));
+    let arm = |dl: &mut Pin<&mut tokio::time::Sleep>, armed: &mut bool, dur: Duration| {
+        let next = tokio::time::Instant::now() + dur;
+        if !*armed || next < dl.as_ref().deadline() {
+            dl.as_mut().reset(next);
+            *armed = true;
         }
     };
-    let (mut dr, mut gl_hit) = (pin!(active.drain()), false);
-    let mut dl = pin!(tokio::time::sleep(stop_limit));
     loop {
         tokio::select! {
             biased;
-            res = &mut *lost_rx => { abort_and_wait(active).await; return (out, true, res.ok().map(|r| r.is_ok())); }
-            () = gl.as_mut(), if !gl_hit => {
-                gl_hit = true;
-                let loss_dl = tokio::time::Instant::now() + limit;
-                if loss_dl < dl.as_ref().deadline() { dl.as_mut().reset(loss_dl); }
+            res = &mut *lost_rx => {
+                if let Some(tx) = srv_tx.take() { let _ = tx.send(()); }
+                abort_and_wait(active).await;
+                let cap = tokio::time::Instant::now() + limit;
+                let end = if armed { dl.as_ref().deadline().min(cap) } else { cap };
+                let r = match srv_out {
+                    Some(r) => r,
+                    None => tokio::time::timeout_at(end, srv).await.unwrap_or(Ok(())),
+                };
+                return (r, true, res.ok().map(|v| v.is_ok()));
             }
-            () = dl.as_mut() => { abort_and_wait(active).await; return (out, gl_hit, merge_lost(None, lost_rx)); }
-            () = dr.as_mut() => return (out, gl_hit, merge_lost(None, lost_rx)),
+            () = gl.as_mut(), if !saw_loss => {
+                saw_loss = true;
+                if let Some(tx) = srv_tx.take() { let _ = tx.send(()); }
+                arm(&mut dl, &mut armed, limit);
+            }
+            r = srv.as_mut(), if srv_out.is_none() => {
+                srv_out = Some(r);
+                arm(&mut dl, &mut armed, if saw_loss { limit } else { stop_limit });
+            }
+            () = shutdown.as_mut(), if !stopping => {
+                stopping = true;
+                if let Some(tx) = srv_tx.take() { let _ = tx.send(()); }
+                arm(&mut dl, &mut armed, stop_limit);
+            }
+            () = dr.as_mut(), if srv_out.is_some() => {
+                return (srv_out.unwrap_or(Ok(())), saw_loss, merge_lost(None, lost_rx));
+            }
+            () = dl.as_mut(), if armed => {
+                abort_and_wait(active).await;
+                return (srv_out.unwrap_or(Ok(())), saw_loss, merge_lost(None, lost_rx));
+            }
         }
     }
 }
@@ -267,11 +261,11 @@ mod tests {
             let ((dup_h, mut dup_rx), (l8, mut r8)) = (hang_act(), oneshot::channel()); tokio::spawn(async move { tokio::time::sleep(ms(15)).await; let _ = l8.send(Ok(())); });
             let dup_res = serve_with_lease(f_ok, pending(), async {}, &mut r8, (&dup_h, ms(200), ms(200))).await; assert!(dup_res.0.is_ok() && dup_res.1 && dup_res.2 == Some(true) && dup_rx.try_recv() == Err(TryRecvError::Closed));
             let ((stop_h, mut stop_rx), (l4, mut r4), (gate_tx, gate_rx)) = (hang_act(), oneshot::channel(), oneshot::channel::<()>()); tokio::spawn(async move { drop((gate_rx.await, l4.send(Ok(())))) });
-            let (stop_res, mid) = (serve_with_lease(f_ok, async {}, pending(), &mut r0, (&stop_h, ms(20), ms(25))).await, serve_with_lease(|rx| async move { let _ = (ws(rx, None, false).await, gate_tx.send(())); pending().await }, async {}, pending(), &mut r4, c20).await);
+            let (stop_res, mid) = (serve_with_lease(f_hg, async {}, pending(), &mut r0, (&stop_h, ms(20), ms(25))).await, serve_with_lease(|rx| async move { let _ = (ws(rx, None, false).await, gate_tx.send(())); pending().await }, async {}, pending(), &mut r4, c20).await);
             assert!(stop_res.0.is_ok() && !stop_res.1 && stop_res.2.is_none() && stop_rx.try_recv() == Err(TryRecvError::Closed) && mid.0.is_ok() && mid.1 && mid.2 == Some(true));
-            let ((drain_h, mut end_rx), (l7, mut r7)) = (hang_act(), oneshot::channel()); tokio::spawn(async move { tokio::time::sleep(ms(10)).await; let _ = l7.send(Ok(())); });
-            let (end_res, err) = (serve_with_lease(f_ok, async {}, pending(), &mut r7, (&drain_h, ms(200), ms(200))).await, serve_with_lease(|_| async { Err(se()) }, pending(), pending(), &mut r0, c20).await);
-            assert!(end_res.0.is_ok() && end_res.1 && end_res.2 == Some(true) && end_rx.try_recv() == Err(TryRecvError::Closed) && err.0.is_err() && !err.1 && err.2.is_none());
+            let ((drain_h, mut end_rx), (l7, mut r7), (cls_tx, mut cls_rx)) = (hang_act(), oneshot::channel(), oneshot::channel()); drop(cls_tx); tokio::spawn(async move { tokio::time::sleep(ms(10)).await; let _ = l7.send(Ok(())); });
+            let (end_res, cls_res, err) = (serve_with_lease(f_ok, async {}, pending(), &mut r7, (&drain_h, ms(200), ms(200))).await, serve_with_lease(f_ok, pending(), pending(), &mut cls_rx, c20).await, serve_with_lease(|_| async { Err(se()) }, pending(), pending(), &mut r0, c20).await);
+            assert!(end_res.0.is_ok() && end_res.1 && end_res.2 == Some(true) && end_rx.try_recv() == Err(TryRecvError::Closed) && cls_res.0.is_ok() && cls_res.1 && cls_res.2.is_none() && err.0.is_err() && !err.1 && err.2.is_none());
         }
     }
 }

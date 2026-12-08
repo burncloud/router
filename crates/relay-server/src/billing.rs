@@ -312,6 +312,9 @@ impl LeaseGuard {
             self.0 .1.notify_waiters();
         }
     }
+    fn is_stopped(&self) -> bool {
+        lock_m(&self.0 .0).0 == G_STOP
+    }
     fn mark_stopped(&self) -> bool {
         let mut g = lock_m(&self.0 .0);
         if self.alive(&mut g) {
@@ -739,7 +742,9 @@ fn spawn_renew_loop(
                 }
             };
             let Some(ok) = state else {
-                lost = true;
+                if !k.2.is_stopped() {
+                    lost = true;
+                }
                 break;
             };
             retry = !ok;
@@ -1054,8 +1059,8 @@ mod tests {
         chk_lock! {
             assert!(stmt_timeout_ms(ms(20)) == "25" && stmt_timeout_ms(ms(200)) == "100" && retry_pause(ms(20)) == ms(20) && retry_pause(ms(100)) == ms(50) && cleanup_ok(true, true, false) && cleanup_ok(false, true, true) && !cleanup_ok(false, true, false) && !cleanup_ok(true, false, true) && fence_res(true).is_ok() && fence_res(false).is_err() && join_lock(None).await.is_ok() && !is_before(now, now) && is_before(now, now + ms(1)));
             let (g, exp, soon) = (LeaseGuard::new(now + Duration::from_secs(1)), LeaseGuard::new(now), LeaseGuard::new(Instant::now() + ms(15)));
-            assert!(g.is_valid() && format!("{g:?}") == "LeaseGuard(..)" && guard_ok(&g, 1).is_ok() && g.extend(now + Duration::from_secs(10)) && g.extend(now) && g.is_valid() && !g.mark_stopped() && !g.is_valid() && !g.extend(now + Duration::from_secs(20)));
-            g.mark_lost(); assert!(g.mark_stopped() && guard_ok(&g, 1).is_err()); g.wait_lost().await;
+            assert!(g.is_valid() && format!("{g:?}") == "LeaseGuard(..)" && guard_ok(&g, 1).is_ok() && g.extend(now + Duration::from_secs(10)) && g.extend(now) && g.is_valid() && !g.is_stopped() && !g.mark_stopped() && g.is_stopped() && !g.is_valid() && !g.extend(now + Duration::from_secs(20)));
+            g.mark_lost(); assert!(!g.is_stopped() && g.mark_stopped() && guard_ok(&g, 1).is_err()); g.wait_lost().await;
             assert!(!exp.extend(now + Duration::from_secs(5)) && !exp.is_valid() && exp.mark_stopped()); exp.wait_lost().await; soon.wait_lost().await; assert!(!soon.extend(Instant::now() + Duration::from_secs(5)) && !soon.is_valid());
             let ((_, lrx), (tx, mut rx), (f1, _), url) = (watch::channel(None), oneshot::channel(), watch::channel(false), "postgres://user:secret@127.0.0.1/u");
             let pool = sqlx::PgPool::connect_lazy(url).unwrap(); let pools = Arc::new(Mutex::new(vec![pool.clone()]));
