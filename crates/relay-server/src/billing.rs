@@ -702,8 +702,9 @@ mod tests {
             (hd, take_pending_hold_guard())
         })
         .await;
-        assert!(guard.is_some() && active.contains(&a, &r3) && aw.release(&a, &r3, &h3).await.is_ok());
+        assert!(guard.is_some() && active.contains(&a, &r3));
         assert_eq!(aw.balance(&a, cur).await.unwrap().minor_units, 30);
+        assert!(aw.release(&a, &r3, &h3).await.is_ok());
         drop(guard);
         assert!(!active.contains(&a, &r3));
         assert!(aw.hold(&a, &r4, &k, None, usd(99)).await.is_err() && !active.contains(&a, &r4));
