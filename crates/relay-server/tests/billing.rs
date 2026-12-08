@@ -1,8 +1,7 @@
 #![deny(warnings)]
 
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use billing::errors::{BillingRejection, FundingError, FundingRejection, WalletError};
@@ -25,6 +24,7 @@ use relay_server::billing::{
 use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool, Row};
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
 fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
@@ -467,7 +467,6 @@ async fn drop_cleans_up_schema_when_cleanup_panics() {
 
 #[derive(Default)]
 struct ScanLog(Mutex<Vec<HoldExpiredReleased>>, Mutex<Vec<Fault>>);
-
 impl Report for ScanLog {
     fn usage_unreadable(&self, _: &UsageUnreadable) {}
     fn usage_unreadable_ratio(&self, _: &UsageUnreadableRatio) {}
@@ -475,155 +474,136 @@ impl Report for ScanLog {
     fn meter_failed(&self, _: &MeterFailed) {}
     fn channel_failed(&self, _: &ChannelFailed) {}
     fn fault(&self, e: &Fault) {
-        let mut out = self.1.lock().unwrap_or_else(PoisonError::into_inner);
-        out.push(e.clone());
+        self.1.lock().unwrap().push(e.clone());
     }
     fn hold_expired_released(&self, e: &HoldExpiredReleased) {
-        let mut out = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        out.push(e.clone());
+        self.0.lock().unwrap().push(e.clone());
     }
 }
-
-struct TestLookup(PricingBasis);
+struct TestLookup(PricingBasis, Option<(Arc<Notify>, Arc<Notify>)>);
 impl HoldUsageLookup for TestLookup {
     type Error = &'static str;
-    fn lookup(
+    async fn lookup(
         &self,
-        pending: &PendingHold,
-        _basis: Option<&PricingBasis>,
-    ) -> impl Future<Output = Result<Option<ResolvedHoldUsage>, Self::Error>> + Send {
-        let ok_u = |n| {
-            Ok(Some(ResolvedHoldUsage {
-                amount: usd(n),
-                basis: self.0.clone(),
-            }))
+        p: &PendingHold,
+        _: Option<&PricingBasis>,
+    ) -> Result<Option<ResolvedHoldUsage>, Self::Error> {
+        let mk = |n| {
+            let (amount, basis) = (usd(n), self.0.clone());
+            Ok(Some(ResolvedHoldUsage { amount, basis }))
         };
-        let out = match pending.request.0.as_str() {
-            "ext" => ok_u(40),
-            "zero" => ok_u(0),
+        match p.request.0.as_str() {
+            "ext" => mk(40),
+            "zero" => mk(0),
             "err" => Err("upstream_down"),
+            "ov" => {
+                if let Some((en, rl)) = &self.1 {
+                    en.notify_one();
+                    rl.notified().await;
+                }
+                mk(40)
+            }
             _ => Ok(None),
-        };
-        std::future::ready(out)
+        }
     }
 }
-
 #[tokio::test]
 async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
+    use relay_server::chat::NoLimitReport as Nr;
+    use BillingRejection::OverdraftLimitExceeded as Ode;
     let Some(url) = database_url() else { return };
     let (t0, hour, ttl) = (1_000_u64, 3_600_000_u64, Duration::from_millis(1_800));
     let (schema, pool) = schema_pool(&url).await;
     let sname = schema.schema.as_ref().expect("schema").0.clone();
     let sep = if url.contains('?') { '&' } else { '?' };
     let scoped = format!("{url}{sep}options=-c%20search_path%3D{sname}");
-    let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock acquired");
+    let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock");
     assert!(ok(InstanceLock::try_acquire(&scoped, ttl).await).is_none());
     let c0 = || ManualClock::new(UnixMillis(t0));
     let fenced = ok(lock.connect_wallet_with_clock(c0()).await);
     assert_eq!(format!("{:?}", fenced.clone()), "FencedWallet(..)");
     let wallet = fenced.wallet();
     let rogue = PostgresWallet::new(pool.clone(), c0());
-    let (acct, key) = (AccountId(String::from("scan")), KeyId(String::from("ks")));
-    let (cid, big) = (|s: &str| CreditId(String::from(s)), usd(6_000_000_000));
+    let (acct, key) = (AccountId("scan".into()), KeyId("ks".into()));
+    let (cid, big) = (|s: &str| CreditId(s.into()), usd(6_000_000_000));
     ok(wallet.open_account(&acct, Currency::Usd).await);
     assert!(rogue.credit(&acct, &cid("rg"), usd(1)).await.is_err());
     tokio::time::sleep(Duration::from_millis(1_950)).await;
     ok(wallet.credit(&acct, &cid("sc-1"), usd(800)).await);
-    let req = |s: &str| RequestId(String::from(s));
-    let (r_act, r_res, r_exp, r_od) = (req("act"), req("act-res"), req("exp"), req("od"));
-    let (r_up, r_zero, r_err) = (req("ext"), req("zero"), req("err"));
-    let _ = ok(wallet.hold(&acct, &r_act, &key, None, usd(100)).await);
-    let h_res = ok(wallet.hold(&acct, &r_res, &key, None, usd(100)).await);
-    let h_exp = ok(wallet.hold(&acct, &r_exp, &key, None, usd(100)).await);
-    let h_od = ok(wallet.hold(&acct, &r_od, &key, None, usd(100)).await);
-    let _ = ok(wallet.hold(&acct, &r_up, &key, None, usd(100)).await);
-    let _ = ok(wallet.hold(&acct, &r_zero, &key, None, usd(100)).await);
-    let _ = ok(wallet.hold(&acct, &r_err, &key, None, usd(100)).await);
+    let reqs = ["act", "act-res", "exp", "od", "ext", "zero", "err"].map(|s| RequestId(s.into()));
+    let mut hs = Vec::new();
+    for r in &reqs {
+        hs.push(ok(wallet.hold(&acct, r, &key, None, usd(100)).await));
+    }
     let basis = test_basis();
-    let rec = wallet.record_hold_settlement(&acct, &r_res, &h_res, usd(50), &basis);
-    ok(rec.await);
+    ok(wallet.record_hold_settlement(&acct, &reqs[1], &hs[1], usd(50), &basis).await);
     let active = ActiveHolds::default();
-    active.insert(acct.clone(), r_act.clone());
-    active.insert(acct.clone(), r_res.clone());
-    let od = wallet.settle(&acct, &r_od, &h_od, big, &basis).await;
-    let Err(WalletError::Rejected(BillingRejection::OverdraftLimitExceeded)) = od else {
-        panic!("expected overdraft rejection, got {od:?}");
-    };
+    active.insert(acct.clone(), reqs[0].clone());
+    active.insert(acct.clone(), reqs[1].clone());
+    let r_od = &reqs[3];
+    let od = wallet.settle(&acct, r_od, &hs[3], big, &basis).await;
+    assert!(matches!(od, Err(WalletError::Rejected(Ode))));
     let log = ScanLog::default();
     let r2 = ok(scan_holds_once(&fenced, &active, UnixMillis(t0 + 2 * hour), &log).await);
-    let exp_n = log.0.lock().unwrap_or_else(PoisonError::into_inner).len();
-    let g2 = (r2.scanned, r2.settled, r2.released_expired, exp_n);
+    let g2 = (r2.scanned, r2.settled, r2.released_expired, log.0.lock().unwrap().len());
     assert_eq!(g2, (7, 0, 0, 0));
-    let lk = TestLookup(basis);
-    let t25 = UnixMillis(t0 + 25 * hour);
+    let (lk, t25) = (TestLookup(basis.clone(), None), UnixMillis(t0 + 25 * hour));
     let r25 = ok(scan_holds_once_with_lookup(&fenced, &active, &lk, t25, &log).await);
-    assert_eq!((r25.scanned, r25.settled), (7, 1));
-    assert_eq!((r25.released_zero_usage, r25.released_expired), (1, 1));
-    assert_eq!(hold_state(&pool, &acct, &r_act).await, "open");
-    assert_eq!(hold_state(&pool, &acct, &r_res).await, "open");
-    assert_eq!(hold_state(&pool, &acct, &r_up).await, "settled");
-    assert_eq!(hold_state(&pool, &acct, &r_zero).await, "released");
-    assert_eq!(hold_state(&pool, &acct, &r_err).await, "open");
-    assert_eq!(hold_state(&pool, &acct, &r_exp).await, "released");
-    assert_eq!(hold_state(&pool, &acct, &r_od).await, "open");
-    {
-        let exp = log.0.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!((exp.len(), &exp[0].hold), (1, &h_exp));
-        let faults = log.1.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_act)));
-        assert!(faults.iter().all(|f| f.request.as_ref() != Some(&r_res)));
-        let lk = |f: &Fault| f.request.as_ref() == Some(&r_err) && f.detail.contains("lookup:");
-        assert!(faults.iter().any(lk));
-        assert!(faults.iter().any(|f| {
-            f.stage == Stage::Settle
-                && f.request.as_ref() == Some(&r_od)
-                && f.detail.contains("overdraft:6000000000:overdue=true")
-        }));
+    let g25 = (r25.scanned, r25.settled, r25.released_zero_usage, r25.released_expired);
+    assert_eq!(g25, (7, 1, 1, 1));
+    for (r, w) in reqs.iter().zip("open,open,released,open,settled,released,open".split(',')) {
+        assert_eq!(hold_state(&pool, &acct, r).await, w);
     }
-    ok(wallet.credit(&acct, &cid("sc-2"), big).await);
-    let s = scoped.as_str();
-    let ids = (s, &acct, &r_od, UnixMillis(t0 + 26 * hour), ttl);
-    drive_scanner_and_release(fenced, lock, active, &pool, ids).await;
-    schema.cleanup().await;
-}
-
-async fn drive_scanner_and_release(
-    fenced: relay_server::billing::FencedWallet<ManualClock>,
-    lock: InstanceLock,
-    active: ActiveHolds,
-    pool: &PgPool,
-    ctx: (&str, &AccountId, &RequestId, UnixMillis, Duration),
-) {
-    let (scoped, acct, r_od, now, ttl) = ctx;
-    let wallet = fenced.wallet();
-    let (c0, c1) = (ManualClock::new(now), ManualClock::new(now));
-    let (l0, l1) = (ScanLog::default(), ScanLog::default());
-    let ready = std::future::ready(());
-    let (f0, a0, z) = (fenced.clone(), active.clone(), Duration::ZERO);
-    let s0 = spawn_hold_scanner(f0, a0, c0, l0, z, ready);
-    ok(ok(timeout(Duration::from_secs(5), s0).await));
-    assert_eq!(hold_state(pool, acct, r_od).await, "open");
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let wait = async move {
-        drop(rx.await);
+    let (exp, fs) = (log.0.lock().unwrap(), log.1.lock().unwrap());
+    assert_eq!((exp.len(), &exp[0].hold), (1, &hs[2]));
+    let act = [&reqs[0], &reqs[1]];
+    assert!(fs.iter().all(|f| f.request.as_ref().is_none_or(|r| !act.contains(&r))));
+    let has = |i: usize, s: &str| {
+        let r = Some(&reqs[i]);
+        let ok_f = |f: &Fault| {
+            f.stage == Stage::Settle && f.request.as_ref() == r && f.detail.contains(s)
+        };
+        fs.iter().any(ok_f)
     };
-    let handle = spawn_hold_scanner(fenced, active, c1, l1, Duration::from_millis(10), wait);
-    ok(timeout(Duration::from_secs(5), async {
-        while hold_state(pool, acct, r_od).await != "settled" {
-            tokio::time::sleep(Duration::from_millis(15)).await;
+    assert!(has(6, "lookup:") && has(3, "overdraft:6000000000:overdue=true"));
+    drop((exp, fs));
+    let (d5, r_ov) = (Duration::from_secs(5), RequestId("ov".into()));
+    let _ = ok(wallet.hold(&acct, &r_ov, &key, None, usd(100)).await);
+    let f2 = ok(lock.connect_wallet_with_clock(c0()).await);
+    let (en, rl) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let gate = TestLookup(basis, Some((Arc::clone(&en), Arc::clone(&rl))));
+    let (f, a, b, g) = (fenced.clone(), active.clone(), active.clone(), gate);
+    let s1 = tokio::spawn(async move { scan_holds_once_with_lookup(&f, &a, &g, t25, &Nr).await });
+    ok(timeout(d5, en.notified()).await);
+    let s2 = tokio::spawn(async move { scan_holds_once(&f2, &b, t25, &Nr).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!s2.is_finished() && hold_state(&pool, &acct, &r_ov).await == "open");
+    rl.notify_one();
+    let _ = (ok(ok(ok(timeout(d5, s1).await))), ok(ok(ok(timeout(d5, s2).await))));
+    assert_eq!(hold_state(&pool, &acct, &r_ov).await, "settled");
+    ok(wallet.credit(&acct, &cid("sc-2"), big).await);
+    let cm = || ManualClock::new(UnixMillis(t25.0 + hour));
+    let (f0, a0, z) = (fenced.clone(), active.clone(), Duration::ZERO);
+    let s0 = spawn_hold_scanner(f0, a0, cm(), Nr, z, std::future::ready(()));
+    assert!(ok(timeout(d5, s0).await).is_ok() && hold_state(&pool, &acct, r_od).await == "open");
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let (ms, wait) = (Duration::from_millis(10), async move { drop(rx.await) });
+    let h = spawn_hold_scanner(fenced, active, cm(), Nr, ms, wait);
+    for _ in 0..200 {
+        if hold_state(&pool, &acct, r_od).await == "settled" {
+            break;
         }
-    })
-    .await);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     let _ = tx.send(());
-    ok(ok(timeout(Duration::from_secs(5), handle).await));
-    assert_ledger(pool).await;
+    assert!(ok(timeout(d5, h).await).is_ok() && hold_state(&pool, &acct, r_od).await == "settled");
+    assert_ledger(&pool).await;
     lock.release().await;
-    let post = wallet.credit(acct, &CreditId("post".into()), usd(1)).await;
-    assert!(post.is_err());
-    let lock2 = ok(InstanceLock::try_acquire(scoped, ttl).await).expect("lock2");
+    assert!(wallet.credit(&acct, &cid("post"), usd(1)).await.is_err());
+    let lock2 = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock2");
     let w2 = ok(lock2.connect_wallet().await).wallet();
-    assert!(ok(w2.balance(acct, Currency::Usd).await).minor_units > 0);
+    assert!(ok(w2.balance(&acct, Currency::Usd).await).minor_units > 0);
     drop(lock2);
-    let after_drop = w2.credit(acct, &CreditId("drop".into()), usd(1)).await;
-    assert!(after_drop.is_err());
+    assert!(w2.credit(&acct, &cid("drop"), usd(1)).await.is_err());
+    schema.cleanup().await;
 }

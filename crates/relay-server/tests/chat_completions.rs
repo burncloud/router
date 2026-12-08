@@ -523,5 +523,50 @@ async fn check_watch_stop(scoped: &str, schema: &str, adm: &mut PgConnection) ->
     assert!(lost2_rx.await.is_err());
     sqlx::query("ROLLBACK").execute(&mut locker).await?;
     locker.close().await?;
+    check_watch_healthy_and_advisory_fence(scoped, schema, adm).await
+}
+
+async fn check_watch_healthy_and_advisory_fence(
+    scoped: &str,
+    schema: &str,
+    adm: &mut PgConnection,
+) -> Res {
+    use sha2::{Digest as _, Sha256};
+    let del_l = sqlx::AssertSqlSafe(format!("DELETE FROM {schema}.relay_instance_lease"));
+    sqlx::query(del_l).execute(&mut *adm).await?;
+    let ttl = Duration::from_millis(1_200);
+    let lock_ok = ok(InstanceLock::try_acquire(scoped, ttl).await)?.ok_or("lock_ok")?;
+    let w_ok = ok(lock_ok.connect_wallet().await)?.wallet();
+    let (s_tx, s_rx) = oneshot::channel();
+    let (mut lost_ok, h_ok) = lock_ok.watch(s_rx);
+    tokio::time::sleep(Duration::from_millis(1_400)).await;
+    assert!(lost_ok.try_recv().is_err());
+    let (acct, cid) = (AccountId("fenced".into()), CreditId("watch-renew-ok".into()));
+    let one = Money {
+        currency: Currency::Usd,
+        minor_units: 1,
+    };
+    ok(w_ok.credit(&acct, &cid, one).await)?;
+    let _ = s_tx.send(());
+    timeout(LIM, h_ok).await??;
+    let ttl4 = Duration::from_secs(4);
+    let lock_adv = ok(InstanceLock::try_acquire(scoped, ttl4).await)?.ok_or("lock_adv")?;
+    let _w_adv = ok(lock_adv.connect_wallet().await)?;
+    let mut inflight = PgConnection::connect_with(&ok(lock_adv.connect_options())?).await?;
+    sqlx::query("BEGIN").execute(&mut inflight).await?;
+    let upd = "UPDATE balances SET available = available + 0 WHERE account = 'fenced'";
+    sqlx::query(upd).execute(&mut inflight).await?;
+    let d = Sha256::digest(schema.as_bytes());
+    let key = i64::from_be_bytes(d[..8].try_into().unwrap_or([0; 8]));
+    let mut adv = PgConnection::connect(scoped).await?;
+    sqlx::query("BEGIN").execute(&mut adv).await?;
+    let lq = sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(key);
+    lq.execute(&mut adv).await?;
+    let t0 = std::time::Instant::now();
+    timeout(Duration::from_millis(2_500), lock_adv.release()).await?;
+    assert!(t0.elapsed() < Duration::from_millis(2_400));
+    assert!(sqlx::query("COMMIT").execute(&mut inflight).await.is_err());
+    sqlx::query("ROLLBACK").execute(&mut adv).await?;
+    adv.close().await?;
     Ok(())
 }
