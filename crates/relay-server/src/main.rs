@@ -141,10 +141,7 @@ async fn listen_init(
         );
         let fenced = lock.connect_wallet().await.map_err(ie)?;
         let (active, wl) = (billing::ActiveHolds::default(), fenced.wallet());
-        let spool = db.pending_settlements_dir().map_or_else(
-            || env::temp_dir().join(format!("burncloud-relay-pending-{}", lock.spool_tag())),
-            |d| d.join(lock.spool_tag()),
-        );
+        let spool = db.pending_settlements_dir().join(lock.spool_tag());
         let act_c = active.clone();
         let pending = tokio::task::spawn_blocking(move || PendingSettlements::open(spool, &act_c))
             .await
