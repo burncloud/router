@@ -83,7 +83,8 @@ async fn listen(config: Config) -> Result<(), MainError> {
             .with_active_holds(active.clone());
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let stop = async move { drop(rx.await) };
-        let (clk, iv) = (billing::SystemClock, billing_postgres::DEFAULT_SCAN_INTERVAL);
+        let clk = billing::SystemClock;
+        let iv = billing_postgres::DEFAULT_SCAN_INTERVAL;
         let scan = billing::spawn_hold_scanner(fenced, active, clk, NoLimitReport, iv, stop);
         Some((rt, RelayGateway::new(svc), lock, tx, scan))
     } else {
