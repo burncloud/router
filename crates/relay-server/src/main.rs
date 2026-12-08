@@ -129,10 +129,7 @@ async fn listen_inner(
         let fenced = lock.connect_wallet().await.map_err(ie)?;
         let (active, wl) = (billing::ActiveHolds::default(), fenced.wallet());
         let spool = db.pending_settlements_dir().map_or_else(
-            || {
-                let tag = billing::spool_tag(db.url());
-                env::temp_dir().join(format!("burncloud-relay-pending-{tag}"))
-            },
+            || env::temp_dir().join(format!("burncloud-relay-pending-{}", lock.spool_tag())),
             Path::to_path_buf,
         );
         let act_c = active.clone();

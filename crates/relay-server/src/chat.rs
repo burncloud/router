@@ -510,6 +510,8 @@ raw_item! {
     fn enqueue_op(st: &Arc<Mutex<PendingState>>, w: &SpoolWorker, key: &PendingKey, amt: Money, entry: Option<SpoolEntry>, notify: Option<UTx>) -> Option<SpoolRx<io::Result<()>>> { let (st2, kc, is_rm) = (Arc::clone(st), key.clone(), entry.is_none()); w.run(move |d| { let p = spool_file(d, &kc); let res = match entry { Some(e) => write_spool_file(&p, &e), None => remove_spool_file(&p) }; let alert = { let mut g = st2.lock().unwrap_or_else(PoisonError::into_inner); match &res { Ok(()) => { if is_rm && g.2 .3.remove(&kc).is_some() { g.2 .2.remove(&kc); g.2 .4 = g.2 .4.wrapping_add(1); } else if !is_rm && g.0.contains_key(&kc) { g.2 .2.remove(&kc); } None } Err(e) => fail_locked(&mut g, &kc, amt, is_rm, e, notify.as_ref()) } }; send_alerts(alert); res }) }
     fn begin_close_st(st: &Arc<Mutex<PendingState>>) -> Option<(tokio::sync::watch::Receiver<bool>, Vec<Alert>)> { let (mut g, mut alerts) = (st.lock().unwrap_or_else(PoisonError::into_inner), Vec::new()); let exited = match std::mem::replace(&mut g.2 .0, SpoolHandle::None) { SpoolHandle::None => { g.2 .1 = None; return None; } SpoolHandle::Open(w) => { let (mut wf, mut rf) = (Vec::new(), Vec::new()); for (k, (amt, b)) in &g.0 { if enqueue_op(st, &w, k, *amt, Some(SpoolEntry::from_parts(k, *amt, b)), None).is_none() { wf.push((k.clone(), *amt)); } } for (k, &amt) in &g.2 .3 { if enqueue_op(st, &w, k, amt, None, None).is_none() { rf.push((k.clone(), amt)); } } let rx = w.exited.clone(); g.2 .0 = SpoolHandle::Closing(w.exited); fail_batch(&mut g, wf, false, None, &mut alerts); fail_batch(&mut g, rf, true, None, &mut alerts); rx } SpoolHandle::Closing(rx) => { let c = rx.clone(); g.2 .0 = SpoolHandle::Closing(rx); c } }; Some((exited, alerts)) }
     fn finish_close_st(st: &Arc<Mutex<PendingState>>, broken: bool) -> io::Result<()> { let mut g = st.lock().unwrap_or_else(PoisonError::into_inner); g.2 .1 = None; if broken { return Err(broken_spool()); } g.2 .2.values().next().cloned().map_or_else(|| (!g.2 .3.is_empty()).then(broken_spool).map_or(Ok(()), Err), |m| Err(io::Error::other(m))) }
+    type BatchJobs = (Vec<(PendingKey, Money, SpoolRx<io::Result<()>>)>, Vec<Alert>, bool);
+    fn prep_batch(st: &Arc<Mutex<PendingState>>, only: Option<&PendingKey>, is_rm: bool, notify: Option<&UTx>) -> Option<BatchJobs> { let mut g = st.lock().unwrap_or_else(PoisonError::into_inner); if matches!(g.2 .0, SpoolHandle::None) { return None; } let (mut jobs, mut failed, mut alerts) = (Vec::new(), Vec::new(), Vec::new()); let mut push = |k: &PendingKey, amt: Money, e: Option<SpoolEntry>| { if let SpoolHandle::Open(w) = &g.2 .0 { if let Some(rx) = enqueue_op(st, w, k, amt, e, notify.cloned()) { return jobs.push((k.clone(), amt, rx)); } } failed.push((k.clone(), amt)); }; if is_rm { for (k, &m) in &g.2 .3 { push(k, m, None); } } else if let Some(k) = only { if let Some((m, b)) = g.0.get(k) { push(k, *m, Some(SpoolEntry::from_parts(k, *m, b))); } } else { for (k, (m, b)) in &g.0 { push(k, *m, Some(SpoolEntry::from_parts(k, *m, b))); } } let closed = !failed.is_empty(); fail_batch(&mut g, failed, is_rm, notify, &mut alerts); Some((jobs, alerts, closed)) }
 }
 /// 停机时未能落库或被永久拒绝的单笔已知结算摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -582,36 +584,8 @@ impl PendingSettlements {
         is_rm: bool,
         notify: Option<&UTx>,
     ) -> io::Result<()> {
-        let (jobs, alerts, closed) = {
-            let mut g = self.lock();
-            if matches!(g.2 .0, SpoolHandle::None) {
-                return Ok(());
-            }
-            let (mut jobs, mut failed, mut alerts) = (Vec::new(), Vec::new(), Vec::new());
-            let mut push = |k: &PendingKey, amt: Money, e: Option<SpoolEntry>| {
-                if let SpoolHandle::Open(w) = &g.2 .0 {
-                    if let Some(rx) = enqueue_op(&self.0, w, k, amt, e, notify.cloned()) {
-                        return jobs.push((k.clone(), amt, rx));
-                    }
-                }
-                failed.push((k.clone(), amt));
-            };
-            if is_rm {
-                for (k, &m) in &g.2 .3 {
-                    push(k, m, None);
-                }
-            } else if let Some(k) = only {
-                if let Some((m, b)) = g.0.get(k) {
-                    push(k, *m, Some(SpoolEntry::from_parts(k, *m, b)));
-                }
-            } else {
-                for (k, (m, b)) in &g.0 {
-                    push(k, *m, Some(SpoolEntry::from_parts(k, *m, b)));
-                }
-            }
-            let closed = !failed.is_empty();
-            fail_batch(&mut g, failed, is_rm, notify, &mut alerts);
-            (jobs, alerts, closed)
+        let Some((jobs, alerts, closed)) = prep_batch(&self.0, only, is_rm, notify) else {
+            return Ok(());
         };
         send_alerts(alerts);
         let mut first_err = closed.then(broken_spool);
