@@ -223,10 +223,7 @@ impl LeaseGuard {
     /// 判断本实例当前是否仍持有有效租约且未到达本地安全截止时间。
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        if !self.valid.load(Ordering::Acquire) {
-            return false;
-        }
-        is_before(Instant::now(), *lock_m(&self.deadline))
+        self.valid.load(Ordering::Acquire) && is_before(Instant::now(), *lock_m(&self.deadline))
     }
     fn extend(&self, next: Instant) {
         let mut dl = lock_m(&self.deadline);
@@ -271,10 +268,9 @@ async fn acquire_in_tx_bounded(
     pool: &sqlx::PgPool,
     key: i64,
     ids: (&str, &str, &str),
-    ttl: Duration,
-    op_limit: Duration,
+    (ttl, op_limit): (Duration, Duration),
 ) -> Result<Option<Instant>, BillingError> {
-    let fut = acquire_in_tx(pool, key, ids, ttl, op_limit);
+    let fut = acquire_in_tx(pool, key, ids, (ttl, op_limit));
     if let Ok(res) = tokio::time::timeout(op_limit, fut).await {
         return res;
     }
@@ -287,8 +283,7 @@ async fn acquire_in_tx(
     pool: &sqlx::PgPool,
     key: i64,
     (holder, prefix, app): (&str, &str, &str),
-    ttl: Duration,
-    op_limit: Duration,
+    (ttl, op_limit): (Duration, Duration),
 ) -> Result<Option<Instant>, BillingError> {
     let mut tx = lock_schema_tx_bounded(pool, key, op_limit).await?;
     exec_tx(&mut tx, CREATE_LEASE_SQL).await?;
@@ -473,7 +468,8 @@ impl InstanceLock {
         let key = schema_lock_key(&schema);
         let pfx = format!("bc-relay:{}:", short_hex(&schema));
         let app = format!("{pfx}{holder}");
-        let won = acquire_in_tx_bounded(&pool, key, (&holder, &pfx, &app), ttl, op_limit).await;
+        let ids = (holder.as_str(), pfx.as_str(), app.as_str());
+        let won = acquire_in_tx_bounded(&pool, key, ids, (ttl, op_limit)).await;
         let Ok(Some(deadline)) = won else {
             pool.close().await;
             return won.map(|_| None);

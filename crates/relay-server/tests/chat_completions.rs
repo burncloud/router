@@ -567,7 +567,6 @@ async fn check_watch_healthy_and_advisory_fence(
     timeout(Duration::from_millis(2_500), lock_adv.release()).await?;
     assert!(t0.elapsed() < Duration::from_millis(2_400));
     assert!(sqlx::query("COMMIT").execute(&mut inflight).await.is_err());
-    sqlx::query("ROLLBACK").execute(&mut adv).await?;
     adv.close().await?;
     Ok(())
 }
