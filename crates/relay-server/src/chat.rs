@@ -997,8 +997,8 @@ mod tests {
         use runtime::events::{HoldExpiredReleased, SettlementCapped, Stage, UsageUnreadable};
         let buf = SharedBuf::default();
         let rep = JsonReport::with_writer(buf.clone());
-        let d = |x: &dyn std::fmt::Debug| format!("{x:?}") == "JsonReport(..)";
-        assert!(d(&rep.clone()) && d(&StderrReport::stderr()));
+        let dbg = |val: &dyn std::fmt::Debug| format!("{val:?}") == "JsonReport(..)";
+        assert!(dbg(&rep.clone()) && dbg(&StderrReport::stderr()));
         let (a, k) = (AccountId("a".into()), KeyId("k".into()));
         let (r, at) = (RequestId("r".into()), UnixMillis(1));
         let held = Money {
@@ -1019,9 +1019,9 @@ mod tests {
         }
         let bytes = buf.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let raw = String::from_utf8(bytes).unwrap();
-        let ev = |l| {
-            let v: serde_json::Value = serde_json::from_str(l).unwrap();
-            v["event"].as_str().unwrap().to_owned()
+        let ev = |ln| {
+            let val: serde_json::Value = serde_json::from_str(ln).unwrap();
+            val["event"].as_str().unwrap().to_owned()
         };
         let got: Vec<String> = raw.lines().map(ev).collect();
         let want = "usage_unreadable,usage_unreadable_ratio,settlement_capped,meter_failed,channel_failed,fault,hold_expired_released";

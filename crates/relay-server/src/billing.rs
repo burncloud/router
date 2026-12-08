@@ -969,9 +969,9 @@ mod tests {
         drop(lock);
         assert!(!g2.is_valid() && rx.try_recv().is_ok());
         let mk_lock = |tk| {
-            let (m, f) = (mk_m(pool.clone()), watch::channel(false).0);
-            let (a, b, t) = (Arc::default(), Arc::default(), (tm.0, tm.1, lrx.clone()));
-            InstanceLock(m, g3.clone(), a, b, t, None, tk, f)
+            let (lm, ft) = (mk_m(pool.clone()), watch::channel(false).0);
+            let (s3, p3, t3) = (Arc::default(), Arc::default(), (tm.0, tm.1, lrx.clone()));
+            InstanceLock(lm, g3.clone(), s3, p3, t3, None, tk, ft)
         };
         drop(mk_lock(None));
         assert!(g3.is_valid());
