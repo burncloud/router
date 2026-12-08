@@ -80,7 +80,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport)
             .with_listings(list)
             .with_customer_types(ct)
-            .with_active_holds(active.clone());
+            .with_fenced_holds(&fenced, active.clone());
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let stop = async move { drop(rx.await) };
         let clk = billing::SystemClock;

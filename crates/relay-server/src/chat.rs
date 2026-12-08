@@ -390,12 +390,6 @@ impl<L, P, R> ChatServices<L, P, R> {
         self.listings = Some(listings);
         self
     }
-    /// 注入共享 [`ActiveHolds`]，在网关冻结/结算/释放期间登记处理中的请求，避免扫描器误释。
-    #[must_use]
-    pub fn with_active_holds(mut self, active: ActiveHolds) -> Self {
-        self.wallet = ActiveWallet(Arc::clone(&self.wallet.0), active);
-        self
-    }
     /// 注入实现 [`CustomerTypes`] 的账户存储，按账户读取客户类型用于选渠排序与计价依据。
     #[must_use]
     pub fn with_customer_types(mut self, customer_types: PostgresKeys) -> Self {
@@ -406,7 +400,7 @@ impl<L, P, R> ChatServices<L, P, R> {
     #[must_use]
     pub fn with_active_holds(self, active: ActiveHolds) -> TrackedChatServices<L, P, R> {
         let pending = PendingSettlements::default();
-        let wallet = PersistingWallet::new(Arc::clone(&self.wallet), active, pending);
+        let wallet = PersistingWallet::new(Arc::clone(&self.wallet.0), active, pending);
         TrackedChatServices {
             inner: self,
             wallet,
@@ -421,8 +415,8 @@ impl<L, P, R> ChatServices<L, P, R> {
         active: ActiveHolds,
     ) -> TrackedChatServices<L, P, R> {
         let pending = PendingSettlements::default();
-        let wallet = PersistingWallet::new_fenced(fenced, active, pending);
-        self.wallet = fenced.wallet();
+        let wallet = PersistingWallet::new_fenced(fenced, active.clone(), pending);
+        self.wallet = ActiveWallet(fenced.wallet(), active);
         TrackedChatServices {
             inner: self,
             wallet,
