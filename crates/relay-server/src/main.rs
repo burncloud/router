@@ -187,8 +187,11 @@ async fn listen_inner(
         let gl = guard.wait_lost();
         let cfg = (&tasks, LEASE_LOSS_DRAIN, SHUTDOWN_DRAIN);
         let (res, saw_loss, lost) = serve_with_lease(srv, shutdown, gl, &mut lost_rx, cfg).await;
-        let spool_res = finish_bg(bg, &pend, &rep_end).await;
-        let _ = l_tx.send(());
+        let mut l_tx = Some(l_tx);
+        let spool_res = finish_bg(bg, &pend, &rep_end, &mut l_tx).await;
+        if let Some(tx) = l_tx {
+            let _ = tx.send(());
+        }
         let lres = lock_task.await.map_err(|e| ie(io::Error::other(e)));
         let lost = merge_lost(lost, &mut lost_rx).or_else(|| saw_loss.then_some(false));
         shutdown_outcome(res, lost, lres)?;
@@ -223,6 +226,7 @@ async fn finish_bg(
     BgTasks(stop_tx, scan, fl_tx, flush, rep_t): BgTasks,
     pend: &PendingSettlements,
     rep: &StderrReport,
+    l_tx: &mut Option<oneshot::Sender<()>>,
 ) -> Result<(), MainError> {
     let _ = (
         stop_tx.send(()),
@@ -237,7 +241,10 @@ async fn finish_bg(
     if let Err(ref err) = raw {
         settle_fault(rep, None, None, format!("spool_drain_failed:{err}"));
         if matches!(err.kind(), io::ErrorKind::TimedOut) {
-            if let Err(e2) = pend.wait_spool_exit().await {
+            if let Some(tx) = l_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Err(e2) = pend.wait_spool_exit(SHUTDOWN_DRAIN).await {
                 settle_fault(rep, None, None, format!("spool_drain_failed:{e2}"));
             }
         }
