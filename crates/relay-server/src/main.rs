@@ -53,9 +53,6 @@ async fn listen(config: Config) -> Result<(), MainError> {
     let mut interrupt = signal(SignalKind::interrupt()).map_err(MainError::Signal)?;
     #[cfg(windows)]
     let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
-    let bound = Bound::bind(config.listen())
-        .await
-        .map_err(MainError::Serve)?;
     let chat = if let Some((db, up)) = config.database().zip(config.upstream()) {
         let lock = billing::InstanceLock::try_acquire(db.url(), billing::InstanceLock::DEFAULT_TTL)
             .await
@@ -90,6 +87,9 @@ async fn listen(config: Config) -> Result<(), MainError> {
     } else {
         None
     };
+    let bound = Bound::bind(config.listen())
+        .await
+        .map_err(MainError::Serve)?;
     let admin = config.admin().cloned();
     let shutdown = async move {
         #[cfg(unix)]
