@@ -35,13 +35,9 @@ impl ActiveHolds {
     }
     /// 递减一笔请求的活跃引用计数；归零后从活跃集合移除。
     pub fn remove(&self, account: &AccountId, request: &RequestId) {
-        let mut g = lock_m(&self.0);
-        let k = (account.clone(), request.clone());
-        if let Some(c) = g.get_mut(&k) {
-            *c -= 1;
-            if *c == 0 {
-                g.remove(&k);
-            }
+        let (mut g, k) = (lock_m(&self.0), (account.clone(), request.clone()));
+        if matches!(g.get_mut(&k), Some(c) if { *c -= 1; *c == 0 }) {
+            g.remove(&k);
         }
     }
     /// 判断请求是否仍在本进程处理中。
@@ -389,7 +385,8 @@ fn spawn_renew_loop(
                 let mut tx = lock_schema_tx(&pool, key).await?;
                 let q = sqlx::query(RENEW_LEASE_SQL).bind(&holder);
                 let done = q.bind(ttl.as_secs_f64()).execute(&mut *tx).await;
-                if done.map_err(conn_err)?.rows_affected() != 1 || !alive.load(Ordering::Acquire) {
+                let rows = done.map_err(conn_err)?.rows_affected();
+                if !lease_ok(rows == 1, alive.load(Ordering::Acquire)) {
                     return Ok::<bool, BillingError>(false);
                 }
                 tx.commit().await.map_err(conn_err)?;
@@ -440,10 +437,46 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
         scanned: holds.len(),
         ..ScanReport::default()
     };
-    let mut sc = ScanCtx(&fenced.0, &mut out, report);
-    for p in holds {
-        if !active.contains(&p.account, &p.request) {
-            sc.eval(lookup, now, p).await;
+    let (w, mut sc) = (&fenced.0, ScanAcc(&mut out, report));
+    for ph in holds
+        .into_iter()
+        .filter(|p| !active.contains(&p.account, &p.request))
+    {
+        let od = is_overdue_24h(now.0.saturating_sub(ph.created_at.0));
+        let ctx = match w.hold_settlement_context(&ph.account, &ph.request).await {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                sc.lk_fail(ph, err);
+                continue;
+            }
+        };
+        if let Some(st) = &ctx {
+            if let Some(a) = st.resolved_amount {
+                let r = w.settle(&ph.account, &ph.request, &ph.hold, a, &st.basis);
+                sc.apply_settle(ph, a, od, r.await);
+                continue;
+            }
+        }
+        match lookup.lookup(&ph, ctx.as_ref().map(|st| &st.basis)).await {
+            Ok(Some(ru)) if ru.amount.minor_units == 0 && ru.amount.currency == Currency::Usd => {
+                let r = w.release_if_unreadable(&ph.account, &ph.request, &ph.hold);
+                sc.apply_release(ph, None, r.await);
+            }
+            Ok(Some(ru)) => {
+                let (ac, rq, hd) = (&ph.account, &ph.request, &ph.hold);
+                let rec = w.record_hold_settlement(ac, rq, hd, ru.amount, &ru.basis);
+                let rec = rec.await.map(|st| (st.resolved_amount, st.basis));
+                if let Some((ph, a, b)) = sc.apply_record(ph, ru.amount, od, rec) {
+                    let r = w.settle(&ph.account, &ph.request, &ph.hold, a, &b).await;
+                    sc.apply_settle(ph, a, od, r);
+                }
+            }
+            Ok(None) if od => {
+                let r = w.release_if_unreadable(&ph.account, &ph.request, &ph.hold);
+                sc.apply_release(ph, Some(now), r.await);
+            }
+            Ok(None) => sc.0.kept_pending += 1,
+            Err(err) => sc.lk_fail(ph, err),
         }
     }
     Ok(out)
@@ -464,97 +497,71 @@ fn emit_fault<R: Report>(r: &R, stage: Stage, p: Option<&PendingHold>, detail: S
         detail,
     });
 }
-fn emit_alert<R: Report>(out: &mut ScanReport, report: &R, alert: ScanAlert) {
-    dispatch_alert(&alert, report);
-    out.alerts.push(alert);
-}
-struct ScanCtx<'a, C, R>(&'a PostgresWallet<C>, &'a mut ScanReport, &'a R);
-impl<C: Clock + Send + Sync, R: Report> ScanCtx<'_, C, R> {
+type PRes<T> = WRes<T, PostgresError>;
+type Ph = PendingHold;
+type Riu = ReleaseIfUnreadable;
+type OptRec<B> = PRes<(Option<Money>, B)>;
+type Rec<B> = Option<(Ph, Money, B)>;
+struct ScanAcc<'a, R>(&'a mut ScanReport, &'a R);
+impl<R: Report> ScanAcc<'_, R> {
     fn keep(&mut self, alert: ScanAlert) {
-        self.1.kept_pending += 1;
-        emit_alert(self.1, self.2, alert);
+        self.0.kept_pending += 1;
+        dispatch_alert(&alert, self.1);
+        self.0.alerts.push(alert);
     }
-    fn lk_fail(&mut self, pending: PendingHold, e: impl fmt::Debug) {
+    fn lk_fail(&mut self, pending: Ph, e: impl fmt::Debug) {
         let detail = format!("{e:?}");
         self.keep(ScanAlert::LookupFailed { pending, detail });
     }
-    fn st_fail(&mut self, pending: PendingHold, amount: Money, od: bool, e: impl fmt::Debug) {
+    fn st_fail(&mut self, pending: Ph, amount: Money, overdue_24h: bool, e: impl fmt::Debug) {
         self.keep(ScanAlert::SettleFailed {
             pending,
             amount,
             detail: format!("{e:?}"),
-            overdue_24h: od,
+            overdue_24h,
         });
     }
-    async fn settle(&mut self, p: PendingHold, amt: Money, basis: &PricingBasis, od: bool) {
+    fn apply_settle(&mut self, pending: Ph, amount: Money, overdue_24h: bool, res: PRes<()>) {
         use BillingRejection::OverdraftLimitExceeded as Ode;
-        let res = self.0.settle(&p.account, &p.request, &p.hold, amt, basis);
-        match res.await {
-            Ok(()) => self.1.settled += 1,
-            Err(ref e) if is_finalized(e) => self.1.already_finalized += 1,
+        match res {
+            Ok(()) => self.0.settled += 1,
+            Err(ref e) if is_finalized(e) => self.0.already_finalized += 1,
             Err(WalletError::Rejected(Ode)) => self.keep(ScanAlert::SettleOverdraftExceeded {
-                pending: p,
-                amount: amt,
-                overdue_24h: od,
+                pending,
+                amount,
+                overdue_24h,
             }),
-            Err(e) => self.st_fail(p, amt, od, e),
+            Err(e) => self.st_fail(pending, amount, overdue_24h, e),
         }
     }
-    async fn release(&mut self, p: PendingHold, exp: Option<UnixMillis>) {
-        use ReleaseIfUnreadable as Riu;
-        let wl = self.0;
-        let res = wl.release_if_unreadable(&p.account, &p.request, &p.hold);
-        match res.await {
-            Ok(Riu::Released) if exp.is_none() => self.1.released_zero_usage += 1,
+    fn apply_release(&mut self, pending: Ph, exp: Option<UnixMillis>, res: PRes<Riu>) {
+        match res {
+            Ok(Riu::Released) if exp.is_none() => self.0.released_zero_usage += 1,
             Ok(Riu::Released) => {
-                self.1.released_expired += 1;
+                self.0.released_expired += 1;
                 let a = ScanAlert::ExpiredReleased {
-                    pending: p,
+                    pending,
                     released_at: exp.unwrap_or(UnixMillis(0)),
                 };
-                emit_alert(self.1, self.2, a);
+                dispatch_alert(&a, self.1);
+                self.0.alerts.push(a);
             }
-            Ok(Riu::AlreadyResolved) => self.1.kept_pending += 1,
-            Ok(Riu::AlreadyFinalized) => self.1.already_finalized += 1,
+            Ok(Riu::AlreadyResolved) => self.0.kept_pending += 1,
+            Ok(Riu::AlreadyFinalized) => self.0.already_finalized += 1,
             Err(e) => {
                 let detail = format!("{e:?}");
-                self.keep(ScanAlert::ReleaseFailed { pending: p, detail });
+                self.keep(ScanAlert::ReleaseFailed { pending, detail });
             }
         }
     }
-    async fn eval<L: HoldUsageLookup>(&mut self, lookup: &L, now: UnixMillis, ph: PendingHold) {
-        let wl = self.0;
-        let od = is_overdue_24h(now.0.saturating_sub(ph.created_at.0));
-        let ctx = match wl.hold_settlement_context(&ph.account, &ph.request).await {
-            Ok(ctx) => ctx,
-            Err(err) => return self.lk_fail(ph, err),
-        };
-        if let Some(st) = &ctx {
-            if let Some(amt) = st.resolved_amount {
-                return self.settle(ph, amt, &st.basis, od).await;
-            }
+    fn apply_record<B>(&mut self, p: Ph, a: Money, od: bool, r: OptRec<B>) -> Rec<B> {
+        match r {
+            Ok((Some(m), b)) => return Some((p, m, b)),
+            Ok((None, _)) => self.0.kept_pending += 1,
+            Err(ref e) if is_finalized(e) => self.0.already_finalized += 1,
+            Err(e) => self.st_fail(p, a, od, e),
         }
-        match lookup.lookup(&ph, ctx.as_ref().map(|st| &st.basis)).await {
-            Ok(Some(ru)) if ru.amount.minor_units == 0 && ru.amount.currency == Currency::Usd => {
-                self.release(ph, None).await;
-            }
-            Ok(Some(ru)) => {
-                let (acct, req_id, hold_id) = (&ph.account, &ph.request, &ph.hold);
-                let (amt, bas) = (ru.amount, &ru.basis);
-                let rec = wl.record_hold_settlement(acct, req_id, hold_id, amt, bas);
-                match rec.await {
-                    Ok(st) => match st.resolved_amount {
-                        Some(amt) => self.settle(ph, amt, &st.basis, od).await,
-                        None => self.1.kept_pending += 1,
-                    },
-                    Err(ref err) if is_finalized(err) => self.1.already_finalized += 1,
-                    Err(err) => self.st_fail(ph, ru.amount, od, err),
-                }
-            }
-            Ok(None) if od => self.release(ph, Some(now)).await,
-            Ok(None) => self.1.kept_pending += 1,
-            Err(err) => self.lk_fail(ph, err),
-        }
+        None
     }
 }
 /// 在单实例租约围栏下按固定周期（默认 `DEFAULT_SCAN_INTERVAL` = 10 分钟）驱动挂起冻结扫描，收到关闭信号后立即退出。
@@ -636,11 +643,12 @@ mod tests {
     use runtime::events::{SettlementCapped, UsageUnreadable};
 
     use super::{
-        alive_ok, ddl_lock_key, emit_alert, is_overdue_24h, lease_ok, oneshot, renew_timings,
-        schema_lock_key, scope_active_hold, short_hex, take_pending_hold_guard, take_pools,
-        AccountId, ActiveHolds, ActiveWallet, Arc, AtomicBool, Currency, Duration, Fault,
+        alive_ok, ddl_lock_key, is_overdue_24h, lease_ok, oneshot, renew_timings, schema_lock_key,
+        scope_active_hold, short_hex, take_pending_hold_guard, take_pools, AccountId, ActiveHolds,
+        ActiveWallet, Arc, AtomicBool, BillingRejection, Currency, Duration, Fault,
         HoldExpiredReleased, HoldId, InstanceLock, KeyId, LeaseMeta, Money, Mutex, PendingHold,
-        Report, RequestId, ScanAlert, ScanReport, Stage, UnixMillis, Wallet, EXPIRE_AGE_MILLIS,
+        PostgresError, Report, RequestId, Riu, ScanAcc, ScanReport, Stage, UnixMillis, Wallet,
+        WalletError, EXPIRE_AGE_MILLIS,
     };
     fn usd(minor_units: u64) -> Money {
         Money {
@@ -713,6 +721,7 @@ mod tests {
     }
     #[test]
     fn active_holds_refcount_and_dispatch_alert_work() {
+        use BillingRejection as Br;
         let active = ActiveHolds::default();
         let (acc, req) = (AccountId("a".into()), RequestId("r".into()));
         assert!(!active.contains(&acc, &req));
@@ -721,8 +730,8 @@ mod tests {
         active.remove(&acc, &req);
         assert!(active.contains(&acc, &req));
         active.remove(&acc, &req);
-        assert!(!active.contains(&acc, &req));
         active.remove(&acc, &req);
+        assert!(!active.contains(&acc, &req));
         let ph = PendingHold {
             hold: HoldId("h-1".into()),
             account: acc,
@@ -732,37 +741,37 @@ mod tests {
             created_at: UnixMillis(1),
         };
         assert!(!is_overdue_24h(EXPIRE_AGE_MILLIS) && is_overdue_24h(EXPIRE_AGE_MILLIS + 1));
-        let (st, mk) = (Stage::Settle, String::from);
+        let (st, p, m) = (Stage::Settle, || ph.clone(), usd(5));
         let (mut rep, sink) = (ScanReport::default(), Sink::default());
-        let mut send = |ev| emit_alert(&mut rep, &sink, ev);
-        send(ScanAlert::ExpiredReleased {
-            pending: ph.clone(),
-            released_at: UnixMillis(99),
-        });
-        let (pending, detail) = (ph.clone(), mk("boom"));
-        send(ScanAlert::LookupFailed { pending, detail });
-        send(ScanAlert::SettleOverdraftExceeded {
-            pending: ph.clone(),
-            amount: usd(50),
-            overdue_24h: true,
-        });
-        send(ScanAlert::SettleFailed {
-            pending: ph.clone(),
-            amount: usd(60),
-            detail: mk("db"),
-            overdue_24h: false,
-        });
-        let (pending, detail) = (ph, mk("err"));
-        send(ScanAlert::ReleaseFailed { pending, detail });
+        let mut sc = ScanAcc(&mut rep, &sink);
+        let rej = WalletError::Rejected;
+        let se = || WalletError::Storage(PostgresError::UnknownEntry);
+        sc.apply_release(p(), Some(UnixMillis(99)), Ok(Riu::Released));
+        sc.lk_fail(p(), "boom");
+        sc.apply_settle(p(), usd(50), true, Err(rej(Br::OverdraftLimitExceeded)));
+        sc.apply_settle(p(), usd(60), false, Err(se()));
+        sc.apply_release(p(), None, Err(se()));
+        sc.apply_settle(p(), m, false, Err(rej(Br::AlreadySettled)));
+        sc.apply_release(p(), None, Ok(Riu::AlreadyResolved));
+        sc.apply_release(p(), None, Ok(Riu::AlreadyFinalized));
+        let rec = |sc: &mut ScanAcc<'_, Sink>, x| sc.apply_record(p(), m, false, x).is_some();
+        assert!(rec(&mut sc, Ok((Some(m), ()))) && !rec(&mut sc, Ok((None, ()))));
+        assert!(!rec(&mut sc, Err(rej(Br::AlreadyReleased))) && !rec(&mut sc, Err(se())));
         let (exp, fl) = (sink.0.lock().unwrap(), sink.1.lock().unwrap());
-        let e0 = (rep.alerts.len(), exp.len(), exp[0].hold.0.as_str());
-        assert_eq!((e0, exp[0].released_at), ((5, 1, "h-1"), UnixMillis(99)));
+        let (r, e) = (&rep, &exp[0]);
+        assert_eq!(
+            (r.released_expired, r.already_finalized, r.kept_pending),
+            (1, 3, 7)
+        );
+        assert_eq!((r.alerts.len(), exp.len()), (6, 1));
+        assert_eq!((e.hold.0.as_str(), e.released_at), ("h-1", UnixMillis(99)));
         let got: Vec<(Stage, &str)> = fl.iter().map(|f| (f.stage, f.detail.as_str())).collect();
         let want = [
-            (st, "lookup:boom"),
+            (st, "lookup:\"boom\""),
             (st, "overdraft:50:overdue=true"),
-            (st, "settle:60:overdue=false:db"),
-            (Stage::Release, "release:err"),
+            (st, "settle:60:overdue=false:Storage(UnknownEntry)"),
+            (Stage::Release, "release:Storage(UnknownEntry)"),
+            (st, "settle:5:overdue=false:Storage(UnknownEntry)"),
         ];
         assert_eq!(got, want);
     }
