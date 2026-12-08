@@ -35,15 +35,21 @@ fn write_err<W: io::Write + Send + 'static>(mut w: W, msg: String, limit: Durati
     ok.is_ok_and(|_| rx.recv_timeout(limit).is_ok())
 }
 fn main() -> ExitCode {
-    match run() {
+    let stop_at = Arc::new(std::sync::OnceLock::new());
+    match run(&stop_at) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let _ = write_err(io::stderr(), error.to_string(), Duration::from_millis(200));
+            let cap = stop_at.get().map_or(Duration::from_millis(200), |t| {
+                SHUTDOWN_DRAIN
+                    .saturating_sub(t.elapsed())
+                    .min(Duration::from_millis(200))
+            });
+            let _ = write_err(io::stderr(), error.to_string(), cap);
             ExitCode::from(1 + u8::from(matches!(error, MainError::Usage)))
         }
     }
 }
-fn run() -> Result<(), MainError> {
+fn run(stop_at: &StopAt) -> Result<(), MainError> {
     let path = config_path()?;
     let config = Config::load(&path).map_err(MainError::Config)?;
     let runtime = Builder::new_multi_thread()
@@ -51,8 +57,7 @@ fn run() -> Result<(), MainError> {
         .enable_time()
         .build()
         .map_err(MainError::Runtime)?;
-    let stop_at = Arc::new(std::sync::OnceLock::new());
-    let res = runtime.block_on(listen(config, Arc::clone(&stop_at)));
+    let res = runtime.block_on(listen(config, Arc::clone(stop_at)));
     let left = stop_at.get().map_or(Duration::from_secs(2), |t| {
         SHUTDOWN_DRAIN
             .saturating_sub(t.elapsed())
@@ -89,7 +94,7 @@ main_h! {
     async fn stop_task<T>(mut h: JoinHandle<T>, step_cap: Duration, total_dl: tokio::time::Instant) -> Option<T> { let step_dl = total_dl.min(tokio::time::Instant::now() + step_cap); if let Ok(Ok(v)) = tokio::time::timeout_at(step_dl, &mut h).await { return Some(v); } h.abort(); let join_dl = total_dl.min(tokio::time::Instant::now() + Duration::from_secs(1)); let _ = tokio::time::timeout_at(join_dl, h).await; None }
     fn settle_fault<R: Report>(rep: &R, request: Option<kernel::model::RequestId>, account: Option<kernel::model::AccountId>, detail: String) { rep.fault(&Fault { stage: Stage::Settle, request, account, attempts: 1, detail }); }
     fn shutdown_deadline(stop_at: Option<std::time::Instant>, saw_loss: bool) -> tokio::time::Instant { let now = tokio::time::Instant::now(); let end = stop_at.map_or(now, tokio::time::Instant::from_std) + SHUTDOWN_DRAIN; if saw_loss { end.min(now + LEASE_LOSS_DRAIN) } else { end } }
-    async fn finish_bg(BgTasks(stop_tx, scan, fl_tx, flush, rep_t): BgTasks, pend: &PendingSettlements, rep: &StderrReport, (l_tx, mut lock_task): LockPair, dl: tokio::time::Instant) -> (Result<(), MainError>, LockRes) { let rem_cap = |cap| dl.saturating_duration_since(tokio::time::Instant::now()).min(cap); let mut l_tx = Some(l_tx); let _ = (stop_tx.send(()), stop_task(scan, LEASE_LOSS_DRAIN, dl).await, fl_tx.send(())); let rem = stop_task(flush, FLUSH_JOIN_LIMIT, dl).await.unwrap_or_else(|| pend.unflushed()); report_remaining(rep, &rem); let raw = pend.drain_spool(rem_cap(LEASE_LOSS_DRAIN)).await; if let Err(ref err) = raw { settle_fault(rep, None, None, format!("spool_drain_failed:{err}")); if matches!(err.kind(), io::ErrorKind::TimedOut) { let _ = l_tx.take().map(|tx| tx.send(())); if let Err(e2) = pend.wait_spool_exit(rem_cap(SHUTDOWN_DRAIN)).await { settle_fault(rep, None, None, format!("spool_drain_failed:{e2}")); } } } let _ = stop_task(rep_t, LEASE_LOSS_DRAIN, dl).await; if let Some(tx) = l_tx { let _ = tx.send(()); } let lres = if let Ok(joined) = tokio::time::timeout_at(dl, &mut lock_task).await { joined.map_err(|e| ie(io::Error::other(e))) } else { lock_task.abort(); Err(ie(io::Error::new(io::ErrorKind::TimedOut, "lease timeout"))) }; (raw.map_err(ie), lres) }
+    async fn finish_bg(BgTasks(stop_tx, scan, fl_tx, flush, rep_t): BgTasks, pend: &PendingSettlements, rep: &StderrReport, (l_tx, mut lock_task): LockPair, dl: tokio::time::Instant) -> (Result<(), MainError>, LockRes) { let mut l_tx = Some(l_tx); let _ = (stop_tx.send(()), stop_task(scan, LEASE_LOSS_DRAIN, dl).await, fl_tx.send(())); let rem = stop_task(flush, FLUSH_JOIN_LIMIT, dl).await.unwrap_or_else(|| pend.unflushed()); report_remaining(rep, &rem); let raw = pend.drain_spool_until(dl.min(tokio::time::Instant::now() + LEASE_LOSS_DRAIN)).await; if let Err(ref err) = raw { settle_fault(rep, None, None, format!("spool_drain_failed:{err}")); if matches!(err.kind(), io::ErrorKind::TimedOut) { let _ = l_tx.take().map(|tx| tx.send(())); if let Err(e2) = pend.wait_spool_exit_until(dl).await { settle_fault(rep, None, None, format!("spool_drain_failed:{e2}")); } } } let _ = stop_task(rep_t, LEASE_LOSS_DRAIN, dl).await; if let Some(tx) = l_tx { let _ = tx.send(()); } let lres = if let Ok(joined) = tokio::time::timeout_at(dl, &mut lock_task).await { joined.map_err(|e| ie(io::Error::other(e))) } else { lock_task.abort(); Err(ie(io::Error::new(io::ErrorKind::TimedOut, "lease timeout"))) }; (raw.map_err(ie), lres) }
     fn emit_unflushed<R: Report>(rep: &R, item: &UnflushedSettlement) { let (h, m, r) = (&item.hold.0, item.amount.minor_units, &item.reason); settle_fault(rep, Some(item.request.clone()), Some(item.account.clone()), format!("unflushed_settlement:{h}:{m}:{r}")); }
     fn report_remaining<R: Report>(rep: &R, items: &[UnflushedSettlement]) { for item in items.iter().filter(|u| u.reason == "storage_unavailable" || u.reason.starts_with("spool_failed:") || u.reason.starts_with("spool_remove_failed:")) { emit_unflushed(rep, item); } }
 }
