@@ -248,28 +248,29 @@ fn spool_tag_for(url: &str, db_override: Option<&str>, schema: &str) -> String {
     let Ok(opts) = sqlx::postgres::PgConnectOptions::from_str(url) else {
         return short_hex(&serde_json::to_string(&(url, schema)).unwrap_or_default());
     };
-    let (host, sock) = (
-        opts.get_host(),
-        opts.get_socket()
-            .map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
-    );
-    let is_uds = !sock.is_empty() || host.starts_with('/');
-    let ha = if is_uds {
-        String::new()
+    let host = opts.get_host();
+    let uds = opts
+        .get_socket()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| host.starts_with('/').then(|| host.to_owned()));
+    let (net_host, sock, ha) = if let Some(s) = uds {
+        ("", s, String::new())
     } else {
-        opts.clone()
+        let ha = opts
+            .clone()
             .host("h")
             .username("u")
             .password("")
             .to_url_lossy()
             .query_pairs()
             .find_map(|(k, v)| (k == "hostaddr").then(|| v.into_owned()))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (host, String::new(), ha)
     };
     let db = db_override
         .or_else(|| opts.get_database())
         .unwrap_or_else(|| opts.get_username());
-    let tup = (host, opts.get_port(), sock, ha, db, schema);
+    let tup = (net_host, opts.get_port(), sock, ha, db, schema);
     short_hex(&serde_json::to_string(&tup).unwrap_or_default())
 }
 /// 返回按数据库连接目标与实际生效 schema（剔除账号密码）生成的脱敏短标识，用于隔离本地待补结持久化目录。
@@ -1125,7 +1126,7 @@ mod tests {
     async fn instance_lock_and_active_wallet_work() {
         let (ms, now) = (Duration::from_millis, Instant::now());
         chk_lock! {
-            let (ftx, mut frx) = watch::channel(false); let _ = ftx.send(true); wait_failed(&mut frx).await; assert!(stmt_timeout_ms(ms(20)) == "25" && stmt_timeout_ms(ms(200)) == "100" && retry_pause(ms(20)) == ms(20) && retry_pause(ms(100)) == ms(50) && cleanup_ok(true, true, Ok(false)) && cleanup_ok(false, true, Ok(true)) && !cleanup_ok(false, true, Ok(false)) && !cleanup_ok(true, true, Err(())) && !cleanup_ok(true, false, Ok(true)) && fence_res(true).is_ok() && fence_res(false).is_err() && join_lock(None).await.is_ok() && !is_before(now, now) && is_before(now, now + ms(1)) && super::renew_ended_lost(false) && !super::renew_ended_lost(true) && super::spool_tag("postgres://u1:p1@h:5432/d?password=a", "s1") == super::spool_tag("postgres://u2:p2@h:5432/d?user=u2&application_name=relay@prod&sslmode=disable", "s1") && super::spool_tag("postgres://u1:p1@h:5432/d", "s1") != super::spool_tag("postgres://u1:p1@h:5432/d", "s2") && super::spool_tag("postgres://h/db1?application_name=relay@prod", "public") != super::spool_tag("postgres://h/db2?application_name=relay@prod", "public") && super::spool_tag("postgres://h/d?dbname=d1", "public") != super::spool_tag("postgres://h/d?dbname=d2", "public") && super::spool_tag("postgres://h/d?hostaddr=127.0.0.1", "public") != super::spool_tag("postgres://h/d?hostaddr=127.0.0.2", "public") && super::spool_tag("postgres://h/d?hostaddr=%31%32%37.0.0.1", "public") == super::spool_tag("postgres://h/d?hostaddr=127.0.0.1", "public") && super::spool_tag("postgres://h/d?hostaddr=%31%32%37.0.0.1", "public") != super::spool_tag("postgres://h/d?hostaddr=%31%32%37.0.0.2", "public") && super::spool_tag("postgres://[::1]:5432/d?hostaddr=%3a%3a1", "public") == super::spool_tag("postgres://[::1]:5432/d?hostaddr=::1", "public") && super::spool_tag("postgres://alice@h", "public") != super::spool_tag("postgres://bob@h", "public") && super::spool_tag("postgres://h/x::y?host=/tmp/a", "s") != super::spool_tag("postgres://h/y?host=/tmp/a::x", "s") && super::spool_tag("postgres://%2Ftmp/d?hostaddr=127.0.0.1", "s") == super::spool_tag("postgres://%2Ftmp/d?hostaddr=127.0.0.2", "s") && !super::spool_tag("not a url", "public").is_empty());
+            let (ftx, mut frx) = watch::channel(false); let _ = ftx.send(true); wait_failed(&mut frx).await; assert!(stmt_timeout_ms(ms(20)) == "25" && stmt_timeout_ms(ms(200)) == "100" && retry_pause(ms(20)) == ms(20) && retry_pause(ms(100)) == ms(50) && cleanup_ok(true, true, Ok(false)) && cleanup_ok(false, true, Ok(true)) && !cleanup_ok(false, true, Ok(false)) && !cleanup_ok(true, true, Err(())) && !cleanup_ok(true, false, Ok(true)) && fence_res(true).is_ok() && fence_res(false).is_err() && join_lock(None).await.is_ok() && !is_before(now, now) && is_before(now, now + ms(1)) && super::renew_ended_lost(false) && !super::renew_ended_lost(true) && super::spool_tag("postgres://u1:p1@h:5432/d?password=a", "s1") == super::spool_tag("postgres://u2:p2@h:5432/d?user=u2&application_name=relay@prod&sslmode=disable", "s1") && super::spool_tag("postgres://u1:p1@h:5432/d", "s1") != super::spool_tag("postgres://u1:p1@h:5432/d", "s2") && super::spool_tag("postgres://h/db1?application_name=relay@prod", "public") != super::spool_tag("postgres://h/db2?application_name=relay@prod", "public") && super::spool_tag("postgres://h/d?dbname=d1", "public") != super::spool_tag("postgres://h/d?dbname=d2", "public") && super::spool_tag("postgres://h/d?hostaddr=127.0.0.1", "public") != super::spool_tag("postgres://h/d?hostaddr=127.0.0.2", "public") && super::spool_tag("postgres://h/d?hostaddr=%31%32%37.0.0.1", "public") == super::spool_tag("postgres://h/d?hostaddr=127.0.0.1", "public") && super::spool_tag("postgres://h/d?hostaddr=%31%32%37.0.0.1", "public") != super::spool_tag("postgres://h/d?hostaddr=%31%32%37.0.0.2", "public") && super::spool_tag("postgres://[::1]:5432/d?hostaddr=%3a%3a1", "public") == super::spool_tag("postgres://[::1]:5432/d?hostaddr=::1", "public") && super::spool_tag("postgres://alice@h", "public") != super::spool_tag("postgres://bob@h", "public") && super::spool_tag("postgres://h/x::y?host=/tmp/a", "s") != super::spool_tag("postgres://h/y?host=/tmp/a::x", "s") && super::spool_tag("postgres://%2Ftmp/d?hostaddr=127.0.0.1", "s") == super::spool_tag("postgres://%2Ftmp/d?hostaddr=127.0.0.2", "s") && super::spool_tag("postgres://h1/d?host=/tmp/pg", "s") == super::spool_tag("postgres://h2/d?host=/tmp/pg", "s") && !super::spool_tag("not a url", "public").is_empty());
             let (g, exp, soon, gs) = (LeaseGuard::new(now + Duration::from_secs(1)), LeaseGuard::new(now), LeaseGuard::new(Instant::now() + ms(15)), LeaseGuard::new(now + Duration::from_secs(1))); assert!(g.is_valid() && format!("{g:?}") == "LeaseGuard(..)" && guard_ok(&g, 1).is_ok() && g.extend(now + Duration::from_secs(10)) && g.extend(now) && g.is_valid() && !g.is_stopped() && !g.mark_stopped() && g.is_stopped() && !g.is_valid() && !g.extend(now + Duration::from_secs(20)) && !gs.mark_stopped() && tokio::time::timeout(ms(20), gs.wait_lost()).await.is_err()); g.mark_lost(); assert!(!g.is_stopped() && g.mark_stopped() && guard_ok(&g, 1).is_err() && !exp.extend(now + Duration::from_secs(5)) && !exp.is_valid() && exp.mark_stopped() && tokio::time::timeout(ms(200), g.wait_lost()).await.is_ok() && tokio::time::timeout(ms(200), exp.wait_lost()).await.is_ok() && tokio::time::timeout(ms(200), soon.wait_lost()).await.is_ok() && !soon.extend(Instant::now() + Duration::from_secs(5)) && !soon.is_valid());
             let ((_, lrx), (tx, mut rx), (f1, _), url) = (watch::channel(None), oneshot::channel(), watch::channel(false), "postgres://user:secret@127.0.0.1/u"); let pool = sqlx::PgPool::connect_lazy(url).unwrap(); let pools = Arc::new(Mutex::new(vec![pool.clone()])); assert!(take_pools(&pools).len() == 1 && take_pools(&pools).is_empty() && ddl_lock_key(7) != 7 && lease_ok(true, true) && !lease_ok(true, false) && !lease_ok(false, true));
             let (s5, emp, g2, g3, tm) = (Duration::from_secs(5), String::new, LeaseGuard::new(now + Duration::from_secs(5)), LeaseGuard::new(now + Duration::from_secs(5)), (ms(1000), ms(200))); let (mk_m, mk_lock) = (|p| LeaseMeta(p, url.into(), emp(), emp(), 0), |g, lr, st, tk| InstanceLock(LeaseMeta(pool.clone(), url.into(), emp(), emp(), 0), g, Arc::default(), Arc::default(), (tm.0, tm.1, lr), st, tk, watch::channel(false).0, emp())); let lock = InstanceLock(mk_m(pool.clone()), g2.clone(), Arc::default(), pools, (tm.0, tm.1, lrx.clone()), Some(tx), None, f1, "t1".into()); assert!(format!("{lock:?}") == "InstanceLock(..)" && lock.spool_tag() == "t1"); drop(lock); assert!(!g2.is_valid() && rx.try_recv().is_ok()); drop(mk_lock(g3.clone(), lrx.clone(), None, None)); assert!(g3.is_valid());
