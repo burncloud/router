@@ -522,8 +522,7 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let c0 = || ManualClock::new(UnixMillis(t0));
     let fenced = ok(lock.connect_wallet_with_clock(c0()).await);
     assert_eq!(format!("{:?}", fenced.clone()), "FencedWallet(..)");
-    let wallet = fenced.wallet();
-    let rogue = PostgresWallet::new(pool.clone(), c0());
+    let (wallet, rogue) = (fenced.wallet(), PostgresWallet::new(pool.clone(), c0()));
     let (acct, key) = (AccountId("scan".into()), KeyId("ks".into()));
     let (cid, big) = (|s: &str| CreditId(s.into()), usd(6_000_000_000));
     ok(wallet.open_account(&acct, Currency::Usd).await);
@@ -546,10 +545,10 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let log = ScanLog::default();
     let r2 = ok(scan_holds_once(&fenced, &active, UnixMillis(t0 + 2 * hour), &log).await);
     assert_eq!((r2.scanned, r2.settled, r2.released_expired), (7, 0, 0));
-    assert_eq!(log.0.lock().unwrap().len(), 0);
+    assert_eq!((r2.kept_pending, log.0.lock().unwrap().len()), (5, 0));
     let (lk, t25) = (TestLookup(basis.clone(), None), UnixMillis(t0 + 25 * hour));
     let r25 = ok(scan_lu(&fenced, &active, &lk, t25, &log).await);
-    assert_eq!((r25.scanned, r25.settled), (7, 1));
+    assert_eq!((r25.scanned, r25.settled, r25.kept_pending), (7, 1, 2));
     assert_eq!((r25.released_zero_usage, r25.released_expired), (1, 1));
     let states = "open,open,released,open,settled,released,open";
     for (rq, want) in reqs.iter().zip(states.split(',')) {
@@ -560,13 +559,10 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
         assert_eq!((exp.len(), &exp[0].hold), (1, &hs[2]));
         let no_act = |fl: &Fault| fl.request.as_ref().is_none_or(|rq| !reqs[..2].contains(rq));
         assert!(fs.iter().all(no_act));
-        let has = |i: usize, s: &str| {
-            let r = Some(&reqs[i]);
-            let ok_f = |f: &Fault| {
-                f.stage == Stage::Settle && f.request.as_ref() == r && f.detail.contains(s)
-            };
-            fs.iter().any(ok_f)
+        let ok_f = |r: &RequestId, s: &str, f: &Fault| {
+            f.stage == Stage::Settle && f.request.as_ref() == Some(r) && f.detail.contains(s)
         };
+        let has = |i: usize, s: &str| fs.iter().any(|f| ok_f(&reqs[i], s, f));
         assert!(has(6, "lookup:") && has(3, "overdraft:6000000000:overdue=true"));
     }
     let (d5, r_ov) = (Duration::from_secs(5), RequestId("ov".into()));
