@@ -159,10 +159,9 @@ async fn serve_with_lease<
     let (mut dr, mut dl) = (pin!(active.drain()), pin!(tokio::time::sleep(stop_limit)));
     let arm = |dl: &mut Pin<&mut tokio::time::Sleep>, armed: &mut bool, dur: Duration| {
         let next = tokio::time::Instant::now() + dur;
-        if !*armed || next < dl.as_ref().deadline() {
-            dl.as_mut().reset(next);
-            *armed = true;
-        }
+        let cur = dl.as_ref().deadline();
+        dl.as_mut().reset(if *armed { cur.min(next) } else { next });
+        *armed = true;
     };
     loop {
         tokio::select! {
@@ -246,23 +245,24 @@ mod tests {
     #[tokio::test]
     async fn shutdown_and_lease_loss_drain_work() {
         run_t! {
+            macro_rules! lim { ($f:expr) => { tokio::time::timeout(Duration::from_millis(600), $f).await.unwrap() }; }
             let ((be, ms, addr), (_t0, mut r0)) = ((|| BillingError::Connect(sqlx::Error::PoolClosed), Duration::from_millis, ([127, 0, 0, 1], 0).into()), oneshot::channel()); let se = || ServeError::Bind(addr, io::Error::other("b"));
             let (e1, e2) = (shutdown_outcome(Ok(()), Some(true), Ok(Ok(()))).unwrap_err(), shutdown_outcome(Ok(()), Some(false), Ok(Ok(()))).unwrap_err());
             assert!(shutdown_outcome(Ok(()), None, Ok(Ok(()))).is_ok() && e1.to_string().contains("lease lost") && e2.to_string().contains("fencing failed") && shutdown_outcome(Ok(()), None, Ok(Err(be()))).is_err() && shutdown_outcome(Ok(()), None, Err(ie(io::Error::other("j")))).is_err() && matches!(shutdown_outcome(Err(se()), None, Ok(Ok(()))), Err(MainError::Serve(_))));
             assert!(merge_lost(None, &mut r0).is_none() && merge_lost(Some(false), &mut r0) == Some(false) && merge_lost(None, &mut mk_lost!(Ok(()))) == Some(true) && merge_lost(None, &mut mk_lost!(Err(be()))) == Some(false));
             let (act, f_ok, f_hg) = (ActiveHolds::default(), |rx| ws(rx, None, false), |rx| ws(rx, None, true));
             let ((c50, c20), (drop_tx, mut drop_rx), mut r2, (bg_h, mut bg_rx)) = (((&act, ms(50), ms(50)), (&act, ms(20), ms(20))), oneshot::channel(), mk_lost!(Ok(())), hang_act());
-            let (ok, t0, lost) = (serve_with_lease(f_ok, async {}, pending(), &mut r0, c50).await, Instant::now(), serve_with_lease(|rx| ws(rx, Some(drop_tx), true), pending(), pending(), &mut r2, (&bg_h, ms(30), ms(30))).await);
+            let (ok, t0, lost) = (lim!(serve_with_lease(f_ok, async {}, pending(), &mut r0, c50)), Instant::now(), lim!(serve_with_lease(|rx| ws(rx, Some(drop_tx), true), pending(), pending(), &mut r2, (&bg_h, ms(30), ms(30)))));
             assert!(ok.0.is_ok() && !ok.1 && ok.2.is_none() && lost.0.is_ok() && lost.1 && lost.2 == Some(true) && t0.elapsed() < ms(400) && drop_rx.try_recv() == Err(TryRecvError::Closed) && bg_rx.try_recv() == Err(TryRecvError::Closed));
-            let (race, ((gl_h, mut gl_rx), (_l6, mut r6)), ((dup_h, mut dup_rx), (l8, mut r8))) = (serve_with_lease(f_hg, async {}, pending(), &mut mk_lost!(Err(be())), c20).await, (hang_act(), oneshot::channel()), (hang_act(), oneshot::channel()));
+            let (race, ((gl_h, mut gl_rx), (_l6, mut r6)), ((dup_h, mut dup_rx), (l8, mut r8))) = (lim!(serve_with_lease(f_hg, async {}, pending(), &mut mk_lost!(Err(be())), c20)), (hang_act(), oneshot::channel()), (hang_act(), oneshot::channel()));
             tokio::spawn(async move { tokio::time::sleep(ms(15)).await; let _ = l8.send(Ok(())); });
-            let (gl_res, dup_res) = (serve_with_lease(f_hg, pending(), async {}, &mut r6, (&gl_h, ms(20), ms(20))).await, serve_with_lease(f_ok, pending(), async {}, &mut r8, (&dup_h, ms(200), ms(200))).await);
-            assert!(race.0.is_ok() && race.1 && race.2 == Some(false) && gl_res.0.is_ok() && gl_res.1 && gl_res.2.is_none() && gl_rx.try_recv() == Err(TryRecvError::Closed) && dup_res.0.is_ok() && dup_res.1 && dup_res.2 == Some(true) && dup_rx.try_recv() == Err(TryRecvError::Closed));
+            let (t_sh, gl_res, dup_res) = (Instant::now(), lim!(serve_with_lease(f_hg, async {}, tokio::time::sleep(ms(10)), &mut r6, (&gl_h, ms(20), ms(300)))), lim!(serve_with_lease(f_ok, pending(), async {}, &mut r8, (&dup_h, ms(200), ms(200)))));
+            assert!(race.0.is_ok() && race.1 && race.2 == Some(false) && gl_res.0.is_ok() && gl_res.1 && gl_res.2.is_none() && t_sh.elapsed() < ms(250) && gl_rx.try_recv() == Err(TryRecvError::Closed) && dup_res.0.is_ok() && dup_res.1 && dup_res.2 == Some(true) && dup_rx.try_recv() == Err(TryRecvError::Closed));
             let ((stop_h, mut stop_rx), (l4, mut r4), (gate_tx, gate_rx)) = (hang_act(), oneshot::channel(), oneshot::channel::<()>()); tokio::spawn(async move { drop((gate_rx.await, l4.send(Ok(())))) });
-            let (stop_res, mid) = (serve_with_lease(f_hg, async {}, pending(), &mut r0, (&stop_h, ms(20), ms(25))).await, serve_with_lease(|rx| async move { let _ = (ws(rx, None, false).await, gate_tx.send(())); pending().await }, async {}, pending(), &mut r4, c20).await);
+            let (stop_res, mid) = (lim!(serve_with_lease(f_hg, async {}, pending(), &mut r0, (&stop_h, ms(20), ms(25)))), lim!(serve_with_lease(|rx| async move { let _ = (ws(rx, None, false).await, gate_tx.send(())); pending().await }, async {}, pending(), &mut r4, c20)));
             assert!(stop_res.0.is_ok() && !stop_res.1 && stop_res.2.is_none() && stop_rx.try_recv() == Err(TryRecvError::Closed) && mid.0.is_ok() && mid.1 && mid.2 == Some(true));
             let ((drain_h, mut end_rx), (l7, mut r7), (cls_tx, mut cls_rx)) = (hang_act(), oneshot::channel(), oneshot::channel()); drop(cls_tx); tokio::spawn(async move { tokio::time::sleep(ms(10)).await; let _ = l7.send(Ok(())); });
-            let (end_res, cls_res, err) = (serve_with_lease(f_ok, async {}, pending(), &mut r7, (&drain_h, ms(200), ms(200))).await, serve_with_lease(f_ok, pending(), pending(), &mut cls_rx, c20).await, serve_with_lease(|_| async { Err(se()) }, pending(), pending(), &mut r0, c20).await);
+            let (end_res, cls_res, err) = (lim!(serve_with_lease(f_ok, async {}, pending(), &mut r7, (&drain_h, ms(200), ms(200)))), lim!(serve_with_lease(f_ok, pending(), pending(), &mut cls_rx, c20)), lim!(serve_with_lease(|_| async { Err(se()) }, pending(), pending(), &mut r0, c20)));
             assert!(end_res.0.is_ok() && end_res.1 && end_res.2 == Some(true) && end_rx.try_recv() == Err(TryRecvError::Closed) && cls_res.0.is_ok() && cls_res.1 && cls_res.2.is_none() && err.0.is_err() && !err.1 && err.2.is_none());
         }
     }
