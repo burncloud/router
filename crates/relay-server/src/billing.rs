@@ -900,13 +900,13 @@ mod tests {
     use runtime::events::{SettlementCapped, UsageUnreadable};
 
     use super::{
-        cleanup_ok, ddl_lock_key, fence_res, fence_term_ms, guard_ok, is_before, is_overdue_24h,
-        join_lock, lease_ok, oneshot, renew_timings, retry_pause, schema_lock_key,
-        scope_active_hold, short_hex, stmt_timeout_ms, take_pending_hold_guard, take_pools,
-        wait_failed, watch, AccountId, ActiveHolds, ActiveWallet, Arc, BillingRejection, Currency,
-        Duration, Fault, HoldExpiredReleased, HoldId, InstanceLock, Instant, KeyId, LeaseGuard,
-        LeaseMeta, Money, Mutex, PendingHold, PostgresError, Report, RequestId, Riu, ScanAcc,
-        ScanReport, Stage, UnixMillis, Wallet, WalletError, EXPIRE_AGE_MILLIS,
+        cleanup_ok, ddl_lock_key, fence_res, guard_ok, is_before, is_overdue_24h, join_lock,
+        lease_ok, oneshot, renew_timings, retry_pause, schema_lock_key, scope_active_hold,
+        short_hex, stmt_timeout_ms, take_pending_hold_guard, take_pools, wait_failed, watch,
+        AccountId, ActiveHolds, ActiveWallet, Arc, BillingRejection, Currency, Duration, Fault,
+        HoldExpiredReleased, HoldId, InstanceLock, Instant, KeyId, LeaseGuard, LeaseMeta, Money,
+        Mutex, PendingHold, PostgresError, Report, RequestId, Riu, ScanAcc, ScanReport, Stage,
+        UnixMillis, Wallet, WalletError, EXPIRE_AGE_MILLIS,
     };
     fn usd(minor_units: u64) -> Money {
         Money {
