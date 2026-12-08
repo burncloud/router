@@ -165,7 +165,8 @@ async fn ticks(st: &Store, ch: &str, t0: u64, it: &[Item<'_>], want: Stats) -> R
     let mut log = Vec::new();
     let fetch = || ready(queue.lock().unwrap().pop_front().unwrap());
     let r = rf::run_with(st.clone(), &cfg, fetch, &timer, &stop, &mut log).await?;
-    assert!((r.runs, r.written_runs, r.unchanged_runs, r.failed_runs) == want);
+    let got = (r.runs, r.written_runs, r.unchanged_runs, r.failed_runs);
+    assert_eq!(got, want);
     Ok(String::from_utf8(log)?)
 }
 async fn http_once(st: &str, body: &str) -> Res<(u16, tokio::task::JoinHandle<()>)> {
@@ -192,7 +193,7 @@ fn config_loading_validates_and_redacts() -> Res {
     let db = format!("[database]\nurl = \"postgres://u:{pw}@127.0.0.1:1/db\"\nidentity_url = \"postgres://u:{pw}@127.0.0.1:1/id\"\n");
     let min = Tmp::new("min", &db);
     #[cfg(unix)]
-    assert!(std::fs::metadata(&min.0)?.permissions().mode() & 0o777 == 0o600);
+    assert_eq!(min.0.metadata()?.permissions().mode() & 0o777, 0o600);
     let (ldb, (fdb, def)) = (rm::load_database(&min.0)?, rf::load_config(&min.0)?);
     assert!(fdb == ldb && def.channel().0 == rf::DEFAULT_CHANNEL && def.official_url() == url);
     let ms = rf::DEFAULT_INTERVAL_SECS * 1_000;
@@ -200,15 +201,17 @@ fn config_loading_validates_and_redacts() -> Res {
     let plain = Tmp::new("plain", "[server]\nlisten = \"127.0.0.1:0\"\n");
     let full_s = format!("[server]\nlisten = \"127.0.0.1:0\"\n{db}[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[channels]]\nchannel = \"qiniu\"\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[models]]\nid = \"gpt-4o\"\nmax_output_tokens = 4096\ninput_minor = 1\ncached_minor = 0\noutput_minor = 2\n[pricing]\nchannel = \"qiniu\"\ninterval_secs = 120\nofficial_url = \"{loc}\"\n");
     let full = Tmp::new("full", &full_s);
-    let (loaded, cur) = (Config::load(&full.0)?, rf::load_config(&full.0)?.1);
+    let (cfg, cur) = (Config::load(&full.0)?, rf::load_config(&full.0)?.1);
     let ok_f = cur.interval().as_millis() == 120_000 && cur.official_url() == loc;
     assert!(Config::load(&plain.0)?.pricing().is_none() && ok_f);
-    assert!(format!("{:?}", loaded.pricing().unwrap()) == "PricingConfig(..)");
+    assert_eq!(format!("{:?}", cfg.pricing()), "Some(PricingConfig(..))");
     let bad = |chan, iv, raw| rf::PricingConfig::new(chan, iv, raw).unwrap_err();
     let bad_u = "ftp://a https:// https:///a https://?a=1 https://u:p@h/a https://h/\x7f";
     let mut bad_urls = bad_u.split(' ').chain(["https://h/a b", "https://h/a\nb"]);
-    assert!(["", "  ", "a\0b"].map(|ch| bad(ch, 60, url)) == [Se::InvalidChannel; 3]);
-    assert!([0, u64::MAX].map(|iv| bad("qiniu", iv, url)) == [Se::InvalidInterval; 2]);
+    let bc = ["", "  ", "a\0b"].map(|ch| bad(ch, 60, url));
+    let bi = [0, u64::MAX].map(|iv| bad("qiniu", iv, url));
+    assert_eq!(bc, [Se::InvalidChannel; 3]);
+    assert_eq!(bi, [Se::InvalidInterval; 2]);
     assert!(bad_urls.all(|raw| bad("qiniu", 60, raw) == Se::InvalidUrl));
     let bad_raw = format!("[server]\nlisten = \"127.0.0.1:0\"\n|[database]\nurl = \"\"\nidentity_url = \"x\"\n|[database]\nurl = \"x\"\nidentity_url = \" \"\n|{db}[pricng]\ninterval_secs = 10\n");
     for raw in bad_raw.split('|') {
@@ -328,12 +331,12 @@ async fn fetcher_writes_missing_selling_and_enforces_full_price_coefficient() ->
     seed_cand(&store, "alt", false).await?;
     ticks(&store, "alt", 70_000, &[Ok(&one)], (1, 1, 0, 0)).await?;
     assert_eq!(snap(&store, "alt", "gpt-4o", 80_000).await?.selling, P4O);
-    let put_c = |id: &str, chan: &str, at: u64| {
+    let put_c = |id: &str, chan: &str, n: u64, at: u64| {
         let (ch, orig) = (ChannelId(chan.into()), bm::VersionOrigin("ops".into()));
-        let cv = pp::SaleCoefficientVersion::new(id.into(), ch, ratio(8, 10), UnixMillis(at), orig);
+        let cv = pp::SaleCoefficientVersion::new(id.into(), ch, ratio(n, 10), UnixMillis(at), orig);
         store.insert_sale_coefficient(cv)
     };
-    put_c("coef-q", "q2", 5_000).await.map_err(pv)?;
+    put_c("coef-q", "q2", 8, 5_000).await.map_err(pv)?;
     let page = md("$2.50", "$10.00");
     let two = [Ok(page.as_str()), Ok(&page)];
     ticks(&store, "q2", 10_000, &two, (2, 1, 1, 0)).await?;
@@ -341,15 +344,15 @@ async fn fetcher_writes_missing_selling_and_enforces_full_price_coefficient() ->
     let mini = snap(&store, "q2", "gpt-4o-mini", 80_000).await?;
     let q_ch = ChannelId("q2".into());
     let gc = store.sale_coefficient_at(&q_ch, UnixMillis(80_000)).await;
-    let gc = gc.map_err(pv)?;
     assert!(v4.selling == P4O && v4.cost == P4O && mini.selling == tp(150_000_000, 0, 600_000_000));
-    assert!(gc.coefficient.numerator == 1 && gc.coefficient.denominator == 1);
-    put_c("coef-d", "disc", 5_000).await.map_err(pv)?;
+    assert_eq!(gc.map_err(pv)?.coefficient, ratio(1, 1));
+    put_c("coef-d", "disc", 12, 5_000).await.map_err(pv)?;
     seed_cand(&store, "disc", true).await?;
-    assert!(snap(&store, "disc", "gpt-4o", 10_000).await?.selling.input == usd(2_000_000_000));
-    ticks(&store, "disc", 70_000, &[Ok(&page)], (1, 1, 0, 0)).await?;
+    let pre = snap(&store, "disc", "gpt-4o", 10_000).await?.selling.input;
+    assert_eq!(pre, usd(3_000_000_000));
+    ticks(&store, "disc", 70_000, &[Ok(&one)], (1, 1, 0, 0)).await?;
     assert_eq!(snap(&store, "disc", "gpt-4o", 80_000).await?.selling, P4O);
-    put_c("coef-same", "same", 70_000).await.map_err(pv)?;
+    put_c("coef-same", "same", 8, 70_000).await.map_err(pv)?;
     ticks(&store, "same", 70_000, &two, (2, 1, 0, 1)).await?;
     let s0 = snap(&store, "same", "gpt-4o", 70_000).await;
     assert!(s0.is_err() && snap(&store, "same", "gpt-4o", 140_000).await?.selling == P4O);
