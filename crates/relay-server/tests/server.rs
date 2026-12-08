@@ -560,7 +560,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let next = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl).await?;
     let mut swept = false;
     if let Some(lock) = next {
-        use billing::ports::{Funding, Wallet};
+        use billing::ports::Wallet;
         use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
         let clk = billing_memory::ManualClock::new(UnixMillis(1_000));
         let wl = lock.connect_wallet_with_clock(clk).await?.wallet();
@@ -570,9 +570,11 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
             currency: Currency::Usd,
             minor_units: 50,
         };
-        wl.open_account(&acc, Currency::Usd).await?;
-        wl.credit(&acc, &CreditId("c".into()), amt).await?;
-        wl.hold(&acc, &req, &key, None, amt).await?;
+        wl.open_account(&acc, Currency::Usd).await.expect("open");
+        wl.credit(&acc, &CreditId("c".into()), amt)
+            .await
+            .expect("credit");
+        let _ = wl.hold(&acc, &req, &key, None, amt).await.expect("hold");
         lock.release().await;
         let mut child2 = Reap::pipe(Command::new(EXE).arg(&cfg.0));
         let _ = child2.addr().await;
