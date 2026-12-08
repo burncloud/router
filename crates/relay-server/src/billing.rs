@@ -674,8 +674,10 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
         WalletError::Storage(s) => s,
         WalletError::Rejected(_) => PostgresError::UnknownEntry,
     })?;
-    let mut out = ScanReport::default();
-    out.scanned = holds.len();
+    let mut out = ScanReport {
+        scanned: holds.len(),
+        ..ScanReport::default()
+    };
     let mut sc = ScanCtx(&fenced.0, &mut out, report);
     for p in holds {
         if !active.contains(&p.account, &p.request) {
