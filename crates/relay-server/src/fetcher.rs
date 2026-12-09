@@ -216,17 +216,17 @@ where
     let log = JsonLog(Mutex::new(log));
     let (ch, ms) = (&cfg.channel.0, cfg.interval.as_millis());
     log.emit(&json!({"event":"pricing_fetch_started","source":sid.as_str(),"channel":ch,"interval_ms":ms}));
-    let fetched = Mutex::new(BTreeMap::new());
+    let observed = Mutex::new(BTreeMap::new());
     let src = ObservedSource {
         inner: po::OpenAiPricingSource::new(sid, fetcher),
-        fetched: &fetched,
+        fetched: &observed,
     };
     let sink = FullPriceSink {
         official,
         channel: &cfg.channel,
         pending_ttl: cfg.pending_ttl,
         log: &log,
-        fetched: &fetched,
+        fetched: &observed,
         deduped_log: Mutex::new(BTreeMap::new()),
     };
     let rep = pf::run_scheduled(&src, &sink, &log, timer, cfg.interval, stop)
