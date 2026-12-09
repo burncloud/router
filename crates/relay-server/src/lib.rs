@@ -31,7 +31,9 @@ pub use admin::{AdminCredential, AdminServices};
 pub mod billing;
 pub mod catalog;
 pub mod chat;
+pub mod fetcher;
 pub mod identity;
+pub mod migrate;
 pub mod pricing;
 /// 数据库连接配置。`Debug` 脱敏，不输出连接串。
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -55,6 +57,9 @@ impl DatabaseConfig {
     #[must_use]
     pub fn identity_url(&self) -> &str {
         &self.identity_url
+    }
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.url.trim().is_empty() && !self.identity_url.trim().is_empty()
     }
 }
 /// 单个固定上游 HTTP 目标与鉴权密钥配置。`Debug` 脱敏，不输出密钥。
@@ -189,6 +194,7 @@ pub struct Config {
     upstream: Option<UpstreamConfig>,
     channels: Vec<ChannelUpstreamConfig>,
     models: Vec<ModelConfig>,
+    pricing: Option<fetcher::PricingConfig>,
 }
 impl Config {
     #[must_use]
@@ -220,8 +226,13 @@ impl Config {
     pub fn models(&self) -> &[ModelConfig] {
         &self.models
     }
+    /// 没有 `[pricing]` 时是 `None`。
+    #[must_use]
+    pub const fn pricing(&self) -> Option<&fetcher::PricingConfig> {
+        self.pricing.as_ref()
+    }
     /// # Errors
-    /// 文件或其引用的凭证哈希文件读不到，TOML 不合法，数据库/上游/模型配置不完整或不合法，或哈希文件不是 64 位十六进制。
+    /// 文件或其引用的凭证哈希文件读不到，TOML 不合法，数据库/上游/模型/抓价配置不完整或不合法，或哈希文件不是 64 位十六进制。
     /// 解析错误只给出出错位置，不回显配置值。
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -242,6 +253,10 @@ impl Config {
         let pe = || ConfigError::Parse {
             path: path.to_path_buf(),
         };
+        let pricing = parsed
+            .pricing
+            .map(|raw| raw.resolve().map_err(|_| pe()))
+            .transpose()?;
         let (database, upstream, channels, models) = match (
             parsed.database,
             parsed.upstream,
@@ -249,9 +264,7 @@ impl Config {
             parsed.models,
         ) {
             (None, None, ch, m) if ch.is_empty() && m.is_empty() => (None, None, ch, m),
-            (Some(d), Some(u), ch, m)
-                if !d.url.trim().is_empty() && !d.identity_url.trim().is_empty() =>
-            {
+            (Some(d), Some(u), ch, m) if d.is_valid() => {
                 u.client().map_err(|_| pe())?;
                 u.channels_client(&ch).map_err(|_| pe())?;
                 OpenAiChat::new(m.iter().map(ModelConfig::limit)).map_err(|_| pe())?;
@@ -266,8 +279,47 @@ impl Config {
             upstream,
             channels,
             models,
+            pricing,
         })
     }
+}
+pub(crate) fn load_db_section(
+    path: &Path,
+) -> Result<(DatabaseConfig, Option<fetcher::PricingToml>), ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let file: DbSectionFile = toml::from_str(&text).map_err(|error| {
+        let path = path.to_path_buf();
+        let Some((line, column)) = position(&text, error.span()) else {
+            return ConfigError::Parse { path };
+        };
+        ConfigError::ParseAt { path, line, column }
+    })?;
+    if !file.database.is_valid() {
+        return Err(ConfigError::Parse {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok((file.database, file.pricing))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DbSectionFile {
+    #[serde(default, rename = "server")]
+    _server: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "admin")]
+    _admin: Option<serde::de::IgnoredAny>,
+    database: DatabaseConfig,
+    #[serde(default, rename = "upstream")]
+    _upstream: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "channels")]
+    _channels: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "models")]
+    _models: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    pricing: Option<fetcher::PricingToml>,
 }
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -301,6 +353,7 @@ struct ConfigFile {
     channels: Vec<ChannelUpstreamConfig>,
     #[serde(default)]
     models: Vec<ModelConfig>,
+    pricing: Option<fetcher::PricingToml>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
