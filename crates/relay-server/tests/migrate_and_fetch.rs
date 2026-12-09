@@ -115,6 +115,14 @@ fn logs(raw: &str) -> Vec<Value> {
     let parse = |line| serde_json::from_str(line).unwrap();
     raw.lines().map(parse).collect()
 }
+fn count_ev(ev: &[Value], key: &str, val: &str) -> usize {
+    ev.iter().filter(|entry| entry[key] == val).count()
+}
+async fn pending_list(st: &Store) -> Res<Vec<pp::PendingConfirmation>> {
+    st.pending_confirmations()
+        .await
+        .map_err(|err| format!("{err:?}").into())
+}
 const fn usd(minor_units: u64) -> Money {
     Money {
         currency: Currency::Usd,
@@ -279,16 +287,17 @@ async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
     let mut it = vec![Ok(p1.as_str()), Ok(&p1), Ok(&p2), Ok(&p3), Ok(&p3)];
     let err = Err("secret-upstream-token-xyz");
     it.extend([err, Ok("not valid markdown"), Ok(TIERED)]);
-    let raw = ticks(&store, "qiniu", 10_000, &it, (8, 4, 1, 3)).await?;
+    let raw = ticks(&store, "qiniu", 10_000, &it, (8, 3, 2, 3)).await?;
     assert!(!raw.contains("secret-upstream-token-xyz"));
     let ev = logs(&raw);
     assert!(ev[0]["event"] == "pricing_fetch_started" && ev[0]["source"] == po::OPENAI_SOURCE_ID);
     assert!(ev[0]["channel"] == "qiniu" && ev[0]["interval_ms"] == 60_000);
     let last = ev.last().ok_or("empty")?;
     assert!(last["event"] == "pricing_fetch_stopped" && last["runs"] == 8);
-    let cnt = |key, val| ev.iter().filter(|entry| entry[key] == val).count();
-    assert!(cnt("event", "pricing_price_updated") == 5 && cnt("status", "promoted") == 3);
-    assert!(cnt("status", "queued") == 2 && cnt("event", "pricing_confirmation_pending") == 2);
+    assert!(count_ev(&ev, "event", "pricing_price_updated") == 4);
+    assert!(count_ev(&ev, "status", "promoted") == 3 && count_ev(&ev, "status", "queued") == 1);
+    assert!(count_ev(&ev, "event", "pricing_confirmation_pending") == 1);
+    assert_eq!(pending_list(&store).await?.len(), 1);
     let fail = ev.iter().filter(|e| e["event"] == "pricing_fetch_failed");
     let kinds: Vec<&str> = fail.map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["fetch", "parse", "store"]);
@@ -301,6 +310,115 @@ async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
     let f2 = || ready(Ok(p2.clone()));
     let res = rf::run_with(store, &cfg, f2, &ov, &stop, &mut Vec::new()).await;
     assert!(matches!(res, Err(Schedule(ClockOverflow { .. }))));
+    exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
+}
+#[tokio::test]
+async fn fetcher_dedupes_pending_same_price_and_enqueues_on_price_change() -> Res {
+    let Some((base, sc, store, _)) = open_db("prc_dd").await? else {
+        return Ok(());
+    };
+    let base_md = md("$2.50", "$10.00");
+    let spike_a = md("$11.00", "$44.00");
+    let spike_b = md("$15.00", "$60.00");
+    let same_seq = [
+        Ok(base_md.as_str()),
+        Ok(spike_a.as_str()),
+        Ok(spike_a.as_str()),
+        Ok(spike_a.as_str()),
+        Ok(spike_a.as_str()),
+    ];
+    let raw_same = ticks(&store, "qiniu", 10_000, &same_seq, (5, 2, 3, 0)).await?;
+    let ev_same = logs(&raw_same);
+    assert_eq!(count_ev(&ev_same, "status", "promoted"), 2);
+    assert_eq!(count_ev(&ev_same, "status", "queued"), 1);
+    assert_eq!(
+        count_ev(&ev_same, "event", "pricing_confirmation_pending"),
+        1
+    );
+    let queued = pending_list(&store).await?;
+    assert!(queued.len() == 1 && queued[0].candidate_at == Some(UnixMillis(70_000)));
+    let raw_exact = ticks(&store, "qiniu", 70_000, &[Ok(&spike_a)], (1, 0, 1, 0)).await?;
+    let ev_exact = logs(&raw_exact);
+    assert_eq!(
+        count_ev(&ev_exact, "event", "pricing_confirmation_pending"),
+        0
+    );
+    assert_eq!(count_ev(&ev_exact, "event", "pricing_price_updated"), 0);
+    assert_eq!(pending_list(&store).await?.len(), 1);
+    let change_seq = [
+        Ok(spike_b.as_str()),
+        Ok(spike_b.as_str()),
+        Ok(spike_a.as_str()),
+        Ok(spike_a.as_str()),
+    ];
+    let raw_chg = ticks(&store, "qiniu", 310_000, &change_seq, (4, 2, 2, 0)).await?;
+    let ev_chg = logs(&raw_chg);
+    assert_eq!(count_ev(&ev_chg, "status", "queued"), 1);
+    assert_eq!(count_ev(&ev_chg, "event", "pricing_price_updated"), 1);
+    assert_eq!(
+        count_ev(&ev_chg, "event", "pricing_confirmation_pending"),
+        1
+    );
+    assert_eq!(pending_list(&store).await?.len(), 2);
+    assert_eq!(snap(&store, "qiniu", "gpt-4o", 550_000).await?.selling, P4O);
+    exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
+}
+#[tokio::test]
+async fn fetcher_pending_dedupe_respects_approval_channel_and_floor() -> Res {
+    let Some((base, sc, store, _)) = open_db("prc_ap").await? else {
+        return Ok(());
+    };
+    let one_base = format!("{HEAD}| gpt-4o | $2.50 | $10.00 | $1.25 |\n");
+    let one_spike = format!("{HEAD}| gpt-4o | $11.00 | $44.00 | $1.25 |\n");
+    let pv = |err| format!("{err:?}");
+    let mk_selling = |id: &str, chan: &str, at: u64| bm::SellingPriceVersion {
+        id: bm::SellingPriceVersionId(id.into()),
+        channel: ChannelId(chan.into()),
+        model: ModelId("gpt-4o".into()),
+        cost: P4O,
+        selling: P4O,
+        effective_at: UnixMillis(at),
+        official: bm::OfficialPriceVersionId("ov-seed".into()),
+        discount: bm::DiscountVersionId(pp::NO_DISCOUNT_VERSION_ID.into()),
+    };
+    store
+        .insert_selling(mk_selling("sv-qiniu-0", "qiniu", 10_000))
+        .await
+        .map_err(pv)?;
+    let two_spike = [Ok(one_spike.as_str()), Ok(one_spike.as_str())];
+    ticks(&store, "qiniu", 10_000, &two_spike, (2, 1, 1, 0)).await?;
+    assert_eq!(pending_list(&store).await?.len(), 1);
+    store
+        .insert_selling(mk_selling("sv-other-0", "other", 5_000))
+        .await
+        .map_err(pv)?;
+    seed_cand(&store, "other", false).await?;
+    ticks(&store, "other", 70_000, &two_spike, (2, 1, 1, 0)).await?;
+    assert_eq!(pending_list(&store).await?.len(), 2);
+    let (qiniu_ch, gpt4o) = (ChannelId("qiniu".into()), ModelId("gpt-4o".into()));
+    store
+        .confirm_candidate(&qiniu_ch, &gpt4o, UnixMillis(10_000), UnixMillis(100_000))
+        .await?;
+    ticks(&store, "qiniu", 130_000, &[Ok(&one_spike)], (1, 0, 1, 0)).await?;
+    ticks(&store, "qiniu", 190_000, &[Ok(&one_base)], (1, 1, 0, 0)).await?;
+    store
+        .confirm_candidate(&qiniu_ch, &gpt4o, UnixMillis(190_000), UnixMillis(220_000))
+        .await?;
+    let raw_re = ticks(&store, "qiniu", 250_000, &two_spike, (2, 1, 1, 0)).await?;
+    let ev_re = logs(&raw_re);
+    assert_eq!(count_ev(&ev_re, "status", "queued"), 1);
+    assert_eq!(count_ev(&ev_re, "event", "pricing_confirmation_pending"), 1);
+    assert_eq!(pending_list(&store).await?.len(), 4);
+    let raw_back = ticks(&store, "qiniu", 370_000, &[Ok(&one_base)], (1, 1, 0, 0)).await?;
+    let ev_back = logs(&raw_back);
+    assert_eq!(count_ev(&ev_back, "status", "promoted"), 1);
+    assert_eq!(
+        count_ev(&ev_back, "event", "pricing_confirmation_pending"),
+        0
+    );
+    assert_eq!(pending_list(&store).await?.len(), 4);
+    let ver = snap(&store, "qiniu", "gpt-4o", 400_000).await?;
+    assert!(ver.selling == P4O && ver.effective_at == UnixMillis(370_000));
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
 #[tokio::test]
