@@ -167,7 +167,7 @@ pub async fn fetch_http(url: String) -> Result<String, String> {
 }
 /// 按计划定时抓取官网价、强制按官网全价（`1/1`，不抓折扣）更新目标渠道售价，并写结构化 `JSON` 日志。
 ///
-/// 仅当官网价未变且目标渠道当前已生效售价（或未处理的待确认候选售价）与官网全价一致时才跳过写入；同一渠道、同一模型、同一目标价格已有未处理的待确认记录时不重复入队、不重复告警；若渠道已有非 `1/1` 售价系数，写候选前先按当前时刻写入 `1/1` 系数版本（同毫秒已有非 `1/1` 系数则本轮失败，绝不沿用非 `1/1` 系数）。
+/// 仅当官网价未变、目标渠道当前售价系数为 `1/1`（或未配置），且当前已生效售价（或未处理的待确认候选售价）与官网全价一致时才跳过写入；即使官网价与当前售价一致或命中待确认去重，只要目标渠道当前生效的 `sale_coefficient` 非 `1/1`，仍会进入写入路径，按当前时刻写入 `1/1` 系数版本并写出独立的 `pricing_sale_coefficient_reset` 结构化日志事件（含旧系数、新系数及 `"threshold_review": false`）。该系数重置属于渠道级写入，**不走** `ChangeThreshold` 变动阈值审核（各模型候选售价仍走 `ChangeThreshold` 审核）；同毫秒已有非 `1/1` 系数则本轮失败，绝不沿用非 `1/1` 系数；配置目标渠道时须确认该渠道下没有其他平台模型依赖非 `1/1` 渠道系数。同一渠道、同一模型、同一目标价格已有未处理的待确认记录时不重复入队、不重复告警；在 `write` 路径命中待确认去重跳过时，先完成 `1/1` 系数校验与必要重置，再写出 `pricing_pending_deduped` 结构化日志事件后返回。
 ///
 /// # Errors
 /// 内置源配置非法返回 [`FetcherError::Config`]；调度时钟溢出返回 [`FetcherError::Schedule`]。
@@ -239,6 +239,10 @@ impl<W: Write + Send> pp::AlertSink for JsonLog<W> {
         self.emit(&json!({"event":"pricing_confirmation_pending","id":e.id,"channel":e.channel.0,"model":e.model.0,"at":e.created_at.0,"candidate_at":cat,"reasons":e.reasons}));
     }
 }
+struct PendingMatch {
+    id: String,
+    candidate_at: UnixMillis,
+}
 struct FullPriceSink<'a, W> {
     official: po::OfficialPriceSink<PostgresPriceVersions>,
     channel: &'a ChannelId,
@@ -261,13 +265,59 @@ impl<W: Write + Send> FullPriceSink<'_, W> {
             Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => Err(SinkError),
         }
     }
-    async fn has_pending(
+    async fn sale_coefficient_opt(
+        &self,
+        at: UnixMillis,
+    ) -> Result<Option<pp::SaleCoefficientVersion>, SinkError> {
+        match self
+            .official
+            .store()
+            .sale_coefficient_at(self.channel, at)
+            .await
+        {
+            Ok(ver) => Ok(Some(ver)),
+            Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => Ok(None),
+            Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => Err(SinkError),
+        }
+    }
+    async fn is_full_coefficient(&self, at: UnixMillis) -> Result<bool, SinkError> {
+        let coef = self.sale_coefficient_opt(at).await?;
+        Ok(coef.is_none_or(|ver| ver.coefficient.numerator == ver.coefficient.denominator))
+    }
+    async fn ensure_full_coefficient(&self, at: UnixMillis) -> Result<(), SinkError> {
+        let Some(ver) = self.sale_coefficient_opt(at).await? else {
+            return Ok(());
+        };
+        let prev = ver.coefficient;
+        if prev.numerator == prev.denominator {
+            return Ok(());
+        }
+        let id = format!("fetch:coef:{}:{}", self.channel.0, at.0);
+        let (ch, orig) = (self.channel.clone(), VersionOrigin(OFFICIAL_ORIGIN.into()));
+        let coef = pp::SaleCoefficientVersion::new(id.clone(), ch, FULL_RATIO, at, orig);
+        let inserted = self.official.store().insert_sale_coefficient(coef).await;
+        inserted.map_err(|_| SinkError)?;
+        self.log.emit(&json!({
+            "event": "pricing_sale_coefficient_reset",
+            "id": id,
+            "channel": self.channel.0,
+            "at": at.0,
+            "scope": "channel",
+            "previous_numerator": prev.numerator,
+            "previous_denominator": prev.denominator,
+            "numerator": FULL_RATIO.numerator,
+            "denominator": FULL_RATIO.denominator,
+            "threshold_review": false
+        }));
+        Ok(())
+    }
+    async fn find_pending(
         &self,
         model: &ModelId,
         target: TokenPrices,
         at: UnixMillis,
         floor: Option<UnixMillis>,
-    ) -> Result<bool, SinkError> {
+    ) -> Result<Option<PendingMatch>, SinkError> {
         let st = self.official.store();
         let entries = st.pending_confirmations().await.map_err(|_| SinkError)?;
         for entry in entries.into_iter().rev() {
@@ -282,14 +332,19 @@ impl<W: Write + Send> FullPriceSink<'_, W> {
                 continue;
             }
             match st.candidate_at(self.channel, model, cat).await {
-                Ok(cand) if cand.effective_at == cat && cand.selling == target => return Ok(true),
+                Ok(cand) if cand.effective_at == cat && cand.selling == target => {
+                    return Ok(Some(PendingMatch {
+                        id: entry.id,
+                        candidate_at: cat,
+                    }));
+                }
                 Ok(_) | Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => {}
                 Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => {
                     return Err(SinkError);
                 }
             }
         }
-        Ok(false)
+        Ok(None)
     }
 }
 impl<W: Write + Send> pf::VersionSink<MKey, Prices> for FullPriceSink<'_, W> {
@@ -299,44 +354,44 @@ impl<W: Write + Send> pf::VersionSink<MKey, Prices> for FullPriceSink<'_, W> {
         let Some(cur) = cur.map_err(|_| SinkError)? else {
             return Ok(None);
         };
+        if !self.is_full_coefficient(at).await? {
+            return Ok(None);
+        }
         let off = cur.to_token_prices().map_err(|_| SinkError)?;
         let model = key.to_model_id();
         let selling = self.selling_at_opt(&model, at).await?;
         let aligned = selling.as_ref().is_some_and(|ver| ver.selling == off);
         let floor = selling.map(|ver| ver.effective_at);
-        if aligned || self.has_pending(&model, off, at, floor).await? {
+        if aligned || self.find_pending(&model, off, at, floor).await?.is_some() {
             return Ok(Some(cur));
         }
         Ok(None)
     }
     async fn write(&self, key: MKey, val: Prices, at: UnixMillis) -> Result<(), SinkError> {
         let cur = self.official.current(&key, at).await;
-        if cur.map_err(|_| SinkError)?.as_ref() != Some(&val) {
+        let official_same = cur.map_err(|_| SinkError)?.as_ref() == Some(&val);
+        if !official_same {
             let written = self.official.write(key.clone(), val, at).await;
             written.map_err(|_| SinkError)?;
         }
         let target = val.to_token_prices().map_err(|_| SinkError)?;
+        self.ensure_full_coefficient(at).await?;
         let (model, st) = (key.to_model_id(), self.official.store());
-        let floor = self
-            .selling_at_opt(&model, at)
-            .await?
-            .map(|ver| ver.effective_at);
-        if self.has_pending(&model, target, at, floor).await? {
+        let selling = self.selling_at_opt(&model, at).await?;
+        if official_same && selling.as_ref().is_some_and(|ver| ver.selling == target) {
             return Ok(());
         }
-        match st.sale_coefficient_at(self.channel, at).await {
-            Ok(ver) if ver.coefficient.numerator == ver.coefficient.denominator => {}
-            Ok(_ver) => {
-                let id = format!("fetch:coef:{}:{}", self.channel.0, at.0);
-                let (ch, orig) = (self.channel.clone(), VersionOrigin(OFFICIAL_ORIGIN.into()));
-                let coef = pp::SaleCoefficientVersion::new(id, ch, FULL_RATIO, at, orig);
-                let inserted = st.insert_sale_coefficient(coef).await;
-                inserted.map_err(|_| SinkError)?;
-            }
-            Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => {}
-            Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => {
-                return Err(SinkError);
-            }
+        let floor = selling.map(|ver| ver.effective_at);
+        if let Some(hit) = self.find_pending(&model, target, at, floor).await? {
+            self.log.emit(&json!({
+                "event": "pricing_pending_deduped",
+                "channel": self.channel.0,
+                "model": key.as_str(),
+                "at": at.0,
+                "pending_id": hit.id,
+                "candidate_at": hit.candidate_at.0
+            }));
+            return Ok(());
         }
         let plat = PlatformId(po::OPENAI_PLATFORM_ID.to_owned());
         let tag = format!("{}:{}:{}", self.channel.0, key.as_str(), at.0);
