@@ -414,13 +414,13 @@ impl<W: Write + Send> FullPriceSink<'_, W> {
         official_id: &OfficialPriceVersionId,
     ) -> Result<Option<PendingMatch>, SinkError> {
         let st = self.official.store();
-        let entries = st.pending_confirmations().await.map_err(|_| SinkError)?;
-        let latest = entries
-            .into_iter()
-            .filter(|e| e.channel == *self.channel && e.model == *model)
-            .filter_map(|e| e.candidate_at.filter(|cat| *cat <= at).map(|cat| (cat, e)))
-            .max_by_key(|(cat, _)| cat.0);
-        let Some((cat, entry)) = latest else {
+        let latest = st
+            .latest_pending_candidate(self.channel, model, at)
+            .await
+            .map_err(|_| SinkError)?;
+        let Some((cat, entry)) =
+            latest.and_then(|entry| entry.candidate_at.map(|cat| (cat, entry)))
+        else {
             return Ok(None);
         };
         if at.0.saturating_sub(cat.0) >= self.pending_ttl.as_millis() {
