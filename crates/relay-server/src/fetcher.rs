@@ -4,8 +4,10 @@ use std::sync::{Mutex, PoisonError};
 use std::{fmt, future::Future, io::Write, path::Path, process::Command, str, time::Duration};
 
 use ::billing::errors::{PriceVersionError as PvErr, PriceVersionRejection as PvRej};
-use ::billing::model::{DiscountRatio, SellingPriceVersionId, VersionOrigin};
-use kernel::model::{ChannelId, PlatformId, UnixMillis};
+use ::billing::model::{
+    DiscountRatio, SellingPriceVersion, SellingPriceVersionId, TokenPrices, VersionOrigin,
+};
+use kernel::model::{ChannelId, ModelId, PlatformId, UnixMillis};
 use kernel::ports::Clock;
 use pricing_fetch::{self as pf, FetchInterval, ScheduleError, ScheduleReport, StopSignal, Timer};
 use pricing_guard::{ChangeThreshold, FetchStatus, MappingStatus};
@@ -165,7 +167,7 @@ pub async fn fetch_http(url: String) -> Result<String, String> {
 }
 /// 按计划定时抓取官网价、强制按官网全价（`1/1`，不抓折扣）更新目标渠道售价，并写结构化 `JSON` 日志。
 ///
-/// 仅当官网价未变且目标渠道当前已生效售价与官网全价一致时才跳过写入；若渠道已有非 `1/1` 售价系数，写候选前先按当前时刻写入 `1/1` 系数版本（同毫秒已有非 `1/1` 系数则本轮失败，绝不沿用非 `1/1` 系数）。
+/// 仅当官网价未变且目标渠道当前已生效售价（或未处理的待确认候选售价）与官网全价一致时才跳过写入；同一渠道、同一模型、同一目标价格已有未处理的待确认记录时不重复入队、不重复告警；若渠道已有非 `1/1` 售价系数，写候选前先按当前时刻写入 `1/1` 系数版本（同毫秒已有非 `1/1` 系数则本轮失败，绝不沿用非 `1/1` 系数）。
 ///
 /// # Errors
 /// 内置源配置非法返回 [`FetcherError::Config`]；调度时钟溢出返回 [`FetcherError::Schedule`]。
@@ -242,6 +244,54 @@ struct FullPriceSink<'a, W> {
     channel: &'a ChannelId,
     log: &'a JsonLog<W>,
 }
+impl<W: Write + Send> FullPriceSink<'_, W> {
+    async fn selling_at_opt(
+        &self,
+        model: &ModelId,
+        at: UnixMillis,
+    ) -> Result<Option<SellingPriceVersion>, SinkError> {
+        match self
+            .official
+            .store()
+            .selling_at(self.channel, model, at)
+            .await
+        {
+            Ok(ver) => Ok(Some(ver)),
+            Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => Ok(None),
+            Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => Err(SinkError),
+        }
+    }
+    async fn has_pending(
+        &self,
+        model: &ModelId,
+        target: TokenPrices,
+        at: UnixMillis,
+        floor: Option<UnixMillis>,
+    ) -> Result<bool, SinkError> {
+        let st = self.official.store();
+        let entries = st.pending_confirmations().await.map_err(|_| SinkError)?;
+        for entry in entries.into_iter().rev() {
+            let Some(cat) = entry.candidate_at else {
+                continue;
+            };
+            let active = entry.channel == *self.channel
+                && entry.model == *model
+                && cat <= at
+                && floor.is_none_or(|eff| eff <= cat);
+            if !active {
+                continue;
+            }
+            match st.candidate_at(self.channel, model, cat).await {
+                Ok(cand) if cand.effective_at == cat && cand.selling == target => return Ok(true),
+                Ok(_) | Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => {}
+                Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => {
+                    return Err(SinkError);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
 impl<W: Write + Send> pf::VersionSink<MKey, Prices> for FullPriceSink<'_, W> {
     type Error = SinkError;
     async fn current(&self, key: &MKey, at: UnixMillis) -> Result<Option<Prices>, SinkError> {
@@ -250,12 +300,14 @@ impl<W: Write + Send> pf::VersionSink<MKey, Prices> for FullPriceSink<'_, W> {
             return Ok(None);
         };
         let off = cur.to_token_prices().map_err(|_| SinkError)?;
-        let (model, st) = (key.to_model_id(), self.official.store());
-        match st.selling_at(self.channel, &model, at).await {
-            Ok(ver) => Ok((ver.selling == off).then_some(cur)),
-            Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => Ok(None),
-            Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => Err(SinkError),
+        let model = key.to_model_id();
+        let selling = self.selling_at_opt(&model, at).await?;
+        let aligned = selling.as_ref().is_some_and(|ver| ver.selling == off);
+        let floor = selling.map(|ver| ver.effective_at);
+        if aligned || self.has_pending(&model, off, at, floor).await? {
+            return Ok(Some(cur));
         }
+        Ok(None)
     }
     async fn write(&self, key: MKey, val: Prices, at: UnixMillis) -> Result<(), SinkError> {
         let cur = self.official.current(&key, at).await;
@@ -263,7 +315,15 @@ impl<W: Write + Send> pf::VersionSink<MKey, Prices> for FullPriceSink<'_, W> {
             let written = self.official.write(key.clone(), val, at).await;
             written.map_err(|_| SinkError)?;
         }
+        let target = val.to_token_prices().map_err(|_| SinkError)?;
         let (model, st) = (key.to_model_id(), self.official.store());
+        let floor = self
+            .selling_at_opt(&model, at)
+            .await?
+            .map(|ver| ver.effective_at);
+        if self.has_pending(&model, target, at, floor).await? {
+            return Ok(());
+        }
         match st.sale_coefficient_at(self.channel, at).await {
             Ok(ver) if ver.coefficient.numerator == ver.coefficient.denominator => {}
             Ok(_ver) => {
