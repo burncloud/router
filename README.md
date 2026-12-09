@@ -94,11 +94,11 @@ CI 调用 [burncloud/ci](https://github.com/burncloud/ci) 的共享工作流 `ru
 
 ## Docker
 
-根 `Dockerfile` 多阶段构建 `relay-server`，以非 root（`65532:65532`）运行，默认读取镜像内 `/etc/relay-server/config.toml`（来自 `docker/config.toml`，仅监听 `0.0.0.0:8080`）。镜像不含密钥，完整配置（含数据库与上游密钥）只在运行时挂载；本镜像默认只提供 `/healthz`。
+根 `Dockerfile` 多阶段构建 `relay-server`，以非 root（`65532:65532`）运行，默认读取镜像内 `/etc/relay-server/config.toml`（来自 `docker/config.toml`，仅监听 `0.0.0.0:8080`），并预置 `XDG_STATE_HOME=/var/lib/relay-server` 用于待补结记录持久化。镜像不含密钥，完整配置（含数据库与上游密钥）只在运行时挂载；完整 `[database]` 部署与容器升级/替换时必须显式挂载并复用同一持久卷（或配置持久卷上的 `[database].pending_settlements_dir`），避免异常退出后丢失本地待补结记录或因卷标记缺失被拒绝接管；本镜像默认只提供 `/healthz`。
 
 ```bash
 docker build -t relay-server:local .
 docker run --rm -p 8080:8080 relay-server:local
 curl -i http://127.0.0.1:8080/healthz
-docker run --rm -p 8080:8080 -v /path/to/config.toml:/etc/relay-server/config.toml:ro relay-server:local
+docker run --rm -p 8080:8080 -v /path/to/config.toml:/etc/relay-server/config.toml:ro -v relay-server-state:/var/lib/relay-server relay-server:local
 ```

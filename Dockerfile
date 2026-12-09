@@ -15,7 +15,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 65532 relay \
     && useradd --system --uid 65532 --gid 65532 --no-create-home --no-log-init --home-dir /nonexistent --shell /usr/sbin/nologin relay \
-    && install -d -o 0 -g 65532 -m 0550 /etc/relay-server
+    && install -d -o 0 -g 65532 -m 0550 /etc/relay-server \
+    && install -d -o 65532 -g 65532 -m 0700 /var/lib/relay-server
+
+ENV XDG_STATE_HOME=/var/lib/relay-server
 
 COPY --from=builder --chown=0:65532 /src/target/release/relay-server /usr/local/bin/relay-server
 COPY --chown=0:65532 docker/config.toml /etc/relay-server/config.toml
