@@ -143,8 +143,7 @@ async fn snap(st: &Store, ch: &str, mdl: &str, at: u64) -> Res<bm::SellingPriceV
     Ok(got.version().clone())
 }
 async fn seed_cand(st: &Store, chan: &str, promote: bool) -> Res {
-    let plat = PlatformId(po::OPENAI_PLATFORM_ID.into());
-    let at = UnixMillis(10_000);
+    let (plat, at) = (PlatformId(po::OPENAI_PLATFORM_ID.into()), UnixMillis(10_000));
     let (ch, mid) = (ChannelId(chan.into()), ModelId("gpt-4o".into()));
     let cid = bm::SellingPriceVersionId(format!("cand-{chan}"));
     let fut = st.propose_selling(&ch, &plat, &mid, ratio(1, 1), at, cid);
@@ -160,9 +159,8 @@ async fn ticks(st: &Store, ch: &str, t0: u64, it: &[Item<'_>], want: Stats) -> R
     let cfg = rf::PricingConfig::new(ch, 60, po::OPENAI_PRICING_URL)?;
     let own = |r: &Item<'_>| r.map(str::to_owned).map_err(str::to_owned);
     let queue = Mutex::new(it.iter().map(own).collect::<VecDeque<_>>());
-    let (ctrl, stop) = stop_channel();
+    let (mut log, (ctrl, stop)) = (Vec::new(), stop_channel());
     let timer = FakeTimer(AtomicU64::new(t0), end, ctrl);
-    let mut log = Vec::new();
     let fetch = || ready(queue.lock().unwrap().pop_front().unwrap());
     let r = rf::run_with(st.clone(), &cfg, fetch, &timer, &stop, &mut log).await?;
     let got = (r.runs, r.written_runs, r.unchanged_runs, r.failed_runs);
@@ -171,9 +169,8 @@ async fn ticks(st: &Store, ch: &str, t0: u64, it: &[Item<'_>], want: Stats) -> R
 }
 async fn http_once(st: &str, body: &str) -> Res<(u16, tokio::task::JoinHandle<()>)> {
     let ln = TcpListener::bind("127.0.0.1:0").await?;
-    let n = body.len();
+    let (n, port) = (body.len(), ln.local_addr()?.port());
     let r = format!("HTTP/1.1 {st}\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{body}");
-    let port = ln.local_addr()?.port();
     let handle = tokio::spawn(async move {
         let got = tokio::time::timeout(Duration::from_secs(10), ln.accept()).await;
         if let Ok(Ok((mut sock, _))) = got {
@@ -184,7 +181,12 @@ async fn http_once(st: &str, body: &str) -> Res<(u16, tokio::task::JoinHandle<()
     });
     Ok((port, handle))
 }
-
+async fn fetch_once(st: &str, body: &str, path: &str) -> Res<Result<String, String>> {
+    let (port, srv) = http_once(st, body).await?;
+    let res = rf::fetch_http(format!("http://127.0.0.1:{port}{path}")).await;
+    srv.await?;
+    Ok(res)
+}
 #[test]
 fn config_loading_validates_and_redacts() -> Res {
     use rf::SettingsError as Se;
@@ -210,8 +212,7 @@ fn config_loading_validates_and_redacts() -> Res {
     let mut bad_urls = bad_u.split(' ').chain(["https://h/a b", "https://h/a\nb"]);
     let bc = ["", "  ", "a\0b"].map(|ch| bad(ch, 60, url));
     let bi = [0, u64::MAX].map(|iv| bad("qiniu", iv, url));
-    assert_eq!(bc, [Se::InvalidChannel; 3]);
-    assert_eq!(bi, [Se::InvalidInterval; 2]);
+    assert!(bc == [Se::InvalidChannel; 3] && bi == [Se::InvalidInterval; 2]);
     assert!(bad_urls.all(|raw| bad("qiniu", 60, raw) == Se::InvalidUrl));
     let bad_raw = format!("[server]\nlisten = \"127.0.0.1:0\"\n|[database]\nurl = \"\"\nidentity_url = \"x\"\n|[database]\nurl = \"x\"\nidentity_url = \" \"\n|{db}[pricng]\ninterval_secs = 10\n");
     for raw in bad_raw.split('|') {
@@ -228,7 +229,6 @@ fn config_loading_validates_and_redacts() -> Res {
     assert!(matches!(rm::load_database(&abs), Err(Ce::Read { .. })));
     Ok(())
 }
-
 #[tokio::test]
 async fn migrate_runs_in_order_is_idempotent_and_fails_fast() -> Res {
     use rm::MigrateError as Me;
@@ -269,7 +269,6 @@ async fn migrate_runs_in_order_is_idempotent_and_fails_fast() -> Res {
     }
     Ok(())
 }
-
 #[tokio::test]
 async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
     use rf::FetcherError::Schedule;
@@ -295,9 +294,8 @@ async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
     let kinds: Vec<&str> = fail.map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["fetch", "parse", "store"]);
     let ver = snap(&store, "qiniu", "gpt-4o", 500_000).await?;
-    let want = tp(2_750_000_000, 1_250_000_000, 11_000_000_000);
-    assert!(ver.selling == want && ver.cost == want);
-    assert_eq!(ver.discount.0, pp::NO_DISCOUNT_VERSION_ID);
+    let exp = tp(2_750_000_000, 1_250_000_000, 11_000_000_000);
+    assert!(ver.selling == exp && ver.cost == exp && ver.discount.0 == pp::NO_DISCOUNT_VERSION_ID);
     let cfg = rf::PricingConfig::new("qiniu", 60, po::OPENAI_PRICING_URL)?;
     let (ctrl, stop) = stop_channel();
     let ov = FakeTimer(AtomicU64::new(u64::MAX - 10), u64::MAX, ctrl);
@@ -306,7 +304,6 @@ async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
     assert!(matches!(res, Err(Schedule(ClockOverflow { .. }))));
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
-
 #[tokio::test]
 async fn fetcher_writes_missing_selling_and_enforces_full_price_coefficient() -> Res {
     let Some((base, sc, store, _)) = open_db("prc_p1").await? else {
@@ -358,7 +355,6 @@ async fn fetcher_writes_missing_selling_and_enforces_full_price_coefficient() ->
     assert!(s0.is_err() && snap(&store, "same", "gpt-4o", 140_000).await?.selling == P4O);
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
-
 #[tokio::test]
 async fn binaries_cli_help_exit_codes_and_local_http_fetch() -> Res {
     let t0 = rf::TokioTimer.now().0;
@@ -381,19 +377,20 @@ async fn binaries_cli_help_exit_codes_and_local_http_fetch() -> Res {
         assert_eq!(c2, (Some(2), Some(1)));
     }
     let body = md("$2.50", "$10.00");
-    let (p1, s1) = http_once("200 OK", &body).await?;
-    let got = rf::fetch_http(format!("http://127.0.0.1:{p1}/p.md")).await?;
+    let got = fetch_once("200 OK", &body, "/p.md").await??;
+    let colon = fetch_once("200 OK", "a:b:200", "/c").await??;
     let (p3, s3) = http_once("200 OK", &body).await?;
     let redir = format!("302 Found\r\nLocation: http://127.0.0.1:{p3}/p.md");
-    let (p4, s4) = http_once(&redir, "").await?;
-    let got_r = rf::fetch_http(format!("http://127.0.0.1:{p4}/old")).await?;
-    let (p2, s2) = http_once("503 Service Unavailable", "err").await?;
-    let res = rf::fetch_http(format!("http://127.0.0.1:{p2}/secret-path")).await;
-    let ((), (), (), ()) = (s1.await?, s3.await?, s4.await?, s2.await?);
-    assert!(got == body && got_r == body && !res.unwrap_err().contains("secret-path"));
+    let got_r = fetch_once(&redir, "redir", "/old").await??;
+    s3.await?;
+    let r302 = fetch_once("302 Found", &body, "/secret-302").await?;
+    let r300 = fetch_once("300 Multiple Choices", &body, "/p.md").await?;
+    let r503 = fetch_once("503 Unavailable", "err", "/secret-503").await?;
+    assert!(got == body && got_r == body && colon == "a:b:200" && r300.is_err());
+    let (e1, e2) = (r302.unwrap_err(), r503.unwrap_err());
+    assert!(!e1.contains("secret-302") && !e2.contains("secret-503"));
     Ok(())
 }
-
 #[cfg(unix)]
 #[tokio::test]
 async fn relay_pricing_binary_fetches_local_http_and_stops_on_sigterm() -> Res {
@@ -407,8 +404,7 @@ async fn relay_pricing_binary_fetches_local_http_and_stops_on_sigterm() -> Res {
     let mut cmd = Command::new(PRC_EXE);
     cmd.arg(&cfg.0).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
-    let stderr = child.stderr.take().ok_or("no stderr")?;
-    let pid = child.id().to_string();
+    let (stderr, pid) = (child.stderr.take().ok_or("no stderr")?, child.id().to_string());
     let reader = tokio::task::spawn_blocking(move || {
         let (mut out, mut sent) = (Vec::new(), false);
         for line in BufReader::new(stderr).lines().map(Result::unwrap) {

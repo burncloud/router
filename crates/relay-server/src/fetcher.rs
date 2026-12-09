@@ -1,7 +1,7 @@
 //! 定时抓价执行器：复用 `pricing-fetch` 与 `pricing-openai`，强制按官网全价（`1/1`，不抓折扣）更新目标渠道售价并写结构化 `JSON` 日志。
 
 use std::sync::{Mutex, PoisonError};
-use std::{fmt, future::Future, io::Write, path::Path, process::Command, time::Duration};
+use std::{fmt, future::Future, io::Write, path::Path, process::Command, str, time::Duration};
 
 use ::billing::errors::{PriceVersionError as PvErr, PriceVersionRejection as PvRej};
 use ::billing::model::{DiscountRatio, SellingPriceVersionId, VersionOrigin};
@@ -9,15 +9,12 @@ use kernel::model::{ChannelId, PlatformId, UnixMillis};
 use kernel::ports::Clock;
 use pricing_fetch::{self as pf, FetchInterval, ScheduleError, ScheduleReport, StopSignal, Timer};
 use pricing_guard::{ChangeThreshold, FetchStatus, MappingStatus};
-use pricing_openai::{
-    self as po, OpenAiModelKey as MKey, OpenAiTokenPrices as Prices, OPENAI_PRICING_URL,
-};
+use pricing_openai::{self as po, OpenAiModelKey as MKey, OpenAiTokenPrices as Prices};
 use pricing_postgres::{self as pp, PostgresPriceVersions};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::billing::SystemClock;
-use crate::{load_db_section, ConfigError, DatabaseConfig};
+use crate::{billing::SystemClock, load_db_section, ConfigError, DatabaseConfig};
 
 /// 默认目标渠道标识（七牛云官网全价跑通）。
 pub const DEFAULT_CHANNEL: &str = "qiniu";
@@ -30,7 +27,7 @@ const FULL_RATIO: DiscountRatio = DiscountRatio {
     denominator: 1,
 };
 const CURL_ARGS: &str =
-    "-fsSL --max-redirs 5 --noproxy localhost,127.0.0.1 --max-time 30 --proto =http,https --proto-redir =http,https --";
+    "-fsSL --max-redirs 5 --noproxy localhost,127.0.0.1 --max-time 30 --proto =http,https --proto-redir =http,https -w :%{http_code} --";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,7 +40,8 @@ impl PricingToml {
     pub(crate) fn resolve(self) -> Result<PricingConfig, SettingsError> {
         let ch = self.channel.as_deref().unwrap_or(DEFAULT_CHANNEL);
         let iv = self.interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS);
-        let url = self.official_url.as_deref().unwrap_or(OPENAI_PRICING_URL);
+        let url = self.official_url.as_deref();
+        let url = url.unwrap_or(po::OPENAI_PRICING_URL);
         PricingConfig::new(ch, iv, url)
     }
 }
@@ -150,8 +148,15 @@ pub async fn fetch_http(url: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let args = CURL_ARGS.split_whitespace();
         let out = Command::new("curl").args(args).arg(&url).output();
-        let out = out.map_err(|_| FETCH_ERR.to_owned())?;
-        if !out.status.success() {
+        let mut out = out.map_err(|_| FETCH_ERR.to_owned())?;
+        let pos = out.stdout.iter().rposition(|&b| b == b':');
+        let Some(pos) = pos.filter(|_| out.status.success()) else {
+            return Err(FETCH_ERR.to_owned());
+        };
+        let tail = out.stdout.split_off(pos);
+        let raw = tail.strip_prefix(b":").unwrap_or_default();
+        let code: Option<u16> = str::from_utf8(raw).ok().and_then(|s| s.parse().ok());
+        if !matches!(code, Some(200..=299)) {
             return Err(FETCH_ERR.to_owned());
         }
         String::from_utf8(out.stdout).map_err(|_| String::from("http body not utf-8"))
@@ -180,8 +185,7 @@ where
     let sid = pf::SourceId::new(po::OPENAI_SOURCE_ID).map_err(|_| FetcherError::Config)?;
     let origin = VersionOrigin(String::from(OFFICIAL_ORIGIN));
     let official = po::OfficialPriceSink::new(store, origin).map_err(|_| FetcherError::Config)?;
-    let log = JsonLog(Mutex::new(log));
-    let (ch, ms) = (&cfg.channel.0, cfg.interval.as_millis());
+    let (log, ch, ms) = (JsonLog(Mutex::new(log)), &cfg.channel.0, cfg.interval.as_millis());
     log.emit(&json!({"event":"pricing_fetch_started","source":sid.as_str(),"channel":ch,"interval_ms":ms}));
     let src = po::OpenAiPricingSource::new(sid, fetcher);
     let sink = FullPriceSink {
@@ -264,8 +268,7 @@ impl<W: Write + Send> pf::VersionSink<MKey, Prices> for FullPriceSink<'_, W> {
             Ok(ver) if ver.coefficient.numerator == ver.coefficient.denominator => {}
             Ok(_ver) => {
                 let id = format!("fetch:coef:{}:{}", self.channel.0, at.0);
-                let orig = VersionOrigin(String::from(OFFICIAL_ORIGIN));
-                let ch = self.channel.clone();
+                let (ch, orig) = (self.channel.clone(), VersionOrigin(OFFICIAL_ORIGIN.into()));
                 let coef = pp::SaleCoefficientVersion::new(id, ch, FULL_RATIO, at, orig);
                 let inserted = st.insert_sale_coefficient(coef).await;
                 inserted.map_err(|_| SinkError)?;
