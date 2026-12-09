@@ -332,12 +332,12 @@ fn config_loading_validates_and_redacts() -> Res {
     assert!(matches!(Config::load(&bp.0), Err(Ce::Parse { .. })));
     assert!(matches!(rf::load_config(&bp.0), Err(Ce::Parse { .. })));
     for raw_ttl in ["0", "9223372036854775807"] {
-        let bt_s = format!(
+        let ttl_toml = format!(
             "[server]\nlisten = \"127.0.0.1:0\"\n{db}[pricing]\npending_ttl_secs = {raw_ttl}\n"
         );
-        let bt = Tmp::new("bt", &bt_s);
-        assert!(matches!(Config::load(&bt.0), Err(Ce::Parse { .. })));
-        assert!(matches!(rf::load_config(&bt.0), Err(Ce::Parse { .. })));
+        let ttl_cfg = Tmp::new("bt", &ttl_toml);
+        assert!(matches!(Config::load(&ttl_cfg.0), Err(Ce::Parse { .. })));
+        assert!(matches!(rf::load_config(&ttl_cfg.0), Err(Ce::Parse { .. })));
     }
     let abs = std::env::temp_dir().join(format!("{}.toml", uid("none")));
     assert!(matches!(rm::load_database(&abs), Err(Ce::Read { .. })));
