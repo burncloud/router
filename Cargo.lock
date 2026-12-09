@@ -917,7 +917,7 @@ dependencies = [
 [[package]]
 name = "pricing-fetch"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/pricing?rev=07010ea519e806227fa3ad62c75e27b37b46e2d9#07010ea519e806227fa3ad62c75e27b37b46e2d9"
+source = "git+https://github.com/burncloud/pricing?rev=593a900b9333b564b9c8fbb1cdc8c5c24b667fa0#593a900b9333b564b9c8fbb1cdc8c5c24b667fa0"
 dependencies = [
  "kernel",
  "thiserror",
@@ -927,7 +927,7 @@ dependencies = [
 [[package]]
 name = "pricing-guard"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/pricing?rev=07010ea519e806227fa3ad62c75e27b37b46e2d9#07010ea519e806227fa3ad62c75e27b37b46e2d9"
+source = "git+https://github.com/burncloud/pricing?rev=593a900b9333b564b9c8fbb1cdc8c5c24b667fa0#593a900b9333b564b9c8fbb1cdc8c5c24b667fa0"
 dependencies = [
  "billing",
  "kernel",
@@ -937,7 +937,7 @@ dependencies = [
 [[package]]
 name = "pricing-openai"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/pricing?rev=07010ea519e806227fa3ad62c75e27b37b46e2d9#07010ea519e806227fa3ad62c75e27b37b46e2d9"
+source = "git+https://github.com/burncloud/pricing?rev=593a900b9333b564b9c8fbb1cdc8c5c24b667fa0#593a900b9333b564b9c8fbb1cdc8c5c24b667fa0"
 dependencies = [
  "billing",
  "kernel",
@@ -948,7 +948,7 @@ dependencies = [
 [[package]]
 name = "pricing-postgres"
 version = "0.2.0"
-source = "git+https://github.com/burncloud/pricing?rev=07010ea519e806227fa3ad62c75e27b37b46e2d9#07010ea519e806227fa3ad62c75e27b37b46e2d9"
+source = "git+https://github.com/burncloud/pricing?rev=593a900b9333b564b9c8fbb1cdc8c5c24b667fa0#593a900b9333b564b9c8fbb1cdc8c5c24b667fa0"
 dependencies = [
  "billing",
  "kernel",

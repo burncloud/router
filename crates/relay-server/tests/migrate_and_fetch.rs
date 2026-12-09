@@ -866,6 +866,89 @@ async fn fetcher_expires_pending_after_ttl_and_suppresses_repeated_dedupe_logs()
     assert_eq!(snap(&store, "ttl", "gpt-4o", 550_000).await?.selling, P4O);
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
+async fn seed_pending_noise(pool: &sqlx::PgPool) -> Res {
+    sqlx::query(concat!(
+        "INSERT INTO pending_confirmations ",
+        "(id, channel, model, candidate_at, created_at, reasons) ",
+        "SELECT 'noise:m:' || g::text, 'qiniu', 'gpt-noise-' || g::text, ",
+        "10000 + g, 10000 + g, 'price_change:input' ",
+        "FROM generate_series(1, 1000) AS g",
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(concat!(
+        "INSERT INTO pending_confirmations ",
+        "(id, channel, model, candidate_at, created_at, reasons) ",
+        "SELECT 'noise:n:' || g::text, 'qiniu', 'null-model-' || g::text, ",
+        "NULL, 20000 + g, 'mapping_failed' ",
+        "FROM generate_series(1, 500) AS g",
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(concat!(
+        "INSERT INTO pending_confirmations ",
+        "(id, channel, model, candidate_at, created_at, reasons) ",
+        "SELECT 'noise:c:' || g::text, 'ch-noise-' || lpad(g::text, 4, '0'), ",
+        "'gpt-4o', 30000 + g, 30000 + g, 'price_change:output' ",
+        "FROM generate_series(1, 500) AS g",
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query("ANALYZE pending_confirmations")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+async fn pending_scan_stats(pool: &sqlx::PgPool) -> Res<(i64, i64)> {
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(pool)
+        .await?;
+    sqlx::query("SELECT pg_stat_clear_snapshot()")
+        .execute(pool)
+        .await?;
+    let row = sqlx::query_as(concat!(
+        "SELECT COALESCE(seq_scan, 0)::bigint, COALESCE(idx_scan, 0)::bigint ",
+        "FROM pg_stat_user_tables ",
+        "WHERE schemaname = current_schema() AND relname = 'pending_confirmations'",
+    ))
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+#[tokio::test]
+async fn fetcher_pending_dedupe_avoids_full_table_scan() -> Res {
+    let Some(base) = db_url() else {
+        return Ok(());
+    };
+    let sc = uid("prc_ix");
+    exec(&base, format!("CREATE SCHEMA {sc}")).await?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&sc_url(&base, &sc))
+        .await?;
+    let store = rp::from_pool(pool.clone()).await?.store().clone();
+    seed_pending_noise(&pool).await?;
+    let one_base = format!("{HEAD}| gpt-4o | $2.50 | $10.00 | $1.25 |\n");
+    let one_a = format!("{HEAD}| gpt-4o | $11.00 | $44.00 | $1.25 |\n");
+    let init = [Ok(one_base.as_str()), Ok(one_a.as_str())];
+    ticks(&store, "qiniu", 10_000, &init, (2, 2, 0, 0)).await?;
+    let (seq_before, idx_before) = pending_scan_stats(&pool).await?;
+    let hold = [Ok(one_a.as_str()), Ok(one_a.as_str())];
+    let raw = ticks(&store, "qiniu", 130_000, &hold, (2, 0, 2, 0)).await?;
+    assert_dedup_ev(&logs(&raw), "qiniu", "gpt-4o", 130_000, 70_000);
+    let (seq_after, idx_after) = pending_scan_stats(&pool).await?;
+    assert_eq!(seq_after, seq_before);
+    assert!(
+        idx_after >= idx_before + 2,
+        "before={idx_before}, after={idx_after}"
+    );
+    let total = pending_list(&store).await?.len();
+    assert_eq!(total, 2_001);
+    let (seq_full, _) = pending_scan_stats(&pool).await?;
+    assert!(seq_full > seq_after, "after={seq_after}, full={seq_full}");
+    pool.close().await;
+    exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
+}
 #[tokio::test]
 async fn binaries_cli_help_exit_codes_and_local_http_fetch() -> Res {
     let t0 = rf::TokioTimer.now().0;
