@@ -21,7 +21,7 @@ use pricing_openai as po;
 use pricing_postgres::{self as pp, PostgresPriceVersions as Store};
 use relay_gateway::PriceSource;
 use relay_server::{fetcher as rf, migrate as rm, pricing as rp, Config, ConfigError as Ce};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::{io::AsyncReadExt, io::AsyncWriteExt, net::TcpListener};
 type Res<T = ()> = Result<T, Box<dyn Error>>;
@@ -117,6 +117,56 @@ fn logs(raw: &str) -> Vec<Value> {
 }
 fn count_ev(ev: &[Value], key: &str, val: &str) -> usize {
     ev.iter().filter(|entry| entry[key] == val).count()
+}
+fn events_named<'a>(ev: &'a [Value], name: &str) -> Vec<&'a Value> {
+    ev.iter().filter(|entry| entry["event"] == name).collect()
+}
+fn assert_reset_ev(ev: &[Value], ch: &str, at: u64, prev: (u64, u64)) {
+    let resets = events_named(ev, "pricing_sale_coefficient_reset");
+    assert_eq!(resets.len(), 1);
+    assert_eq!(
+        *resets[0],
+        json!({
+            "event": "pricing_sale_coefficient_reset",
+            "id": format!("fetch:coef:{ch}:{at}"),
+            "channel": ch,
+            "at": at,
+            "scope": "channel",
+            "previous_numerator": prev.0,
+            "previous_denominator": prev.1,
+            "numerator": 1_u64,
+            "denominator": 1_u64,
+            "threshold_review": false
+        })
+    );
+}
+fn assert_dedup_ev(ev: &[Value], ch: &str, mdl: &str, at: u64, cat: u64) {
+    let deduped = events_named(ev, "pricing_pending_deduped");
+    assert_eq!(deduped.len(), 1);
+    assert_eq!(
+        *deduped[0],
+        json!({
+            "event": "pricing_pending_deduped",
+            "channel": ch,
+            "model": mdl,
+            "at": at,
+            "pending_id": format!("fetch:review:{ch}:{mdl}:{cat}"),
+            "candidate_at": cat
+        })
+    );
+}
+async fn put_coef(st: &Store, id: &str, chan: &str, num: u64, at: u64) -> Res {
+    let (ch, orig) = (ChannelId(chan.into()), bm::VersionOrigin("ops".into()));
+    let cv = pp::SaleCoefficientVersion::new(id.into(), ch, ratio(num, 10), UnixMillis(at), orig);
+    st.insert_sale_coefficient(cv)
+        .await
+        .map_err(|err| format!("{err:?}").into())
+}
+async fn coef_at(st: &Store, chan: &str, at: u64) -> Res<pp::SaleCoefficientVersion> {
+    let ch = ChannelId(chan.into());
+    st.sale_coefficient_at(&ch, UnixMillis(at))
+        .await
+        .map_err(|err| format!("{err:?}").into())
 }
 async fn pending_list(st: &Store) -> Res<Vec<pp::PendingConfirmation>> {
     st.pending_confirmations()
@@ -336,6 +386,7 @@ async fn fetcher_dedupes_pending_same_price_and_enqueues_on_price_change() -> Re
         count_ev(&ev_same, "event", "pricing_confirmation_pending"),
         1
     );
+    assert_eq!(count_ev(&ev_same, "event", "pricing_pending_deduped"), 0);
     let queued = pending_list(&store).await?;
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].candidate_at, Some(UnixMillis(70_000)));
@@ -361,6 +412,7 @@ async fn fetcher_dedupes_pending_same_price_and_enqueues_on_price_change() -> Re
         count_ev(&ev_chg, "event", "pricing_confirmation_pending"),
         1
     );
+    assert_dedup_ev(&ev_chg, "qiniu", "gpt-4o", 430_000, 70_000);
     assert_eq!(pending_list(&store).await?.len(), 2);
     assert_eq!(snap(&store, "qiniu", "gpt-4o", 550_000).await?.selling, P4O);
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
@@ -448,31 +500,112 @@ async fn fetcher_writes_missing_selling_and_enforces_full_price_coefficient() ->
     seed_cand(&store, "alt", false).await?;
     ticks(&store, "alt", 70_000, &[Ok(&one)], (1, 1, 0, 0)).await?;
     assert_eq!(snap(&store, "alt", "gpt-4o", 80_000).await?.selling, P4O);
-    let put_c = |id: &str, chan: &str, n: u64, at: u64| {
-        let (ch, orig) = (ChannelId(chan.into()), bm::VersionOrigin("ops".into()));
-        let cv = pp::SaleCoefficientVersion::new(id.into(), ch, ratio(n, 10), UnixMillis(at), orig);
-        store.insert_sale_coefficient(cv)
-    };
-    put_c("coef-q", "q2", 8, 5_000).await.map_err(pv)?;
+    put_coef(&store, "coef-q", "q2", 8, 5_000).await?;
     let page = md("$2.50", "$10.00");
     let two = [Ok(page.as_str()), Ok(&page)];
-    ticks(&store, "q2", 10_000, &two, (2, 1, 1, 0)).await?;
+    let raw_q2 = ticks(&store, "q2", 10_000, &two, (2, 1, 1, 0)).await?;
+    assert_reset_ev(&logs(&raw_q2), "q2", 10_000, (8, 10));
     let v4 = snap(&store, "q2", "gpt-4o", 80_000).await?;
     let mini = snap(&store, "q2", "gpt-4o-mini", 80_000).await?;
-    let q_ch = ChannelId("q2".into());
-    let gc = store.sale_coefficient_at(&q_ch, UnixMillis(80_000)).await;
     assert!(v4.selling == P4O && v4.cost == P4O && mini.selling == tp(150_000_000, 0, 600_000_000));
-    assert_eq!(gc.map_err(pv)?.coefficient, ratio(1, 1));
-    put_c("coef-d", "disc", 12, 5_000).await.map_err(pv)?;
+    assert_eq!(
+        coef_at(&store, "q2", 80_000).await?.coefficient,
+        ratio(1, 1)
+    );
+    put_coef(&store, "coef-d", "disc", 12, 5_000).await?;
     seed_cand(&store, "disc", true).await?;
     let pre = snap(&store, "disc", "gpt-4o", 10_000).await?.selling.input;
     assert_eq!(pre, usd(3_000_000_000));
-    ticks(&store, "disc", 70_000, &[Ok(&one)], (1, 1, 0, 0)).await?;
+    let raw_disc = ticks(&store, "disc", 70_000, &[Ok(&one)], (1, 1, 0, 0)).await?;
+    assert_reset_ev(&logs(&raw_disc), "disc", 70_000, (12, 10));
     assert_eq!(snap(&store, "disc", "gpt-4o", 80_000).await?.selling, P4O);
-    put_c("coef-same", "same", 8, 70_000).await.map_err(pv)?;
-    ticks(&store, "same", 70_000, &two, (2, 1, 0, 1)).await?;
+    put_coef(&store, "coef-same", "same", 8, 70_000).await?;
+    let raw_same = ticks(&store, "same", 70_000, &two, (2, 1, 0, 1)).await?;
+    let ev_same = logs(&raw_same);
+    assert_reset_ev(&ev_same, "same", 130_000, (8, 10));
+    assert_eq!(count_ev(&ev_same, "event", "pricing_fetch_failed"), 1);
     let s0 = snap(&store, "same", "gpt-4o", 70_000).await;
-    assert!(s0.is_err() && snap(&store, "same", "gpt-4o", 140_000).await?.selling == P4O);
+    assert!(s0.is_err());
+    assert_eq!(snap(&store, "same", "gpt-4o", 140_000).await?.selling, P4O);
+    exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
+}
+#[tokio::test]
+async fn fetcher_resets_coefficient_when_official_matches_selling() -> Res {
+    let Some((base, sc, store, _)) = open_db("prc_al").await? else {
+        return Ok(());
+    };
+    let page = md("$2.50", "$10.00");
+    ticks(&store, "al", 10_000, &[Ok(&page)], (1, 1, 0, 0)).await?;
+    put_coef(&store, "coef-al-1", "al", 8, 50_000).await?;
+    let two = [Ok(page.as_str()), Ok(&page)];
+    let raw = ticks(&store, "al", 70_000, &two, (2, 1, 1, 0)).await?;
+    let ev = logs(&raw);
+    assert_reset_ev(&ev, "al", 70_000, (8, 10));
+    assert_eq!(count_ev(&ev, "event", "pricing_price_updated"), 0);
+    assert_eq!(count_ev(&ev, "event", "pricing_pending_deduped"), 0);
+    assert_eq!(count_ev(&ev, "event", "pricing_confirmation_pending"), 0);
+    let coef = coef_at(&store, "al", 130_000).await?;
+    assert_eq!(coef.coefficient, ratio(1, 1));
+    assert_eq!(coef.effective_at, UnixMillis(70_000));
+    let ver = snap(&store, "al", "gpt-4o", 130_000).await?;
+    assert_eq!(ver.selling, P4O);
+    assert_eq!(ver.effective_at, UnixMillis(10_000));
+    put_coef(&store, "coef-al-same", "al", 9, 190_000).await?;
+    let raw_same = ticks(&store, "al", 190_000, &two, (2, 1, 0, 1)).await?;
+    let ev_same = logs(&raw_same);
+    assert_reset_ev(&ev_same, "al", 250_000, (9, 10));
+    assert_eq!(count_ev(&ev_same, "event", "pricing_fetch_failed"), 1);
+    assert_eq!(count_ev(&ev_same, "event", "pricing_price_updated"), 0);
+    assert_eq!(
+        coef_at(&store, "al", 260_000).await?.coefficient,
+        ratio(1, 1)
+    );
+    exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
+}
+#[tokio::test]
+async fn fetcher_resets_coefficient_and_logs_when_pending_deduped() -> Res {
+    let Some((base, sc, store, _)) = open_db("prc_pd").await? else {
+        return Ok(());
+    };
+    let base_md = md("$2.50", "$10.00");
+    let spike_a = md("$11.00", "$44.00");
+    let spike_b = md("$15.00", "$60.00");
+    let init = [Ok(base_md.as_str()), Ok(spike_a.as_str())];
+    ticks(&store, "pd", 10_000, &init, (2, 2, 0, 0)).await?;
+    assert_eq!(pending_list(&store).await?.len(), 1);
+    put_coef(&store, "coef-pd-1", "pd", 8, 100_000).await?;
+    let two_a = [Ok(spike_a.as_str()), Ok(spike_a.as_str())];
+    let raw_same = ticks(&store, "pd", 130_000, &two_a, (2, 1, 1, 0)).await?;
+    let ev_same = logs(&raw_same);
+    assert_reset_ev(&ev_same, "pd", 130_000, (8, 10));
+    assert_dedup_ev(&ev_same, "pd", "gpt-4o", 130_000, 70_000);
+    assert_eq!(count_ev(&ev_same, "event", "pricing_price_updated"), 0);
+    assert_eq!(
+        count_ev(&ev_same, "event", "pricing_confirmation_pending"),
+        0
+    );
+    assert_eq!(pending_list(&store).await?.len(), 1);
+    assert_eq!(
+        coef_at(&store, "pd", 190_000).await?.coefficient,
+        ratio(1, 1)
+    );
+    ticks(&store, "pd", 250_000, &[Ok(&spike_b)], (1, 1, 0, 0)).await?;
+    assert_eq!(pending_list(&store).await?.len(), 2);
+    put_coef(&store, "coef-pd-2", "pd", 12, 280_000).await?;
+    let raw_back = ticks(&store, "pd", 310_000, &[Ok(&spike_a)], (1, 1, 0, 0)).await?;
+    let ev_back = logs(&raw_back);
+    assert_reset_ev(&ev_back, "pd", 310_000, (12, 10));
+    assert_dedup_ev(&ev_back, "pd", "gpt-4o", 310_000, 70_000);
+    assert_eq!(count_ev(&ev_back, "event", "pricing_price_updated"), 0);
+    assert_eq!(
+        count_ev(&ev_back, "event", "pricing_confirmation_pending"),
+        0
+    );
+    assert_eq!(pending_list(&store).await?.len(), 2);
+    assert_eq!(
+        coef_at(&store, "pd", 320_000).await?.coefficient,
+        ratio(1, 1)
+    );
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
 #[tokio::test]
@@ -511,10 +644,159 @@ async fn binaries_cli_help_exit_codes_and_local_http_fetch() -> Res {
     assert!(!e1.contains("secret-302") && !e2.contains("secret-503"));
     Ok(())
 }
+#[cfg(target_os = "linux")]
+struct TmpDir(PathBuf);
+#[cfg(target_os = "linux")]
+impl TmpDir {
+    fn new(tag: &str) -> Res<Self> {
+        let dt = SystemTime::now().duration_since(UNIX_EPOCH);
+        let ns = dt.map_or(0, |dur| dur.as_nanos());
+        let path = std::env::temp_dir().join(format!("{}_{ns}", uid(tag)));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+#[cfg(target_os = "linux")]
+fn write_fake_proc(root: &std::path::Path, pid: u32, comm: &str, state: &str) -> Res {
+    let dir = root.join(pid.to_string());
+    std::fs::create_dir(&dir)?;
+    std::fs::write(dir.join("comm"), format!("{comm}\n"))?;
+    std::fs::write(
+        dir.join("status"),
+        format!("Name:\t{comm}\nState:\t{state}\n"),
+    )?;
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+async fn run_dockerfile_healthcheck(proc_root: &std::path::Path, port: u16) -> Res<bool> {
+    let df = include_str!("../../../Dockerfile");
+    let mut lines = df.lines();
+    assert!(lines.any(|line| line.starts_with("HEALTHCHECK ")));
+    let cmd_line = lines.next().ok_or("missing HEALTHCHECK CMD")?.trim();
+    let raw = cmd_line
+        .strip_prefix("CMD ")
+        .ok_or("HEALTHCHECK must use CMD")?;
+    let proc_s = proc_root.to_str().ok_or("non-utf8 proc dir")?;
+    let url = format!("http://127.0.0.1:{port}/healthz");
+    let script = raw
+        .replace("/proc", proc_s)
+        .replace("http://127.0.0.1:8080/healthz", &url);
+    let status =
+        tokio::task::spawn_blocking(move || Command::new("sh").args(["-c", &script]).status())
+            .await??;
+    Ok(status.success())
+}
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dockerfile_healthcheck_reflects_relay_pricing_liveness() -> Res {
+    use std::process::Stdio;
+    let closed = {
+        let ln = TcpListener::bind("127.0.0.1:0").await?;
+        ln.local_addr()?.port()
+    };
+    let my_pid = std::process::id();
+    let init_pid = if my_pid == 1 { 2 } else { 1 };
+    let mut exited = Command::new(PRC_EXE)
+        .arg("--help")
+        .stdout(Stdio::null())
+        .spawn()?;
+    let dead_pid = exited.id();
+    assert!(exited.wait()?.success());
+    let live_dir = TmpDir::new("hc_live")?;
+    write_fake_proc(&live_dir.0, my_pid, "relay-pricing", "S (sleeping)")?;
+    assert!(run_dockerfile_healthcheck(&live_dir.0, closed).await?);
+    let init_dir = TmpDir::new("hc_init")?;
+    write_fake_proc(&init_dir.0, init_pid, "docker-init", "S (sleeping)")?;
+    write_fake_proc(&init_dir.0, my_pid, "relay-pricing", "R (running)")?;
+    assert!(run_dockerfile_healthcheck(&init_dir.0, closed).await?);
+    for (tag, state) in [("hc_zomb", "Z (zombie)"), ("hc_stop", "T (stopped)")] {
+        let dir = TmpDir::new(tag)?;
+        write_fake_proc(&dir.0, my_pid, "relay-pricing", state)?;
+        assert!(!run_dockerfile_healthcheck(&dir.0, closed).await?);
+    }
+    let dead_dir = TmpDir::new("hc_dead")?;
+    write_fake_proc(&dead_dir.0, dead_pid, "relay-pricing", "S (sleeping)")?;
+    assert!(!run_dockerfile_healthcheck(&dead_dir.0, closed).await?);
+    let empty_dir = TmpDir::new("hc_empty")?;
+    assert!(!run_dockerfile_healthcheck(&empty_dir.0, closed).await?);
+    let both_dir = TmpDir::new("hc_both")?;
+    write_fake_proc(&both_dir.0, init_pid, "relay-server", "S (sleeping)")?;
+    write_fake_proc(&both_dir.0, my_pid, "relay-pricing", "S (sleeping)")?;
+    assert!(!run_dockerfile_healthcheck(&both_dir.0, closed).await?);
+    let (ok_port, srv) = http_once("200 OK", "ok").await?;
+    assert!(run_dockerfile_healthcheck(&both_dir.0, ok_port).await?);
+    srv.await?;
+    Ok(())
+}
+#[cfg(unix)]
+struct KillChild(Option<std::process::Child>);
+#[cfg(unix)]
+impl KillChild {
+    fn child_mut(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().unwrap()
+    }
+    async fn wait_exit(&mut self, timeout: Duration) -> Res<std::process::ExitStatus> {
+        let dl = std::time::Instant::now() + timeout;
+        let child = self.child_mut();
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if std::time::Instant::now() >= dl {
+                let _ = child.kill();
+                break child.wait()?;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        self.0 = None;
+        Ok(status)
+    }
+}
+#[cfg(unix)]
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+async fn check_real_pricing_health(pid: &str) -> Res<(TmpDir, u16)> {
+    let dir = TmpDir::new("hc_real")?;
+    std::os::unix::fs::symlink(std::path::Path::new("/proc").join(pid), dir.0.join(pid))?;
+    let closed = {
+        let ln = TcpListener::bind("127.0.0.1:0").await?;
+        ln.local_addr()?.port()
+    };
+    assert!(run_dockerfile_healthcheck(&dir.0, closed).await?);
+    let _ = Command::new("kill").args(["-STOP", pid]).status();
+    let stop_dl = std::time::Instant::now() + Duration::from_secs(2);
+    let st_path = std::path::Path::new("/proc").join(pid).join("status");
+    while std::time::Instant::now() < stop_dl {
+        let raw = std::fs::read_to_string(&st_path).unwrap_or_default();
+        if raw.contains("State:\tT") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!run_dockerfile_healthcheck(&dir.0, closed).await?);
+    let _ = Command::new("kill").args(["-CONT", pid]).status();
+    Ok((dir, closed))
+}
 #[cfg(unix)]
 #[tokio::test]
 async fn relay_pricing_binary_fetches_local_http_and_stops_on_sigterm() -> Res {
-    use std::{io::BufRead, io::BufReader, process::Stdio, time::Instant};
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::{atomic::AtomicBool, Arc};
+    use std::time::Instant;
     let Some((base, sc, store, url)) = open_db("prc_b").await? else {
         return Ok(());
     };
@@ -526,28 +808,34 @@ async fn relay_pricing_binary_fetches_local_http_and_stops_on_sigterm() -> Res {
     let mut child = cmd.spawn()?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
     let pid = child.id().to_string();
+    let mut guard = KillChild(Some(child));
+    let ready = Arc::new(AtomicBool::new(false));
+    let ready_r = Arc::clone(&ready);
     let reader = tokio::task::spawn_blocking(move || {
-        let (mut out, mut sent) = (Vec::new(), false);
+        let (mut out, mut seen) = (Vec::new(), false);
         for line in BufReader::new(stderr).lines().map(Result::unwrap) {
-            if !sent && (line.contains("_updated\"") || line.contains("_failed\"")) {
-                let _ = Command::new("kill").args(["-TERM", &pid]).status();
-                sent = true;
+            if !seen && (line.contains("_updated\"") || line.contains("_failed\"")) {
+                ready_r.store(true, Ordering::Release);
+                seen = true;
             }
             out.push(line);
         }
         out
     });
     let dl = Instant::now() + Duration::from_secs(10);
-    let st = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= dl {
-            let _ = child.kill();
-            break child.wait()?;
-        }
+    while !ready.load(Ordering::Acquire)
+        && guard.child_mut().try_wait()?.is_none()
+        && Instant::now() < dl
+    {
         tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    }
+    assert!(ready.load(Ordering::Acquire));
+    #[cfg(target_os = "linux")]
+    let (hc_dir, closed) = check_real_pricing_health(&pid).await?;
+    let _ = Command::new("kill").args(["-TERM", &pid]).status();
+    let st = guard.wait_exit(Duration::from_secs(10)).await?;
+    #[cfg(target_os = "linux")]
+    assert!(!run_dockerfile_healthcheck(&hc_dir.0, closed).await?);
     srv.abort();
     let lines = tokio::time::timeout(Duration::from_secs(5), reader).await??;
     assert_eq!(st.code(), Some(0), "{lines:?}");
@@ -555,6 +843,7 @@ async fn relay_pricing_binary_fetches_local_http_and_stops_on_sigterm() -> Res {
     let has = |name| ev.iter().any(|entry| entry["event"] == name);
     assert!(has("pricing_fetch_started") && has("pricing_price_updated"));
     let ver = snap(&store, "qiniu", "gpt-4o", u64::MAX / 2).await?;
-    assert!(has("pricing_fetch_stopped") && ver.selling.input == P4O.input);
+    assert!(has("pricing_fetch_stopped"));
+    assert_eq!(ver.selling.input, P4O.input);
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
