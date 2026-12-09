@@ -294,9 +294,10 @@ async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
     assert!(ev[0]["channel"] == "qiniu" && ev[0]["interval_ms"] == 60_000);
     let last = ev.last().ok_or("empty")?;
     assert!(last["event"] == "pricing_fetch_stopped" && last["runs"] == 8);
-    assert!(count_ev(&ev, "event", "pricing_price_updated") == 4);
-    assert!(count_ev(&ev, "status", "promoted") == 3 && count_ev(&ev, "status", "queued") == 1);
-    assert!(count_ev(&ev, "event", "pricing_confirmation_pending") == 1);
+    assert_eq!(count_ev(&ev, "event", "pricing_price_updated"), 4);
+    assert_eq!(count_ev(&ev, "status", "promoted"), 3);
+    assert_eq!(count_ev(&ev, "status", "queued"), 1);
+    assert_eq!(count_ev(&ev, "event", "pricing_confirmation_pending"), 1);
     assert_eq!(pending_list(&store).await?.len(), 1);
     let fail = ev.iter().filter(|e| e["event"] == "pricing_fetch_failed");
     let kinds: Vec<&str> = fail.map(|e| e["kind"].as_str().unwrap()).collect();
@@ -336,7 +337,8 @@ async fn fetcher_dedupes_pending_same_price_and_enqueues_on_price_change() -> Re
         1
     );
     let queued = pending_list(&store).await?;
-    assert!(queued.len() == 1 && queued[0].candidate_at == Some(UnixMillis(70_000)));
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].candidate_at, Some(UnixMillis(70_000)));
     let raw_exact = ticks(&store, "qiniu", 70_000, &[Ok(&spike_a)], (1, 0, 1, 0)).await?;
     let ev_exact = logs(&raw_exact);
     assert_eq!(
@@ -418,7 +420,8 @@ async fn fetcher_pending_dedupe_respects_approval_channel_and_floor() -> Res {
     );
     assert_eq!(pending_list(&store).await?.len(), 4);
     let ver = snap(&store, "qiniu", "gpt-4o", 400_000).await?;
-    assert!(ver.selling == P4O && ver.effective_at == UnixMillis(370_000));
+    assert_eq!(ver.selling, P4O);
+    assert_eq!(ver.effective_at, UnixMillis(370_000));
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
 #[tokio::test]
