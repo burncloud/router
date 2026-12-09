@@ -28,7 +28,6 @@ const FULL_RATIO: DiscountRatio = DiscountRatio {
 };
 const CURL_ARGS: &str =
     "-fsSL --max-redirs 5 --noproxy localhost,127.0.0.1 --max-time 30 --proto =http,https --proto-redir =http,https -w :%{http_code} --";
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PricingToml {
@@ -185,7 +184,8 @@ where
     let sid = pf::SourceId::new(po::OPENAI_SOURCE_ID).map_err(|_| FetcherError::Config)?;
     let origin = VersionOrigin(String::from(OFFICIAL_ORIGIN));
     let official = po::OfficialPriceSink::new(store, origin).map_err(|_| FetcherError::Config)?;
-    let (log, ch, ms) = (JsonLog(Mutex::new(log)), &cfg.channel.0, cfg.interval.as_millis());
+    let log = JsonLog(Mutex::new(log));
+    let (ch, ms) = (&cfg.channel.0, cfg.interval.as_millis());
     log.emit(&json!({"event":"pricing_fetch_started","source":sid.as_str(),"channel":ch,"interval_ms":ms}));
     let src = po::OpenAiPricingSource::new(sid, fetcher);
     let sink = FullPriceSink {

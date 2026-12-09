@@ -24,7 +24,6 @@ use relay_server::{fetcher as rf, migrate as rm, pricing as rp, Config, ConfigEr
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::{io::AsyncReadExt, io::AsyncWriteExt, net::TcpListener};
-
 type Res<T = ()> = Result<T, Box<dyn Error>>;
 type Stats = (u64, u64, u64, u64);
 type Item<'a> = Result<&'a str, &'a str>;
@@ -33,7 +32,6 @@ const PRC_EXE: &str = env!("CARGO_BIN_EXE_relay-pricing");
 const P4O: bm::TokenPrices = tp(2_500_000_000, 1_250_000_000, 10_000_000_000);
 const HEAD: &str = "Flagship models\nPrices per 1M tokens.\nStandard\n### Standard pricing data\n\n| Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n";
 const TIERED: &str = "Flagship models\nPrices per 1M tokens.\nStandard\n### Standard pricing data\n\n| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Short context 12h write | Long context input | Long context output | Long context cached input | Long context 30m write | Long context 12h write |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| gpt-5.4 | $2.50 | $15.00 | $0.25 | - | - | $5.00 | $22.50 | $0.50 | - | - |\n";
-
 fn uid(tag: &str) -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let seq = N.fetch_add(1, Ordering::Relaxed);
@@ -143,7 +141,8 @@ async fn snap(st: &Store, ch: &str, mdl: &str, at: u64) -> Res<bm::SellingPriceV
     Ok(got.version().clone())
 }
 async fn seed_cand(st: &Store, chan: &str, promote: bool) -> Res {
-    let (plat, at) = (PlatformId(po::OPENAI_PLATFORM_ID.into()), UnixMillis(10_000));
+    let plat = PlatformId(po::OPENAI_PLATFORM_ID.into());
+    let at = UnixMillis(10_000);
     let (ch, mid) = (ChannelId(chan.into()), ModelId("gpt-4o".into()));
     let cid = bm::SellingPriceVersionId(format!("cand-{chan}"));
     let fut = st.propose_selling(&ch, &plat, &mid, ratio(1, 1), at, cid);
@@ -404,7 +403,8 @@ async fn relay_pricing_binary_fetches_local_http_and_stops_on_sigterm() -> Res {
     let mut cmd = Command::new(PRC_EXE);
     cmd.arg(&cfg.0).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
-    let (stderr, pid) = (child.stderr.take().ok_or("no stderr")?, child.id().to_string());
+    let stderr = child.stderr.take().ok_or("no stderr")?;
+    let pid = child.id().to_string();
     let reader = tokio::task::spawn_blocking(move || {
         let (mut out, mut sent) = (Vec::new(), false);
         for line in BufReader::new(stderr).lines().map(Result::unwrap) {
