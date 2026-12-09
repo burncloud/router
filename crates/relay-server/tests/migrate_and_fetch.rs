@@ -16,7 +16,9 @@ use std::{
 use billing::model as bm;
 use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
 use kernel::ports::Clock;
-use pricing_fetch::{stop_channel, ScheduleError::ClockOverflow, StopController, Timer};
+use pricing_fetch::{
+    stop_channel, FetchInterval, ScheduleError::ClockOverflow, StopController, Timer,
+};
 use pricing_openai as po;
 use pricing_postgres::{self as pp, PostgresPriceVersions as Store};
 use relay_gateway::PriceSource;
@@ -30,6 +32,7 @@ type Item<'a> = Result<&'a str, &'a str>;
 const MIG_EXE: &str = env!("CARGO_BIN_EXE_relay-migrate");
 const PRC_EXE: &str = env!("CARGO_BIN_EXE_relay-pricing");
 const P4O: bm::TokenPrices = tp(2_500_000_000, 1_250_000_000, 10_000_000_000);
+const P4O_SPIKE: bm::TokenPrices = tp(11_000_000_000, 1_250_000_000, 44_000_000_000);
 const HEAD: &str = "Flagship models\nPrices per 1M tokens.\nStandard\n### Standard pricing data\n\n| Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n";
 const TIERED: &str = "Flagship models\nPrices per 1M tokens.\nStandard\n### Standard pricing data\n\n| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Short context 12h write | Long context input | Long context output | Long context cached input | Long context 30m write | Long context 12h write |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| gpt-5.4 | $2.50 | $15.00 | $0.25 | - | - | $5.00 | $22.50 | $0.50 | - | - |\n";
 fn uid(tag: &str) -> String {
@@ -140,20 +143,25 @@ fn assert_reset_ev(ev: &[Value], ch: &str, at: u64, prev: (u64, u64)) {
         })
     );
 }
-fn assert_dedup_ev(ev: &[Value], ch: &str, mdl: &str, at: u64, cat: u64) {
+fn assert_dedup_evs(ev: &[Value], ch: &str, mdl: &str, want: &[(u64, u64)]) {
     let deduped = events_named(ev, "pricing_pending_deduped");
-    assert_eq!(deduped.len(), 1);
-    assert_eq!(
-        *deduped[0],
-        json!({
-            "event": "pricing_pending_deduped",
-            "channel": ch,
-            "model": mdl,
-            "at": at,
-            "pending_id": format!("fetch:review:{ch}:{mdl}:{cat}"),
-            "candidate_at": cat
-        })
-    );
+    assert_eq!(deduped.len(), want.len());
+    for (got, &(at, cat)) in deduped.into_iter().zip(want) {
+        assert_eq!(
+            *got,
+            json!({
+                "event": "pricing_pending_deduped",
+                "channel": ch,
+                "model": mdl,
+                "at": at,
+                "pending_id": format!("fetch:review:{ch}:{mdl}:{cat}"),
+                "candidate_at": cat
+            })
+        );
+    }
+}
+fn assert_dedup_ev(ev: &[Value], ch: &str, mdl: &str, at: u64, cat: u64) {
+    assert_dedup_evs(ev, ch, mdl, &[(at, cat)]);
 }
 async fn put_coef(st: &Store, id: &str, chan: &str, num: u64, at: u64) -> Res {
     let (ch, orig) = (ChannelId(chan.into()), bm::VersionOrigin("ops".into()));
@@ -172,6 +180,31 @@ async fn pending_list(st: &Store) -> Res<Vec<pp::PendingConfirmation>> {
     st.pending_confirmations()
         .await
         .map_err(|err| format!("{err:?}").into())
+}
+async fn pending_for(st: &Store, ch: &str) -> Res<Vec<pp::PendingConfirmation>> {
+    let all = pending_list(st).await?;
+    Ok(all
+        .into_iter()
+        .filter(|entry| entry.channel.0 == ch)
+        .collect())
+}
+fn mk_selling(
+    id: &str,
+    chan: &str,
+    at: u64,
+    prices: bm::TokenPrices,
+    official: &str,
+) -> bm::SellingPriceVersion {
+    bm::SellingPriceVersion {
+        id: bm::SellingPriceVersionId(id.into()),
+        channel: ChannelId(chan.into()),
+        model: ModelId("gpt-4o".into()),
+        cost: prices,
+        selling: prices,
+        effective_at: UnixMillis(at),
+        official: bm::OfficialPriceVersionId(official.into()),
+        discount: bm::DiscountVersionId(pp::NO_DISCOUNT_VERSION_ID.into()),
+    }
 }
 const fn usd(minor_units: u64) -> Money {
     Money {
@@ -211,18 +244,27 @@ async fn seed_cand(st: &Store, chan: &str, promote: bool) -> Res {
     }
     Ok(())
 }
-async fn ticks(st: &Store, ch: &str, t0: u64, it: &[Item<'_>], want: Stats) -> Res<String> {
-    let end = t0 + u64::try_from(it.len())? * 60_000;
-    let cfg = rf::PricingConfig::new(ch, 60, po::OPENAI_PRICING_URL)?;
+async fn ticks_cfg(
+    st: &Store,
+    cfg: &rf::PricingConfig,
+    t0: u64,
+    it: &[Item<'_>],
+    want: Stats,
+) -> Res<String> {
+    let end = t0 + u64::try_from(it.len())? * cfg.interval().as_millis();
     let own = |r: &Item<'_>| r.map(str::to_owned).map_err(str::to_owned);
     let queue = Mutex::new(it.iter().map(own).collect::<VecDeque<_>>());
     let (mut log, (ctrl, stop)) = (Vec::new(), stop_channel());
     let timer = FakeTimer(AtomicU64::new(t0), end, ctrl);
     let fetch = || ready(queue.lock().unwrap().pop_front().unwrap());
-    let r = rf::run_with(st.clone(), &cfg, fetch, &timer, &stop, &mut log).await?;
+    let r = rf::run_with(st.clone(), cfg, fetch, &timer, &stop, &mut log).await?;
     let got = (r.runs, r.written_runs, r.unchanged_runs, r.failed_runs);
     assert_eq!(got, want);
     Ok(String::from_utf8(log)?)
+}
+async fn ticks(st: &Store, ch: &str, t0: u64, it: &[Item<'_>], want: Stats) -> Res<String> {
+    let cfg = rf::PricingConfig::new(ch, 60, po::OPENAI_PRICING_URL)?;
+    ticks_cfg(st, &cfg, t0, it, want).await
 }
 async fn http_once(st: &str, body: &str) -> Res<(u16, tokio::task::JoinHandle<()>)> {
     let ln = TcpListener::bind("127.0.0.1:0").await?;
@@ -257,12 +299,19 @@ fn config_loading_validates_and_redacts() -> Res {
     assert!(fdb == ldb && def.channel().0 == rf::DEFAULT_CHANNEL && def.official_url() == url);
     let ms = rf::DEFAULT_INTERVAL_SECS * 1_000;
     assert!(def.interval().as_millis() == ms && format!("{def:?}") == "PricingConfig(..)");
+    assert_eq!(
+        def.pending_ttl().as_millis(),
+        rf::DEFAULT_PENDING_TTL_SECS * 1_000
+    );
+    let custom_ttl = FetchInterval::from_millis(120_000)?;
+    assert_eq!(def.with_pending_ttl(custom_ttl).pending_ttl(), custom_ttl);
     let plain = Tmp::new("plain", "[server]\nlisten = \"127.0.0.1:0\"\n");
-    let full_s = format!("[server]\nlisten = \"127.0.0.1:0\"\n{db}[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[channels]]\nchannel = \"qiniu\"\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[models]]\nid = \"gpt-4o\"\nmax_output_tokens = 4096\ninput_minor = 1\ncached_minor = 0\noutput_minor = 2\n[pricing]\nchannel = \"qiniu\"\ninterval_secs = 120\nofficial_url = \"{loc}\"\n");
+    let full_s = format!("[server]\nlisten = \"127.0.0.1:0\"\n{db}[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[channels]]\nchannel = \"qiniu\"\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[models]]\nid = \"gpt-4o\"\nmax_output_tokens = 4096\ninput_minor = 1\ncached_minor = 0\noutput_minor = 2\n[pricing]\nchannel = \"qiniu\"\ninterval_secs = 120\nofficial_url = \"{loc}\"\npending_ttl_secs = 300\n");
     let full = Tmp::new("full", &full_s);
     let (cfg, cur) = (Config::load(&full.0)?, rf::load_config(&full.0)?.1);
     let ok_f = cur.interval().as_millis() == 120_000 && cur.official_url() == loc;
     assert!(Config::load(&plain.0)?.pricing().is_none() && ok_f);
+    assert_eq!(cur.pending_ttl().as_millis(), 300_000);
     assert_eq!(format!("{:?}", cfg.pricing()), "Some(PricingConfig(..))");
     let bad = |chan, iv, raw| rf::PricingConfig::new(chan, iv, raw).unwrap_err();
     let bad_u = "ftp://a https:// https:///a https://?a=1 https://u:p@h/a https://h/\x7f";
@@ -282,6 +331,14 @@ fn config_loading_validates_and_redacts() -> Res {
     let bp = Tmp::new("bp", &bp_s);
     assert!(matches!(Config::load(&bp.0), Err(Ce::Parse { .. })));
     assert!(matches!(rf::load_config(&bp.0), Err(Ce::Parse { .. })));
+    for raw_ttl in ["0", "9223372036854775807"] {
+        let ttl_toml = format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\n{db}[pricing]\npending_ttl_secs = {raw_ttl}\n"
+        );
+        let ttl_cfg = Tmp::new("bt", &ttl_toml);
+        assert!(matches!(Config::load(&ttl_cfg.0), Err(Ce::Parse { .. })));
+        assert!(matches!(rf::load_config(&ttl_cfg.0), Err(Ce::Parse { .. })));
+    }
     let abs = std::env::temp_dir().join(format!("{}.toml", uid("none")));
     assert!(matches!(rm::load_database(&abs), Err(Ce::Read { .. })));
     Ok(())
@@ -348,6 +405,7 @@ async fn fetcher_offline_schedule_updates_qiniu_full_prices_and_logs() -> Res {
     assert_eq!(count_ev(&ev, "status", "promoted"), 3);
     assert_eq!(count_ev(&ev, "status", "queued"), 1);
     assert_eq!(count_ev(&ev, "event", "pricing_confirmation_pending"), 1);
+    assert_dedup_ev(&ev, "qiniu", "gpt-4o", 250_000, 190_000);
     assert_eq!(pending_list(&store).await?.len(), 1);
     let fail = ev.iter().filter(|e| e["event"] == "pricing_fetch_failed");
     let kinds: Vec<&str> = fail.map(|e| e["kind"].as_str().unwrap()).collect();
@@ -386,7 +444,7 @@ async fn fetcher_dedupes_pending_same_price_and_enqueues_on_price_change() -> Re
         count_ev(&ev_same, "event", "pricing_confirmation_pending"),
         1
     );
-    assert_eq!(count_ev(&ev_same, "event", "pricing_pending_deduped"), 0);
+    assert_dedup_ev(&ev_same, "qiniu", "gpt-4o", 130_000, 70_000);
     let queued = pending_list(&store).await?;
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].candidate_at, Some(UnixMillis(70_000)));
@@ -397,6 +455,7 @@ async fn fetcher_dedupes_pending_same_price_and_enqueues_on_price_change() -> Re
         0
     );
     assert_eq!(count_ev(&ev_exact, "event", "pricing_price_updated"), 0);
+    assert_dedup_ev(&ev_exact, "qiniu", "gpt-4o", 70_000, 70_000);
     assert_eq!(pending_list(&store).await?.len(), 1);
     let change_seq = [
         Ok(spike_b.as_str()),
@@ -406,14 +465,21 @@ async fn fetcher_dedupes_pending_same_price_and_enqueues_on_price_change() -> Re
     ];
     let raw_chg = ticks(&store, "qiniu", 310_000, &change_seq, (4, 2, 2, 0)).await?;
     let ev_chg = logs(&raw_chg);
-    assert_eq!(count_ev(&ev_chg, "status", "queued"), 1);
-    assert_eq!(count_ev(&ev_chg, "event", "pricing_price_updated"), 1);
+    assert_eq!(count_ev(&ev_chg, "status", "queued"), 2);
+    assert_eq!(count_ev(&ev_chg, "event", "pricing_price_updated"), 2);
     assert_eq!(
         count_ev(&ev_chg, "event", "pricing_confirmation_pending"),
-        1
+        2
     );
-    assert_dedup_ev(&ev_chg, "qiniu", "gpt-4o", 430_000, 70_000);
-    assert_eq!(pending_list(&store).await?.len(), 2);
+    assert_dedup_evs(
+        &ev_chg,
+        "qiniu",
+        "gpt-4o",
+        &[(370_000, 310_000), (490_000, 430_000)],
+    );
+    let queued_chg = pending_list(&store).await?;
+    assert_eq!(queued_chg.len(), 3);
+    assert_eq!(queued_chg[2].candidate_at, Some(UnixMillis(430_000)));
     assert_eq!(snap(&store, "qiniu", "gpt-4o", 550_000).await?.selling, P4O);
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
@@ -425,25 +491,15 @@ async fn fetcher_pending_dedupe_respects_approval_channel_and_floor() -> Res {
     let one_base = format!("{HEAD}| gpt-4o | $2.50 | $10.00 | $1.25 |\n");
     let one_spike = format!("{HEAD}| gpt-4o | $11.00 | $44.00 | $1.25 |\n");
     let pv = |err| format!("{err:?}");
-    let mk_selling = |id: &str, chan: &str, at: u64| bm::SellingPriceVersion {
-        id: bm::SellingPriceVersionId(id.into()),
-        channel: ChannelId(chan.into()),
-        model: ModelId("gpt-4o".into()),
-        cost: P4O,
-        selling: P4O,
-        effective_at: UnixMillis(at),
-        official: bm::OfficialPriceVersionId("ov-seed".into()),
-        discount: bm::DiscountVersionId(pp::NO_DISCOUNT_VERSION_ID.into()),
-    };
     store
-        .insert_selling(mk_selling("sv-qiniu-0", "qiniu", 10_000))
+        .insert_selling(mk_selling("sv-qiniu-0", "qiniu", 10_000, P4O, "ov-seed"))
         .await
         .map_err(pv)?;
     let two_spike = [Ok(one_spike.as_str()), Ok(one_spike.as_str())];
     ticks(&store, "qiniu", 10_000, &two_spike, (2, 1, 1, 0)).await?;
     assert_eq!(pending_list(&store).await?.len(), 1);
     store
-        .insert_selling(mk_selling("sv-other-0", "other", 5_000))
+        .insert_selling(mk_selling("sv-other-0", "other", 5_000, P4O, "ov-seed"))
         .await
         .map_err(pv)?;
     seed_cand(&store, "other", false).await?;
@@ -574,8 +630,12 @@ async fn fetcher_resets_coefficient_and_logs_when_pending_deduped() -> Res {
     ticks(&store, "pd", 10_000, &init, (2, 2, 0, 0)).await?;
     assert_eq!(pending_list(&store).await?.len(), 1);
     put_coef(&store, "coef-pd-1", "pd", 8, 100_000).await?;
-    let two_a = [Ok(spike_a.as_str()), Ok(spike_a.as_str())];
-    let raw_same = ticks(&store, "pd", 130_000, &two_a, (2, 1, 1, 0)).await?;
+    let three_a = [
+        Ok(spike_a.as_str()),
+        Ok(spike_a.as_str()),
+        Ok(spike_a.as_str()),
+    ];
+    let raw_same = ticks(&store, "pd", 130_000, &three_a, (3, 1, 2, 0)).await?;
     let ev_same = logs(&raw_same);
     assert_reset_ev(&ev_same, "pd", 130_000, (8, 10));
     assert_dedup_ev(&ev_same, "pd", "gpt-4o", 130_000, 70_000);
@@ -586,26 +646,224 @@ async fn fetcher_resets_coefficient_and_logs_when_pending_deduped() -> Res {
     );
     assert_eq!(pending_list(&store).await?.len(), 1);
     assert_eq!(
-        coef_at(&store, "pd", 190_000).await?.coefficient,
+        coef_at(&store, "pd", 250_000).await?.coefficient,
         ratio(1, 1)
     );
-    ticks(&store, "pd", 250_000, &[Ok(&spike_b)], (1, 1, 0, 0)).await?;
+    ticks(&store, "pd", 310_000, &[Ok(&spike_b)], (1, 1, 0, 0)).await?;
     assert_eq!(pending_list(&store).await?.len(), 2);
-    put_coef(&store, "coef-pd-2", "pd", 12, 280_000).await?;
-    let raw_back = ticks(&store, "pd", 310_000, &[Ok(&spike_a)], (1, 1, 0, 0)).await?;
+    put_coef(&store, "coef-pd-2", "pd", 12, 340_000).await?;
+    let two_a = [Ok(spike_a.as_str()), Ok(spike_a.as_str())];
+    let raw_back = ticks(&store, "pd", 370_000, &two_a, (2, 1, 1, 0)).await?;
     let ev_back = logs(&raw_back);
-    assert_reset_ev(&ev_back, "pd", 310_000, (12, 10));
-    assert_dedup_ev(&ev_back, "pd", "gpt-4o", 310_000, 70_000);
-    assert_eq!(count_ev(&ev_back, "event", "pricing_price_updated"), 0);
+    assert_reset_ev(&ev_back, "pd", 370_000, (12, 10));
+    assert_eq!(count_ev(&ev_back, "status", "queued"), 1);
+    assert_eq!(count_ev(&ev_back, "event", "pricing_price_updated"), 1);
     assert_eq!(
         count_ev(&ev_back, "event", "pricing_confirmation_pending"),
-        0
+        1
     );
-    assert_eq!(pending_list(&store).await?.len(), 2);
+    assert_dedup_ev(&ev_back, "pd", "gpt-4o", 430_000, 370_000);
+    assert_eq!(pending_list(&store).await?.len(), 3);
     assert_eq!(
-        coef_at(&store, "pd", 320_000).await?.coefficient,
+        coef_at(&store, "pd", 440_000).await?.coefficient,
         ratio(1, 1)
     );
+    exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
+}
+#[tokio::test]
+async fn fetcher_requeues_after_drop_back_to_live_price_and_aba() -> Res {
+    let Some((base, sc, store, _)) = open_db("prc_fb").await? else {
+        return Ok(());
+    };
+    let one_base = format!("{HEAD}| gpt-4o | $2.50 | $10.00 | $1.25 |\n");
+    let one_a = format!("{HEAD}| gpt-4o | $11.00 | $44.00 | $1.25 |\n");
+    let one_b = format!("{HEAD}| gpt-4o | $15.00 | $60.00 | $1.25 |\n");
+    let drop_seq = [
+        Ok(one_base.as_str()),
+        Ok(one_a.as_str()),
+        Ok(one_base.as_str()),
+        Ok(one_a.as_str()),
+    ];
+    let raw_drop = ticks(&store, "fb", 10_000, &drop_seq, (4, 4, 0, 0)).await?;
+    let ev_drop = logs(&raw_drop);
+    assert_eq!(count_ev(&ev_drop, "status", "queued"), 2);
+    assert_eq!(
+        count_ev(&ev_drop, "event", "pricing_confirmation_pending"),
+        2
+    );
+    assert_eq!(count_ev(&ev_drop, "event", "pricing_pending_deduped"), 0);
+    let fb_rows = pending_for(&store, "fb").await?;
+    let fb_cats: Vec<_> = fb_rows.iter().map(|entry| entry.candidate_at).collect();
+    assert_eq!(
+        fb_cats,
+        [Some(UnixMillis(70_000)), Some(UnixMillis(190_000))]
+    );
+    assert_eq!(snap(&store, "fb", "gpt-4o", 200_000).await?.selling, P4O);
+    ticks(&store, "c1", 310_000, &[Ok(&one_base)], (1, 1, 0, 0)).await?;
+    ticks(&store, "c2", 320_000, &[Ok(&one_base)], (1, 1, 0, 0)).await?;
+    ticks(&store, "c1", 370_000, &[Ok(&one_a)], (1, 1, 0, 0)).await?;
+    ticks(&store, "c2", 380_000, &[Ok(&one_a)], (1, 1, 0, 0)).await?;
+    ticks(&store, "c1", 430_000, &[Ok(&one_base)], (1, 1, 0, 0)).await?;
+    ticks(&store, "c2", 440_000, &[Ok(&one_base)], (1, 0, 1, 0)).await?;
+    assert_eq!(
+        snap(&store, "c2", "gpt-4o", 450_000).await?.effective_at,
+        UnixMillis(320_000)
+    );
+    ticks(&store, "c1", 490_000, &[Ok(&one_a)], (1, 1, 0, 0)).await?;
+    let raw_c2 = ticks(&store, "c2", 500_000, &[Ok(&one_a)], (1, 1, 0, 0)).await?;
+    let ev_c2 = logs(&raw_c2);
+    assert_eq!(count_ev(&ev_c2, "status", "queued"), 1);
+    assert_eq!(count_ev(&ev_c2, "event", "pricing_confirmation_pending"), 1);
+    assert_eq!(count_ev(&ev_c2, "event", "pricing_pending_deduped"), 0);
+    let c2_rows = pending_for(&store, "c2").await?;
+    let c2_cats: Vec<_> = c2_rows.iter().map(|entry| entry.candidate_at).collect();
+    assert_eq!(
+        c2_cats,
+        [Some(UnixMillis(380_000)), Some(UnixMillis(500_000))]
+    );
+    let aba_seq = [
+        Ok(one_base.as_str()),
+        Ok(one_a.as_str()),
+        Ok(one_b.as_str()),
+        Ok(one_a.as_str()),
+    ];
+    let raw_aba = ticks(&store, "aba", 610_000, &aba_seq, (4, 4, 0, 0)).await?;
+    let ev_aba = logs(&raw_aba);
+    assert_eq!(count_ev(&ev_aba, "status", "queued"), 3);
+    assert_eq!(
+        count_ev(&ev_aba, "event", "pricing_confirmation_pending"),
+        3
+    );
+    assert_eq!(count_ev(&ev_aba, "event", "pricing_pending_deduped"), 0);
+    let hold_a = [Ok(one_a.as_str()), Ok(one_a.as_str()), Ok(one_a.as_str())];
+    let raw_hold = ticks(&store, "aba", 850_000, &hold_a, (3, 0, 3, 0)).await?;
+    assert_dedup_ev(&logs(&raw_hold), "aba", "gpt-4o", 850_000, 790_000);
+    let aba_rows = pending_for(&store, "aba").await?;
+    let aba_cats: Vec<_> = aba_rows.iter().map(|entry| entry.candidate_at).collect();
+    assert_eq!(
+        aba_cats,
+        [
+            Some(UnixMillis(670_000)),
+            Some(UnixMillis(730_000)),
+            Some(UnixMillis(790_000)),
+        ]
+    );
+    exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
+}
+#[tokio::test]
+async fn fetcher_logs_deduped_when_non_full_coef_and_aligned_selling_with_pending() -> Res {
+    let Some((base, sc, store, _)) = open_db("prc_ln").await? else {
+        return Ok(());
+    };
+    let one_base = format!("{HEAD}| gpt-4o | $2.50 | $10.00 | $1.25 |\n");
+    let one_a = format!("{HEAD}| gpt-4o | $11.00 | $44.00 | $1.25 |\n");
+    let pv = |err| format!("{err:?}");
+    let init = [Ok(one_base.as_str()), Ok(one_a.as_str())];
+    ticks(&store, "aln", 10_000, &init, (2, 2, 0, 0)).await?;
+    let sv_aln = mk_selling(
+        "sv-aln-manual",
+        "aln",
+        70_000,
+        P4O_SPIKE,
+        "openai:gpt-4o:70000",
+    );
+    store.insert_selling(sv_aln).await.map_err(pv)?;
+    put_coef(&store, "coef-aln-1", "aln", 8, 100_000).await?;
+    let two_a = [Ok(one_a.as_str()), Ok(one_a.as_str())];
+    let raw_aln = ticks(&store, "aln", 130_000, &two_a, (2, 1, 1, 0)).await?;
+    let ev_aln = logs(&raw_aln);
+    assert_reset_ev(&ev_aln, "aln", 130_000, (8, 10));
+    assert_dedup_ev(&ev_aln, "aln", "gpt-4o", 130_000, 70_000);
+    assert_eq!(count_ev(&ev_aln, "event", "pricing_price_updated"), 0);
+    assert_eq!(
+        count_ev(&ev_aln, "event", "pricing_confirmation_pending"),
+        0
+    );
+    assert_eq!(pending_for(&store, "aln").await?.len(), 1);
+    ticks(&store, "cfm", 310_000, &init, (2, 2, 0, 0)).await?;
+    let (cfm_ch, gpt4o) = (ChannelId("cfm".into()), ModelId("gpt-4o".into()));
+    store
+        .confirm_candidate(&cfm_ch, &gpt4o, UnixMillis(370_000), UnixMillis(370_000))
+        .await?;
+    put_coef(&store, "coef-cfm-1", "cfm", 8, 400_000).await?;
+    let raw_cfm = ticks(&store, "cfm", 430_000, &[Ok(&one_a)], (1, 1, 0, 0)).await?;
+    let ev_cfm = logs(&raw_cfm);
+    assert_reset_ev(&ev_cfm, "cfm", 430_000, (8, 10));
+    assert_eq!(count_ev(&ev_cfm, "event", "pricing_pending_deduped"), 0);
+    assert_eq!(count_ev(&ev_cfm, "event", "pricing_price_updated"), 0);
+    ticks(&store, "flr", 550_000, &init, (2, 2, 0, 0)).await?;
+    let sv_flr = mk_selling(
+        "sv-flr-rollback",
+        "flr",
+        640_000,
+        P4O,
+        "openai:gpt-4o:550000",
+    );
+    store.insert_selling(sv_flr).await.map_err(pv)?;
+    let raw_flr = ticks(&store, "flr", 670_000, &[Ok(&one_a)], (1, 1, 0, 0)).await?;
+    let ev_flr = logs(&raw_flr);
+    assert_eq!(count_ev(&ev_flr, "status", "queued"), 1);
+    assert_eq!(
+        count_ev(&ev_flr, "event", "pricing_confirmation_pending"),
+        1
+    );
+    assert_eq!(count_ev(&ev_flr, "event", "pricing_pending_deduped"), 0);
+    let flr_rows = pending_for(&store, "flr").await?;
+    let flr_cats: Vec<_> = flr_rows.iter().map(|entry| entry.candidate_at).collect();
+    assert_eq!(
+        flr_cats,
+        [Some(UnixMillis(610_000)), Some(UnixMillis(670_000))]
+    );
+    exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
+}
+#[tokio::test]
+async fn fetcher_expires_pending_after_ttl_and_suppresses_repeated_dedupe_logs() -> Res {
+    let Some((base, sc, store, _)) = open_db("prc_tl").await? else {
+        return Ok(());
+    };
+    let one_base = format!("{HEAD}| gpt-4o | $2.50 | $10.00 | $1.25 |\n");
+    let one_a = format!("{HEAD}| gpt-4o | $11.00 | $44.00 | $1.25 |\n");
+    let ttl = FetchInterval::from_millis(180_000)?;
+    let cfg = rf::PricingConfig::new("ttl", 60, po::OPENAI_PRICING_URL)?.with_pending_ttl(ttl);
+    let seq = [
+        Ok(one_base.as_str()),
+        Ok(one_a.as_str()),
+        Ok(one_a.as_str()),
+        Ok(one_a.as_str()),
+        Ok(one_a.as_str()),
+        Ok(one_a.as_str()),
+        Ok(one_a.as_str()),
+    ];
+    let raw = ticks_cfg(&store, &cfg, 10_000, &seq, (7, 3, 4, 0)).await?;
+    let ev = logs(&raw);
+    assert_eq!(count_ev(&ev, "status", "promoted"), 1);
+    assert_eq!(count_ev(&ev, "status", "queued"), 2);
+    assert_eq!(count_ev(&ev, "event", "pricing_confirmation_pending"), 2);
+    assert_dedup_evs(
+        &ev,
+        "ttl",
+        "gpt-4o",
+        &[(130_000, 70_000), (310_000, 250_000)],
+    );
+    let raw_late = ticks_cfg(&store, &cfg, 500_000, &[Ok(&one_a)], (1, 1, 0, 0)).await?;
+    let ev_late = logs(&raw_late);
+    assert_eq!(count_ev(&ev_late, "status", "queued"), 1);
+    assert_eq!(
+        count_ev(&ev_late, "event", "pricing_confirmation_pending"),
+        1
+    );
+    assert_eq!(count_ev(&ev_late, "event", "pricing_pending_deduped"), 0);
+    let rows = pending_for(&store, "ttl").await?;
+    let cats: Vec<_> = rows.iter().map(|entry| entry.candidate_at).collect();
+    assert_eq!(
+        cats,
+        [
+            Some(UnixMillis(70_000)),
+            Some(UnixMillis(250_000)),
+            Some(UnixMillis(500_000)),
+        ]
+    );
+    assert_eq!(snap(&store, "ttl", "gpt-4o", 550_000).await?.selling, P4O);
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
 #[tokio::test]
