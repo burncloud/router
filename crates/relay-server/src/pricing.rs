@@ -81,8 +81,21 @@ pub async fn from_pool(pool: sqlx::PgPool) -> Result<PostgresPrices, PricingConn
 ///
 /// 连不上数据库时返回 [`PricingConnectError::Connect`]。迁移失败时返回 [`PricingConnectError::Migrate`]。
 pub async fn connect(database_url: &str) -> Result<PostgresPrices, PricingConnectError> {
+    let (prices, _) = connect_with_pool(database_url).await?;
+    Ok(prices)
+}
+
+/// 连接 `database_url`，执行 pricing 迁移，返回 [`PostgresPrices`] 及同一连接池克隆（供待确认新价管理接口共用）。
+///
+/// # Errors
+///
+/// 连不上数据库时返回 [`PricingConnectError::Connect`]。迁移失败时返回 [`PricingConnectError::Migrate`]。
+pub async fn connect_with_pool(
+    database_url: &str,
+) -> Result<(PostgresPrices, sqlx::PgPool), PricingConnectError> {
     let pool = sqlx::PgPool::connect(database_url)
         .await
         .map_err(PricingConnectError::Connect)?;
-    from_pool(pool).await
+    let prices = from_pool(pool.clone()).await?;
+    Ok((prices, pool))
 }

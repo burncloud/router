@@ -622,10 +622,15 @@ async fn check_issue_and_auth(
         .await
         .map_err(|err| format!("{err:?}"))?;
     assert_eq!(after.minor_units, 500_000_000);
-    let (holds_status, _, _) = client
-        .send(LIST_HOLDS.path, Some(&client.auth), "{}")
-        .await?;
-    assert_eq!(holds_status, 404);
+    for path in [
+        LIST_HOLDS.path,
+        LIST_PRICE_REVIEWS.path,
+        CONFIRM_PRICE_REVIEW.path,
+        REJECT_PRICE_REVIEW.path,
+    ] {
+        let (status, _, _) = client.send(path, Some(&client.auth), "{}").await?;
+        assert_eq!(status, 404, "{path}");
+    }
     Ok(())
 }
 
