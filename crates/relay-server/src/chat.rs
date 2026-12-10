@@ -1,4 +1,4 @@
-//! `OpenAI` `POST /v1/chat/completions` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
+//! `OpenAI` `POST /v1/chat/completions` 与 `GET /v1/models` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
 use std::borrow::Cow;
 use std::future::{ready, Future};
@@ -20,7 +20,11 @@ use axum::body::{Body, Bytes};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::{extract::State, routing::post, Router};
+use axum::{
+    extract::State,
+    routing::{get, post},
+    Router,
+};
 use billing_postgres::PostgresWallet;
 use identity_postgres::PostgresKeys;
 use kernel::model::{
@@ -46,6 +50,8 @@ use crate::{admin, billing::SystemClock, identity::KeyService, ModelConfig};
 
 /// `OpenAI` chat completions 接口路径。
 pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
+/// `OpenAI` 模型列表接口路径。
+pub const MODELS_PATH: &str = "/v1/models";
 const IDEM: &str = "idempotency-key";
 /// 不施加本地限流且忽略网关事件回调的最小实现。
 #[derive(Debug, Clone, Copy, Default)]
@@ -468,7 +474,69 @@ where
 {
     Router::new()
         .route(CHAT_COMPLETIONS_PATH, post(completions::<C, S>))
+        .route(MODELS_PATH, get(models::<C, S>))
         .with_state(Arc::new((routes, gateway)))
+}
+fn bearer_key(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|v| admin::bearer(v.as_bytes()))
+        .and_then(|t| std::str::from_utf8(t).ok())
+}
+#[derive(Serialize)]
+struct ModelListResponse {
+    object: &'static str,
+    data: Vec<ModelEntry>,
+}
+#[derive(Serialize)]
+struct ModelEntry {
+    id: String,
+    object: &'static str,
+    created: u64,
+    owned_by: &'static str,
+}
+async fn models<C, S>(
+    State(state): State<Arc<(Routes<C>, RelayGateway<S>)>>,
+    headers: HeaderMap,
+) -> Response
+where
+    C: supply::ports::Catalog + Send + Sync + 'static,
+    S: Services<Adapter = OpenAiChat>,
+{
+    let Some(key) = bearer_key(&headers) else {
+        return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated", None);
+    };
+    let (routes, gateway) = &*state;
+    match gateway.services().keys().authenticate(key).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated", None),
+        Err(_) => {
+            return err_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "identity_unavailable",
+                None,
+            )
+        }
+    }
+    let Ok(items) = routes.list_listed_models().await else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable", None);
+    };
+    let payload = ModelListResponse {
+        object: "list",
+        data: items
+            .into_iter()
+            .map(|item| ModelEntry {
+                id: item.id.0,
+                object: "model",
+                created: item.created,
+                owned_by: "burncloud",
+            })
+            .collect(),
+    };
+    match serde_json::to_string(&payload) {
+        Ok(body) => (StatusCode::OK, [(CONTENT_TYPE, "application/json")], body).into_response(),
+        Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", None),
+    }
 }
 fn request_model(body: &[u8]) -> Option<ModelId> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -492,11 +560,7 @@ where
     C: supply::ports::Catalog + Send + Sync + 'static,
     S: Services<Adapter = OpenAiChat>,
 {
-    let Some(key) = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| admin::bearer(v.as_bytes()))
-        .and_then(|t| std::str::from_utf8(t).ok())
-    else {
+    let Some(key) = bearer_key(&headers) else {
         return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated", None);
     };
     let Ok(idem) = idempotency_header(&headers) else {
@@ -1120,5 +1184,17 @@ mod tests {
                 Some("gateway_meter_failed")
             ]
         );
+    }
+    #[test]
+    fn bearer_key_extracts_valid_bearer_token() {
+        use axum::http::header::AUTHORIZATION;
+        let mut h = HeaderMap::new();
+        assert_eq!(super::bearer_key(&h), None);
+        h.insert(AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        assert_eq!(super::bearer_key(&h), None);
+        h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer "));
+        assert_eq!(super::bearer_key(&h), None);
+        h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-demo-1"));
+        assert_eq!(super::bearer_key(&h), Some("sk-demo-1"));
     }
 }

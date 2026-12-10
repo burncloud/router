@@ -60,8 +60,10 @@ async fn listen(config: Config) -> Result<(), MainError> {
             .await
             .map_err(ie)?;
         let ks = Arc::new(ks);
-        let (cat, list) = catalog::connect_pair(db.url()).await.map_err(ie)?;
-        let rt = catalog::Routes::new(cat);
+        let (cat, list, cat_pool) = catalog::connect_pair_with_pool(db.url())
+            .await
+            .map_err(ie)?;
+        let rt = catalog::Routes::new(cat).with_models_pool(cat_pool);
         let pr = pricing::connect(db.url()).await.map_err(ie)?;
         let lim = config.models().iter().map(ModelConfig::limit);
         let default_up = UpstreamConfig::default();
