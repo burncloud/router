@@ -643,11 +643,12 @@ fn get_req(path: &str, authorization: Option<&str>) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: h\r\n{header}Connection: close\r\n\r\n")
 }
 async fn assert_price_reviews_unmounted(addr: SocketAddr, adm: &str) {
-    use relay_admin::{BALANCE, LEDGER};
+    use relay_admin::{BALANCE, LEDGER, UPSERT_CATALOG};
     use relay_admin::{CONFIRM_PRICE_REVIEW, LIST_PRICE_REVIEWS, REJECT_PRICE_REVIEW};
     for path in [
         BALANCE.path,
         LEDGER.path,
+        UPSERT_CATALOG.path,
         LIST_PRICE_REVIEWS.path,
         CONFIRM_PRICE_REVIEW.path,
         REJECT_PRICE_REVIEW.path,
@@ -1080,11 +1081,7 @@ async fn verify_mounted_admin_models_and_chat(
         let r = exchange(addr, &post_json_req(p, Some(&adm), "{}")).await;
         assert!(r.starts_with("HTTP/1.1 400"), "{p}: {r}");
     }
-    let cat_sql = format!(
-        "INSERT INTO {sb}.catalog (model, channel, status, max_output_tokens, updated_at) \
-         VALUES ('gpt-4o-mini', 'ch-openai', 'listed', 4096, 1700000000000)"
-    );
-    sqlx::query(AssertSqlSafe(cat_sql)).execute(&mut *c).await?;
+    verify_mounted_catalog_upsert(addr, &adm, &cust).await?;
     let pr_sql = format!(
         "INSERT INTO {sb}.selling_price_versions (id, channel, model, input_currency, \
          input_minor, cached_input_currency, cached_input_minor, output_currency, \
@@ -1112,6 +1109,54 @@ async fn verify_mounted_admin_models_and_chat(
     );
     verify_mounted_billing_queries(addr, &adm, &cust).await?;
     verify_mounted_price_reviews(addr, &adm, &cust, sb, c).await?;
+    Ok(())
+}
+#[cfg(unix)]
+async fn verify_mounted_catalog_upsert(
+    addr: SocketAddr,
+    adm: &str,
+    cust: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use relay_admin::{CatalogStatusWire as S, UpsertCatalogResponse, UPSERT_CATALOG};
+    use relay_server::chat::MODELS_PATH;
+    for bad in [None, Some("Bearer wrong"), Some(cust)] {
+        assert_unauthorized(addr, UPSERT_CATALOG.path, bad).await;
+    }
+    for body in [
+        "{}",
+        r#"{"model":"","channel":"ch-openai","status":"listed","max_output_tokens":4096}"#,
+        r#"{"model":"m","channel":"ch-openai","status":"listed","max_output_tokens":0}"#,
+    ] {
+        let r = exchange(addr, &post_json_req(UPSERT_CATALOG.path, Some(adm), body)).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{body}: {r}");
+    }
+    let up = r#"{"model":"gpt-4o-mini","channel":"ch-openai","status":"listed","max_output_tokens":4096}"#;
+    let resp: UpsertCatalogResponse = post_json_ok(addr, UPSERT_CATALOG.path, adm, up).await?;
+    assert_eq!(
+        (
+            resp.model.as_str(),
+            resp.channel.as_str(),
+            resp.status,
+            resp.max_output_tokens
+        ),
+        ("gpt-4o-mini", "ch-openai", S::Listed, 4096)
+    );
+    assert!(resp.updated_at > 0);
+    let tmp_on = r#"{"model":"temp-delist","channel":"ch-openai","status":"listed","max_output_tokens":1024}"#;
+    let _: UpsertCatalogResponse = post_json_ok(addr, UPSERT_CATALOG.path, adm, tmp_on).await?;
+    let m1 = exchange(addr, &get_req(MODELS_PATH, Some(cust))).await;
+    assert!(
+        m1.starts_with("HTTP/1.1 200") && m1.contains("temp-delist"),
+        "{m1}"
+    );
+    let tmp_off = r#"{"model":"temp-delist","channel":"ch-openai","status":"delisted","max_output_tokens":1024}"#;
+    let del: UpsertCatalogResponse = post_json_ok(addr, UPSERT_CATALOG.path, adm, tmp_off).await?;
+    assert_eq!(del.status, S::Delisted);
+    let m2 = exchange(addr, &get_req(MODELS_PATH, Some(cust))).await;
+    assert!(
+        m2.starts_with("HTTP/1.1 200") && !m2.contains("temp-delist"),
+        "{m2}"
+    );
     Ok(())
 }
 #[cfg(unix)]

@@ -103,6 +103,11 @@ mod paths {
         method: "POST",
         path: "/admin/v1/price-reviews/reject",
     };
+    /// `POST /admin/v1/catalog`。写入模型目录（上架或下架，存在则覆盖）。
+    pub const UPSERT_CATALOG: Route = Route {
+        method: "POST",
+        path: "/admin/v1/catalog",
+    };
 }
 /// `POST /admin/v1/balances`。运营代查余额。
 pub use paths::BALANCE;
@@ -136,6 +141,8 @@ pub use paths::REVOKE_KEY;
 pub use paths::SETTLE_HOLD;
 /// `POST /admin/v1/upstream-checks`。启动与上游账单逐笔核对的一次运行。
 pub use paths::START_UPSTREAM_CHECK;
+/// `POST /admin/v1/catalog`。写入模型目录（上架或下架，存在则覆盖）。
+pub use paths::UPSERT_CATALOG;
 /// `POST /admin/v1/usage`。运营代查用量合计。
 pub use paths::USAGE;
 /// 线上币种，只有 `Currency` 的 `USD` 与 `CNY`。实现不接受时对应 `FundingRejection::UnsupportedCurrency`。
@@ -423,6 +430,43 @@ pub struct IssueKeyResponse {
     pub plaintext: Plaintext,
     /// 用于界面展示的密钥前缀。
     pub prefix: String,
+}
+/// 目录中模型的上架状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogStatusWire {
+    /// 已上架，可供路由与 `/v1/models` 返回。
+    Listed,
+    /// 已下架，不参与路由与 `/v1/models`。
+    Delisted,
+}
+/// 写入模型目录项（上架或下架）的请求，按 `model` 原文插入或覆盖。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertCatalogRequest {
+    /// 模型标识原文。
+    pub model: String,
+    /// 目标渠道标识原文。
+    pub channel: String,
+    /// 目标上架状态（`listed` 或 `delisted`）。
+    pub status: CatalogStatusWire,
+    /// 最大输出 token 数（必须大于 0）。
+    pub max_output_tokens: u64,
+}
+/// 写入模型目录项后的响应，回显目录记录与服务端时间戳（Unix 毫秒）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertCatalogResponse {
+    /// 模型标识原文。
+    pub model: String,
+    /// 目标渠道标识原文。
+    pub channel: String,
+    /// 写入后的上架状态。
+    pub status: CatalogStatusWire,
+    /// 写入后的最大输出 token 数。
+    pub max_output_tokens: u64,
+    /// 服务端写入时的 Unix 毫秒时间戳。
+    pub updated_at: u64,
 }
 mod ops;
 mod review;

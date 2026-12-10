@@ -4,9 +4,8 @@
 
 ## 当前已知限制
 
-当前单机编排与说明尚未跑通端到端闭环，`main` 存在以下限制（`relay-http` 现已通过 `rustls` 支持 `https://` 与 `http://` 上游）：
+当前单机编排与说明尚未完成实机验证，`main` 存在以下限制（`relay-http` 现已通过 `rustls` 支持 `https://` 与 `http://` 上游，目录上架与余额/账本核对均已接入 `relay-cli`）：
 
-- **`catalog` 无管理写入接口**：模型目录表 `catalog` 迁移后为空，上架模型仍需手工用 `psql` 写入（余额与账本核对现已可通过 `relay-cli` 的 `balance` 与 `ledger` 子命令完成）。
 - **尚未在 Docker 环境实测**：编写本说明的本机未安装 Docker，`docker compose config` 与实际容器拉起尚未在本机验证。
 
 ## 1. 前置条件
@@ -112,12 +111,16 @@ cargo build --locked --release -p relay-cli
 
 配置可连通的 `https://` 或 `http://` 上游后，完整调用还需满足：
 
-1. 在 `catalog` 表手工上架目标模型（并与 `relay-pricing` 写入的 `selling_price_versions` 渠道及模型名一致）：
+1. 通过 `relay-cli` 上架目标模型（并与 `relay-pricing` 写入的 `selling_price_versions` 渠道及模型名一致；下架同一模型时可将 `listed` 改为 `delisted`，同样支持在宿主机直接用 `--url http://127.0.0.1:8080 --token-file docker/admin.token` 调用）：
 
 ```bash
-set -a && . ./.env && set +a
-docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
-  "INSERT INTO catalog (model, channel, status, max_output_tokens, updated_at) VALUES ('gpt-4o-mini', 'qiniu', 'listed', 16384, (extract(epoch from now())*1000)::bigint) ON CONFLICT (model) DO UPDATE SET channel=EXCLUDED.channel, status=EXCLUDED.status, max_output_tokens=EXCLUDED.max_output_tokens, updated_at=EXCLUDED.updated_at;"
+export RELAY_ADMIN_TOKEN="$(tr -d '\r\n' < docker/admin.token)"
+
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 upsert-catalog gpt-4o-mini qiniu listed 16384
+
+unset RELAY_ADMIN_TOKEN
 ```
 
 2. 用 `issue-key` 返回的明文 key 调用 `POST /v1/chat/completions`：
