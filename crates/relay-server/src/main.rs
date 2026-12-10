@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
-use relay_server::chat::{ChatServices, NoLimitReport};
-use relay_server::{billing, catalog, identity, pricing, ModelConfig};
+use relay_server::chat::{ChatServices, JsonReport, NoLimitReport};
+use relay_server::{billing, catalog, identity, pricing, ModelConfig, UpstreamConfig};
 use relay_server::{Bound, Config, ConfigError, ServeError};
 use tokio::runtime::Builder;
 #[cfg(unix)]
@@ -53,7 +53,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
     let mut interrupt = signal(SignalKind::interrupt()).map_err(MainError::Signal)?;
     #[cfg(windows)]
     let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
-    let chat = if let Some((db, up)) = config.database().zip(config.upstream()) {
+    let chat = if let Some(db) = config.database() {
         let wl = Arc::new(billing::connect(db.url()).await.map_err(ie)?);
         let w2 = Arc::clone(&wl);
         let (ks, ct) = identity::connect_with_customers(db.identity_url(), w2)
@@ -64,11 +64,13 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let rt = catalog::Routes::new(cat);
         let pr = pricing::connect(db.url()).await.map_err(ie)?;
         let lim = config.models().iter().map(ModelConfig::limit);
+        let default_up = UpstreamConfig::default();
+        let up = config.upstream().unwrap_or(&default_up);
         let (ad, uc) = (
             OpenAiChat::new(lim).map_err(ie)?,
             up.channels_client(config.channels()).map_err(ie)?,
         );
-        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport)
+        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, JsonReport::stderr())
             .with_listings(list)
             .with_customer_types(ct);
         Some((rt, RelayGateway::new(svc)))

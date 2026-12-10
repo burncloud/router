@@ -239,6 +239,7 @@ async fn check_channel_wiring(
     );
     let bare_routes = bare.list_routes(&ModelId(MODEL.into())).await;
     assert!(bare_routes.is_err());
+    assert!(bare.resolve_routes(&ModelId(MODEL.into())).await.is_err());
     let bare_customer = bare.customer_type(alice).await;
     assert!(bare_customer.is_err());
     let ch_svc = ChatServices::new(
@@ -257,14 +258,71 @@ async fn check_channel_wiring(
     let routes = ch_svc.list_routes(&ModelId(MODEL.into())).await?;
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].channel, ChannelId("ch-openai".into()));
+    assert_eq!(
+        ch_svc.resolve_routes(&ModelId(MODEL.into())).await?,
+        Some(routes)
+    );
     assert!(ch_svc
         .list_routes(&ModelId("qwen-old".into()))
         .await
         .is_err());
+    assert_eq!(
+        ch_svc.resolve_routes(&ModelId("qwen-old".into())).await?,
+        None
+    );
+    assert_eq!(
+        ch_svc.model_not_found_error(),
+        Some(relay_openai::PrepareError::ModelNotFound)
+    );
     assert_eq!(ch_svc.customer_type(alice).await?, CustomerType::Stable);
     Ok(())
 }
 
+struct AllowCat;
+impl supply::ports::Catalog for AllowCat {
+    type Error = std::convert::Infallible;
+    fn lookup(
+        &self,
+        m: &ModelId,
+    ) -> impl std::future::Future<
+        Output = Result<supply::model::ModelRoute, supply::errors::CatalogError<Self::Error>>,
+    > + Send {
+        std::future::ready(Ok(supply::model::ModelRoute {
+            model: m.clone(),
+            channel: ChannelId("ch-openai".into()),
+            upstream_model: m.clone(),
+        }))
+    }
+}
+async fn check_listings_race<S: relay_gateway::Services<Adapter = relay_openai::OpenAiChat>>(
+    gw: relay_gateway::RelayGateway<S>,
+    bp: &PgPool,
+    auth: &str,
+) -> Res {
+    let rb = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let raddr = rb.local_addr();
+    let (rtx, rrx) = oneshot::channel::<()>();
+    let rsrv = tokio::spawn(
+        rb.serve_chat(None, catalog::Routes::new(AllowCat), gw, async move {
+            drop(rrx.await);
+        }),
+    );
+    let del = r#"{"model":"qwen-old","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#;
+    err_eq(
+        raddr,
+        auth,
+        del,
+        404,
+        "invalid_request_error",
+        "model_not_found",
+    )
+    .await?;
+    bp.close().await;
+    err_eq(raddr, auth, del, 503, "server_error", "prices_unavailable").await?;
+    let _ = rtx.send(());
+    timeout(LIM, rsrv).await???;
+    Ok(())
+}
 #[tokio::test]
 async fn chat_completions_end_to_end_with_real_postgres() -> Res {
     let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
@@ -298,8 +356,11 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let hits = Arc::new(AtomicUsize::new(0));
         let ((g1t, g1r), (g2t, g2r), (dt, dr)) = (oneshot::channel(), oneshot::channel(), oneshot::channel());
         let up_t = tokio::spawn(run_upstream(ln, Arc::clone(&hits), (g1r, g2r), dt));
-        let mc = [ModelConfig { id: MODEL.into(), max_output_tokens: 4096, input_minor: 2, cached_minor: 1, output_minor: 10 }];
-        let ad = relay_openai::OpenAiChat::new([mc[0].limit()])?;
+        let mc = [
+            ModelConfig { id: MODEL.into(), max_output_tokens: 4096, input_minor: 2, cached_minor: 1, output_minor: 10 },
+            ModelConfig { id: "qwen-old".into(), max_output_tokens: 4096, input_minor: 2, cached_minor: 1, output_minor: 10 },
+        ];
+        let ad = relay_openai::OpenAiChat::new(mc.iter().map(ModelConfig::limit))?;
         let endpoint = ChannelEndpoint::new(up_url.clone(), UpstreamKey::new(UP_KEY)?);
         let up = HttpUpstream::from_channels(
             [(ChannelId("ch-openai".into()), endpoint)],
@@ -317,6 +378,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let addr = bound.local_addr();
         let (stx, srx) = oneshot::channel::<()>();
         let gw = relay_gateway::RelayGateway::new(svc);
+        let gw_race = gw.clone();
         let srv = tokio::spawn(bound.serve_chat(None, catalog::Routes::new(cat), gw, async move { drop(srx.await); }));
         let ns = format!(r#"{{"model":"{MODEL}","max_tokens":100,"messages":[{{"role":"user","content":"hi"}}]}}"#);
         let sr = format!(r#"{{"model":"{MODEL}","stream":true,"max_tokens":100,"messages":[{{"role":"user","content":"hi"}}]}}"#);
@@ -349,7 +411,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         timeout(LIM, dr).await??;
         settled_bal(&bp, &wallet, 3, 10_000 - COST * 3).await?;
         assert_eq!(hits.load(Ordering::SeqCst), 3);
-        bp.close().await;
+        check_listings_race(gw_race, &bp, &auth).await?;
         err_eq(addr, &auth, &ns, 503, "server_error", "catalog_unavailable").await?;
         let _ = stx.send(());
         timeout(LIM, srv).await???;
