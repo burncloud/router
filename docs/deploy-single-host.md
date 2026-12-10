@@ -6,7 +6,6 @@
 
 当前单机编排与说明尚未跑通端到端闭环，`main` 存在以下限制：
 
-- **`relay-server` 未挂载 `/admin/v1/*`**：二进制当前仅暴露 `GET /healthz` 与 `POST /v1/chat/completions`，下文 `relay-cli` 的开户、充值、发 key 命令会返回 `HTTP 404`（待后续单独代码任务接入 `admin::routes`）。
 - **`relay-http` 仅接受 `http://` 上游**：`[upstream].url` 与 `[[channels]].url` 填写 `https://` 会在启动加载配置时直接报错，当前无法直连真实 HTTPS 上游。
 - **Docker 镜像不含 `relay-cli`**：根 `Dockerfile` 仅构建 `relay-server`、`relay-migrate`、`relay-pricing`；运行 `relay-cli` 需在宿主机用 Rust 工具链单独编译。
 - **`catalog` 与账务查询无管理接口**：模型目录表 `catalog` 迁移后为空，需手工用 `psql` 写入；核对扣费同样需用 `psql` 查账。
@@ -102,11 +101,9 @@ cargo build --locked --release -p relay-cli
   issue-key alice
 ```
 
-> **现状提示**：如顶部“当前已知限制”所述，当前 `main` 的 `relay-server` 未挂载 `/admin/v1/*`，上述三条命令会返回 `server returned HTTP 404`。
-
 ## 5. 上架模型、调用 `/v1` 接口与核对扣费
 
-待后续任务补齐 `/admin/v1/*` 挂载并配置可连通的 `http://` 上游后，完整调用还需满足：
+配置可连通的 `http://` 上游后，完整调用还需满足：
 
 1. 在 `catalog` 表手工上架目标模型（并与 `relay-pricing` 写入的 `selling_price_versions` 渠道及模型名一致）：
 

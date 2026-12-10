@@ -500,6 +500,37 @@ impl Bound {
             .await
             .map_err(ServeError::Serve)
     }
+    /// 在同一端口同时注册 `/healthz`、`GET /v1/models`、`POST /v1/chat/completions`（经 [`catalog::Routes`] 与 [`RelayGateway`]）
+    /// 和运营管理接口（经 [`AdminServices`]，含 `/admin/v1/{accounts,credits,keys}` 以及装配钱包时的 `/admin/v1/holds{,/settle,/release}`）；
+    /// `/admin` 和 `/admin/` 下的请求要带 `Authorization: Bearer <运营凭证>`，否则 401。
+    ///
+    /// # Errors
+    /// `axum::serve` 失败时返回 `ServeError::Serve`。
+    pub async fn serve_chat_with_admin<C, S, AF, AK, F>(
+        self,
+        admin: Option<AdminCredential>,
+        routes: catalog::Routes<C>,
+        gateway: RelayGateway<S>,
+        admin_services: AdminServices<AF, AK>,
+        shutdown: F,
+    ) -> Result<(), ServeError>
+    where
+        C: Catalog + Send + Sync + 'static,
+        S: Services<Adapter = OpenAiChat>,
+        AF: Funding + Send + Sync + 'static,
+        AK: KeyLifecycle + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let guard = from_fn_with_state(Arc::new(admin), admin::guard);
+        let app = chat::routes(routes, gateway)
+            .merge(admin::routes(admin_services))
+            .route("/healthz", get(healthz))
+            .layer(guard);
+        axum::serve(self.listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .map_err(ServeError::Serve)
+    }
 }
 /// 绑定监听端口或运行 HTTP 服务时的错误。
 #[derive(Debug, thiserror::Error)]
