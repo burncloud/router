@@ -1032,10 +1032,29 @@ async fn run_dockerfile_healthcheck(proc_root: &std::path::Path, port: u16) -> R
         .strip_prefix("CMD ")
         .ok_or("HEALTHCHECK must use CMD")?;
     let proc_s = proc_root.to_str().ok_or("non-utf8 proc dir")?;
+    let safe_path = proc_s.starts_with('/')
+        && !proc_s.ends_with('/')
+        && proc_s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'));
+    assert!(safe_path, "unsafe fake proc path: {proc_s}");
+    let (glob, strip, old_url) = (
+        "/proc/[0-9]*",
+        "${p#/proc/}",
+        "http://127.0.0.1:8080/healthz",
+    );
+    assert_eq!(raw.matches(glob).count(), 1, "expected one {glob}");
+    assert_eq!(raw.matches(strip).count(), 1, "expected one {strip}");
+    assert_eq!(raw.matches(old_url).count(), 1, "expected one {old_url}");
     let url = format!("http://127.0.0.1:{port}/healthz");
     let script = raw
-        .replace("/proc", proc_s)
-        .replace("http://127.0.0.1:8080/healthz", &url);
+        .replacen(glob, &format!("{proc_s}/[0-9]*"), 1)
+        .replacen(strip, &format!("${{p#{proc_s}/}}"), 1)
+        .replacen(old_url, &url, 1);
+    assert!(
+        !script.contains("/proc"),
+        "unexpected /proc remaining in healthcheck: {script}"
+    );
     let status =
         tokio::task::spawn_blocking(move || Command::new("sh").args(["-c", &script]).status())
             .await??;
