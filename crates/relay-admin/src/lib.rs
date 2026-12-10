@@ -16,91 +16,111 @@ pub struct Route {
     /// HTTP 路径模板。
     pub path: &'static str,
 }
+mod paths {
+    use super::Route;
+    pub const OPEN_ACCOUNT: Route = Route {
+        method: "POST",
+        path: "/admin/v1/accounts",
+    };
+    pub const CREDIT: Route = Route {
+        method: "POST",
+        path: "/admin/v1/credits",
+    };
+    pub const ISSUE_KEY: Route = Route {
+        method: "POST",
+        path: "/admin/v1/keys",
+    };
+    pub const REVOKE_KEY: Route = Route {
+        method: "POST",
+        path: "/admin/v1/keys/revoke",
+    };
+    pub const DISABLE_KEY: Route = Route {
+        method: "POST",
+        path: "/admin/v1/keys/disable",
+    };
+    pub const BALANCE: Route = Route {
+        method: "POST",
+        path: "/admin/v1/balances",
+    };
+    pub const USAGE: Route = Route {
+        method: "POST",
+        path: "/admin/v1/usage",
+    };
+    pub const LIST_HOLDS: Route = Route {
+        method: "POST",
+        path: "/admin/v1/holds",
+    };
+    pub const SETTLE_HOLD: Route = Route {
+        method: "POST",
+        path: "/admin/v1/holds/settle",
+    };
+    pub const RELEASE_HOLD: Route = Route {
+        method: "POST",
+        path: "/admin/v1/holds/release",
+    };
+    pub const LEDGER: Route = Route {
+        method: "POST",
+        path: "/admin/v1/ledger",
+    };
+    pub const EXPORT_LEDGER: Route = Route {
+        method: "POST",
+        path: "/admin/v1/ledger/export",
+    };
+    pub const START_UPSTREAM_CHECK: Route = Route {
+        method: "POST",
+        path: "/admin/v1/upstream-checks",
+    };
+    pub const LOOKUP_UPSTREAM_CHECK: Route = Route {
+        method: "POST",
+        path: "/admin/v1/upstream-checks/lookup",
+    };
+    pub const LIST_PRICE_REVIEWS: Route = Route {
+        method: "POST",
+        path: "/admin/v1/price-reviews",
+    };
+    pub const CONFIRM_PRICE_REVIEW: Route = Route {
+        method: "POST",
+        path: "/admin/v1/price-reviews/confirm",
+    };
+    pub const REJECT_PRICE_REVIEW: Route = Route {
+        method: "POST",
+        path: "/admin/v1/price-reviews/reject",
+    };
+}
 /// `POST /admin/v1/balances`。运营代查余额。
-pub const BALANCE: Route = Route {
-    method: "POST",
-    path: "/admin/v1/balances",
-};
+pub use paths::BALANCE;
 /// `POST /admin/v1/price-reviews/confirm`。确认一条待确认新价。
-pub const CONFIRM_PRICE_REVIEW: Route = Route {
-    method: "POST",
-    path: "/admin/v1/price-reviews/confirm",
-};
+pub use paths::CONFIRM_PRICE_REVIEW;
 /// `POST /admin/v1/credits`。按 `CreditId` 入账。
-pub const CREDIT: Route = Route {
-    method: "POST",
-    path: "/admin/v1/credits",
-};
+pub use paths::CREDIT;
 /// `POST /admin/v1/keys/disable`。按 `KeyId` 禁用。没有 enable，也不另分已吊销和已禁用。
-pub const DISABLE_KEY: Route = Route {
-    method: "POST",
-    path: "/admin/v1/keys/disable",
-};
+pub use paths::DISABLE_KEY;
 /// `POST /admin/v1/ledger/export`。导出同一批账本行，目前只支持 JSON。
-pub const EXPORT_LEDGER: Route = Route {
-    method: "POST",
-    path: "/admin/v1/ledger/export",
-};
+pub use paths::EXPORT_LEDGER;
 /// `POST /admin/v1/keys`。发 key，明文只在响应里出现一次。
-pub const ISSUE_KEY: Route = Route {
-    method: "POST",
-    path: "/admin/v1/keys",
-};
+pub use paths::ISSUE_KEY;
 /// `POST /admin/v1/ledger`。按账户和时间范围查账单。
-pub const LEDGER: Route = Route {
-    method: "POST",
-    path: "/admin/v1/ledger",
-};
+pub use paths::LEDGER;
 /// `POST /admin/v1/holds`。列出挂起冻结，不带截止时间。
-pub const LIST_HOLDS: Route = Route {
-    method: "POST",
-    path: "/admin/v1/holds",
-};
+pub use paths::LIST_HOLDS;
 /// `POST /admin/v1/price-reviews`。列出待确认新价。
-pub const LIST_PRICE_REVIEWS: Route = Route {
-    method: "POST",
-    path: "/admin/v1/price-reviews",
-};
+pub use paths::LIST_PRICE_REVIEWS;
 /// `POST /admin/v1/upstream-checks/lookup`。按运行标识查询核对结果。
-pub const LOOKUP_UPSTREAM_CHECK: Route = Route {
-    method: "POST",
-    path: "/admin/v1/upstream-checks/lookup",
-};
+pub use paths::LOOKUP_UPSTREAM_CHECK;
 /// `POST /admin/v1/accounts`。按账户和币种开户。
-pub const OPEN_ACCOUNT: Route = Route {
-    method: "POST",
-    path: "/admin/v1/accounts",
-};
+pub use paths::OPEN_ACCOUNT;
 /// `POST /admin/v1/price-reviews/reject`。驳回一条待确认新价。
-pub const REJECT_PRICE_REVIEW: Route = Route {
-    method: "POST",
-    path: "/admin/v1/price-reviews/reject",
-};
+pub use paths::REJECT_PRICE_REVIEW;
 /// `POST /admin/v1/holds/release`。带 `HoldId` 显式释放。
-pub const RELEASE_HOLD: Route = Route {
-    method: "POST",
-    path: "/admin/v1/holds/release",
-};
+pub use paths::RELEASE_HOLD;
 /// `POST /admin/v1/keys/revoke`。按 `KeyId` 吊销。没有 enable。
-pub const REVOKE_KEY: Route = Route {
-    method: "POST",
-    path: "/admin/v1/keys/revoke",
-};
+pub use paths::REVOKE_KEY;
 /// `POST /admin/v1/holds/settle`。带 `HoldId` 显式结算。
-pub const SETTLE_HOLD: Route = Route {
-    method: "POST",
-    path: "/admin/v1/holds/settle",
-};
+pub use paths::SETTLE_HOLD;
 /// `POST /admin/v1/upstream-checks`。启动与上游账单逐笔核对的一次运行。
-pub const START_UPSTREAM_CHECK: Route = Route {
-    method: "POST",
-    path: "/admin/v1/upstream-checks",
-};
+pub use paths::START_UPSTREAM_CHECK;
 /// `POST /admin/v1/usage`。运营代查用量合计。
-pub const USAGE: Route = Route {
-    method: "POST",
-    path: "/admin/v1/usage",
-};
+pub use paths::USAGE;
 /// 线上币种，只有 `Currency` 的 `USD` 与 `CNY`。实现不接受时对应 `FundingRejection::UnsupportedCurrency`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CurrencyCode {
@@ -169,92 +189,54 @@ impl From<KeyId> for KeyIdWire {
         Self(value.0)
     }
 }
-/// 与 `FundingRejection` 同名的变体一一对应。`Storage` 是存储失败。`Unauthorized` 是没有有效运营凭证（401）。枚举不封闭，后续层可以再加变体。
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
-#[serde(rename_all = "snake_case")]
-pub enum ErrorCode {
-    /// 不支持的币种。
-    #[error("unsupported currency")]
-    UnsupportedCurrency,
-    /// 入账单号为空。
-    #[error("empty credit id")]
-    EmptyCreditId,
-    /// 入账金额为 0。
-    #[error("zero amount")]
-    ZeroAmount,
-    /// 账户尚未开户。
-    #[error("account is not open")]
-    NotOpened,
-    /// 同一入账单号对应的金额冲突。
-    #[error("conflicting credit")]
-    ConflictingCredit,
-    /// 金额计算溢出。
-    #[error("amount overflow")]
-    Overflow,
-    /// 账户不存在或不可用。
-    #[error("account unavailable")]
-    AccountUnavailable,
-    /// 底层存储操作失败。
-    #[error("storage failed")]
-    Storage,
-    /// 未找到对应的 API key。
-    #[error("unknown key")]
-    UnknownKey,
-    /// API key 已处于停用状态。
-    #[error("already inactive")]
-    AlreadyInactive,
-    /// 账户可用余额不足。
-    #[error("insufficient balance")]
-    InsufficientBalance,
-    /// 请求标识重复。
-    #[error("duplicate request")]
-    DuplicateRequest,
-    /// 超出该 API key 的消费限额。
-    #[error("limit exceeded")]
-    LimitExceeded,
-    /// 币种与账户币种不一致。
-    #[error("currency mismatch")]
-    CurrencyMismatch,
-    /// 未找到对应的冻结记录。
-    #[error("hold not found")]
-    HoldNotFound,
-    /// 结算金额超过冻结金额。
-    #[error("settlement exceeds hold")]
-    SettlementExceedsHold,
-    /// 该冻结记录已完成结算。
-    #[error("already settled")]
-    AlreadySettled,
-    /// 该冻结记录已释放。
-    #[error("already released")]
-    AlreadyReleased,
-    /// 账本借贷分录不平衡。
-    #[error("unbalanced")]
-    Unbalanced,
-    /// 冻结记录与请求信息不匹配。
-    #[error("hold mismatch")]
-    HoldMismatch,
-    /// 该冻结当前未处于挂起状态。
-    #[error("not suspended")]
-    NotSuspended,
-    /// 对该挂起冻结执行了不允许的动作。
-    #[error("wrong action")]
-    WrongAction,
-    /// 显式结算金额与挂起记录中的金额不一致。
-    #[error("amount changed")]
-    AmountChanged,
-    /// 显式结算缺少可用报价。
-    #[error("missing price")]
-    MissingPrice,
-    /// 显式结算报价为 0。
-    #[error("zero price")]
-    ZeroPrice,
-    /// 缺少或未提供有效的运营凭证。
-    #[error("unauthorized")]
-    Unauthorized,
-}
 macro_rules! error_codes {
-    ($($name:ident => $status:literal;)*) => {
+    ($($name:ident => $status:literal, $msg:literal;)*) => {
+        /// 与 `FundingRejection` 同名的变体一一对应。`Storage` 是存储失败。`Unauthorized` 是没有有效运营凭证（401）。枚举不封闭，后续层可以再加变体。
+        #[non_exhaustive]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
+        #[serde(rename_all = "snake_case")]
+        pub enum ErrorCode {
+            $(#[error($msg)] $name,)*
+            #[error("account unavailable")] AccountUnavailable,
+            /// 底层存储操作失败。
+            #[error("storage failed")] Storage,
+            /// 未找到对应的 API key。
+            #[error("unknown key")] UnknownKey,
+            /// API key 已处于停用状态。
+            #[error("already inactive")] AlreadyInactive,
+            /// 账户可用余额不足。
+            #[error("insufficient balance")] InsufficientBalance,
+            /// 请求标识重复。
+            #[error("duplicate request")] DuplicateRequest,
+            /// 超出该 API key 的消费限额。
+            #[error("limit exceeded")] LimitExceeded,
+            /// 币种与账户币种不一致。
+            #[error("currency mismatch")] CurrencyMismatch,
+            /// 未找到对应的冻结记录。
+            #[error("hold not found")] HoldNotFound,
+            /// 结算金额超过冻结金额。
+            #[error("settlement exceeds hold")] SettlementExceedsHold,
+            /// 该冻结记录已完成结算。
+            #[error("already settled")] AlreadySettled,
+            /// 该冻结记录已释放。
+            #[error("already released")] AlreadyReleased,
+            /// 账本借贷分录不平衡。
+            #[error("unbalanced")] Unbalanced,
+            /// 冻结记录与请求信息不匹配。
+            #[error("hold mismatch")] HoldMismatch,
+            /// 该冻结当前未处于挂起状态。
+            #[error("not suspended")] NotSuspended,
+            /// 对该挂起冻结执行了不允许的动作。
+            #[error("wrong action")] WrongAction,
+            /// 显式结算金额与挂起记录中的金额不一致。
+            #[error("amount changed")] AmountChanged,
+            /// 显式结算缺少可用报价。
+            #[error("missing price")] MissingPrice,
+            /// 显式结算报价为 0。
+            #[error("zero price")] ZeroPrice,
+            /// 缺少或未提供有效的运营凭证。
+            #[error("unauthorized")] Unauthorized,
+        }
         impl ErrorCode {
             /// 业务拒绝是 4xx，存储失败是 5xx。
             #[must_use]
@@ -282,12 +264,12 @@ macro_rules! error_codes {
     };
 }
 error_codes! {
-    UnsupportedCurrency => 422;
-    EmptyCreditId => 400;
-    ZeroAmount => 400;
-    NotOpened => 404;
-    ConflictingCredit => 409;
-    Overflow => 422;
+    UnsupportedCurrency => 422, "unsupported currency";
+    EmptyCreditId => 400, "empty credit id";
+    ZeroAmount => 400, "zero amount";
+    NotOpened => 404, "account is not open";
+    ConflictingCredit => 409, "conflicting credit";
+    Overflow => 422, "amount overflow";
 }
 impl ErrorCode {
     /// 发 key、吊销和禁用的拒绝。不区分已吊销和已禁用，也没有 enable。
@@ -362,25 +344,12 @@ impl CreditRequest {
     }
 }
 macro_rules! outcome_response {
-    (
-        $enum_name:ident,
-        $resp:ident,
-        $src:ident,
-        $doc:literal,
-        $resp_doc:literal,
-        $first:ident => $first_doc:literal,
-        $second:ident => $second_doc:literal $(,)?
-    ) => {
+    ($enum_name:ident, $resp:ident, $src:ident, $doc:literal, $($var:ident),+ $(,)?) => {
         #[doc = $doc]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
-        pub enum $enum_name {
-            #[doc = $first_doc]
-            $first,
-            #[doc = $second_doc]
-            $second,
-        }
-        #[doc = $resp_doc]
+        pub enum $enum_name { $($var,)+ }
+        /// 操作结果响应。
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         pub struct $resp {
@@ -389,12 +358,7 @@ macro_rules! outcome_response {
         }
         impl From<$src> for $resp {
             fn from(value: $src) -> Self {
-                Self {
-                    outcome: match value {
-                        $src::$first => $enum_name::$first,
-                        $src::$second => $enum_name::$second,
-                    },
-                }
+                Self { outcome: match value { $($src::$var => $enum_name::$var,)+ } }
             }
         }
     };
@@ -404,19 +368,10 @@ outcome_response!(
     OpenAccountResponse,
     Opened,
     "首次开户是 `Created`。同一账户同一币种再开是 `AlreadyOpen`，余额不变，也不写账本行。",
-    "开户接口的响应正文。",
-    Created => "首次为该账户和币种完成开户。",
-    AlreadyOpen => "该账户和币种此前已开户，本次未改动余额或账本。",
+    Created,
+    AlreadyOpen
 );
-outcome_response!(
-    CreditedOutcome,
-    CreditResponse,
-    Credited,
-    "首次入账是 `Applied`。同一账户、同一 `CreditId`、同一金额再入是 `AlreadyApplied`，不再追加分录。",
-    "入账接口的响应正文。",
-    Applied => "首次按该入账单号完成入账。",
-    AlreadyApplied => "该入账单号此前已以相同金额入账，本次未追加分录。",
-);
+outcome_response!(CreditedOutcome, CreditResponse, Credited, "首次入账是 `Applied`。同一账户、同一 `CreditId`、同一金额再入是 `AlreadyApplied`，不再追加分录。", Applied, AlreadyApplied);
 /// 发 key 的请求，只含账户。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
