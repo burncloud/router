@@ -1211,9 +1211,22 @@ async fn verify_mounted_billing_queries(
         let ok = r.starts_with("HTTP/1.1 404") && r.contains(r#""not_opened""#);
         assert!(ok, "{r}");
     }
-    let e_req = r#"{"account":"alice","since":100,"until":100}"#;
-    let empty: LedgerResponse = post_json_ok(addr, LEDGER.path, adm, e_req).await?;
-    assert_eq!(empty.entries, Vec::new());
+    let ghost_all = format!(r#"{{"account":"ghost","since":0,"until":{}}}"#, u64::MAX);
+    for g in [
+        ghost_all.as_str(),
+        r#"{"account":"ghost","since":100,"until":100}"#,
+    ] {
+        let r = exchange(addr, &post_json_req(LEDGER.path, Some(adm), g)).await;
+        let ok = r.starts_with("HTTP/1.1 404") && r.contains(r#""not_opened""#);
+        assert!(ok, "{g}: {r}");
+    }
+    for e_req in [
+        r#"{"account":"alice","since":100,"until":100}"#,
+        r#"{"account":"alice","since":1,"until":2}"#,
+    ] {
+        let empty: LedgerResponse = post_json_ok(addr, LEDGER.path, adm, e_req).await?;
+        assert_eq!(empty.entries, Vec::new());
+    }
     Ok(())
 }
 #[cfg(unix)]
