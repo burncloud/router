@@ -152,7 +152,7 @@ unset RELAY_ADMIN_TOKEN
 
 ## 6. 审核待确认新价
 
-当 `relay-pricing` 抓到的新价被拦截并进入待确认队列时，可通过镜像内的 `relay-cli` 列出待确认记录，再按 `list-price-reviews` 输出里的 `<id>` 确认或驳回对应条目（若宿主机已安装 Rust 工具链，同样可直接用 `relay-cli --url http://127.0.0.1:8080 --token-file docker/admin.token` 调用，避免把明文放进一次性容器环境）：
+当 `relay-pricing` 抓到的新价被拦截并进入待确认队列时，可通过镜像内的 `/usr/local/bin/relay-cli` 列出待确认记录，再按 `list-price-reviews` 输出里的 `<id>` 确认或驳回对应条目（若宿主机已安装 Rust 工具链，也可先执行 `cargo build --locked --release -p relay-cli`，再用 `./target/release/relay-cli --url http://127.0.0.1:8080 --token-file docker/admin.token` 调用，避免把明文放进一次性容器环境）：
 
 ```bash
 export RELAY_ADMIN_TOKEN="$(tr -d '\r\n' < docker/admin.token)"
@@ -187,12 +187,12 @@ docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
   --entrypoint /usr/local/bin/relay-cli relay-server \
   --url http://relay-server:8080 list-holds
 
-# 显式结算一条冻结（将 <hold_id> 替换为 list-holds 输出中的实际标识，币种为 USD 或 CNY，金额为 minor_units）
+# 显式结算一条冻结（与下方 release-hold 二选一，不要对同一条冻结结算后再释放；将 <hold_id> 替换为 list-holds 输出中的实际标识，币种为 USD 或 CNY，金额为 minor_units，换算与第 4 节充值示例相同：1 USD = 1000000000 minor_units，例：10 USD = 10000000000 纳单位）
 docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
   --entrypoint /usr/local/bin/relay-cli relay-server \
   --url http://relay-server:8080 settle-hold <hold_id> <USD|CNY> <minor_units>
 
-# 显式释放一条冻结（将 <hold_id> 替换为 list-holds 输出中的实际标识）
+# 显式释放一条冻结（与上方 settle-hold 二选一，同一条冻结只做其中一个操作；将 <hold_id> 替换为 list-holds 输出中的实际标识）
 docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
   --entrypoint /usr/local/bin/relay-cli relay-server \
   --url http://relay-server:8080 release-hold <hold_id>
