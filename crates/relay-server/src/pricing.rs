@@ -53,8 +53,10 @@ impl PriceSource for PostgresPrices {
 /// 取价存储的装配失败。
 #[derive(Debug, thiserror::Error)]
 pub enum PricingConnectError {
+    /// 连接取价数据库失败。
     #[error("failed to connect pricing database: {0}")]
     Connect(#[source] sqlx::Error),
+    /// 执行取价数据库迁移失败。
     #[error("failed to migrate pricing database: {0}")]
     Migrate(#[source] StoreError),
 }

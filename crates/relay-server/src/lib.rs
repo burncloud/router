@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
+//! 网关服务端装配层：加载配置、连接存储与迁移，并对外提供聊天转发、健康检查与运营管理 HTTP 服务。
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
@@ -169,10 +170,15 @@ impl UpstreamConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
+    /// 模型标识。
     pub id: String,
+    /// 允许的最大输出 token 数。
     pub max_output_tokens: u64,
+    /// 输入单价（USD `10^-9` 最小单位）。
     pub input_minor: u64,
+    /// 缓存命中输入单价（USD `10^-9` 最小单位）。
     pub cached_minor: u64,
+    /// 输出单价（USD `10^-9` 最小单位）。
     pub output_minor: u64,
 }
 impl ModelConfig {
@@ -186,6 +192,7 @@ impl ModelConfig {
         }
     }
 }
+/// 经加载与校验后的网关服务端配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     listen: SocketAddr,
@@ -197,6 +204,7 @@ pub struct Config {
     pricing: Option<fetcher::PricingConfig>,
 }
 impl Config {
+    /// 返回服务端监听地址。
     #[must_use]
     pub const fn listen(&self) -> SocketAddr {
         self.listen
@@ -321,20 +329,39 @@ struct DbSectionFile {
     #[serde(default)]
     pricing: Option<fetcher::PricingToml>,
 }
+/// 加载或校验服务端配置文件时的错误。
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    /// 读取配置文件或其引用的文件失败。
     #[error("failed to read config {path}: {source}")]
-    Read { path: PathBuf, source: io::Error },
+    Read {
+        /// 读取失败的文件路径。
+        path: PathBuf,
+        /// 底层 I/O 错误。
+        source: io::Error,
+    },
+    /// 解析或语义校验配置文件失败（无具体行列号）。
     #[error("failed to parse config {path}")]
-    Parse { path: PathBuf },
+    Parse {
+        /// 解析失败的配置文件路径。
+        path: PathBuf,
+    },
+    /// 解析配置文件失败并定位到具体行列号。
     #[error("failed to parse config {path} at line {line} column {column}")]
     ParseAt {
+        /// 解析失败的配置文件路径。
         path: PathBuf,
+        /// 从 1 开始的出错行号。
         line: u32,
+        /// 从 1 开始的出错列号。
         column: u32,
     },
+    /// 运营凭证哈希文件内容不是 64 位十六进制字符串。
     #[error("admin credential hash file {path} must contain 64 hex digits")]
-    Credential { path: PathBuf },
+    Credential {
+        /// 运营凭证哈希文件路径。
+        path: PathBuf,
+    },
 }
 fn position(text: &str, span: Option<Range<usize>>) -> Option<(u32, u32)> {
     let before = text.get(..span?.start)?;
@@ -365,6 +392,7 @@ struct AdminFile {
 struct ServerFile {
     listen: SocketAddr,
 }
+/// 已绑定本地监听端口并可启动 HTTP 服务的句柄。
 #[derive(Debug)]
 pub struct Bound {
     listener: TcpListener,
@@ -389,6 +417,7 @@ impl Bound {
             local_addr,
         })
     }
+    /// 返回实际绑定的本地套接字地址。
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -465,12 +494,16 @@ impl Bound {
             .map_err(ServeError::Serve)
     }
 }
+/// 绑定监听端口或运行 HTTP 服务时的错误。
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
+    /// 绑定监听套接字或读取本地地址失败。
     #[error("failed to bind {0}: {1}")]
     Bind(SocketAddr, #[source] io::Error),
+    /// 向标准输出写入就绪监听地址失败。
     #[error("failed to write listen address: {0}")]
     Ready(#[source] io::Error),
+    /// HTTP 服务主循环异常退出。
     #[error("serve failed: {0}")]
     Serve(#[source] io::Error),
 }

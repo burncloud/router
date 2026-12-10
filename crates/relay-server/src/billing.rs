@@ -24,8 +24,10 @@ impl Clock for SystemClock {
 /// 计费存储的装配失败。
 #[derive(Debug, thiserror::Error)]
 pub enum BillingError {
+    /// 连接计费数据库失败。
     #[error("failed to connect billing database: {0}")]
     Connect(#[source] sqlx::Error),
+    /// 执行计费数据库迁移失败。
     #[error("failed to migrate billing database: {0}")]
     Migrate(#[source] PostgresError),
 }

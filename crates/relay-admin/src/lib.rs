@@ -11,75 +11,94 @@ use serde::{Deserialize, Serialize};
 /// 方法与路径模板。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Route {
+    /// HTTP 请求方法。
     pub method: &'static str,
+    /// HTTP 路径模板。
     pub path: &'static str,
 }
 mod paths {
     use super::Route;
+    /// `POST /admin/v1/accounts`。按账户和币种开户。
     pub const OPEN_ACCOUNT: Route = Route {
         method: "POST",
         path: "/admin/v1/accounts",
     };
+    /// `POST /admin/v1/credits`。按 `CreditId` 入账。
     pub const CREDIT: Route = Route {
         method: "POST",
         path: "/admin/v1/credits",
     };
+    /// `POST /admin/v1/keys`。发 key，明文只在响应里出现一次。
     pub const ISSUE_KEY: Route = Route {
         method: "POST",
         path: "/admin/v1/keys",
     };
+    /// `POST /admin/v1/keys/revoke`。按 `KeyId` 吊销。没有 enable。
     pub const REVOKE_KEY: Route = Route {
         method: "POST",
         path: "/admin/v1/keys/revoke",
     };
+    /// `POST /admin/v1/keys/disable`。按 `KeyId` 禁用。没有 enable，也不另分已吊销和已禁用。
     pub const DISABLE_KEY: Route = Route {
         method: "POST",
         path: "/admin/v1/keys/disable",
     };
+    /// `POST /admin/v1/balances`。运营代查余额。
     pub const BALANCE: Route = Route {
         method: "POST",
         path: "/admin/v1/balances",
     };
+    /// `POST /admin/v1/usage`。运营代查用量合计。
     pub const USAGE: Route = Route {
         method: "POST",
         path: "/admin/v1/usage",
     };
+    /// `POST /admin/v1/holds`。列出挂起冻结，不带截止时间。
     pub const LIST_HOLDS: Route = Route {
         method: "POST",
         path: "/admin/v1/holds",
     };
+    /// `POST /admin/v1/holds/settle`。带 `HoldId` 显式结算。
     pub const SETTLE_HOLD: Route = Route {
         method: "POST",
         path: "/admin/v1/holds/settle",
     };
+    /// `POST /admin/v1/holds/release`。带 `HoldId` 显式释放。
     pub const RELEASE_HOLD: Route = Route {
         method: "POST",
         path: "/admin/v1/holds/release",
     };
+    /// `POST /admin/v1/ledger`。按账户和时间范围查账单。
     pub const LEDGER: Route = Route {
         method: "POST",
         path: "/admin/v1/ledger",
     };
+    /// `POST /admin/v1/ledger/export`。导出同一批账本行，目前只支持 JSON。
     pub const EXPORT_LEDGER: Route = Route {
         method: "POST",
         path: "/admin/v1/ledger/export",
     };
+    /// `POST /admin/v1/upstream-checks`。启动与上游账单逐笔核对的一次运行。
     pub const START_UPSTREAM_CHECK: Route = Route {
         method: "POST",
         path: "/admin/v1/upstream-checks",
     };
+    /// `POST /admin/v1/upstream-checks/lookup`。按运行标识查询核对结果。
     pub const LOOKUP_UPSTREAM_CHECK: Route = Route {
         method: "POST",
         path: "/admin/v1/upstream-checks/lookup",
     };
+    /// `POST /admin/v1/price-reviews`。列出待确认新价。
     pub const LIST_PRICE_REVIEWS: Route = Route {
         method: "POST",
         path: "/admin/v1/price-reviews",
     };
+    /// `POST /admin/v1/price-reviews/confirm`。确认一条待确认新价。
     pub const CONFIRM_PRICE_REVIEW: Route = Route {
         method: "POST",
         path: "/admin/v1/price-reviews/confirm",
     };
+    /// `POST /admin/v1/price-reviews/reject`。驳回一条待确认新价。
     pub const REJECT_PRICE_REVIEW: Route = Route {
         method: "POST",
         path: "/admin/v1/price-reviews/reject",
@@ -122,8 +141,10 @@ pub use paths::USAGE;
 /// 线上币种，只有 `Currency` 的 `USD` 与 `CNY`。实现不接受时对应 `FundingRejection::UnsupportedCurrency`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CurrencyCode {
+    /// 美元（`USD`）。
     #[serde(rename = "USD")]
     Usd,
+    /// 人民币（`CNY`）。
     #[serde(rename = "CNY")]
     Cny,
 }
@@ -139,6 +160,7 @@ impl From<CurrencyCode> for Currency {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MoneyWire {
+    /// 金额所属币种。
     pub currency: CurrencyCode,
     /// 金额数量，单位为 `10^-9` 纳单位（1 主单位 = `1_000_000_000`）。
     pub minor_units: u64,
@@ -191,26 +213,46 @@ macro_rules! error_codes {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
         #[serde(rename_all = "snake_case")]
         pub enum ErrorCode {
-            $(#[error($msg)] $name,)*
+            $(#[doc = $msg] #[error($msg)] $name,)*
+            /// 账户不存在或不可用。
             #[error("account unavailable")] AccountUnavailable,
+            /// 底层存储操作失败。
             #[error("storage failed")] Storage,
+            /// 未找到对应的 API key。
             #[error("unknown key")] UnknownKey,
+            /// API key 已处于停用状态。
             #[error("already inactive")] AlreadyInactive,
+            /// 账户可用余额不足。
             #[error("insufficient balance")] InsufficientBalance,
+            /// 请求标识重复。
             #[error("duplicate request")] DuplicateRequest,
+            /// 超出该 API key 的消费限额。
             #[error("limit exceeded")] LimitExceeded,
+            /// 币种与账户币种不一致。
             #[error("currency mismatch")] CurrencyMismatch,
+            /// 未找到对应的冻结记录。
             #[error("hold not found")] HoldNotFound,
+            /// 结算金额超过冻结金额。
             #[error("settlement exceeds hold")] SettlementExceedsHold,
+            /// 该冻结记录已完成结算。
             #[error("already settled")] AlreadySettled,
+            /// 该冻结记录已释放。
             #[error("already released")] AlreadyReleased,
+            /// 账本借贷分录不平衡。
             #[error("unbalanced")] Unbalanced,
+            /// 冻结记录与请求信息不匹配。
             #[error("hold mismatch")] HoldMismatch,
+            /// 该冻结当前未处于挂起状态。
             #[error("not suspended")] NotSuspended,
+            /// 对该挂起冻结执行了不允许的动作。
             #[error("wrong action")] WrongAction,
+            /// 显式结算金额与挂起记录中的金额不一致。
             #[error("amount changed")] AmountChanged,
+            /// 显式结算缺少可用报价。
             #[error("missing price")] MissingPrice,
+            /// 显式结算报价为 0。
             #[error("zero price")] ZeroPrice,
+            /// 缺少或未提供有效的运营凭证。
             #[error("unauthorized")] Unauthorized,
         }
         impl ErrorCode {
@@ -278,13 +320,16 @@ impl<E> From<KeyLifecycleError<E>> for ErrorCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ErrorBody {
+    /// 对应的错误码。
     pub code: ErrorCode,
 }
 /// 开户请求。没有付款渠道、支付单号或注册字段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenAccountRequest {
+    /// 待开户的账户标识。
     pub account: AccountWire,
+    /// 开户币种。
     pub currency: CurrencyCode,
 }
 impl OpenAccountRequest {
@@ -298,8 +343,11 @@ impl OpenAccountRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreditRequest {
+    /// 入账目标账户标识。
     pub account: AccountWire,
+    /// 幂等入账单号。
     pub credit_id: CreditIdWire,
+    /// 入账金额与币种。
     pub amount: MoneyWire,
 }
 impl CreditRequest {
@@ -318,10 +366,14 @@ macro_rules! outcome_response {
         #[doc = $doc]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
-        pub enum $enum_name { $($var,)+ }
+        pub enum $enum_name { $(#[doc = stringify!($var)] $var,)+ }
+        /// 操作结果响应。
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
-        pub struct $resp { pub outcome: $enum_name, }
+        pub struct $resp {
+            /// 本次操作的结果状态。
+            pub outcome: $enum_name,
+        }
         impl From<$src> for $resp {
             fn from(value: $src) -> Self {
                 Self { outcome: match value { $($src::$var => $enum_name::$var,)+ } }
@@ -342,6 +394,7 @@ outcome_response!(CreditedOutcome, CreditResponse, Credited, "首次入账是 `A
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IssueKeyRequest {
+    /// 申请签发 API key 的账户标识。
     pub account: AccountWire,
 }
 impl From<IssueKeyRequest> for AccountId {
@@ -364,8 +417,11 @@ impl From<KeyPlaintext> for Plaintext {
 #[serde(deny_unknown_fields)]
 #[allow(missing_debug_implementations, reason = "明文不能进 Debug")]
 pub struct IssueKeyResponse {
+    /// 新签发的 API key 标识。
     pub key_id: KeyIdWire,
+    /// 仅在签发响应中返回一次的密钥明文。
     pub plaintext: Plaintext,
+    /// 用于界面展示的密钥前缀。
     pub prefix: String,
 }
 mod ops;

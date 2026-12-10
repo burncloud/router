@@ -9,8 +9,10 @@ use supply_postgres::{PostgresCatalog, StoreError};
 /// 目录拒绝了这个模型，或读不出目录。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RouteError<E> {
+    /// 目录中不存在该模型或该模型已下架。
     #[error("unknown model")]
     UnknownModel,
+    /// 读取目录存储失败。
     #[error("catalog storage failure")]
     Storage(E),
 }
@@ -50,8 +52,10 @@ impl<C: Catalog> Routes<C> {
 /// 目录存储的装配失败。
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogConnectError {
+    /// 连接目录数据库失败。
     #[error("failed to connect catalog database: {0}")]
     Connect(#[source] sqlx::Error),
+    /// 执行目录数据库迁移失败。
     #[error("failed to migrate catalog database: {0}")]
     Migrate(#[source] StoreError),
 }
