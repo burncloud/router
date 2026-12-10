@@ -149,3 +149,28 @@ docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
 
 unset RELAY_ADMIN_TOKEN
 ```
+
+## 6. 审核待确认新价
+
+当 `relay-pricing` 抓到的新价被拦截并进入待确认队列时，可通过镜像内的 `relay-cli` 列出待确认记录，再按 `list-price-reviews` 输出里的 `<id>` 确认或驳回对应条目（若宿主机已安装 Rust 工具链，同样可直接用 `relay-cli --url http://127.0.0.1:8080 --token-file docker/admin.token` 调用，避免把明文放进一次性容器环境）：
+
+```bash
+export RELAY_ADMIN_TOKEN="$(tr -d '\r\n' < docker/admin.token)"
+
+# 列出当前待确认新价，获取待处理条目的 <id>
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 list-price-reviews
+
+# 确认一条待确认新价（将 <id> 替换为 list-price-reviews 输出中的实际标识）
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 confirm-price-review <id>
+
+# 驳回一条待确认新价（将 <id> 替换为 list-price-reviews 输出中的实际标识）
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 reject-price-review <id>
+
+unset RELAY_ADMIN_TOKEN
+```
