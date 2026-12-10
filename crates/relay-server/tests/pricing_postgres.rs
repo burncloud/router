@@ -11,7 +11,7 @@ use billing::ports::{Pricing, Quoted};
 use kernel::model::{ChannelId, Currency, ModelId, Money, UnixMillis};
 use pricing_postgres::SnapshotError;
 use relay_gateway::PriceSource;
-use relay_server::pricing::{connect, from_pool, PricingConnectError};
+use relay_server::pricing::{connect, connect_with_pool, from_pool, PricingConnectError};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
 
@@ -191,6 +191,8 @@ async fn postgres_prices_snapshots_effective_version_and_ignores_candidates() ->
 async fn connect_migrates_and_rejects_malformed_url() -> TestResult {
     let outcome = connect("not-a-postgres-url").await;
     assert!(matches!(outcome, Err(PricingConnectError::Connect(_))));
+    let pool_outcome = connect_with_pool("not-a-postgres-url").await;
+    assert!(matches!(pool_outcome, Err(PricingConnectError::Connect(_))));
     let Some(url) = database_url() else {
         return Ok(());
     };
@@ -203,5 +205,17 @@ async fn connect_migrates_and_rejects_malformed_url() -> TestResult {
         )
         .await;
     assert!(matches!(missing, Err(SnapshotError::NoPrice)));
+    let (prices_with_pool, pool) = connect_with_pool(&url).await?;
+    let ping: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&pool).await?;
+    assert_eq!(ping, 1);
+    let missing_again = prices_with_pool
+        .snapshot(
+            &ChannelId(String::from("no-such-ch")),
+            &ModelId(String::from("no-such-model")),
+            UnixMillis(1),
+        )
+        .await;
+    assert!(matches!(missing_again, Err(SnapshotError::NoPrice)));
+    pool.close().await;
     Ok(())
 }

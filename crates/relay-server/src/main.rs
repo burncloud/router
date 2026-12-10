@@ -9,7 +9,7 @@ use std::sync::Arc;
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
 use relay_server::chat::{ChatServices, JsonReport, NoLimitReport};
-use relay_server::{billing, catalog, identity, pricing, ModelConfig, UpstreamConfig};
+use relay_server::{billing, catalog, identity, migrate, pricing, ModelConfig, UpstreamConfig};
 use relay_server::{AdminServices, Bound, Config, ConfigError, ServeError};
 use tokio::runtime::Builder;
 #[cfg(unix)]
@@ -60,13 +60,17 @@ async fn listen(config: Config) -> Result<(), MainError> {
             .await
             .map_err(ie)?;
         let ks = Arc::new(ks);
-        let admin_svc =
-            AdminServices::new(Arc::clone(&wl), Arc::clone(&ks)).with_wallet(Arc::clone(&wl));
         let (cat, list, cat_pool) = catalog::connect_pair_with_pool(db.url())
             .await
             .map_err(ie)?;
         let rt = catalog::Routes::new(cat).with_models_pool(cat_pool);
-        let pr = pricing::connect(db.url()).await.map_err(ie)?;
+        let (pr, pr_pool) = pricing::connect_with_pool(db.url()).await.map_err(ie)?;
+        migrate::migrate_price_reviews_pool(&pr_pool)
+            .await
+            .map_err(ie)?;
+        let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
+            .with_wallet(Arc::clone(&wl))
+            .with_price_reviews(pr_pool);
         let lim = config.models().iter().map(ModelConfig::limit);
         let default_up = UpstreamConfig::default();
         let up = config.upstream().unwrap_or(&default_up);

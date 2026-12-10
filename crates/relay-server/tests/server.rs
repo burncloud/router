@@ -545,7 +545,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let raw = exchange(addr, GET).await;
     let req = "POST /v1/chat/completions HTTP/1.1\r\nHost:h\r\nContent-Type:application/json\r\nContent-Length:2\r\nConnection:close\r\n\r\n{}";
     let chat = exchange(addr, req).await;
-    let mq = format!("SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL");
+    let mq = format!("SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.router_price_review_decisions') IS NOT NULL");
     let mig: bool = sqlx::query_scalar(AssertSqlSafe(mq))
         .fetch_one(&mut c)
         .await?;
@@ -633,6 +633,18 @@ fn post_json_req(path: &str, authorization: Option<&str>, body: &str) -> String 
 fn get_req(path: &str, authorization: Option<&str>) -> String {
     let header = authorization.map_or(String::new(), |v| format!("Authorization: {v}\r\n"));
     format!("GET {path} HTTP/1.1\r\nHost: h\r\n{header}Connection: close\r\n\r\n")
+}
+async fn assert_price_reviews_unmounted(addr: SocketAddr, adm: &str) {
+    use relay_admin::{CONFIRM_PRICE_REVIEW, LIST_PRICE_REVIEWS, REJECT_PRICE_REVIEW};
+    for path in [
+        LIST_PRICE_REVIEWS.path,
+        CONFIRM_PRICE_REVIEW.path,
+        REJECT_PRICE_REVIEW.path,
+    ] {
+        assert_unauthorized(addr, path, None).await;
+        let resp = exchange(addr, &post_json_req(path, Some(adm), "{}")).await;
+        assert!(resp.starts_with("HTTP/1.1 404"), "{path}: {resp}");
+    }
 }
 type UpstreamTask = tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>;
 async fn start_fake_chat_upstream() -> Result<(SocketAddr, UpstreamTask), Box<dyn std::error::Error>>
@@ -950,6 +962,7 @@ async fn serve_chat_with_admin_mounts_admin_and_chat_on_same_port(
         holds.starts_with("HTTP/1.1 200") && holds.contains(r#""holds":[]"#),
         "{holds}"
     );
+    assert_price_reviews_unmounted(addr, &adm).await;
     let m_unauth = exchange(addr, &get_req(MODELS_PATH, None)).await;
     assert!(m_unauth.starts_with("HTTP/1.1 401"), "{m_unauth}");
     let chat_req =
@@ -990,6 +1003,7 @@ async fn binary_without_database_serves_only_healthz() -> Result<(), Box<dyn std
     )
     .await;
     assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+    assert_price_reviews_unmounted(addr, &auth).await;
     let pid = child.0.as_ref().ok_or("child")?.id().to_string();
     drop(Command::new("kill").args(["-TERM", &pid]).status());
     assert_eq!(wait_exit(&mut child).await.code(), Some(0));
@@ -1067,7 +1081,7 @@ async fn verify_mounted_admin_models_and_chat(
          'gpt-4o-mini', 'USD', 2, 'USD', 1, 'USD', 10, 1, 'off-1', 'pricing:no-discount', \
          'USD', 2, 1, 10)"
     );
-    sqlx::query(AssertSqlSafe(pr_sql)).execute(c).await?;
+    sqlx::query(AssertSqlSafe(pr_sql)).execute(&mut *c).await?;
     let models = exchange(addr, &get_req(MODELS_PATH, Some(&cust))).await;
     assert!(
         models.starts_with("HTTP/1.1 200") && models.contains("gpt-4o-mini"),
@@ -1083,6 +1097,120 @@ async fn verify_mounted_admin_models_and_chat(
     assert!(
         chat.starts_with("HTTP/1.1 200") && chat.contains("chatcmpl-adm"),
         "{chat}"
+    );
+    verify_mounted_price_reviews(addr, &adm, &cust, sb, c).await?;
+    Ok(())
+}
+#[cfg(unix)]
+async fn post_json_ok<T: serde::de::DeserializeOwned>(
+    addr: SocketAddr,
+    path: &str,
+    adm: &str,
+    body: &str,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let raw = exchange(addr, &post_json_req(path, Some(adm), body)).await;
+    assert!(raw.starts_with("HTTP/1.1 200"), "{path}: {raw}");
+    let (_, payload) = raw.split_once("\r\n\r\n").ok_or("missing body")?;
+    Ok(serde_json::from_str(payload)?)
+}
+#[cfg(unix)]
+async fn verify_mounted_price_reviews(
+    addr: SocketAddr,
+    adm: &str,
+    cust: &str,
+    sb: &str,
+    c: &mut sqlx::PgConnection,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use relay_admin::{
+        PriceReview, PriceReviewList, ReviewState, CONFIRM_PRICE_REVIEW, LIST_PRICE_REVIEWS,
+        REJECT_PRICE_REVIEW,
+    };
+    use sqlx::AssertSqlSafe;
+    for path in [
+        LIST_PRICE_REVIEWS.path,
+        CONFIRM_PRICE_REVIEW.path,
+        REJECT_PRICE_REVIEW.path,
+    ] {
+        for bad in [None, Some("Bearer wrong"), Some(cust)] {
+            assert_unauthorized(addr, path, bad).await;
+        }
+    }
+    let empty: PriceReviewList = post_json_ok(addr, LIST_PRICE_REVIEWS.path, adm, "{}").await?;
+    assert_eq!(empty.items, Vec::new());
+    let cand_sql = format!(
+        "INSERT INTO {sb}.selling_candidate_versions (id, channel, model, input_currency, \
+         input_minor, cached_input_currency, cached_input_minor, output_currency, \
+         output_minor, effective_at, official, discount, cost_currency, cost_input_minor, \
+         cost_cached_input_minor, cost_output_minor) VALUES \
+         ('cand-cf', 'ch-openai', 'gpt-4o-mini', 'USD', 20, 'USD', 1, 'USD', 80, 200, \
+          'off-cf', 'pricing:no-discount', 'USD', 20, 1, 80), \
+         ('cand-rj', 'ch-openai', 'gpt-4o-mini', 'USD', 30, 'USD', 1, 'USD', 90, 250, \
+          'off-rj', 'pricing:no-discount', 'USD', 30, 1, 90)"
+    );
+    sqlx::query(AssertSqlSafe(cand_sql))
+        .execute(&mut *c)
+        .await?;
+    let pend_sql = format!(
+        "INSERT INTO {sb}.pending_confirmations (id, channel, model, candidate_at, \
+         created_at, reasons) VALUES \
+         ('p-bin-cf', 'ch-openai', 'gpt-4o-mini', 200, 200, 'price_spike'), \
+         ('p-bin-rj', 'ch-openai', 'gpt-4o-mini', 250, 250, 'price_spike')"
+    );
+    sqlx::query(AssertSqlSafe(pend_sql))
+        .execute(&mut *c)
+        .await?;
+    let listed: PriceReviewList = post_json_ok(addr, LIST_PRICE_REVIEWS.path, adm, "{}").await?;
+    assert_eq!(
+        listed.items,
+        vec![
+            PriceReview {
+                id: String::from("p-bin-cf"),
+                state: ReviewState::Pending,
+            },
+            PriceReview {
+                id: String::from("p-bin-rj"),
+                state: ReviewState::Pending,
+            },
+        ]
+    );
+    let cf: PriceReview =
+        post_json_ok(addr, CONFIRM_PRICE_REVIEW.path, adm, r#"{"id":"p-bin-cf"}"#).await?;
+    assert_eq!(
+        cf,
+        PriceReview {
+            id: String::from("p-bin-cf"),
+            state: ReviewState::Confirmed,
+        }
+    );
+    let rj: PriceReview =
+        post_json_ok(addr, REJECT_PRICE_REVIEW.path, adm, r#"{"id":"p-bin-rj"}"#).await?;
+    assert_eq!(
+        rj,
+        PriceReview {
+            id: String::from("p-bin-rj"),
+            state: ReviewState::Rejected,
+        }
+    );
+    let after: PriceReviewList = post_json_ok(addr, LIST_PRICE_REVIEWS.path, adm, "{}").await?;
+    assert_eq!(after.items, Vec::new());
+    let live: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM {sb}.selling_price_versions \
+         WHERE channel = 'ch-openai' AND model = 'gpt-4o-mini' AND effective_at = 200) \
+         AND NOT EXISTS (SELECT 1 FROM {sb}.selling_price_versions \
+         WHERE channel = 'ch-openai' AND model = 'gpt-4o-mini' AND effective_at = 250)"
+    )))
+    .fetch_one(c)
+    .await?;
+    assert!(live);
+    let miss = exchange(
+        addr,
+        &post_json_req(CONFIRM_PRICE_REVIEW.path, Some(adm), r#"{"id":"missing"}"#),
+    )
+    .await;
+    let (miss_head, miss_body) = miss.split_once("\r\n\r\n").ok_or("missing 404 body")?;
+    assert!(
+        miss_head.starts_with("HTTP/1.1 404") && miss_body.is_empty(),
+        "{miss}"
     );
     Ok(())
 }
