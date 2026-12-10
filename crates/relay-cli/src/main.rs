@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
-//! 运营管理最小 CLI：直接调管理接口完成开户、充值、发 key、处理挂起冻结与审核待确认新价。
+//! 运营管理最小 CLI：直接调管理接口完成开户、充值、发 key、查余额与账本、处理挂起冻结与审核待确认新价。
 //!
 //! 管理凭证只从 `--token-file` 或环境变量 `RELAY_ADMIN_TOKEN` 读取，不接受命令行参数，也不输出到标准输出或错误输出。
 
@@ -22,6 +22,7 @@ use relay_admin::{
     SettleHoldResponse, CONFIRM_PRICE_REVIEW, CREDIT, ISSUE_KEY, LIST_HOLDS, LIST_PRICE_REVIEWS,
     OPEN_ACCOUNT, REJECT_PRICE_REVIEW, RELEASE_HOLD, SETTLE_HOLD,
 };
+use relay_admin::{BalanceRequest, BalanceResponse, LedgerQuery, LedgerResponse, BALANCE, LEDGER};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -31,9 +32,9 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const USAGE: &str = "usage: relay-cli [--url <http://host[:port]>] [--token-file <path>] \
     <open-account <account> <USD|CNY> | credit <account> <credit_id> <USD|CNY> <minor_units> \
-    | issue-key <account> | list-holds | settle-hold <hold_id> <USD|CNY> <minor_units> \
-    | release-hold <hold_id> | list-price-reviews | confirm-price-review <id> \
-    | reject-price-review <id>>";
+    | issue-key <account> | balance <account> <USD|CNY> | ledger <account> [<since> <until>] \
+    | list-holds | settle-hold <hold_id> <USD|CNY> <minor_units> | release-hold <hold_id> \
+    | list-price-reviews | confirm-price-review <id> | reject-price-review <id>>";
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -150,6 +151,8 @@ enum Command {
     IssueKey {
         account: NonEmpty,
     },
+    Balance(NonEmpty, CurrencyCode),
+    Ledger(NonEmpty, u64, u64),
     ListHolds,
     SettleHold {
         hold_id: HoldIdArg,
@@ -212,6 +215,16 @@ fn parse_command(slices: &[&str]) -> Result<Command, CliError> {
         ["issue-key", account] => Ok(Command::IssueKey {
             account: NonEmpty::parse(account, "account")?,
         }),
+        ["balance", a, c] => Ok(Command::Balance(
+            NonEmpty::parse(a, "account")?,
+            parse_currency(c)?,
+        )),
+        ["ledger", a] => Ok(Command::Ledger(NonEmpty::parse(a, "account")?, 0, u64::MAX)),
+        ["ledger", a, s, u] => Ok(Command::Ledger(
+            NonEmpty::parse(a, "account")?,
+            parse_millis(s, "since")?,
+            parse_millis(u, "until")?,
+        )),
         ["list-holds"] => Ok(Command::ListHolds),
         ["settle-hold", hold_id, currency, minor_units] => Ok(Command::SettleHold {
             hold_id: HoldIdArg::parse(hold_id)?,
@@ -243,6 +256,9 @@ fn parse_minor_units(raw: &str) -> Result<NonZeroU64, CliError> {
         return Err(CliError::InvalidArg("minor_units"));
     };
     NonZeroU64::new(units).ok_or(CliError::InvalidArg("minor_units"))
+}
+fn parse_millis(raw: &str, field: &'static str) -> Result<u64, CliError> {
+    raw.parse::<u64>().map_err(|_| CliError::InvalidArg(field))
 }
 fn load_url(flag: Option<String>) -> Result<BaseUrl, CliError> {
     let raw = match flag {
@@ -297,6 +313,21 @@ fn execute(base: &BaseUrl, token: &AdminToken, command: Command) -> Result<Strin
                 account: AccountWire(account.0),
             };
             post_json::<_, IssueKeyResponse>(base, token, ISSUE_KEY, &req)
+        }
+        Command::Balance(a, currency) => {
+            let r = BalanceRequest {
+                account: AccountWire(a.0),
+                currency,
+            };
+            post_json::<_, BalanceResponse>(base, token, BALANCE, &r)
+        }
+        Command::Ledger(a, since, until) => {
+            let r = LedgerQuery {
+                account: AccountWire(a.0),
+                since,
+                until,
+            };
+            post_json::<_, LedgerResponse>(base, token, LEDGER, &r)
         }
         Command::ListHolds => {
             post_json::<_, ListHoldsResponse>(base, token, LIST_HOLDS, &ListHoldsRequest {})
@@ -1187,6 +1218,80 @@ mod tests {
         ] {
             let bad = http_json(200, r#"{"unexpected":1}"#);
             assert!(matches!(run(bad, cmd)?.0, Err(CliError::InvalidResponse)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_balance_and_ledger_commands() -> TestResult {
+        let p = parse_command;
+        let (a, u) = (|| NonEmpty("alice".into()), CurrencyCode::Usd);
+        assert!(USAGE.contains("balance") && USAGE.contains("ledger"));
+        assert_eq!(p(&["balance", "alice", "USD"])?, Command::Balance(a(), u));
+        assert_eq!(p(&["ledger", "alice"])?, Command::Ledger(a(), 0, u64::MAX));
+        let win = p(&["ledger", "alice", "10", "20"])?;
+        assert_eq!(win, Command::Ledger(a(), 10, 20));
+        for bad in [
+            &["balance"][..],
+            &["balance", "a"],
+            &["balance", "a", "USD", "x"],
+            &["ledger"],
+            &["ledger", "a", "10"],
+            &["ledger", "a", "10", "20", "30"],
+        ] {
+            assert!(matches!(p(bad), Err(CliError::Usage)));
+        }
+        for (args, field) in [
+            (&["balance", "", "USD"][..], "account"),
+            (&["balance", "a", "EUR"], "currency"),
+            (&["ledger", ""], "account"),
+            (&["ledger", "a", "x", "20"], "since"),
+            (&["ledger", "a", "10", "-1"], "until"),
+        ] {
+            assert!(matches!(p(args), Err(CliError::InvalidArg(f)) if f == field));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn execute_balance_and_ledger_commands_verify_wire_and_errors() -> TestResult {
+        use relay_admin::{BalanceRequest, ErrorBody, LedgerQuery};
+        let u = CurrencyCode::Usd;
+        let ops = |resp, cmd| serve_seq("/ops", "tok-q", vec![resp], cmd);
+        let bal = || Command::Balance(NonEmpty("alice".into()), u);
+        let led = |s, e| Command::Ledger(NonEmpty("alice".into()), s, e);
+        let bj = r#"{"amount":{"currency":"USD","minor_units":900}}"#;
+        let (out, c) = ops(http_json(200, bj), bal())?;
+        let head = &c[0].0;
+        assert_eq!((out?, c.len()), (bj.into(), 1));
+        assert!(head.starts_with("POST /ops/admin/v1/balances HTTP/1.1\r\n"));
+        assert!(head.contains("\r\nAuthorization: Bearer tok-q\r\n"));
+        let sb: BalanceRequest = serde_json::from_slice(&c[0].1)?;
+        assert_eq!((sb.account.0.as_str(), sb.currency), ("alice", u));
+        let lj = r#"{"entries":[{"reference":{"credit":"d1"},"account":{"available":"alice"},"key_id":null,"direction":"credit","amount":{"currency":"USD","minor_units":1000},"at":15}]}"#;
+        let (out, c) = ops(http_json(200, lj), led(10, 20))?;
+        assert_eq!((out?, c.len()), (lj.into(), 1));
+        assert!(c[0].0.starts_with("POST /ops/admin/v1/ledger HTTP/1.1\r\n"));
+        let sl: LedgerQuery = serde_json::from_slice(&c[0].1)?;
+        assert_eq!(
+            (sl.account.0.as_str(), sl.since, sl.until),
+            ("alice", 10, 20)
+        );
+        let (out, c) = ops(http_json(200, r#"{"entries":[]}"#), led(0, u64::MAX))?;
+        assert_eq!((out?, c.len()), (r#"{"entries":[]}"#.into(), 1));
+        let sa: LedgerQuery = serde_json::from_slice(&c[0].1)?;
+        assert_eq!((sa.since, sa.until), (0, u64::MAX));
+        for (cmd, code) in [
+            (bal(), ErrorCode::NotOpened),
+            (bal(), ErrorCode::Unauthorized),
+            (led(0, u64::MAX), ErrorCode::Unauthorized),
+            (led(0, u64::MAX), ErrorCode::Storage),
+        ] {
+            let body = serde_json::to_string(&ErrorBody { code })?;
+            let (out, _) = ops(http_json(code.status(), &body), cmd)?;
+            assert!(
+                matches!(out, Err(CliError::Remote { status, code: c }) if status == code.status() && c == code)
+            );
         }
         Ok(())
     }

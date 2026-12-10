@@ -428,6 +428,13 @@ async fn the_service_connects_and_migrates_postgres() {
             .await,
         Err(WalletError::Storage(PostgresError::MissingBalance))
     ));
+    let (w, pool) = ok(relay_server::billing::connect_with_pool(&url).await);
+    let one: i32 = ok(sqlx::query_scalar("SELECT 1").fetch_one(&pool).await);
+    assert_eq!(one, 1);
+    let r = w.balance(&AccountId("missing".into()), Currency::Usd).await;
+    let is_miss = matches!(r, Err(WalletError::Storage(PostgresError::MissingBalance)));
+    assert!(is_miss);
+    pool.close().await;
 }
 
 #[tokio::test]
