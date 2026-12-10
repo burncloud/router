@@ -29,12 +29,14 @@ use crate::task::{relay, Job, PricedCandidate};
 /// `Idempotency-Key` 的最大字节数。
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
 
+/// 网关运行期参数配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GatewayConfig {
     /// 后台任务和 `Reply::body` 之间最多缓存的块数。
     pub channel_capacity: NonZeroUsize,
     /// 结算或释放遇到存储失败时，连同第一次在内最多尝试的次数。用完后冻结留给对账。
     pub settle_attempts: NonZeroU32,
+    /// 结算或释放失败后的重试等待间隔。
     pub retry_delay: Duration,
     /// 已决次数和读不出用量的比例。默认是 `UnreadableThreshold::DEFAULT`。
     pub unreadable_threshold: UnreadableThreshold,
@@ -43,33 +45,56 @@ pub struct GatewayConfig {
 /// 供网关按顺序尝试的单条候选渠道路由。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CandidateRoute {
+    /// 候选上游渠道标识。
     pub channel: ChannelId,
+    /// 转发到该渠道时使用的上游模型名。
     pub upstream_model: ModelId,
 }
 
 /// 编排用到的全部端口。实现方把各个实现放进一个结构体里交给 [`RelayGateway`]。
 pub trait Services: Send + Sync + 'static {
+    /// API key 鉴权与限额查询端口类型。
     type Keys: ApiKeys<Error: Debug + Send> + Sync;
+    /// 速率限制端口类型。
     type Limiter: RateLimiter<Error: Debug + Send> + Sync;
+    /// 请求适配与用量计量端口类型。
     type Adapter: Adapter<Error: Send, Meter: 'static> + Sync;
+    /// 上游转发客户端端口类型。
     type Upstream: Upstream<Error: Debug + Send, Body: 'static> + Sync;
+    /// 价格快照来源端口类型。
     type Prices: PriceSource;
+    /// 钱包冻结、结算与释放端口类型。
     type Wallet: Wallet<Error: Debug + Send> + Sync;
+    /// 时钟端口类型。
     type Clock: Clock + Sync;
+    /// 后台异步任务派生端口类型。
     type Spawn: Spawn;
+    /// 请求标识生成端口类型。
     type Ids: RequestIds;
+    /// 异常与事件上报端口类型。
     type Report: Report;
 
+    /// 返回 API key 查询端口。
     fn keys(&self) -> &Self::Keys;
+    /// 返回速率限制端口。
     fn limiter(&self) -> &Self::Limiter;
+    /// 返回协议适配器端口。
     fn adapter(&self) -> &Self::Adapter;
+    /// 返回上游转发客户端端口。
     fn upstream(&self) -> &Self::Upstream;
+    /// 返回价格快照来源端口。
     fn prices(&self) -> &Self::Prices;
+    /// 返回钱包端口。
     fn wallet(&self) -> &Self::Wallet;
+    /// 返回时钟端口。
     fn clock(&self) -> &Self::Clock;
+    /// 返回后台任务派生端口。
     fn spawner(&self) -> &Self::Spawn;
+    /// 返回请求标识生成端口。
     fn ids(&self) -> &Self::Ids;
+    /// 返回事件与故障上报端口。
     fn report(&self) -> &Self::Report;
+    /// 返回网关运行期配置。
     fn config(&self) -> &GatewayConfig;
 
     /// 判断 `channel` 是否已在上游登记；未登记渠道按内部失败记 `Fault`，不调用 `Upstream::no_response`，也不发 `ChannelFailed`。
@@ -133,6 +158,7 @@ type AdapterError<S> = <<S as Services>::Adapter as Adapter>::Error;
 type PricingError<S> = <<<S as Services>::Prices as PriceSource>::Prices as Pricing>::Error;
 type Failure<S> = GatewayError<AdapterError<S>, PricingError<S>>;
 
+/// 串联鉴权、取价、冻结、上游转发与结算释放的网关编排器。
 pub struct RelayGateway<S> {
     services: Arc<S>,
     watch: Arc<Watch>,
@@ -156,6 +182,7 @@ impl<S> core::fmt::Debug for RelayGateway<S> {
 }
 
 impl<S: Services> RelayGateway<S> {
+    /// 用已装配的端口集合构造网关实例。
     #[must_use]
     pub fn new(services: S) -> Self {
         let watch = Arc::new(Watch::new(services.config().unreadable_threshold));
@@ -165,6 +192,7 @@ impl<S: Services> RelayGateway<S> {
         }
     }
 
+    /// 返回底层装配的端口集合引用。
     #[must_use]
     pub fn services(&self) -> &S {
         &self.services

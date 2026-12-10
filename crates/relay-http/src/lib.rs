@@ -32,22 +32,31 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
+    /// 上游 URL 语法非法、缺失主机或包含片段。
     #[error("invalid upstream url")]
     InvalidUrl,
+    /// 上游 URL 协议不受支持（当前仅支持 `http`）。
     #[error("unsupported upstream url scheme; only http is supported")]
     UnsupportedScheme,
+    /// 上游 URL 包含禁止的用户信息段。
     #[error("upstream url must not contain userinfo")]
     UserInfoNotAllowed,
+    /// 上游 URL 指定了 0 端口。
     #[error("upstream url port must not be zero")]
     ZeroPort,
+    /// 上游鉴权密钥为空或包含非法字符。
     #[error("invalid upstream api key")]
     InvalidKey,
+    /// 任一项超时配置为 0。
     #[error("upstream timeout must be greater than zero")]
     InvalidTimeout,
+    /// 按渠道模式未提供任何上游渠道。
     #[error("at least one upstream channel is required")]
     NoChannels,
+    /// 渠道标识为空字符串。
     #[error("upstream channel id must not be empty")]
     EmptyChannel,
+    /// 渠道标识重复登记。
     #[error("duplicate upstream channel id")]
     DuplicateChannel,
 }
@@ -85,16 +94,19 @@ impl Timeouts {
         })
     }
 
+    /// 返回建立上游 TCP 连接的超时时长。
     #[must_use]
     pub const fn connect(&self) -> Duration {
         self.connect
     }
 
+    /// 返回等待上游响应头的首字节超时时长。
     #[must_use]
     pub const fn first_byte(&self) -> Duration {
         self.first_byte
     }
 
+    /// 返回读取上游响应体相邻数据块之间的空闲超时时长。
     #[must_use]
     pub const fn idle(&self) -> Duration {
         self.idle
@@ -111,12 +123,16 @@ impl Default for Timeouts {
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum UpstreamError {
+    /// 与上游建立连接失败。
     #[error("failed to connect to upstream: {0}")]
     Connect(#[source] hyper_util::client::legacy::Error),
+    /// 发送请求或接收上游响应头失败。
     #[error("failed to receive upstream response head: {0}")]
     ResponseHead(#[source] hyper_util::client::legacy::Error),
+    /// 等待上游响应头超过首字节超时。
     #[error("timed out waiting for upstream response head")]
     FirstByteTimeout,
+    /// 请求指定的渠道未在客户端中登记。
     #[error("unknown upstream channel")]
     UnknownChannel,
 }
@@ -125,8 +141,10 @@ pub enum UpstreamError {
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
+    /// 读取上游响应体时发生传输或协议错误。
     #[error("upstream response body interrupted: {0}")]
     Read(#[source] hyper::Error),
+    /// 等待下一个响应体数据块超过空闲超时。
     #[error("timed out waiting for upstream response body")]
     IdleTimeout,
 }

@@ -12,9 +12,12 @@ use crate::meter::OpenAiMeter;
 const REJECTED_FIELDS: [&str; 3] = ["audio", "prediction", "web_search_options"];
 const TEXT_PART_TYPES: [&str; 2] = ["text", "refusal"];
 
+/// 单个模型允许的最大输出 token 上限配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelLimit {
+    /// 模型标识。
     pub model: ModelId,
+    /// 该模型允许的最大输出 token 数。
     pub max_output_tokens: u64,
 }
 
