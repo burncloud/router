@@ -503,8 +503,7 @@ fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::
         format!("{srv}[database]\nurl = \"\"\nidentity_url = \"x\"\n{up}{ch}{md}"),
         format!("{srv}[database]\nurl = \"x\"\nidentity_url = \"  \"\n{up}{ch}{md}"),
         format!("{srv}{db}extra = 1\n{up}{ch}{md}"),
-        format!("{srv}{db}[upstream]\nurl = \"https://x\"\nkey = \"{uk}\"\n{ch}{md}"),
-        format!("{srv}{db}[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"\"\n{ch}{md}"),
+        format!("{srv}{db}[upstream]\nconnect_timeout_ms = 0\n{ch}{md}"),
         format!("{srv}{db}{up}{ch}[[models]]\nid = \"m\"\nmax_output_tokens = 0\ninput_minor = 1\ncached_minor = 0\noutput_minor = 1\n"),
     ] {
         let msg = load(&bad).err().ok_or("expected parse error")?.to_string();
@@ -537,7 +536,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let sep = if url.contains('?') { '&' } else { '?' };
     let tail = "id = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
     let ch_cfg = "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n";
-    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n[upstream]\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n{ch_cfg}[[models]]\n{tail}");
+    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n{ch_cfg}[[models]]\n{tail}");
     let cfg = TempFile::write("boot", &body);
     let mut cmd = Command::new(EXE);
     cmd.arg(&cfg.0);
@@ -576,6 +575,32 @@ fn channel_upstream_config_validates_and_redacts_keys() -> Result<(), Box<dyn st
     assert_eq!(cfg.channels()[0].channel(), "ch-qiniu");
     let dbg = format!("{cfg:?}");
     assert!(dbg.contains("ChannelUpstreamConfig(..)") && !dbg.contains(&ck));
+    let no_up = load(&format!("{srv}{db}{ch}{md}"))?;
+    assert!(no_up.upstream().is_none() && no_up.channels().len() == 1);
+    let only_to = load(&format!(
+        "{srv}{db}[upstream]\nconnect_timeout_ms = 1500\n{ch}{md}"
+    ))?;
+    let up_to = only_to.upstream().ok_or("upstream")?;
+    assert_eq!(
+        up_to
+            .channels_client(only_to.channels())?
+            .timeouts()
+            .connect(),
+        Duration::from_millis(1500)
+    );
+    assert!(up_to.client().is_err());
+    for legacy_bad in [
+        format!("{srv}{db}[upstream]\nurl = \"https://bad\"\nkey = \"{ck}\"\n{ch}{md}"),
+        format!("{srv}{db}[upstream]\nurl = \"not-a-url\"\nkey = \"\"\n{ch}{md}"),
+    ] {
+        let ok = load(&legacy_bad)?;
+        assert!(!format!("{ok:?}").contains(&ck));
+        assert!(ok
+            .upstream()
+            .ok_or("up")?
+            .channels_client(ok.channels())
+            .is_ok());
+    }
     let empty_ch = format!(
         "{srv}{db}{up}[[channels]]\nchannel = \"\"\nurl = \"http://127.0.0.1:2/v1\"\nkey = \"{ck}\"\n{md}"
     );

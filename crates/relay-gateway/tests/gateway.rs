@@ -792,7 +792,16 @@ fn gateway_rewrites_model_before_calling_upstream_and_releases_on_error() {
         &[(b"up:vendor/gpt".to_vec(), false)]
     );
 
-    let failing = stack();
+    let failing = stack_with(
+        Some(KeyLimit {
+            spend: None,
+            requests_per_minute: None,
+        }),
+        GatewayConfig {
+            unreadable_threshold: UnreadableThreshold::new(1, 1, 1).unwrap(),
+            ..config(3)
+        },
+    );
     failing
         .services()
         .adapter
@@ -810,8 +819,29 @@ fn gateway_rewrites_model_before_calling_upstream_and_releases_on_error() {
         .iter()
         .any(|event| matches!(
             event,
-            Event::Fault(fault) if fault.stage == Stage::Upstream
+            Event::Fault(fault) if fault.stage == Stage::Upstream && fault.detail.contains("reason=rewrite_model_failed channel=default model=gpt")
         )));
+    failing
+        .services()
+        .adapter
+        .rewrite_fail
+        .store(false, Ordering::SeqCst);
+    run(&failing, Script::Reply(200, vec![chunk("done")]));
+    let ratios: Vec<_> = failing
+        .services()
+        .report
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Ratio(r) => Some((r.decided, r.unreadable)),
+            Event::Fault(_)
+            | Event::Unreadable(_)
+            | Event::Capped(..)
+            | Event::MeterFailed(_)
+            | Event::ChannelFailed(_) => None,
+        })
+        .collect();
+    assert_eq!(ratios, [(1, 1)]);
 }
 
 fn route(channel: &str, upstream_model: &str) -> CandidateRoute {
@@ -1032,6 +1062,33 @@ fn ranking_propagates_customer_and_listings_errors() {
         GatewayError::PricesUnavailable
     );
     assert_eq!(holds(&bad_list), []);
+    assert!(bad_list
+        .services()
+        .report
+        .events()
+        .iter()
+        .any(|e| matches!(e, Event::Fault(f) if f.stage == Stage::Prices && f.detail.contains("reason=list_routes_failed model=gpt"))));
+
+    let missing = stack();
+    missing
+        .services()
+        .routes_missing
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        call(&missing, Some("req-miss-def"), "gpt").unwrap_err(),
+        GatewayError::PricesUnavailable
+    );
+    assert_eq!(missing.services().report.events(), []);
+    missing
+        .services()
+        .not_found_err
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        call(&missing, Some("req-miss-404"), "gpt").unwrap_err(),
+        GatewayError::Prepare(Unsupported)
+    );
+    assert_eq!(missing.services().report.events(), []);
+    assert_eq!(holds(&missing), []);
 }
 
 #[test]
@@ -1101,6 +1158,40 @@ fn failover_exhaustion_returns_last_retryable_or_upstream_error() {
         &events[2],
         Event::Fault(fault) if fault.stage == Stage::Upstream && fault.attempts == 2
     ));
+
+    let tight = limited(
+        Some(SpendLimit {
+            amount: usd(HELD),
+            period: LimitPeriod::Lifetime,
+        }),
+        None,
+    );
+    *lock(&tight.services().routes) = Some(vec![route("ch-1", "m1"), route("ch-2", "m2")]);
+    tight
+        .services()
+        .wallet
+        .release_delay_ms
+        .store(30, Ordering::SeqCst);
+    tight
+        .services()
+        .upstream
+        .push(Script::Reply(429, vec![chunk("rl")]));
+    tight
+        .services()
+        .upstream
+        .push(Script::Reply(503, vec![chunk("err")]));
+    let reply = call(&tight, Some("req-fail"), "gpt").unwrap();
+    assert_eq!((reply.status, calls(&tight)), (503, (0, 1)));
+    assert_eq!(holds(&tight)[0].1.state, HoldState::Released);
+    tight.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("usage:1,0,1"), chunk("done")],
+    ));
+    let retry = call(&tight, Some("req-retry"), "gpt").unwrap();
+    assert_eq!(retry.status, 200);
+    let _ = (drain(reply.body), drain(retry.body));
+    tight.services().threads.join();
+    tight.services().wallet.check_books();
 }
 
 #[test]
@@ -1283,6 +1374,11 @@ fn default_services_methods_use_default_channel() {
         only.candidate_routes(&ModelId(String::from("gpt"))),
         [route("default", "gpt")]
     );
+    assert_eq!(
+        block_on(only.resolve_routes(&ModelId(String::from("gpt")))),
+        Ok(Some(vec![route("default", "gpt")]))
+    );
+    assert!(only.model_not_found_error().is_none());
 }
 
 #[test]

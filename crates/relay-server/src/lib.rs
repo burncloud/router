@@ -63,12 +63,12 @@ impl DatabaseConfig {
         !self.url.trim().is_empty() && !self.identity_url.trim().is_empty()
     }
 }
-/// 单个固定上游 HTTP 目标与鉴权密钥配置。`Debug` 脱敏，不输出密钥。
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+/// 上游超时参数与向后兼容的单地址/密钥配置。`Debug` 脱敏，不输出密钥。
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
-    url: String,
-    key: String,
+    url: Option<String>,
+    key: Option<String>,
     connect_timeout_ms: Option<u64>,
     first_byte_timeout_ms: Option<u64>,
     idle_timeout_ms: Option<u64>,
@@ -133,7 +133,8 @@ impl UpstreamConfig {
     /// # Errors
     /// URL、密钥或超时配置不合法时返回 [`relay_http::ConfigError`]。
     pub fn client(&self) -> Result<HttpUpstream, relay_http::ConfigError> {
-        let (url, key) = (UpstreamUrl::parse(&self.url)?, UpstreamKey::new(&self.key)?);
+        let url = UpstreamUrl::parse(self.url.as_deref().unwrap_or_default())?;
+        let key = UpstreamKey::new(self.key.as_deref().unwrap_or_default())?;
         let timeouts = self.timeouts()?;
         Ok(HttpUpstream::with_timeouts(url, key, timeouts))
     }
@@ -272,11 +273,14 @@ impl Config {
             parsed.models,
         ) {
             (None, None, ch, m) if ch.is_empty() && m.is_empty() => (None, None, ch, m),
-            (Some(d), Some(u), ch, m) if d.is_valid() => {
-                u.client().map_err(|_| pe())?;
-                u.channels_client(&ch).map_err(|_| pe())?;
+            (Some(d), up, ch, m) if d.is_valid() => {
+                let default_up = UpstreamConfig::default();
+                up.as_ref()
+                    .unwrap_or(&default_up)
+                    .channels_client(&ch)
+                    .map_err(|_| pe())?;
                 OpenAiChat::new(m.iter().map(ModelConfig::limit)).map_err(|_| pe())?;
-                (Some(d), Some(u), ch, m)
+                (Some(d), up, ch, m)
             }
             _ => return Err(pe()),
         };

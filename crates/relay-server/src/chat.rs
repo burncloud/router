@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 use std::future::{ready, Future};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::{
     convert::Infallible, fmt, num::NonZeroU32, num::NonZeroUsize, sync::Arc, time::Duration,
 };
@@ -25,8 +27,8 @@ use kernel::model::{
     AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
 };
 use relay_gateway::{
-    CandidateRoute, ChannelFailed, Fault, GatewayConfig, GatewayError, MeterFailed, PriceSource,
-    RelayGateway,
+    CandidateRoute, ChannelFailed, ChannelFailure, Fault, GatewayConfig, GatewayError, MeterFailed,
+    PriceSource, RelayGateway,
 };
 use relay_gateway::{ReplyBody, Report, RequestIds, Services, Shortfall, Spawn};
 use relay_http::HttpUpstream;
@@ -34,6 +36,8 @@ use relay_openai::{OpenAiChat, PrepareError};
 use runtime::events::{SettlementCapped, UsageUnreadable};
 use runtime::{errors::Rejection, model::Reply};
 use serde::Serialize;
+use serde_json::json;
+use supply::errors::{CatalogError, CatalogRejection};
 use supply::ports::Listings;
 use supply_postgres::PostgresCatalog;
 
@@ -64,6 +68,91 @@ impl Report for NoLimitReport {
     fn meter_failed(&self, _: &MeterFailed) {}
     fn channel_failed(&self, _: &ChannelFailed) {}
     fn fault(&self, _: &Fault) {}
+}
+tokio::task_local! {
+    static CURRENT_MODEL: String;
+}
+/// 将网关事件与故障按行写入结构化 `JSON` 日志的 [`Report`] 实现，默认写往标准错误，不含密钥或令牌。
+pub struct JsonReport(Mutex<Box<dyn Write + Send>>);
+impl fmt::Debug for JsonReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JsonReport(..)")
+    }
+}
+impl JsonReport {
+    /// 构造写往标准错误流的结构化日志上报器。
+    #[must_use]
+    pub fn stderr() -> Self {
+        Self::new(io::stderr())
+    }
+    /// 构造写往指定输出流的结构化日志上报器。
+    #[must_use]
+    pub fn new<W: Write + Send + 'static>(writer: W) -> Self {
+        Self(Mutex::new(Box::new(writer)))
+    }
+    fn emit(&self, rec: &serde_json::Value) {
+        let mut out = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = writeln!(out, "{rec}");
+        let _ = out.flush();
+    }
+}
+const fn failure_reason(failure: ChannelFailure) -> &'static str {
+    match failure {
+        ChannelFailure::ConnectFailed => "connect_failed",
+        ChannelFailure::TimedOut => "timed_out",
+        ChannelFailure::ServerError => "server_error",
+        ChannelFailure::RateLimited => "rate_limited",
+    }
+}
+fn fault_fields(detail: &str) -> (&str, Option<&str>, Option<&str>) {
+    let d = detail.trim_matches('"');
+    if let Some(rest) = d.strip_prefix("reason=") {
+        let mut parts = rest.split_whitespace();
+        let (reason, mut ch, mut m) = (parts.next().unwrap_or("fault"), None, None);
+        for tok in parts {
+            ch = ch.or_else(|| tok.strip_prefix("channel="));
+            m = m.or_else(|| tok.strip_prefix("model="));
+        }
+        return (reason, ch, m);
+    }
+    let kind = [
+        ("Time", "timed_out"),
+        ("Connect", "connect_failed"),
+        ("ResponseHead", "response_head_failed"),
+        ("Storage", "storage_error"),
+    ]
+    .into_iter()
+    .find_map(|(pat, k)| d.contains(pat).then_some(k))
+    .unwrap_or("internal_fault");
+    (kind, None, None)
+}
+impl Report for JsonReport {
+    fn usage_unreadable(&self, e: &UsageUnreadable) {
+        self.emit(&json!({"event":"gateway_usage_unreadable","request":e.request.0,"account":e.account.0,"held_minor":e.held.minor_units,"at":e.at.0}));
+    }
+    fn usage_unreadable_ratio(&self, e: &relay_gateway::UsageUnreadableRatio) {
+        self.emit(&json!({"event":"gateway_usage_unreadable_ratio","decided":e.decided,"unreadable":e.unreadable,"window":e.window,"ratio_num":e.ratio_num,"ratio_den":e.ratio_den,"at":e.at.0}));
+    }
+    fn settlement_capped(&self, e: &SettlementCapped, sf: Shortfall) {
+        self.emit(&json!({"event":"gateway_settlement_capped","request":e.request.0,"account":e.account.0,"held_minor":e.held.minor_units,"shortfall":format!("{sf:?}"),"at":e.at.0}));
+    }
+    fn meter_failed(&self, e: &MeterFailed) {
+        self.emit(&json!({"event":"gateway_meter_failed","request":e.request.0,"account":e.account.0,"held_minor":e.held.minor_units,"at":e.at.0}));
+    }
+    fn channel_failed(&self, e: &ChannelFailed) {
+        let model = CURRENT_MODEL.try_with(Clone::clone).ok();
+        let reason = failure_reason(e.failure);
+        self.emit(&json!({"event":"gateway_channel_failed","request":e.request.0,"channel":e.channel.0,"model":model,"reason":reason,"error_kind":reason,"at":e.at.0}));
+    }
+    fn fault(&self, f: &Fault) {
+        let (kind, ch, parsed) = fault_fields(&f.detail);
+        let scoped = CURRENT_MODEL.try_with(Clone::clone).ok();
+        let model = parsed.or(scoped.as_deref());
+        let stage = format!("{:?}", f.stage).to_ascii_lowercase();
+        let req = f.request.as_ref().map(|r| r.0.as_str());
+        let acc = f.account.as_ref().map(|a| a.0.as_str());
+        self.emit(&json!({"event":"gateway_fault","stage":stage,"error_kind":kind,"reason":kind,"channel":ch,"model":model,"request":req,"account":acc,"attempts":f.attempts}));
+    }
 }
 /// 基于配置表的 USD 整数最小单位（`10^-9`）内存价格源。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,7 +250,13 @@ impl PriceSource for StaticPrices {
 pub struct TokioSpawn;
 impl Spawn for TokioSpawn {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
-        drop(tokio::spawn(task));
+        let model = CURRENT_MODEL.try_with(Clone::clone).ok();
+        drop(tokio::spawn(async move {
+            match model {
+                Some(model) => CURRENT_MODEL.scope(model, task).await,
+                None => task.await,
+            }
+        }));
     }
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(duration)
@@ -330,6 +425,26 @@ where
             })
             .collect())
     }
+    async fn resolve_routes(&self, model: &ModelId) -> Result<Option<Vec<CandidateRoute>>, String> {
+        let Some(listings) = &self.listings else {
+            return Err(String::from("listings not configured"));
+        };
+        match listings.channels(model).await {
+            Ok(rs) => Ok(Some(
+                rs.into_iter()
+                    .map(|r| CandidateRoute {
+                        channel: r.channel,
+                        upstream_model: r.upstream_model,
+                    })
+                    .collect(),
+            )),
+            Err(CatalogError::Rejected(CatalogRejection::UnknownModel)) => Ok(None),
+            Err(CatalogError::Storage(error)) => Err(format!("{error:?}")),
+        }
+    }
+    fn model_not_found_error(&self) -> Option<PrepareError> {
+        Some(PrepareError::ModelNotFound)
+    }
     async fn customer_type(&self, account: &AccountId) -> Result<CustomerType, String> {
         let Some(customer_types) = &self.customer_types else {
             return Err(String::from("customer_types not configured"));
@@ -388,8 +503,9 @@ where
         return err_resp(StatusCode::BAD_REQUEST, "invalid_idempotency_key", None);
     };
     let (routes, gateway) = &*state;
-    if let Some(model) = request_model(&body) {
-        let missing = match routes.resolve(&model).await {
+    let model = request_model(&body);
+    if let Some(model) = &model {
+        let missing = match routes.resolve(model).await {
             Ok(_) => false,
             Err(RouteError::UnknownModel) => true,
             Err(RouteError::Storage(_)) => {
@@ -404,7 +520,18 @@ where
             }
         }
     }
-    match runtime::ports::Gateway::handle(gateway, key, idem, &body).await {
+    let res = match model {
+        Some(m) => {
+            CURRENT_MODEL
+                .scope(
+                    m.0,
+                    runtime::ports::Gateway::handle(gateway, key, idem, &body),
+                )
+                .await
+        }
+        None => runtime::ports::Gateway::handle(gateway, key, idem, &body).await,
+    };
+    match res {
         Ok(reply) => reply_resp(reply),
         Err(error) => {
             let (s, c, p) = error_mapping(&error);
@@ -777,5 +904,221 @@ mod tests {
             .unwrap();
         assert_eq!(missing.version().selling.input.minor_units, 0);
         assert!(missing.price(&usage).is_ok());
+    }
+    #[derive(Clone, Default)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl LogBuf {
+        fn parse(&self) -> (String, Vec<serde_json::Value>) {
+            let raw = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            let rows = raw
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            (raw, rows)
+        }
+    }
+    #[tokio::test]
+    async fn json_report_logs_channel_failed() {
+        use kernel::model::RequestId;
+        use relay_gateway::{ChannelFailed, ChannelFailure as Cf, Report};
+        let buf = LogBuf::default();
+        let rep = std::sync::Arc::new(super::JsonReport::new(buf.clone()));
+        assert_eq!(format!("{rep:?}"), "JsonReport(..)");
+        assert_eq!(
+            format!("{:?}", super::JsonReport::stderr()),
+            "JsonReport(..)"
+        );
+        let at = UnixMillis(7);
+        super::CURRENT_MODEL
+            .scope("m1".into(), async {
+                for failure in [
+                    Cf::ConnectFailed,
+                    Cf::TimedOut,
+                    Cf::ServerError,
+                    Cf::RateLimited,
+                ] {
+                    rep.channel_failed(&ChannelFailed {
+                        request: RequestId("r1".into()),
+                        channel: ChannelId("ch-a".into()),
+                        failure,
+                        at,
+                    });
+                }
+                let (r2, (tx, rx)) = (std::sync::Arc::clone(&rep), tokio::sync::oneshot::channel());
+                TokioSpawn.spawn(async move {
+                    r2.channel_failed(&ChannelFailed {
+                        request: RequestId("r2".into()),
+                        channel: ChannelId("ch-b".into()),
+                        failure: Cf::TimedOut,
+                        at,
+                    });
+                    let _ = tx.send(());
+                });
+                rx.await.unwrap();
+            })
+            .await;
+        let (_, rows) = buf.parse();
+        let want = [
+            ("ch-a", "connect_failed"),
+            ("ch-a", "timed_out"),
+            ("ch-a", "server_error"),
+            ("ch-a", "rate_limited"),
+            ("ch-b", "timed_out"),
+        ];
+        assert_eq!(rows.len(), want.len());
+        for (v, (ch, rs)) in rows.iter().zip(want) {
+            assert_eq!(v["event"], "gateway_channel_failed");
+            assert_eq!(v["channel"], ch);
+            assert_eq!(v["model"], "m1");
+            assert_eq!(v["reason"], rs);
+        }
+    }
+    #[tokio::test]
+    async fn json_report_logs_faults_without_secrets() {
+        use kernel::model::{AccountId, RequestId};
+        use relay_gateway::{Fault, Report, Stage};
+        let buf = LogBuf::default();
+        let rep = super::JsonReport::new(buf.clone());
+        let cases = [
+            (
+                Stage::Upstream,
+                "\"reason=unregistered_channel channel=ch-u model=m1\"",
+                "upstream",
+                "unregistered_channel",
+                Some("ch-u"),
+            ),
+            (
+                Stage::Prices,
+                "\"reason=zero_price channel=ch-z model=m1\"",
+                "prices",
+                "zero_price",
+                Some("ch-z"),
+            ),
+            (
+                Stage::Upstream,
+                "FirstByteTimeout",
+                "upstream",
+                "timed_out",
+                None,
+            ),
+            (
+                Stage::Upstream,
+                "Connect(e)",
+                "upstream",
+                "connect_failed",
+                None,
+            ),
+            (
+                Stage::Upstream,
+                "ResponseHead(e)",
+                "upstream",
+                "response_head_failed",
+                None,
+            ),
+            (Stage::Hold, "Storage(db)", "hold", "storage_error", None),
+            (
+                Stage::Authenticate,
+                "Bearer sk-secret-tok postgres://u:pw@h/db",
+                "authenticate",
+                "internal_fault",
+                None,
+            ),
+        ];
+        super::CURRENT_MODEL
+            .scope("m1".into(), async {
+                for (stage, det, ..) in cases {
+                    rep.fault(&Fault {
+                        stage,
+                        request: Some(RequestId("r1".into())),
+                        account: Some(AccountId("a1".into())),
+                        attempts: 1,
+                        detail: det.into(),
+                    });
+                }
+            })
+            .await;
+        let (raw, rows) = buf.parse();
+        for s in ["sk-secret-tok", "Bearer", "postgres://", ":pw@"] {
+            assert!(!raw.contains(s), "{raw}");
+        }
+        assert_eq!(rows.len(), cases.len());
+        for (v, (_, _, st, k, ch)) in rows.iter().zip(cases) {
+            assert_eq!(v["event"], "gateway_fault");
+            assert_eq!(v["stage"], st);
+            assert_eq!(v["error_kind"], k);
+            assert_eq!(v["channel"].as_str(), ch);
+            assert_eq!(v["model"], "m1");
+        }
+    }
+    #[test]
+    fn json_report_logs_usage_and_settlement_events() {
+        use kernel::model::{AccountId, Money, RequestId};
+        use relay_gateway::{MeterFailed, Report, Shortfall, UsageUnreadableRatio};
+        use runtime::events::{ActualCost, SettlementCapped, UsageUnreadable};
+        let buf = LogBuf::default();
+        let rep = super::JsonReport::new(buf.clone());
+        let (req, acc, key, at) = (
+            RequestId("r1".into()),
+            AccountId("a1".into()),
+            KeyId("k1".into()),
+            UnixMillis(7),
+        );
+        let held = Money {
+            currency: Currency::Usd,
+            minor_units: 9,
+        };
+        rep.usage_unreadable(&UsageUnreadable {
+            request: req.clone(),
+            account: acc.clone(),
+            key: key.clone(),
+            held,
+            at,
+        });
+        rep.usage_unreadable_ratio(&UsageUnreadableRatio {
+            decided: 2,
+            unreadable: 1,
+            window: 2,
+            ratio_num: 1,
+            ratio_den: 2,
+            at,
+        });
+        rep.settlement_capped(
+            &SettlementCapped {
+                request: req.clone(),
+                account: acc.clone(),
+                key: key.clone(),
+                held,
+                actual: ActualCost::Overflow,
+                at,
+            },
+            Shortfall::Overflow,
+        );
+        rep.meter_failed(&MeterFailed {
+            request: req,
+            account: acc,
+            key,
+            held,
+            at,
+        });
+        let (_, rows) = buf.parse();
+        let evs: Vec<_> = rows.iter().map(|v| v["event"].as_str()).collect();
+        assert_eq!(
+            evs,
+            [
+                Some("gateway_usage_unreadable"),
+                Some("gateway_usage_unreadable_ratio"),
+                Some("gateway_settlement_capped"),
+                Some("gateway_meter_failed")
+            ]
+        );
     }
 }
