@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
-//! 运营管理最小 CLI：直接调管理接口完成开户、充值、发 key 与列出/结算/释放挂起冻结。
+//! 运营管理最小 CLI：直接调管理接口完成开户、充值、发 key、处理挂起冻结与审核待确认新价。
 //!
 //! 管理凭证只从 `--token-file` 或环境变量 `RELAY_ADMIN_TOKEN` 读取，不接受命令行参数，也不输出到标准输出或错误输出。
 
@@ -17,9 +17,10 @@ use std::time::Duration;
 use relay_admin::{
     AccountWire, CreditIdWire, CreditRequest, CreditResponse, CurrencyCode, ErrorBody, ErrorCode,
     HoldWire, IssueKeyRequest, IssueKeyResponse, ListHoldsRequest, ListHoldsResponse, MoneyWire,
-    OpenAccountRequest, OpenAccountResponse, QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse,
-    Route, SettleHoldRequest, SettleHoldResponse, CREDIT, ISSUE_KEY, LIST_HOLDS, OPEN_ACCOUNT,
-    RELEASE_HOLD, SETTLE_HOLD,
+    OpenAccountRequest, OpenAccountResponse, PriceReview, PriceReviewAction, PriceReviewList,
+    QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse, Route, SettleHoldRequest,
+    SettleHoldResponse, CONFIRM_PRICE_REVIEW, CREDIT, ISSUE_KEY, LIST_HOLDS, LIST_PRICE_REVIEWS,
+    OPEN_ACCOUNT, REJECT_PRICE_REVIEW, RELEASE_HOLD, SETTLE_HOLD,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -31,7 +32,8 @@ const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const USAGE: &str = "usage: relay-cli [--url <http://host[:port]>] [--token-file <path>] \
     <open-account <account> <USD|CNY> | credit <account> <credit_id> <USD|CNY> <minor_units> \
     | issue-key <account> | list-holds | settle-hold <hold_id> <USD|CNY> <minor_units> \
-    | release-hold <hold_id>>";
+    | release-hold <hold_id> | list-price-reviews | confirm-price-review <id> \
+    | reject-price-review <id>>";
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -157,6 +159,13 @@ enum Command {
     ReleaseHold {
         hold_id: HoldIdArg,
     },
+    ListPriceReviews,
+    ConfirmPriceReview {
+        id: NonEmpty,
+    },
+    RejectPriceReview {
+        id: NonEmpty,
+    },
 }
 struct Options {
     url: Option<String>,
@@ -211,6 +220,13 @@ fn parse_command(slices: &[&str]) -> Result<Command, CliError> {
         }),
         ["release-hold", hold_id] => Ok(Command::ReleaseHold {
             hold_id: HoldIdArg::parse(hold_id)?,
+        }),
+        ["list-price-reviews"] => Ok(Command::ListPriceReviews),
+        ["confirm-price-review", id] => Ok(Command::ConfirmPriceReview {
+            id: NonEmpty::parse(id, "id")?,
+        }),
+        ["reject-price-review", id] => Ok(Command::RejectPriceReview {
+            id: NonEmpty::parse(id, "id")?,
         }),
         _ => Err(CliError::Usage),
     }
@@ -305,6 +321,21 @@ fn execute(base: &BaseUrl, token: &AdminToken, command: Command) -> Result<Strin
             let req = ReleaseHoldRequest { hold };
             post_json::<_, ReleaseHoldResponse>(base, token, RELEASE_HOLD, &req)
         }
+        Command::ListPriceReviews => {
+            post_json::<_, PriceReviewList>(base, token, LIST_PRICE_REVIEWS, &serde_json::json!({}))
+        }
+        Command::ConfirmPriceReview { id } => post_json::<_, PriceReview>(
+            base,
+            token,
+            CONFIRM_PRICE_REVIEW,
+            &PriceReviewAction { id: id.0 },
+        ),
+        Command::RejectPriceReview { id } => post_json::<_, PriceReview>(
+            base,
+            token,
+            REJECT_PRICE_REVIEW,
+            &PriceReviewAction { id: id.0 },
+        ),
     }
 }
 fn find_hold(
@@ -490,13 +521,14 @@ mod tests {
 
     use relay_admin::{
         AccountWire, CurrencyCode, ErrorCode, HoldWire, KeyIdWire, ListHoldsResponse, MoneyWire,
-        OpenAccountRequest, OpenAccountResponse, OpenedOutcome, QuoteWire, ReleaseHoldRequest,
-        ReleaseHoldResponse, SettleHoldRequest, SettleHoldResponse, SuspendedWire, OPEN_ACCOUNT,
+        OpenAccountRequest, OpenAccountResponse, OpenedOutcome, PriceReview, PriceReviewAction,
+        PriceReviewList, QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse, ReviewState,
+        SettleHoldRequest, SettleHoldResponse, SuspendedWire, OPEN_ACCOUNT,
     };
 
     use super::{
         decode_chunked, execute, parse_authority, parse_command, parse_currency, parse_response,
-        post_json, AdminToken, BaseUrl, CliError, Command, HoldIdArg, NonEmpty,
+        post_json, AdminToken, BaseUrl, CliError, Command, HoldIdArg, NonEmpty, USAGE,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -1012,6 +1044,149 @@ mod tests {
                 matches!(outcome, Err(CliError::Remote { status, code }) if status == expected.status() && code == expected)
             );
             assert_eq!(calls.len(), want);
+        }
+        Ok(())
+    }
+
+    fn confirm_pr_cmd(id: &str) -> Command {
+        Command::ConfirmPriceReview {
+            id: NonEmpty(id.to_owned()),
+        }
+    }
+
+    fn reject_pr_cmd(id: &str) -> Command {
+        Command::RejectPriceReview {
+            id: NonEmpty(id.to_owned()),
+        }
+    }
+
+    #[test]
+    fn parse_price_review_commands_handles_valid_missing_and_invalid_args() -> TestResult {
+        let (l, c, r) = (
+            "list-price-reviews",
+            "confirm-price-review",
+            "reject-price-review",
+        );
+        assert!(USAGE.contains(l) && USAGE.contains(c) && USAGE.contains(r));
+        assert_eq!(parse_command(&[l])?, Command::ListPriceReviews);
+        assert_eq!(parse_command(&[c, "p-1"])?, confirm_pr_cmd("p-1"));
+        assert_eq!(parse_command(&[r, "p-2"])?, reject_pr_cmd("p-2"));
+        let bad_usage: [&[&str]; 5] = [
+            &[l, "extra"],
+            &[c],
+            &[c, "p-1", "extra"],
+            &[r],
+            &[r, "p-2", "extra"],
+        ];
+        for bad in bad_usage {
+            assert!(
+                matches!(parse_command(bad), Err(CliError::Usage)),
+                "{bad:?}"
+            );
+        }
+        for bad in [[c, ""], [r, ""]] {
+            assert!(matches!(
+                parse_command(&bad),
+                Err(CliError::InvalidArg("id"))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn execute_price_review_commands_verify_paths_headers_and_request_bodies() -> TestResult {
+        let check = |req: &RawReq, path: &str| {
+            assert!(req.0.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
+            assert!(req.0.contains("\r\nAuthorization: Bearer tok-pr\r\n"));
+            assert!(req.0.contains("\r\nContent-Type: application/json\r\n"));
+        };
+        let ops = |resps, cmd| serve_seq("/ops", "tok-pr", resps, cmd);
+
+        let empty_json = serde_json::to_string(&PriceReviewList { items: vec![] })?;
+        let (out, calls) = ops(vec![http_json(200, &empty_json)], Command::ListPriceReviews)?;
+        assert_eq!((out?, calls.len()), (empty_json, 1));
+        assert_eq!(calls[0].1, b"{}");
+        check(&calls[0], "/ops/admin/v1/price-reviews");
+
+        let list_json = serde_json::to_string(&PriceReviewList {
+            items: vec![PriceReview {
+                id: "p-1".to_owned(),
+                state: ReviewState::Pending,
+            }],
+        })?;
+        let (out, calls) = ops(vec![http_json(200, &list_json)], Command::ListPriceReviews)?;
+        assert_eq!((out?, calls.len()), (list_json, 1));
+        assert_eq!(calls[0].1, b"{}");
+        check(&calls[0], "/ops/admin/v1/price-reviews");
+
+        let conf_json = serde_json::to_string(&PriceReview {
+            id: "p-1".to_owned(),
+            state: ReviewState::Confirmed,
+        })?;
+        let (out, calls) = ops(vec![http_json(200, &conf_json)], confirm_pr_cmd("p-1"))?;
+        assert_eq!((out?, calls.len()), (conf_json, 1));
+        check(&calls[0], "/ops/admin/v1/price-reviews/confirm");
+        let sent_c: PriceReviewAction = serde_json::from_slice(&calls[0].1)?;
+        assert_eq!(sent_c, PriceReviewAction { id: "p-1".into() });
+
+        let rej_json = serde_json::to_string(&PriceReview {
+            id: "p-2".to_owned(),
+            state: ReviewState::Rejected,
+        })?;
+        let (out, calls) = ops(vec![http_json(200, &rej_json)], reject_pr_cmd("p-2"))?;
+        assert_eq!((out?, calls.len()), (rej_json, 1));
+        check(&calls[0], "/ops/admin/v1/price-reviews/reject");
+        let sent_r: PriceReviewAction = serde_json::from_slice(&calls[0].1)?;
+        assert_eq!(sent_r, PriceReviewAction { id: "p-2".into() });
+        Ok(())
+    }
+
+    #[test]
+    fn execute_price_review_commands_handle_bare_404_and_server_errors() -> TestResult {
+        use relay_admin::ErrorBody;
+        let run = |resp, cmd| serve_seq("", "tok", vec![resp], cmd);
+        let bare_404 = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+        for cmd in [confirm_pr_cmd("missing"), reject_pr_cmd("missing")] {
+            let (out, calls) = run(bare_404.clone(), cmd)?;
+            assert_eq!(calls.len(), 1);
+            let Err(err) = out else {
+                return Err("expected 404 error".into());
+            };
+            assert!(matches!(err, CliError::Status(404)));
+            assert_eq!(err.exit_code(), ExitCode::FAILURE);
+            assert_eq!(err.to_string(), "server returned HTTP 404");
+        }
+        let cases = [
+            (Command::ListPriceReviews, ErrorCode::Unauthorized),
+            (Command::ListPriceReviews, ErrorCode::Storage),
+            (confirm_pr_cmd("p-1"), ErrorCode::WrongAction),
+            (confirm_pr_cmd("p-1"), ErrorCode::Unauthorized),
+            (confirm_pr_cmd("p-1"), ErrorCode::Storage),
+            (confirm_pr_cmd("p-1"), ErrorCode::MissingPrice),
+            (confirm_pr_cmd("p-1"), ErrorCode::ZeroPrice),
+            (reject_pr_cmd("p-2"), ErrorCode::WrongAction),
+            (reject_pr_cmd("p-2"), ErrorCode::Unauthorized),
+            (reject_pr_cmd("p-2"), ErrorCode::Storage),
+        ];
+        for (cmd, expected) in cases {
+            let body = serde_json::to_string(&ErrorBody { code: expected })?;
+            let (out, calls) = run(http_json(expected.status(), &body), cmd)?;
+            assert_eq!(calls.len(), 1);
+            let Err(err) = out else {
+                return Err("expected remote error".into());
+            };
+            assert!(
+                matches!(err, CliError::Remote { status, code } if status == expected.status() && code == expected)
+            );
+            assert_eq!(err.exit_code(), ExitCode::FAILURE);
+        }
+        for cmd in [
+            Command::ListPriceReviews,
+            confirm_pr_cmd("p-1"),
+            reject_pr_cmd("p-2"),
+        ] {
+            let bad = http_json(200, r#"{"unexpected":1}"#);
+            assert!(matches!(run(bad, cmd)?.0, Err(CliError::InvalidResponse)));
         }
         Ok(())
     }
