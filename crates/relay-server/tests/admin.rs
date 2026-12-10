@@ -1069,7 +1069,6 @@ async fn list_settle_and_release_holds_over_http_with_ledger_conservation() -> T
 }
 
 const PR_CH: &str = "ch-qiniu";
-
 fn pr_prices(inp: u64, out: u64) -> TokenPrices {
     let usd = |minor_units| Money {
         currency: Currency::Usd,
@@ -1081,7 +1080,6 @@ fn pr_prices(inp: u64, out: u64) -> TokenPrices {
         output: usd(out),
     }
 }
-
 fn pr_selling(id: &str, model: &str, p: TokenPrices, at: u64) -> SellingPriceVersion {
     SellingPriceVersion {
         id: SellingPriceVersionId(id.to_owned()),
@@ -1094,47 +1092,31 @@ fn pr_selling(id: &str, model: &str, p: TokenPrices, at: u64) -> SellingPriceVer
         discount: DiscountVersionId(NO_DISCOUNT_VERSION_ID.to_owned()),
     }
 }
-
-fn pr_chk(
+async fn pr_run(
+    store: &PostgresPriceVersions,
     id: &str,
-    model: &str,
+    m: &str,
     at: u64,
-    fetch: FetchStatus,
-    map: MappingStatus,
+    fm: (FetchStatus, MappingStatus),
     thr: ChangeThreshold,
-) -> CandidateCheck {
-    let (ch, m) = (ChannelId(PR_CH.to_owned()), ModelId(model.to_owned()));
-    CandidateCheck::new(id.to_owned(), ch, m, UnixMillis(at), fetch, map, thr)
+) -> TestResult<ReviewOutcome> {
+    let (ch, mid) = (ChannelId(PR_CH.into()), ModelId(m.into()));
+    let chk = CandidateCheck::new(id.into(), ch, mid, UnixMillis(at), fm.0, fm.1, thr);
+    let res = store
+        .review_candidate(&chk, &WriteAlertSink::new(Vec::new()))
+        .await;
+    res.map_err(|e| format!("{e:?}").into())
 }
-
 async fn pr_recheck(
     store: &PostgresPriceVersions,
     id: &str,
-    model: &str,
+    m: &str,
     at: u64,
     thr: ChangeThreshold,
 ) -> TestResult<ReviewOutcome> {
-    let chk = pr_chk(
-        id,
-        model,
-        at,
-        FetchStatus::Succeeded,
-        MappingStatus::Mapped,
-        thr,
-    );
-    pr_review(store, &chk).await
+    let fm = (FetchStatus::Succeeded, MappingStatus::Mapped);
+    pr_run(store, id, m, at, fm, thr).await
 }
-
-async fn pr_review(
-    store: &PostgresPriceVersions,
-    chk: &CandidateCheck,
-) -> TestResult<ReviewOutcome> {
-    store
-        .review_candidate(chk, &WriteAlertSink::new(Vec::new()))
-        .await
-        .map_err(|e| format!("{e:?}").into())
-}
-
 async fn pr_queue_spike(
     store: &PostgresPriceVersions,
     pid: &str,
@@ -1146,26 +1128,44 @@ async fn pr_queue_spike(
     let (oid, cid) = (format!("old-{pid}"), format!("cand-{pid}"));
     let old = pr_selling(&oid, model, pr_prices(old_in, old_in * 4), 100);
     let cand = pr_selling(&cid, model, pr_prices(new_in, new_in * 4), at);
-    store
-        .insert_selling(old)
-        .await
-        .map_err(|e| format!("{e:?}"))?;
-    store
-        .insert_candidate(cand)
-        .await
-        .map_err(|e| format!("{e:?}"))?;
+    assert!(store.insert_selling(old).await.is_ok());
+    assert!(store.insert_candidate(cand).await.is_ok());
     let got = pr_recheck(store, pid, model, at, ChangeThreshold::default()).await?;
     assert!(matches!(got, ReviewOutcome::Queued(_)));
     Ok(())
 }
-
 async fn pr_count(pool: &PgPool, table: &str) -> TestResult<i64> {
-    let q = format!("SELECT COUNT(*)::BIGINT FROM {table}");
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(q))
-        .fetch_one(pool)
-        .await?)
+    let q = sqlx::AssertSqlSafe(format!("SELECT COUNT(*)::BIGINT FROM {table}"));
+    Ok(sqlx::query_scalar(q).fetch_one(pool).await?)
 }
-
+fn pr_scoped_url(url: &str, schema: &str) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}options=-c%20search_path%3D{schema}")
+}
+async fn pr_setup(
+    url: &str,
+    prefix: &str,
+) -> TestResult<(SchemaGuard, PgPool, PostgresPriceVersions)> {
+    let (guard, pool) = schema_pool(url, prefix).await?;
+    let store = pricing::from_pool(pool.clone()).await?.store().clone();
+    migrate_price_reviews_pool(&pool).await?;
+    Ok((guard, pool, store))
+}
+async fn pr_server(pool: PgPool) -> TestResult<(Server, Client)> {
+    let token = secret();
+    let stub = Arc::new(FailingBackend);
+    let services = AdminServices::new(Arc::clone(&stub), stub).with_price_reviews(pool);
+    let server = Server::start(Some(load_admin(&token)?), services).await?;
+    let client = Client {
+        addr: server.addr,
+        auth: format!("Bearer {token}"),
+    };
+    Ok((server, client))
+}
+async fn pr_decision(pool: &PgPool, id: &str) -> TestResult<String> {
+    let q = "SELECT decision FROM router_price_review_decisions WHERE pending_id = $1";
+    Ok(sqlx::query_scalar(q).bind(id).fetch_one(pool).await?)
+}
 async fn pr_seed(store: &PostgresPriceVersions, pool: &PgPool) -> TestResult {
     let def = ChangeThreshold::default();
     let (f_ok, f_bad) = (FetchStatus::Succeeded, FetchStatus::Failed);
@@ -1174,11 +1174,8 @@ async fn pr_seed(store: &PostgresPriceVersions, pool: &PgPool) -> TestResult {
         ("p-null-fetch", "m-nf", 110, f_bad, m_ok),
         ("p-null-map", "m-nm", 120, f_ok, m_bad),
     ] {
-        let chk = pr_chk(id, m, at, f, map, def);
-        assert!(matches!(
-            pr_review(store, &chk).await?,
-            ReviewOutcome::Queued(_)
-        ));
+        let got = pr_run(store, id, m, at, (f, map), def).await?;
+        assert!(matches!(got, ReviewOutcome::Queued(_)));
     }
     for (pid, m, at, new_in) in [
         ("p-b", "m-b", 200, 5_000),
@@ -1195,76 +1192,55 @@ async fn pr_seed(store: &PostgresPriceVersions, pool: &PgPool) -> TestResult {
         assert!(matches!(got, ReviewOutcome::Promoted(_)));
     }
     let zero_v = pr_selling("cand-zero", "m-zero", pr_prices(0, 4_000), 300);
-    store
-        .insert_candidate(zero_v)
-        .await
-        .map_err(|e| format!("{e:?}"))?;
+    assert!(store.insert_candidate(zero_v).await.is_ok());
     let got = pr_recheck(store, "p-zero", "m-zero", 300, def).await?;
     assert!(matches!(got, ReviewOutcome::Queued(_)));
-    sqlx::query(
-        "INSERT INTO pending_confirmations (id, channel, model, candidate_at, created_at, reasons) \
-         VALUES ('p-miss', $1, 'm-miss', 350, 350, 'missing_price')",
-    )
-    .bind(PR_CH)
-    .execute(pool)
-    .await?;
+    let miss_sql = "INSERT INTO pending_confirmations (id, channel, model, candidate_at, \
+        created_at, reasons) VALUES ('p-miss', $1, 'm-miss', 350, 350, 'missing_price')";
+    sqlx::query(miss_sql).bind(PR_CH).execute(pool).await?;
     Ok(())
 }
-
 async fn pr_list(client: &Client, body: &str) -> TestResult<Vec<String>> {
     let raw = client.ok(LIST_PRICE_REVIEWS.path, body).await?;
     let list: PriceReviewList = serde_json::from_str(&raw)?;
     assert!(list.items.iter().all(|it| it.state == ReviewState::Pending));
     Ok(list.items.into_iter().map(|it| it.id).collect())
 }
-
 async fn pr_ok(client: &Client, path: &str, id: &str, state: ReviewState) -> TestResult {
-    let raw = client
-        .ok(path, &serde_json::json!({"id": id}).to_string())
-        .await?;
-    let got: PriceReview = serde_json::from_str(&raw)?;
-    assert_eq!(
-        got,
-        PriceReview {
-            id: id.to_owned(),
-            state
-        }
-    );
+    let req = serde_json::json!({"id": id}).to_string();
+    let got: PriceReview = serde_json::from_str(&client.ok(path, &req).await?)?;
+    let want = PriceReview {
+        id: id.into(),
+        state,
+    };
+    assert_eq!(got, want);
     Ok(())
 }
-
 async fn pr_err(client: &Client, path: &str, id: &str, code: ErrorCode) -> TestResult {
-    client
-        .err(path, &serde_json::json!({"id": id}).to_string(), code)
-        .await
+    let req = serde_json::json!({"id": id}).to_string();
+    client.err(path, &req, code).await
 }
-
 async fn pr_404(client: &Client, path: &str, id: &str) -> TestResult {
     let body = serde_json::json!({"id": id}).to_string();
     let (st, _, resp) = client.send(path, Some(&client.auth), &body).await?;
     assert_eq!((st, resp.as_str()), (404, ""));
     Ok(())
 }
-
 async fn pr_sell(
     store: &PostgresPriceVersions,
     m: &str,
     at: u64,
 ) -> TestResult<SellingPriceVersion> {
     let (ch, mid) = (ChannelId(PR_CH.into()), ModelId(m.into()));
-    store
-        .selling_at(&ch, &mid, UnixMillis(at))
-        .await
-        .map_err(|e| format!("{e:?}").into())
+    let res = store.selling_at(&ch, &mid, UnixMillis(at)).await;
+    res.map_err(|e| format!("{e:?}").into())
 }
-
 async fn pr_counts(pool: &PgPool) -> TestResult<(i64, i64)> {
     Ok((
         pr_count(pool, "router_price_review_decisions").await?,
         pr_count(pool, "selling_price_versions").await?,
     ))
 }
-
 async fn pr_check_confirm_reject(
     client: &Client,
     store: &PostgresPriceVersions,
@@ -1275,17 +1251,14 @@ async fn pr_check_confirm_reject(
     assert_eq!(pr_sell(store, "m-a", 200).await?.selling, old);
     pr_ok(client, cf, "p-a", ReviewState::Confirmed).await?;
     let after_a = pr_sell(store, "m-a", 200).await?;
-    assert_eq!(
-        (after_a.selling, after_a.effective_at),
-        (spike, UnixMillis(200))
-    );
+    let want = (spike, UnixMillis(200));
+    assert_eq!((after_a.selling, after_a.effective_at), want);
     let (d1, s1) = pr_counts(pool).await?;
     assert_eq!(d1, 1);
     pr_ok(client, cf, "p-a", ReviewState::Confirmed).await?;
     assert_eq!(pr_counts(pool).await?, (1, s1));
     pr_err(client, rj, "p-a", ErrorCode::WrongAction).await?;
     assert_eq!(pr_sell(store, "m-a", 200).await?.selling, spike);
-
     pr_ok(client, rj, "p-rej", ReviewState::Rejected).await?;
     assert_eq!(pr_counts(pool).await?, (2, s1));
     assert_eq!(pr_sell(store, "m-rej", 250).await?.selling, old);
@@ -1331,11 +1304,8 @@ async fn price_reviews_migration_is_idempotent_and_insert_only() -> TestResult {
     empty_guard.cleanup().await?;
 
     let (guard, pool) = schema_pool(&url, "prmi").await?;
-    let sep = if url.contains('?') { '&' } else { '?' };
-    let scoped = format!(
-        "{url}{sep}options=-c%20search_path%3D{}",
-        guard.schema.as_deref().ok_or("schema")?
-    );
+    let schema = guard.schema.as_deref().ok_or("schema")?.to_owned();
+    let scoped = pr_scoped_url(&url, &schema);
     let run: TestResult = async {
         let store = pricing::from_pool(pool.clone()).await?.store().clone();
         migrate_price_reviews(&scoped).await?;
@@ -1358,6 +1328,15 @@ async fn price_reviews_migration_is_idempotent_and_insert_only() -> TestResult {
         assert!(pr_recheck(&store, "re-trig", "m-trig", 200, wide).await.is_err());
         let dup = pr_selling("direct-trig", "m-trig", pr_prices(5_000, 20_000), 200);
         assert!(store.insert_selling(dup).await.is_err());
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET LOCAL search_path = pg_catalog").execute(&mut *tx).await?;
+        let cross_sql = format!(
+            "INSERT INTO {schema}.selling_price_versions \
+             SELECT * FROM {schema}.selling_candidate_versions WHERE id = 'cand-p-trig'"
+        );
+        let err = sqlx::query(sqlx::AssertSqlSafe(cross_sql)).execute(&mut *tx).await.unwrap_err();
+        assert!(err.to_string().contains("selling_price_versions rejects rejected pending candidate"));
+        tx.rollback().await?;
         assert_eq!(pr_sell(&store, "m-trig", 200).await?.effective_at, UnixMillis(100));
         let later = pr_selling("later-trig", "m-trig", pr_prices(5_000, 20_000), 201);
         store.insert_selling(later).await.map_err(|e| format!("{e:?}"))?;
@@ -1372,66 +1351,77 @@ async fn price_reviews_migration_is_idempotent_and_insert_only() -> TestResult {
 }
 
 #[tokio::test]
+async fn price_reviews_confirm_succeeds_with_single_connection_pool() -> TestResult {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let (guard, setup_pool, store) = pr_setup(&url, "pr1c").await?;
+    let schema = guard.schema.as_deref().ok_or("schema")?.to_owned();
+    pr_queue_spike(&store, "p-one", "m-one", 200, 1_000, 6_000).await?;
+    let one_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect(&pr_scoped_url(&url, &schema))
+        .await?;
+    let (server, client) = pr_server(one_pool.clone()).await?;
+    let cf = CONFIRM_PRICE_REVIEW.path;
+    let run: TestResult = async {
+        pr_ok(&client, cf, "p-one", ReviewState::Confirmed).await?;
+        let eff = pr_sell(&store, "m-one", 200).await?;
+        let want = (pr_prices(6_000, 24_000), UnixMillis(200));
+        assert_eq!((eff.selling, eff.effective_at), want);
+        assert_eq!(pr_decision(&setup_pool, "p-one").await?, "confirmed");
+        Ok(())
+    }
+    .await;
+    one_pool.close().await;
+    let (stop, clean) = (server.stop().await, guard.cleanup().await);
+    run?;
+    stop?;
+    clean
+}
+
+#[tokio::test]
 async fn admin_price_reviews_end_to_end_with_real_postgres() -> TestResult {
     let Some(url) = database_url() else {
         return Ok(());
     };
-    let (guard, pool) = schema_pool(&url, "prad").await?;
-    let store = pricing::from_pool(pool.clone()).await?.store().clone();
-    migrate_price_reviews_pool(&pool).await?;
-    let token = secret();
-    let stub = Arc::new(FailingBackend);
-    let services = AdminServices::new(Arc::clone(&stub), stub).with_price_reviews(pool.clone());
-    let server = Server::start(Some(load_admin(&token)?), services.clone()).await?;
-    let client = Client {
-        addr: server.addr,
-        auth: format!("Bearer {token}"),
-    };
+    let (guard, pool, store) = pr_setup(&url, "prad").await?;
+    let (server, client) = pr_server(pool.clone()).await?;
     let run: TestResult = async {
-        for route in [
+        let (bad, auth) = (Some("Bearer wrong-token"), Some(client.auth.as_str()));
+        for r in [
             LIST_PRICE_REVIEWS,
             CONFIRM_PRICE_REVIEW,
             REJECT_PRICE_REVIEW,
         ] {
-            client.unauth(route.path, None, "{}").await?;
-            client
-                .unauth(route.path, Some("Bearer wrong-token"), "{}")
-                .await?;
-            let (st, _, b) = client
-                .send(route.path, Some(&client.auth), r#"{"extra":1}"#)
-                .await?;
+            client.unauth(r.path, None, "{}").await?;
+            client.unauth(r.path, bad, "{}").await?;
+            let (st, _, b) = client.send(r.path, auth, r#"{"extra":1}"#).await?;
             assert_eq!((st, b.as_str()), (400, ""));
         }
         assert_eq!(pr_list(&client, "{}").await?, Vec::<String>::new());
         assert_eq!(pr_list(&client, "").await?, Vec::<String>::new());
         pr_seed(&store, &pool).await?;
         let first = pr_list(&client, "{}").await?;
-        let second = pr_list(&client, "").await?;
-        assert_eq!(
-            first,
-            vec!["p-early", "p-a", "p-b", "p-rej", "p-zero", "p-miss"]
-        );
-        assert_eq!(second, first);
+        let all = vec!["p-early", "p-a", "p-b", "p-rej", "p-zero", "p-miss"];
+        assert_eq!(first, all);
+        assert_eq!(pr_list(&client, "").await?, first);
         let s1 = pr_check_confirm_reject(&client, &store, &pool).await?;
         pr_check_edges(&client, &pool, s1).await?;
         let wide = ChangeThreshold::new(1000)?;
-        assert!(pr_recheck(&store, "recheck-p-rej", "m-rej", 250, wide)
-            .await
-            .is_err());
+        let re = pr_recheck(&store, "recheck-p-rej", "m-rej", 250, wide).await;
+        assert!(re.is_err());
         assert_eq!(
             pr_sell(&store, "m-rej", 250).await?.effective_at,
             UnixMillis(100)
         );
-        assert_eq!(
-            pr_list(&client, "{}").await?,
-            vec!["p-early", "p-b", "p-zero", "p-miss"]
-        );
-        pr_check_crash_and_races(&client, &store, &pool).await?;
-        Ok(())
+        let left = vec!["p-early", "p-b", "p-zero", "p-miss"];
+        assert_eq!(pr_list(&client, "{}").await?, left);
+        pr_check_crash_and_races(&client, &store, &pool).await
     }
     .await;
-    let stop = server.stop().await;
-    let clean = guard.cleanup().await;
+    let (stop, clean) = (server.stop().await, guard.cleanup().await);
     run?;
     stop?;
     clean
@@ -1445,10 +1435,10 @@ async fn pr_check_crash_and_races(
     let (cf, rj) = (CONFIRM_PRICE_REVIEW.path, REJECT_PRICE_REVIEW.path);
     let (ch, m_cr) = (ChannelId(PR_CH.into()), ModelId("m-crash".into()));
     pr_queue_spike(store, "p-crash", "m-crash", 260, 1_000, 5_000).await?;
-    store
+    let res = store
         .confirm_candidate(&ch, &m_cr, UnixMillis(260), UnixMillis(260))
-        .await
-        .map_err(|e| format!("{e:?}"))?;
+        .await;
+    assert!(res.is_ok());
     let (d0, s0) = pr_counts(pool).await?;
     pr_err(client, rj, "p-crash", ErrorCode::WrongAction).await?;
     assert_eq!(pr_counts(pool).await?, (d0, s0));
@@ -1456,47 +1446,29 @@ async fn pr_check_crash_and_races(
     assert_eq!(pr_counts(pool).await?, (d0 + 1, s0));
 
     let wide = ChangeThreshold::new(1000)?;
+    let code = |b: &str| serde_json::from_str::<ErrorBody>(b).map(|e| e.code);
     for i in 0_u64..6 {
         let (pid, m, at) = (format!("p-race-{i}"), format!("m-race-{i}"), 400 + i);
         pr_queue_spike(store, &pid, &m, at, 1_000, 5_000).await?;
         let req = serde_json::json!({"id": pid}).to_string();
-        let (c_res, r_res) = if i % 2 == 0 {
-            tokio::join!(
-                client.send(cf, Some(&client.auth), &req),
-                client.send(rj, Some(&client.auth), &req)
-            )
-        } else {
-            let (r, c) = tokio::join!(
-                client.send(rj, Some(&client.auth), &req),
-                client.send(cf, Some(&client.auth), &req)
-            );
-            (c, r)
-        };
-        let ((cs, _, cb), (rs, _, rb)) = (c_res?, r_res?);
-        let dec: String = sqlx::query_scalar(
-            "SELECT decision FROM router_price_review_decisions WHERE pending_id = $1",
-        )
-        .bind(&pid)
-        .fetch_one(pool)
-        .await?;
+        let (p1, p2) = if i % 2 == 0 { (cf, rj) } else { (rj, cf) };
+        let (a, b) = tokio::join!(
+            client.send(p1, Some(&client.auth), &req),
+            client.send(p2, Some(&client.auth), &req)
+        );
+        let ((cs, _, cb), (rs, _, rb)) = if i % 2 == 0 { (a?, b?) } else { (b?, a?) };
+        let dec = pr_decision(pool, &pid).await?;
         let eff = pr_sell(store, &m, at).await?.effective_at;
         match (cs, rs) {
             (200, 409) => {
-                assert_eq!(
-                    serde_json::from_str::<ErrorBody>(&rb)?.code,
-                    ErrorCode::WrongAction
-                );
+                assert_eq!(code(&rb)?, ErrorCode::WrongAction);
                 assert_eq!((dec.as_str(), eff), ("confirmed", UnixMillis(at)));
             }
             (409, 200) => {
-                assert_eq!(
-                    serde_json::from_str::<ErrorBody>(&cb)?.code,
-                    ErrorCode::WrongAction
-                );
+                assert_eq!(code(&cb)?, ErrorCode::WrongAction);
                 assert_eq!((dec.as_str(), eff), ("rejected", UnixMillis(100)));
-                assert!(pr_recheck(store, &format!("re-{pid}"), &m, at, wide)
-                    .await
-                    .is_err());
+                let re = pr_recheck(store, &format!("re-{pid}"), &m, at, wide).await;
+                assert!(re.is_err());
                 assert_eq!(pr_sell(store, &m, at).await?.effective_at, UnixMillis(100));
             }
             other => return Err(format!("unexpected race statuses {other:?}: {cb} / {rb}").into()),
