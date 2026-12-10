@@ -13,98 +13,28 @@ use relay_admin::{
     ErrorCode, PriceReview, PriceReviewAction, PriceReviewList, ReviewState, CONFIRM_PRICE_REVIEW,
     LIST_PRICE_REVIEWS, REJECT_PRICE_REVIEW,
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::admin::{decode, error_response, json_response};
 use crate::billing::SystemClock;
 
-const CREATE_REJECT_FN_SQL: &str = "\
-CREATE OR REPLACE FUNCTION router_price_review_decisions_reject_mutation() \
-RETURNS trigger LANGUAGE plpgsql AS $fn$ \
-BEGIN \
-    RAISE EXCEPTION '% rejects %', TG_TABLE_NAME, TG_OP USING ERRCODE = 'P0001'; \
-END; \
-$fn$";
-
-const CREATE_DECISIONS_TABLE_SQL: &str = "\
-CREATE TABLE IF NOT EXISTS router_price_review_decisions ( \
-    pending_id TEXT NOT NULL, \
-    decision TEXT NOT NULL, \
-    decided_at BIGINT NOT NULL, \
-    CONSTRAINT router_price_review_decisions_pkey PRIMARY KEY (pending_id), \
-    CONSTRAINT router_price_review_decisions_pending_fk FOREIGN KEY (pending_id) REFERENCES pending_confirmations (id), \
-    CONSTRAINT router_price_review_decisions_pending_id_check CHECK (pending_id <> ''), \
-    CONSTRAINT router_price_review_decisions_decision_check CHECK (decision IN ('confirmed', 'rejected')), \
-    CONSTRAINT router_price_review_decisions_decided_at_check CHECK (decided_at >= 0) \
-)";
-
-const TRIGGER_REJECT_UPDATE_SQL: &str = "\
-CREATE OR REPLACE TRIGGER router_price_review_decisions_reject_update \
-BEFORE UPDATE ON router_price_review_decisions \
-FOR EACH ROW EXECUTE FUNCTION router_price_review_decisions_reject_mutation()";
-
-const TRIGGER_REJECT_DELETE_SQL: &str = "\
-CREATE OR REPLACE TRIGGER router_price_review_decisions_reject_delete \
-BEFORE DELETE ON router_price_review_decisions \
-FOR EACH ROW EXECUTE FUNCTION router_price_review_decisions_reject_mutation()";
-
-const TRIGGER_REJECT_TRUNCATE_SQL: &str = "\
-CREATE OR REPLACE TRIGGER router_price_review_decisions_reject_truncate \
-BEFORE TRUNCATE ON router_price_review_decisions \
-FOR EACH STATEMENT EXECUTE FUNCTION router_price_review_decisions_reject_mutation()";
-
-const MIGRATE_STATEMENTS: [&str; 5] = [
-    CREATE_REJECT_FN_SQL,
-    CREATE_DECISIONS_TABLE_SQL,
-    TRIGGER_REJECT_UPDATE_SQL,
-    TRIGGER_REJECT_DELETE_SQL,
-    TRIGGER_REJECT_TRUNCATE_SQL,
+const MIGRATE_STATEMENTS: [&str; 7] = [
+    "CREATE OR REPLACE FUNCTION router_price_review_decisions_reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RAISE EXCEPTION '% rejects %', TG_TABLE_NAME, TG_OP USING ERRCODE = 'P0001'; END; $fn$",
+    "CREATE TABLE IF NOT EXISTS router_price_review_decisions (pending_id TEXT NOT NULL, decision TEXT NOT NULL, decided_at BIGINT NOT NULL, CONSTRAINT router_price_review_decisions_pkey PRIMARY KEY (pending_id), CONSTRAINT router_price_review_decisions_pending_fk FOREIGN KEY (pending_id) REFERENCES pending_confirmations (id), CONSTRAINT router_price_review_decisions_pending_id_check CHECK (pending_id <> ''), CONSTRAINT router_price_review_decisions_decision_check CHECK (decision IN ('confirmed', 'rejected')), CONSTRAINT router_price_review_decisions_decided_at_check CHECK (decided_at >= 0))",
+    "CREATE OR REPLACE TRIGGER router_price_review_decisions_reject_update BEFORE UPDATE ON router_price_review_decisions FOR EACH ROW EXECUTE FUNCTION router_price_review_decisions_reject_mutation()",
+    "CREATE OR REPLACE TRIGGER router_price_review_decisions_reject_delete BEFORE DELETE ON router_price_review_decisions FOR EACH ROW EXECUTE FUNCTION router_price_review_decisions_reject_mutation()",
+    "CREATE OR REPLACE TRIGGER router_price_review_decisions_reject_truncate BEFORE TRUNCATE ON router_price_review_decisions FOR EACH STATEMENT EXECUTE FUNCTION router_price_review_decisions_reject_mutation()",
+    "CREATE OR REPLACE FUNCTION router_selling_reject_rejected_pending() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN IF EXISTS (SELECT 1 FROM pending_confirmations AS p JOIN router_price_review_decisions AS d ON d.pending_id = p.id WHERE p.candidate_at IS NOT NULL AND p.channel = NEW.channel AND p.model = NEW.model AND p.candidate_at = NEW.effective_at AND d.decision = 'rejected') THEN RAISE EXCEPTION 'selling_price_versions rejects rejected pending candidate' USING ERRCODE = 'P0001'; END IF; RETURN NEW; END; $fn$",
+    "CREATE OR REPLACE TRIGGER router_selling_price_versions_reject_rejected_pending BEFORE INSERT ON selling_price_versions FOR EACH ROW EXECUTE FUNCTION router_selling_reject_rejected_pending()",
 ];
-
-const LIST_PENDING_SQL: &str = "\
-SELECT p.id \
-FROM pending_confirmations AS p \
-WHERE p.candidate_at IS NOT NULL \
-  AND NOT EXISTS ( \
-      SELECT 1 FROM router_price_review_decisions AS d \
-      WHERE d.pending_id = p.id \
-  ) \
-  AND NOT EXISTS ( \
-      SELECT 1 FROM pending_auto_promotions AS a \
-      WHERE a.pending_id = p.id \
-  ) \
-ORDER BY p.created_at ASC, p.id COLLATE \"C\" ASC";
-
-const LOAD_PENDING_SQL: &str = "\
-SELECT p.channel, p.model, p.candidate_at, \
-       d.decision, \
-       EXISTS ( \
-           SELECT 1 FROM pending_auto_promotions AS a \
-           WHERE a.pending_id = p.id \
-       ) AS auto_promoted \
-FROM pending_confirmations AS p \
-LEFT JOIN router_price_review_decisions AS d ON d.pending_id = p.id \
-WHERE p.id = $1";
-
-const INSERT_CONFIRMED_SQL: &str = "\
-INSERT INTO router_price_review_decisions (pending_id, decision, decided_at) \
-VALUES ($1, 'confirmed', $2) \
-ON CONFLICT (pending_id) DO NOTHING";
-
-const INSERT_REJECTED_SQL: &str = "\
-INSERT INTO router_price_review_decisions (pending_id, decision, decided_at) \
-SELECT p.id, 'rejected', $2 \
-FROM pending_confirmations AS p \
-WHERE p.id = $1 \
-  AND p.candidate_at IS NOT NULL \
-  AND NOT EXISTS ( \
-      SELECT 1 FROM pending_auto_promotions AS a \
-      WHERE a.pending_id = p.id \
-  ) \
-ON CONFLICT (pending_id) DO NOTHING";
-
-const SELECT_DECISION_SQL: &str =
-    "SELECT decision FROM router_price_review_decisions WHERE pending_id = $1";
+const LIST_PENDING_SQL: &str = "SELECT p.id FROM pending_confirmations AS p WHERE p.candidate_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM router_price_review_decisions AS d WHERE d.pending_id = p.id) AND NOT EXISTS (SELECT 1 FROM pending_auto_promotions AS a WHERE a.pending_id = p.id) ORDER BY p.created_at ASC, p.id COLLATE \"C\" ASC";
+const LOAD_PENDING_SQL: &str =
+    "SELECT channel, model, candidate_at FROM pending_confirmations WHERE id = $1";
+const READ_COMMITTED_SQL: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+const LOCK_LEGACY_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(pg_catalog.concat(pg_catalog.current_schema(), ':', $1::pg_catalog.text), 0::pg_catalog.int8))";
+const LOCK_CANDIDATE_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1::pg_catalog.text, 0::pg_catalog.int8))";
+const INSPECT_LOCKED_SQL: &str = "SELECT (SELECT decision FROM router_price_review_decisions WHERE pending_id = $1), EXISTS (SELECT 1 FROM pending_auto_promotions WHERE pending_id = $1), EXISTS (SELECT 1 FROM selling_price_versions WHERE channel = $2 AND model = $3 AND effective_at = $4)";
+const INSERT_DECISION_SQL: &str = "INSERT INTO router_price_review_decisions (pending_id, decision, decided_at) VALUES ($1, $2, $3) ON CONFLICT (pending_id) DO NOTHING";
 
 pub(crate) async fn migrate_pool(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -121,9 +51,21 @@ fn is_valid_list_body(body: &[u8]) -> bool {
             Ok(serde_json::Value::Object(map)) if map.is_empty()
         )
 }
+fn legacy_lock_key(channel: &str, model: &str, at: i64) -> String {
+    format!("{}:{channel}:{}:{model}:{at}", channel.len(), model.len())
+}
+fn candidate_lock_key(legacy: &str) -> String {
+    format!("pricing.candidate:{legacy}")
+}
 
-type PendingRow = (String, String, Option<i64>, Option<String>, bool);
-
+type PendingRow = (String, String, Option<i64>);
+type LockedRow = (Option<String>, bool, bool);
+struct PendingTarget {
+    channel: String,
+    model: String,
+    cand_ms: i64,
+    cand_at: UnixMillis,
+}
 #[derive(Clone)]
 pub(crate) struct PriceReviewEndpoints {
     pool: PgPool,
@@ -141,16 +83,14 @@ impl PriceReviewEndpoints {
             .fetch_all(&self.pool)
             .await
             .map_err(|_| ErrorCode::Storage)?;
-        Ok(ids
-            .into_iter()
-            .map(|id| PriceReview {
-                id,
-                state: ReviewState::Pending,
-            })
-            .collect())
+        let item = |id| PriceReview {
+            id,
+            state: ReviewState::Pending,
+        };
+        Ok(ids.into_iter().map(item).collect())
     }
 
-    async fn load_review(&self, id: &str) -> Result<LoadedReview, ReviewFailure> {
+    async fn load_target(&self, id: &str) -> Result<PendingTarget, ReviewFailure> {
         if id.contains('\0') {
             return Err(ReviewFailure::NotFound);
         }
@@ -158,105 +98,124 @@ impl PriceReviewEndpoints {
             .bind(id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|_| ReviewFailure::Code(ErrorCode::Storage))?;
-        let Some((channel, model, Some(cand_ms), decision, auto_promoted)) = row else {
+            .map_err(|_| storage_err())?;
+        let Some((channel, model, Some(cand_ms))) = row else {
             return Err(ReviewFailure::NotFound);
         };
-        let candidate_at = UnixMillis(
-            u64::try_from(cand_ms).map_err(|_| ReviewFailure::Code(ErrorCode::Storage))?,
-        );
-        Ok(LoadedReview {
-            channel: ChannelId(channel),
-            model: ModelId(model),
-            candidate_at,
-            decision,
-            auto_promoted,
+        let cand_at = UnixMillis(u64::try_from(cand_ms).map_err(|_| storage_err())?);
+        Ok(PendingTarget {
+            channel,
+            model,
+            cand_ms,
+            cand_at,
         })
     }
 
-    async fn verify_decision(
+    async fn lock_and_inspect(
         &self,
         id: &str,
-        want: ReviewState,
-    ) -> Result<ReviewState, ReviewFailure> {
-        let stored: Option<String> = sqlx::query_scalar(SELECT_DECISION_SQL)
-            .bind(id)
-            .fetch_optional(&self.pool)
+        t: &PendingTarget,
+    ) -> Result<(Transaction<'_, Postgres>, LockedRow), ReviewFailure> {
+        let mut tx = self.pool.begin().await.map_err(|_| storage_err())?;
+        let leg = legacy_lock_key(&t.channel, &t.model, t.cand_ms);
+        sqlx::query(READ_COMMITTED_SQL)
+            .execute(&mut *tx)
             .await
-            .map_err(|_| ReviewFailure::Code(ErrorCode::Storage))?;
-        check_stored_decision(stored.as_deref(), want).map_err(ReviewFailure::Code)
+            .map_err(|_| storage_err())?;
+        sqlx::query(LOCK_LEGACY_SQL)
+            .bind(&leg)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| storage_err())?;
+        sqlx::query(LOCK_CANDIDATE_SQL)
+            .bind(candidate_lock_key(&leg))
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| storage_err())?;
+        let row: LockedRow = sqlx::query_as(INSPECT_LOCKED_SQL)
+            .bind(id)
+            .bind(&t.channel)
+            .bind(&t.model)
+            .bind(t.cand_ms)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| storage_err())?;
+        Ok((tx, row))
     }
 
     async fn confirm(&self, id: &str) -> Result<PriceReview, ReviewFailure> {
-        let review = self.load_review(id).await?;
-        match check_existing_for_confirm(review.decision.as_deref()) {
-            Ok(Some(state)) => {
-                return Ok(PriceReview {
-                    id: id.to_owned(),
-                    state,
-                });
+        let target = self.load_target(id).await?;
+        let (tx, (dec, auto, live)) = self.lock_and_inspect(id, &target).await?;
+        let act = match decide_confirm_action(dec.as_deref(), auto, live) {
+            Ok(act) => act,
+            Err(code) => return rollback_err(tx, code).await,
+        };
+        match act {
+            ConfirmAction::AlreadyConfirmed => {
+                let _ = tx.rollback().await;
             }
-            Ok(None) => {}
-            Err(code) => return Err(ReviewFailure::Code(code)),
+            ConfirmAction::RecordConfirmedOnly => commit_decision(tx, id, "confirmed").await?,
+            ConfirmAction::PromoteAndRecord => {
+                let (ch, m) = (ChannelId(target.channel), ModelId(target.model));
+                let res = self
+                    .prices
+                    .confirm_candidate(&ch, &m, target.cand_at, target.cand_at)
+                    .await;
+                if let Err(err) = res {
+                    if let PromoteCheck::Reject(code) = classify_promote_error(&err) {
+                        return rollback_err(tx, code).await;
+                    }
+                }
+                commit_decision(tx, id, "confirmed").await?;
+            }
         }
-        if !review.auto_promoted {
-            self.prices
-                .confirm_candidate(
-                    &review.channel,
-                    &review.model,
-                    review.candidate_at,
-                    review.candidate_at,
-                )
-                .await
-                .map_err(|error| ReviewFailure::Code(map_promote_error(&error)))?;
-        }
-        let now = now_millis_i64()?;
-        sqlx::query(INSERT_CONFIRMED_SQL)
-            .bind(id)
-            .bind(now)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| ReviewFailure::Code(ErrorCode::Storage))?;
-        let state = self.verify_decision(id, ReviewState::Confirmed).await?;
         Ok(PriceReview {
             id: id.to_owned(),
-            state,
+            state: ReviewState::Confirmed,
         })
     }
 
     async fn reject(&self, id: &str) -> Result<PriceReview, ReviewFailure> {
-        let review = self.load_review(id).await?;
-        match check_existing_for_reject(review.decision.as_deref(), review.auto_promoted) {
-            Ok(Some(state)) => {
-                return Ok(PriceReview {
-                    id: id.to_owned(),
-                    state,
-                });
-            }
-            Ok(None) => {}
-            Err(code) => return Err(ReviewFailure::Code(code)),
+        let target = self.load_target(id).await?;
+        let (tx, (dec, auto, live)) = self.lock_and_inspect(id, &target).await?;
+        let act = match decide_reject_action(dec.as_deref(), auto, live) {
+            Ok(act) => act,
+            Err(code) => return rollback_err(tx, code).await,
+        };
+        if act == RejectAction::RecordRejected {
+            commit_decision(tx, id, "rejected").await?;
+        } else {
+            let _ = tx.rollback().await;
         }
-        let now = now_millis_i64()?;
-        sqlx::query(INSERT_REJECTED_SQL)
-            .bind(id)
-            .bind(now)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| ReviewFailure::Code(ErrorCode::Storage))?;
-        let state = self.verify_decision(id, ReviewState::Rejected).await?;
         Ok(PriceReview {
             id: id.to_owned(),
-            state,
+            state: ReviewState::Rejected,
         })
     }
 }
 
-struct LoadedReview {
-    channel: ChannelId,
-    model: ModelId,
-    candidate_at: UnixMillis,
-    decision: Option<String>,
-    auto_promoted: bool,
+async fn rollback_err<T>(
+    tx: Transaction<'_, Postgres>,
+    code: ErrorCode,
+) -> Result<T, ReviewFailure> {
+    let _ = tx.rollback().await;
+    Err(ReviewFailure::Code(code))
+}
+
+async fn commit_decision(
+    mut tx: Transaction<'_, Postgres>,
+    id: &str,
+    decision: &str,
+) -> Result<(), ReviewFailure> {
+    let now = i64::try_from(SystemClock.now().0).map_err(|_| storage_err())?;
+    sqlx::query(INSERT_DECISION_SQL)
+        .bind(id)
+        .bind(decision)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| storage_err())?;
+    tx.commit().await.map_err(|_| storage_err())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,85 +223,88 @@ enum ReviewFailure {
     NotFound,
     Code(ErrorCode),
 }
-
-fn now_millis_i64() -> Result<i64, ReviewFailure> {
-    i64::try_from(SystemClock.now().0).map_err(|_| ReviewFailure::Code(ErrorCode::Storage))
+const fn storage_err() -> ReviewFailure {
+    ReviewFailure::Code(ErrorCode::Storage)
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmAction {
+    AlreadyConfirmed,
+    RecordConfirmedOnly,
+    PromoteAndRecord,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RejectAction {
+    AlreadyRejected,
+    RecordRejected,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromoteCheck {
+    AlreadyEffective,
+    Reject(ErrorCode),
 }
 
-fn check_existing_for_confirm(decision: Option<&str>) -> Result<Option<ReviewState>, ErrorCode> {
-    match decision {
-        None => Ok(None),
-        Some("confirmed") => Ok(Some(ReviewState::Confirmed)),
-        Some("rejected") => Err(ErrorCode::WrongAction),
-        Some(_) => Err(ErrorCode::Storage),
-    }
-}
-
-fn check_existing_for_reject(
+fn decide_confirm_action(
     decision: Option<&str>,
     auto_promoted: bool,
-) -> Result<Option<ReviewState>, ErrorCode> {
+    has_selling: bool,
+) -> Result<ConfirmAction, ErrorCode> {
     match decision {
-        Some("rejected") => Ok(Some(ReviewState::Rejected)),
+        Some("confirmed") => Ok(ConfirmAction::AlreadyConfirmed),
+        Some("rejected") => Err(ErrorCode::WrongAction),
+        Some(_) => Err(ErrorCode::Storage),
+        None if auto_promoted || has_selling => Ok(ConfirmAction::RecordConfirmedOnly),
+        None => Ok(ConfirmAction::PromoteAndRecord),
+    }
+}
+fn decide_reject_action(
+    decision: Option<&str>,
+    auto_promoted: bool,
+    has_selling: bool,
+) -> Result<RejectAction, ErrorCode> {
+    match decision {
+        Some("rejected") => Ok(RejectAction::AlreadyRejected),
         Some("confirmed") => Err(ErrorCode::WrongAction),
         Some(_) => Err(ErrorCode::Storage),
-        None if auto_promoted => Err(ErrorCode::WrongAction),
-        None => Ok(None),
+        None if auto_promoted || has_selling => Err(ErrorCode::WrongAction),
+        None => Ok(RejectAction::RecordRejected),
     }
 }
-
-fn check_stored_decision(
-    stored: Option<&str>,
-    want: ReviewState,
-) -> Result<ReviewState, ErrorCode> {
-    match (stored, want) {
-        (Some("confirmed"), ReviewState::Confirmed) => Ok(ReviewState::Confirmed),
-        (Some("rejected"), ReviewState::Rejected) => Ok(ReviewState::Rejected),
-        (Some("confirmed") | None, ReviewState::Rejected)
-        | (Some("rejected"), ReviewState::Confirmed) => Err(ErrorCode::WrongAction),
-        (Some(_) | None, ReviewState::Confirmed | ReviewState::Rejected | ReviewState::Pending) => {
-            Err(ErrorCode::Storage)
-        }
-    }
-}
-
-fn map_promote_error(error: &PromoteError) -> ErrorCode {
+fn classify_promote_error(error: &PromoteError) -> PromoteCheck {
     match error {
         PromoteError::Rejected(reasons) => {
             if reasons
                 .iter()
                 .any(|r| matches!(r, BlockReason::MissingPrice))
             {
-                ErrorCode::MissingPrice
+                PromoteCheck::Reject(ErrorCode::MissingPrice)
             } else if reasons
                 .iter()
                 .any(|r| matches!(r, BlockReason::ZeroPrice { .. }))
             {
-                ErrorCode::ZeroPrice
+                PromoteCheck::Reject(ErrorCode::ZeroPrice)
             } else {
-                ErrorCode::WrongAction
+                PromoteCheck::Reject(ErrorCode::WrongAction)
             }
         }
-        PromoteError::Store(store_err) => match store_err {
+        PromoteError::Store(e) => match e {
             PriceVersionError::Rejected(PriceVersionRejection::NoEffectiveVersion) => {
-                ErrorCode::MissingPrice
+                PromoteCheck::Reject(ErrorCode::MissingPrice)
             }
             PriceVersionError::Rejected(PriceVersionRejection::DuplicateEffectiveAt) => {
-                ErrorCode::WrongAction
+                PromoteCheck::AlreadyEffective
             }
-            PriceVersionError::Storage(_) => ErrorCode::Storage,
+            PriceVersionError::Storage(_) => PromoteCheck::Reject(ErrorCode::Storage),
         },
-        _ => ErrorCode::Storage,
+        _ => PromoteCheck::Reject(ErrorCode::Storage),
     }
 }
-
-fn failure_response(failure: ReviewFailure) -> Response {
-    match failure {
-        ReviewFailure::NotFound => StatusCode::NOT_FOUND.into_response(),
-        ReviewFailure::Code(code) => error_response(code),
+fn review_response(res: Result<PriceReview, ReviewFailure>) -> Response {
+    match res {
+        Ok(review) => json_response(StatusCode::OK, &review),
+        Err(ReviewFailure::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Err(ReviewFailure::Code(code)) => error_response(code),
     }
 }
-
 pub(crate) fn routes(endpoints: PriceReviewEndpoints) -> Router {
     Router::new()
         .route(LIST_PRICE_REVIEWS.path, post(list_price_reviews))
@@ -350,7 +312,6 @@ pub(crate) fn routes(endpoints: PriceReviewEndpoints) -> Router {
         .route(REJECT_PRICE_REVIEW.path, post(reject_price_review))
         .with_state(endpoints)
 }
-
 async fn list_price_reviews(State(ep): State<PriceReviewEndpoints>, body: Bytes) -> Response {
     if !is_valid_list_body(&body) {
         return StatusCode::BAD_REQUEST.into_response();
@@ -360,25 +321,17 @@ async fn list_price_reviews(State(ep): State<PriceReviewEndpoints>, body: Bytes)
         Err(code) => error_response(code),
     }
 }
-
 async fn confirm_price_review(State(ep): State<PriceReviewEndpoints>, body: Bytes) -> Response {
-    let Some(request) = decode::<PriceReviewAction>(&body) else {
+    let Some(req) = decode::<PriceReviewAction>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    match ep.confirm(&request.id).await {
-        Ok(review) => json_response(StatusCode::OK, &review),
-        Err(failure) => failure_response(failure),
-    }
+    review_response(ep.confirm(&req.id).await)
 }
-
 async fn reject_price_review(State(ep): State<PriceReviewEndpoints>, body: Bytes) -> Response {
-    let Some(request) = decode::<PriceReviewAction>(&body) else {
+    let Some(req) = decode::<PriceReviewAction>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    match ep.reject(&request.id).await {
-        Ok(review) => json_response(StatusCode::OK, &review),
-        Err(failure) => failure_response(failure),
-    }
+    review_response(ep.reject(&req.id).await)
 }
 
 #[cfg(test)]
@@ -386,76 +339,79 @@ mod tests {
     use billing::errors::{PriceVersionError as Pe, PriceVersionRejection as Pr};
     use pricing_guard::{BlockReason as Br, PriceKind};
     use pricing_postgres::{PromoteError as Pm, StoreError};
-    use relay_admin::{ErrorCode as Ec, ReviewState as Rs};
+    use relay_admin::ErrorCode as Ec;
 
     use super::{
-        check_existing_for_confirm, check_existing_for_reject, check_stored_decision,
-        is_valid_list_body, map_promote_error,
+        candidate_lock_key, classify_promote_error, decide_confirm_action, decide_reject_action,
+        is_valid_list_body, legacy_lock_key, ConfirmAction as Ca, PromoteCheck as Pc,
+        RejectAction as Ra,
     };
 
     #[test]
-    fn list_body_accepts_empty_or_empty_object_only() {
+    fn list_body_and_lock_keys_match_contract() {
         for ok in [b"".as_slice(), b"{}", b"  {}  "] {
             assert!(is_valid_list_body(ok));
         }
         for bad in [br#"{"extra":1}"#.as_slice(), b"[]", b"not-json"] {
             assert!(!is_valid_list_body(bad));
         }
+        let leg = legacy_lock_key("ch-qiniu", "gpt-4o", 200);
+        assert_eq!(leg, "8:ch-qiniu:6:gpt-4o:200");
+        assert_eq!(
+            candidate_lock_key(&leg),
+            "pricing.candidate:8:ch-qiniu:6:gpt-4o:200"
+        );
     }
 
     #[test]
-    fn maps_existing_and_stored_review_decisions() {
-        for (dec, want) in [
-            (None, Ok(None)),
-            (Some("confirmed"), Ok(Some(Rs::Confirmed))),
-            (Some("rejected"), Err(Ec::WrongAction)),
-            (Some("bogus"), Err(Ec::Storage)),
+    fn decides_confirm_reject_and_promote_outcomes() {
+        for (d, a, s, w) in [
+            (Some("confirmed"), false, false, Ok(Ca::AlreadyConfirmed)),
+            (Some("rejected"), false, false, Err(Ec::WrongAction)),
+            (Some("bogus"), false, false, Err(Ec::Storage)),
+            (None, true, false, Ok(Ca::RecordConfirmedOnly)),
+            (None, false, true, Ok(Ca::RecordConfirmedOnly)),
+            (None, false, false, Ok(Ca::PromoteAndRecord)),
         ] {
-            assert_eq!(check_existing_for_confirm(dec), want);
+            assert_eq!(decide_confirm_action(d, a, s), w);
         }
-        for (dec, auto, want) in [
-            (None, false, Ok(None)),
-            (None, true, Err(Ec::WrongAction)),
-            (Some("rejected"), false, Ok(Some(Rs::Rejected))),
-            (Some("confirmed"), false, Err(Ec::WrongAction)),
-            (Some("bogus"), false, Err(Ec::Storage)),
+        for (d, a, s, w) in [
+            (Some("rejected"), false, false, Ok(Ra::AlreadyRejected)),
+            (Some("confirmed"), false, false, Err(Ec::WrongAction)),
+            (Some("bogus"), false, false, Err(Ec::Storage)),
+            (None, true, false, Err(Ec::WrongAction)),
+            (None, false, true, Err(Ec::WrongAction)),
+            (None, false, false, Ok(Ra::RecordRejected)),
         ] {
-            assert_eq!(check_existing_for_reject(dec, auto), want);
+            assert_eq!(decide_reject_action(d, a, s), w);
         }
-        for (stored, want_st, want) in [
-            (Some("confirmed"), Rs::Confirmed, Ok(Rs::Confirmed)),
-            (Some("rejected"), Rs::Rejected, Ok(Rs::Rejected)),
-            (Some("confirmed"), Rs::Rejected, Err(Ec::WrongAction)),
-            (Some("rejected"), Rs::Confirmed, Err(Ec::WrongAction)),
-            (None, Rs::Rejected, Err(Ec::WrongAction)),
-            (None, Rs::Confirmed, Err(Ec::Storage)),
-            (Some("bogus"), Rs::Confirmed, Err(Ec::Storage)),
-            (Some("confirmed"), Rs::Pending, Err(Ec::Storage)),
-        ] {
-            assert_eq!(check_stored_decision(stored, want_st), want);
-        }
-    }
-
-    #[test]
-    fn maps_promote_errors_to_existing_admin_codes() {
-        let zero = Br::ZeroPrice {
+        let z = Br::ZeroPrice {
             kind: PriceKind::Input,
         };
-        for (err, want) in [
-            (Pm::Rejected(vec![Br::MissingPrice]), Ec::MissingPrice),
-            (Pm::Rejected(vec![zero]), Ec::ZeroPrice),
-            (Pm::Rejected(vec![Br::MappingFailed]), Ec::WrongAction),
+        for (e, w) in [
+            (
+                Pm::Rejected(vec![Br::MissingPrice]),
+                Pc::Reject(Ec::MissingPrice),
+            ),
+            (Pm::Rejected(vec![z]), Pc::Reject(Ec::ZeroPrice)),
+            (
+                Pm::Rejected(vec![Br::MappingFailed]),
+                Pc::Reject(Ec::WrongAction),
+            ),
             (
                 Pm::Store(Pe::Rejected(Pr::NoEffectiveVersion)),
-                Ec::MissingPrice,
+                Pc::Reject(Ec::MissingPrice),
             ),
             (
                 Pm::Store(Pe::Rejected(Pr::DuplicateEffectiveAt)),
-                Ec::WrongAction,
+                Pc::AlreadyEffective,
             ),
-            (Pm::Store(Pe::Storage(StoreError::Corrupt)), Ec::Storage),
+            (
+                Pm::Store(Pe::Storage(StoreError::Corrupt)),
+                Pc::Reject(Ec::Storage),
+            ),
         ] {
-            assert_eq!(map_promote_error(&err), want);
+            assert_eq!(classify_promote_error(&e), w);
         }
     }
 }
