@@ -10,7 +10,7 @@ use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
 use relay_server::chat::{ChatServices, JsonReport, NoLimitReport};
 use relay_server::{billing, catalog, identity, pricing, ModelConfig, UpstreamConfig};
-use relay_server::{Bound, Config, ConfigError, ServeError};
+use relay_server::{AdminServices, Bound, Config, ConfigError, ServeError};
 use tokio::runtime::Builder;
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
@@ -60,6 +60,8 @@ async fn listen(config: Config) -> Result<(), MainError> {
             .await
             .map_err(ie)?;
         let ks = Arc::new(ks);
+        let admin_svc =
+            AdminServices::new(Arc::clone(&wl), Arc::clone(&ks)).with_wallet(Arc::clone(&wl));
         let (cat, list, cat_pool) = catalog::connect_pair_with_pool(db.url())
             .await
             .map_err(ie)?;
@@ -75,7 +77,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, JsonReport::stderr())
             .with_listings(list)
             .with_customer_types(ct);
-        Some((rt, RelayGateway::new(svc)))
+        Some((rt, RelayGateway::new(svc), admin_svc))
     } else {
         None
     };
@@ -93,7 +95,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let _pressed = ctrl_c.recv().await;
     };
     match chat {
-        Some((r, g)) => bound.serve_chat(admin, r, g, shutdown).await,
+        Some((r, g, a)) => bound.serve_chat_with_admin(admin, r, g, a, shutdown).await,
         None => bound.serve(admin, shutdown).await,
     }
     .map_err(MainError::Serve)
