@@ -132,7 +132,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"gpt-4o-mini","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-3. 通过 `relay-cli` 核对余额与账本扣费分录（同样支持在宿主机直接用 `--url http://127.0.0.1:8080 --token-file docker/admin.token` 调用，`ledger` 可按需追加 `<since_ms> <until_ms>` 限定时间范围）：
+3. 通过 `relay-cli` 核对余额与账本扣费分录（同样支持在宿主机直接用 `--url http://127.0.0.1:8080 --token-file docker/admin.token` 调用，`ledger` 可按需追加 `<since_ms> <until_ms>` 限定时间范围；`relay-cli` 读取的响应（含 HTTP 头）超过 1 MiB 会失败且不输出分录，账本很大时用 `<since_ms> <until_ms>` 缩小范围）：
 
 ```bash
 export RELAY_ADMIN_TOKEN="$(tr -d '\r\n' < docker/admin.token)"

@@ -448,10 +448,10 @@ fn send_json<Req: Serialize, Resp: DeserializeOwned>(
     let mut limited = stream.take(MAX_RESPONSE_BYTES + 1);
     limited.read_to_end(&mut raw).map_err(CliError::Io)?;
     let Ok(read_len) = u64::try_from(raw.len()) else {
-        return Err(CliError::InvalidResponse);
+        return Err(CliError::ResponseTooLarge);
     };
     if read_len > MAX_RESPONSE_BYTES {
-        return Err(CliError::InvalidResponse);
+        return Err(CliError::ResponseTooLarge);
     }
     parse_response(&raw)
 }
@@ -542,6 +542,8 @@ enum CliError {
     Json(serde_json::Error),
     #[error("invalid HTTP response from server")]
     InvalidResponse,
+    #[error("server response exceeded 1 MiB limit; for `ledger`, narrow the range with <since_ms> <until_ms>")]
+    ResponseTooLarge,
     #[error("hold not found")]
     HoldNotFound,
     #[error("multiple open holds matched hold_id")]
@@ -565,6 +567,7 @@ impl CliError {
             | Self::Io(_)
             | Self::Json(_)
             | Self::InvalidResponse
+            | Self::ResponseTooLarge
             | Self::HoldNotFound
             | Self::AmbiguousHold
             | Self::Remote { .. }
@@ -756,7 +759,13 @@ mod tests {
         over.resize(ONE_MIB + 1, b' ');
         assert_eq!(over.len(), ONE_MIB + 1);
         let err_res = serve_once_and_post(over)?;
-        assert!(matches!(err_res, Err(CliError::InvalidResponse)));
+        let Err(err) = err_res else {
+            return Err("expected ResponseTooLarge".into());
+        };
+        assert!(matches!(err, CliError::ResponseTooLarge));
+        let msg = err.to_string();
+        assert!(msg.contains("1 MiB") && msg.contains("<since_ms> <until_ms>"));
+        assert_eq!(err.exit_code(), ExitCode::FAILURE);
         Ok(())
     }
 
