@@ -1044,10 +1044,7 @@ async fn run_dockerfile_healthcheck(proc_root: &std::path::Path, port: u16) -> R
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn dockerfile_healthcheck_reflects_relay_pricing_liveness() -> Res {
-    let closed = {
-        let ln = TcpListener::bind("127.0.0.1:0").await?;
-        ln.local_addr()?.port()
-    };
+    let closed = 0;
     let my_pid = std::process::id();
     let init_pid = if my_pid == 1 { 2 } else { 1 };
     let dead_pid = i32::MAX.cast_unsigned();
@@ -1118,10 +1115,7 @@ impl Drop for KillChild {
 async fn check_real_pricing_health(pid: &str) -> Res<(TmpDir, u16)> {
     let dir = TmpDir::new("hc_real")?;
     std::os::unix::fs::symlink(std::path::Path::new("/proc").join(pid), dir.0.join(pid))?;
-    let closed = {
-        let ln = TcpListener::bind("127.0.0.1:0").await?;
-        ln.local_addr()?.port()
-    };
+    let closed = 0;
     assert!(run_dockerfile_healthcheck(&dir.0, closed).await?);
     let _ = Command::new("kill").args(["-STOP", pid]).status();
     let stop_dl = std::time::Instant::now() + Duration::from_secs(2);
