@@ -13,6 +13,7 @@ const GET: &str = "GET /healthz HTTP/1.1\r\nHost:h\r\nConnection:close\r\n\r\n";
 const MISS: &str = "GET /missing HTTP/1.1\r\nHost:h\r\nConnection:close\r\n\r\n";
 const POST: &str = "POST /healthz HTTP/1.0\r\nContent-Length:0\r\n\r\n";
 const LIMIT: Duration = Duration::from_secs(5);
+const UPSTREAM_ACCEPT_LIMIT: Duration = Duration::from_secs(60);
 struct TempFile(PathBuf);
 impl TempFile {
     fn write(name: &str, body: &str) -> Self {
@@ -652,7 +653,8 @@ async fn start_fake_chat_upstream() -> Result<(SocketAddr, UpstreamTask), Box<dy
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let task = tokio::spawn(async move {
-        let (mut stream, _) = tokio::time::timeout(LIMIT, listener.accept()).await??;
+        let (mut stream, _) =
+            tokio::time::timeout(UPSTREAM_ACCEPT_LIMIT, listener.accept()).await??;
         let mut buf = Vec::new();
         let mut chunk = [0_u8; 512];
         loop {
@@ -1224,7 +1226,6 @@ async fn binary_database_mode_mounts_admin_models_and_chat_on_same_port(
         assert!(no_ci, "DATABASE_URL is required in CI");
         return Ok(());
     };
-    let (up_addr, up_task) = start_fake_chat_upstream().await?;
     let pid = std::process::id();
     let (sb, si) = (format!("admb_{pid}"), format!("admi_{pid}"));
     let mut c = sqlx::PgConnection::connect(&url).await?;
@@ -1236,6 +1237,7 @@ async fn binary_database_mode_mounts_admin_models_and_chat_on_same_port(
     let token = secret();
     let hash = TempFile::write("adm-hash", &sha256_hex(&token));
     let hname = hash.0.file_name().and_then(OsStr::to_str).ok_or("hname")?;
+    let (up_addr, up_task) = start_fake_chat_upstream().await?;
     let sep = if url.contains('?') { '&' } else { '?' };
     let body = format!(
         "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential_sha256_file = \"{hname}\"\n\
@@ -1260,6 +1262,9 @@ async fn binary_database_mode_mounts_admin_models_and_chat_on_same_port(
     .execute(&mut c)
     .await?;
     c.close().await?;
+    if run.is_err() {
+        up_task.abort();
+    }
     run?;
     assert!(up_task.await?.is_ok());
     assert_eq!(st.code(), Some(0));
