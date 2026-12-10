@@ -18,70 +18,87 @@ pub struct Route {
 }
 mod paths {
     use super::Route;
+    /// `POST /admin/v1/accounts`。按账户和币种开户。
     pub const OPEN_ACCOUNT: Route = Route {
         method: "POST",
         path: "/admin/v1/accounts",
     };
+    /// `POST /admin/v1/credits`。按 `CreditId` 入账。
     pub const CREDIT: Route = Route {
         method: "POST",
         path: "/admin/v1/credits",
     };
+    /// `POST /admin/v1/keys`。发 key，明文只在响应里出现一次。
     pub const ISSUE_KEY: Route = Route {
         method: "POST",
         path: "/admin/v1/keys",
     };
+    /// `POST /admin/v1/keys/revoke`。按 `KeyId` 吊销。没有 enable。
     pub const REVOKE_KEY: Route = Route {
         method: "POST",
         path: "/admin/v1/keys/revoke",
     };
+    /// `POST /admin/v1/keys/disable`。按 `KeyId` 禁用。没有 enable，也不另分已吊销和已禁用。
     pub const DISABLE_KEY: Route = Route {
         method: "POST",
         path: "/admin/v1/keys/disable",
     };
+    /// `POST /admin/v1/balances`。运营代查余额。
     pub const BALANCE: Route = Route {
         method: "POST",
         path: "/admin/v1/balances",
     };
+    /// `POST /admin/v1/usage`。运营代查用量合计。
     pub const USAGE: Route = Route {
         method: "POST",
         path: "/admin/v1/usage",
     };
+    /// `POST /admin/v1/holds`。列出挂起冻结，不带截止时间。
     pub const LIST_HOLDS: Route = Route {
         method: "POST",
         path: "/admin/v1/holds",
     };
+    /// `POST /admin/v1/holds/settle`。带 `HoldId` 显式结算。
     pub const SETTLE_HOLD: Route = Route {
         method: "POST",
         path: "/admin/v1/holds/settle",
     };
+    /// `POST /admin/v1/holds/release`。带 `HoldId` 显式释放。
     pub const RELEASE_HOLD: Route = Route {
         method: "POST",
         path: "/admin/v1/holds/release",
     };
+    /// `POST /admin/v1/ledger`。按账户和时间范围查账单。
     pub const LEDGER: Route = Route {
         method: "POST",
         path: "/admin/v1/ledger",
     };
+    /// `POST /admin/v1/ledger/export`。导出同一批账本行，目前只支持 JSON。
     pub const EXPORT_LEDGER: Route = Route {
         method: "POST",
         path: "/admin/v1/ledger/export",
     };
+    /// `POST /admin/v1/upstream-checks`。启动与上游账单逐笔核对的一次运行。
     pub const START_UPSTREAM_CHECK: Route = Route {
         method: "POST",
         path: "/admin/v1/upstream-checks",
     };
+    /// `POST /admin/v1/upstream-checks/lookup`。按运行标识查询核对结果。
     pub const LOOKUP_UPSTREAM_CHECK: Route = Route {
         method: "POST",
         path: "/admin/v1/upstream-checks/lookup",
     };
+    /// `POST /admin/v1/price-reviews`。列出待确认新价。
     pub const LIST_PRICE_REVIEWS: Route = Route {
         method: "POST",
         path: "/admin/v1/price-reviews",
     };
+    /// `POST /admin/v1/price-reviews/confirm`。确认一条待确认新价。
     pub const CONFIRM_PRICE_REVIEW: Route = Route {
         method: "POST",
         path: "/admin/v1/price-reviews/confirm",
     };
+    /// `POST /admin/v1/price-reviews/reject`。驳回一条待确认新价。
     pub const REJECT_PRICE_REVIEW: Route = Route {
         method: "POST",
         path: "/admin/v1/price-reviews/reject",
@@ -196,7 +213,8 @@ macro_rules! error_codes {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
         #[serde(rename_all = "snake_case")]
         pub enum ErrorCode {
-            $(#[error($msg)] $name,)*
+            $(#[doc = $msg] #[error($msg)] $name,)*
+            /// 账户不存在或不可用。
             #[error("account unavailable")] AccountUnavailable,
             /// 底层存储操作失败。
             #[error("storage failed")] Storage,
@@ -348,7 +366,7 @@ macro_rules! outcome_response {
         #[doc = $doc]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
-        pub enum $enum_name { $($var,)+ }
+        pub enum $enum_name { $(#[doc = stringify!($var)] $var,)+ }
         /// 操作结果响应。
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
