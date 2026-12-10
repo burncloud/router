@@ -35,6 +35,7 @@ pub mod chat;
 pub mod fetcher;
 pub mod identity;
 pub mod migrate;
+mod price_reviews;
 pub mod pricing;
 /// 数据库连接配置。`Debug` 脱敏，不输出连接串。
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -448,6 +449,8 @@ impl Bound {
     /// 注册 `/healthz` 和 `/admin/v1/{accounts,credits,keys}` 并提供服务。
     /// 装配 `AdminServices::with_wallet` 时同时注册 `/admin/v1/holds`、`/admin/v1/holds/settle`、
     /// `/admin/v1/holds/release`。
+    /// 装配 `AdminServices::with_price_reviews` 时同时注册 `/admin/v1/price-reviews`、
+    /// `/admin/v1/price-reviews/confirm`、`/admin/v1/price-reviews/reject`。
     /// `/admin` 和 `/admin/` 下的请求要带 `Authorization: Bearer <运营凭证>`，否则 401。
     ///
     /// # Errors
