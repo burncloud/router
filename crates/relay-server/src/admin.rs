@@ -37,6 +37,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::price_reviews::{self, PriceReviewEndpoints};
 use crate::ConfigError;
 
 const ALL_OPEN_HOLDS_CUTOFF: UnixMillis = UnixMillis(i64::MAX.cast_unsigned());
@@ -181,11 +182,12 @@ struct HoldEndpoints {
     ops: Arc<dyn HoldOps>,
     log: Arc<Mutex<Box<dyn Write + Send>>>,
 }
-/// 管理接口依赖的资金、密钥与可选挂起冻结服务。
+/// 管理接口依赖的资金、密钥、可选挂起冻结与可选价格审核服务。
 pub struct AdminServices<F, K> {
     funding: Arc<F>,
     keys: Arc<K>,
     holds: Option<AssertUnwindSafe<HoldEndpoints>>,
+    price_reviews: Option<AssertUnwindSafe<PriceReviewEndpoints>>,
 }
 impl<F, K> Clone for AdminServices<F, K> {
     fn clone(&self) -> Self {
@@ -193,6 +195,10 @@ impl<F, K> Clone for AdminServices<F, K> {
             funding: Arc::clone(&self.funding),
             keys: Arc::clone(&self.keys),
             holds: self.holds.as_ref().map(|h| AssertUnwindSafe(h.0.clone())),
+            price_reviews: self
+                .price_reviews
+                .as_ref()
+                .map(|p| AssertUnwindSafe(p.0.clone())),
         }
     }
 }
@@ -209,6 +215,7 @@ impl<F, K> AdminServices<F, K> {
             funding,
             keys,
             holds: None,
+            price_reviews: None,
         }
     }
     /// 装配挂起冻结管理接口使用的 `Wallet` 实现，操作日志默认写到标准错误。
@@ -232,6 +239,12 @@ impl<F, K> AdminServices<F, K> {
         }));
         self
     }
+    /// 装配待确认新价审核管理接口使用的 pricing 数据库连接池，启用 `/admin/v1/price-reviews`、`/admin/v1/price-reviews/confirm` 与 `/admin/v1/price-reviews/reject`。
+    #[must_use]
+    pub fn with_price_reviews(mut self, pool: sqlx::PgPool) -> Self {
+        self.price_reviews = Some(AssertUnwindSafe(PriceReviewEndpoints::new(pool)));
+        self
+    }
 }
 pub(crate) fn routes<F, K>(mut services: AdminServices<F, K>) -> Router
 where
@@ -239,22 +252,25 @@ where
     K: KeyLifecycle + Send + Sync + 'static,
 {
     let holds = services.holds.take().map(|inner| inner.0);
-    let router = Router::new()
+    let price_reviews = services.price_reviews.take().map(|inner| inner.0);
+    let mut router = Router::new()
         .route(OPEN_ACCOUNT.path, post(open_account::<F, K>))
         .route(CREDIT.path, post(credit::<F, K>))
         .route(ISSUE_KEY.path, post(issue_key::<F, K>))
         .with_state(services);
     if let Some(holds) = holds {
-        router.merge(
+        router = router.merge(
             Router::new()
                 .route(LIST_HOLDS.path, post(list_holds))
                 .route(SETTLE_HOLD.path, post(settle_hold))
                 .route(RELEASE_HOLD.path, post(release_hold))
                 .with_state(holds),
-        )
-    } else {
-        router
+        );
     }
+    if let Some(price_reviews) = price_reviews {
+        router = router.merge(price_reviews::routes(price_reviews));
+    }
+    router
 }
 async fn open_account<F, K>(State(services): State<AdminServices<F, K>>, body: Bytes) -> Response
 where
@@ -515,7 +531,7 @@ fn admin_settle_basis(hold: &HoldWire) -> PricingBasis {
         at: UnixMillis(hold.created_at),
     }
 }
-fn decode<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
+pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
     serde_json::from_slice(body).ok()
 }
 const fn map_currency(currency: CurrencyCode) -> Currency {
@@ -537,7 +553,7 @@ const fn map_funding_error<E>(error: &FundingError<E>) -> ErrorCode {
         FundingError::Storage(_) => ErrorCode::Storage,
     }
 }
-fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response {
+pub(crate) fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response {
     match serde_json::to_string(body) {
         Ok(payload) => (status, [(CONTENT_TYPE, "application/json")], payload).into_response(),
         Err(_) => (
@@ -548,7 +564,7 @@ fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response {
             .into_response(),
     }
 }
-fn error_response(code: ErrorCode) -> Response {
+pub(crate) fn error_response(code: ErrorCode) -> Response {
     let status = StatusCode::from_u16(code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     json_response(status, &ErrorBody { code })
 }
@@ -695,5 +711,22 @@ mod tests {
         assert_eq!(bearer(b"Bearer   "), None);
         assert_eq!(bearer(b"Bearer\ttok"), None);
         assert_eq!(bearer(b" Bearer tok"), None);
+    }
+
+    #[test]
+    fn admin_services_preserves_unwind_safe_auto_traits() {
+        use std::fmt::Debug;
+        use std::panic::{RefUnwindSafe, UnwindSafe};
+        use std::sync::Arc;
+
+        use super::AdminServices;
+
+        const fn assert_traits<
+            T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe + Clone + Debug,
+        >() {
+        }
+        assert_traits::<AdminServices<(), ()>>();
+        let svc = AdminServices::new(Arc::new(()), Arc::new(()));
+        assert_eq!(format!("{:?}", svc.clone()), "AdminServices(..)");
     }
 }

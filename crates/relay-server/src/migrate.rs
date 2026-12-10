@@ -9,6 +9,7 @@ use serde_json::json;
 use crate::billing::{self, BillingError};
 use crate::catalog::{self, CatalogConnectError};
 use crate::identity::{self, IdentityError};
+use crate::price_reviews;
 use crate::pricing::{self, PricingConnectError};
 use crate::{load_db_section, ConfigError, DatabaseConfig};
 
@@ -66,4 +67,41 @@ fn write_stage<W: Write>(log: &mut W, stage: &'static str) {
     let line = json!({"event": "migration_stage", "stage": stage, "status": "ok"});
     let _ = writeln!(log, "{line}");
     let _ = log.flush();
+}
+
+/// 价格审核决定表（`router_price_review_decisions`）建表失败，错误文本不含数据库连接串或口令。
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum PriceReviewsMigrateError {
+    /// 连接价格数据库失败。
+    #[error("price reviews migration failed")]
+    Connect(#[source] sqlx::Error),
+    /// 执行只插入决定表建表或触发器 DDL 失败。
+    #[error("price reviews migration failed")]
+    Execute(#[source] sqlx::Error),
+}
+
+/// 在已连接的 pricing 数据库连接池上幂等创建只插入决定表 `router_price_review_decisions` 及触发器。
+///
+/// # Errors
+/// 建表或触发器语句执行失败时返回 [`PriceReviewsMigrateError::Execute`]。
+pub async fn migrate_price_reviews_pool(
+    pool: &sqlx::PgPool,
+) -> Result<(), PriceReviewsMigrateError> {
+    price_reviews::migrate_pool(pool)
+        .await
+        .map_err(PriceReviewsMigrateError::Execute)
+}
+
+/// 连接 pricing 使用的数据库并幂等创建只插入决定表 `router_price_review_decisions` 及触发器；重复执行无变化。
+///
+/// # Errors
+/// 连不上数据库时返回 [`PriceReviewsMigrateError::Connect`]，建表失败时返回 [`PriceReviewsMigrateError::Execute`]。
+pub async fn migrate_price_reviews(url: &str) -> Result<(), PriceReviewsMigrateError> {
+    let pool = sqlx::PgPool::connect(url)
+        .await
+        .map_err(PriceReviewsMigrateError::Connect)?;
+    let res = migrate_price_reviews_pool(&pool).await;
+    pool.close().await;
+    res
 }

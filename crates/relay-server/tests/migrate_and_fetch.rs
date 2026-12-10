@@ -378,6 +378,14 @@ async fn migrate_runs_in_order_is_idempotent_and_fails_fast() -> Res {
     let cfg = Tmp::new("mbin", &cfg_s);
     let out = Command::new(MIG_EXE).arg(&cfg.0).output()?;
     assert!(out.status.success() && logs(&String::from_utf8(out.stderr)?).len() == 4);
+    let after_bin = inspect_mig(&base, &sb, &si).await?;
+    assert!(after_bin
+        .0
+        .iter()
+        .any(|tbl| tbl == "router_price_review_decisions"));
+    let out2 = Command::new(MIG_EXE).arg(&cfg.0).output()?;
+    assert!(out2.status.success() && logs(&String::from_utf8(out2.stderr)?).len() == 4);
+    assert_eq!(inspect_mig(&base, &sb, &si).await?, after_bin);
     for sc in [&sb, &si, &sf] {
         exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await?;
     }

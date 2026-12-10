@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use relay_server::migrate::{self, MigrateError};
+use relay_server::migrate::{self, MigrateError, PriceReviewsMigrateError};
 use relay_server::ConfigError;
 use tokio::runtime::Builder;
 
@@ -30,8 +30,14 @@ fn run() -> Result<(), ErrKind> {
     let db = migrate::load_database(&PathBuf::from(first)).map_err(ErrKind::Config)?;
     let mut b = Builder::new_multi_thread();
     let rt = b.enable_io().enable_time().build().map_err(ErrKind::Io)?;
-    rt.block_on(migrate::run(db.url(), db.identity_url()))
-        .map_err(ErrKind::Migrate)
+    rt.block_on(async {
+        migrate::run(db.url(), db.identity_url())
+            .await
+            .map_err(ErrKind::Migrate)?;
+        migrate::migrate_price_reviews(db.url())
+            .await
+            .map_err(ErrKind::PriceReviews)
+    })
 }
 #[derive(Debug, thiserror::Error)]
 enum ErrKind {
@@ -41,6 +47,8 @@ enum ErrKind {
     Config(ConfigError),
     #[error("{0}")]
     Migrate(MigrateError),
+    #[error("{0}")]
+    PriceReviews(PriceReviewsMigrateError),
     #[error("{0}")]
     Io(io::Error),
 }
