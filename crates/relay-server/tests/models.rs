@@ -347,6 +347,10 @@ async fn models_http_error_paths_with_real_postgres() -> Res {
     let r2: Res = async {
         let rt = Routes::new(PostgresCatalog::new(fx.cat_pool.clone()))
             .with_models_pool(fx.cat_pool.clone());
+        let base = Routes::new(()).with_models_pool(fx.cat_pool.clone());
+        let cloned = base.clone();
+        assert_eq!(base.list_listed_models().await?, Vec::new());
+        assert_eq!(cloned.list_listed_models().await?, Vec::new());
         sqlx::query("ALTER TABLE catalog DROP CONSTRAINT catalog_updated_at_check")
             .execute(&fx.cat_pool)
             .await?;

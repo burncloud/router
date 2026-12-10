@@ -1,5 +1,7 @@
 //! 按模型在目录里查渠道。`Routes` 包装 next 的 [`Catalog`]，按模型原文精确匹配。`connect` / `from_pool` 装配真实的 `PostgresCatalog`（连接 Postgres 并执行 supply 迁移）。配置了 `[database]` 时进程启动会装配计费、密钥与目录并通过 `Bound::serve_chat` 在 `POST /v1/chat/completions` 上调用 `Routes::resolve`。
 
+use std::panic::AssertUnwindSafe;
+
 use kernel::model::ModelId;
 use supply::errors::{CatalogError, CatalogRejection};
 use supply::model::ModelRoute;
@@ -43,11 +45,20 @@ pub enum ModelListError {
 const LIST_LISTED_SQL: &str =
     "SELECT model, updated_at FROM catalog WHERE status = 'listed' ORDER BY model COLLATE \"C\" ASC";
 
+#[derive(Debug)]
+struct ModelsPool(AssertUnwindSafe<sqlx::PgPool>);
+
+impl Clone for ModelsPool {
+    fn clone(&self) -> Self {
+        Self(AssertUnwindSafe(self.0 .0.clone()))
+    }
+}
+
 /// 包装一个 [`Catalog`] 的模型目录，可选持有只读查询 `catalog` 表的 Postgres 连接池。
 #[derive(Debug, Clone)]
 pub struct Routes<C> {
     catalog: C,
-    models_pool: Option<sqlx::PgPool>,
+    models_pool: Option<ModelsPool>,
 }
 
 impl<C> Routes<C> {
@@ -63,7 +74,7 @@ impl<C> Routes<C> {
     /// 绑定用于只读查询 `catalog` 表的 Postgres 连接池，以供 `GET /v1/models` 列出已上架模型。
     #[must_use]
     pub fn with_models_pool(mut self, pool: sqlx::PgPool) -> Self {
-        self.models_pool = Some(pool);
+        self.models_pool = Some(ModelsPool(AssertUnwindSafe(pool)));
         self
     }
 
@@ -77,7 +88,7 @@ impl<C> Routes<C> {
             return Err(ModelListError::PoolNotConfigured);
         };
         let rows: Vec<(String, i64)> = sqlx::query_as(LIST_LISTED_SQL)
-            .fetch_all(pool)
+            .fetch_all(&pool.0 .0)
             .await
             .map_err(ModelListError::Database)?;
         rows.into_iter()
@@ -185,4 +196,24 @@ pub async fn connect_pair_with_pool(
         .map_err(CatalogConnectError::Connect)?;
     let (catalog, listings) = from_pool_pair(pool.clone()).await?;
     Ok((catalog, listings, pool))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Debug;
+    use std::panic::{RefUnwindSafe, UnwindSafe};
+
+    use super::Routes;
+
+    const fn assert_routes_auto_traits<
+        T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe + Clone + Debug,
+    >() {
+    }
+
+    #[test]
+    fn routes_preserves_auto_traits() {
+        assert_routes_auto_traits::<Routes<()>>();
+        let copy = Routes::new(()).clone();
+        assert!(format!("{copy:?}").contains("Routes"));
+    }
 }
