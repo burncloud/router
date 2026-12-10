@@ -681,7 +681,9 @@ async fn query_ledger(State(pool): State<sqlx::PgPool>, body: Bytes) -> Response
 }
 fn build_catalog_record(req: &UpsertCatalogRequest, now: UnixMillis) -> Option<CatalogRecord> {
     if req.model.is_empty()
+        || req.model.contains('\0')
         || req.channel.is_empty()
+        || req.channel.contains('\0')
         || req.max_output_tokens == 0
         || i64::try_from(req.max_output_tokens).is_err()
     {
@@ -1000,7 +1002,9 @@ mod tests {
         );
         for bad in [
             req("", "c", S::Listed, 1),
+            req("m\0x", "c", S::Listed, 1),
             req("m", "", S::Listed, 1),
+            req("m", "c\0x", S::Listed, 1),
             req("m", "c", S::Listed, 0),
             req("m", "c", S::Listed, max_ok + 1),
         ] {

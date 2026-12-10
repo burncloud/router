@@ -1125,6 +1125,8 @@ async fn verify_mounted_catalog_upsert(
     for body in [
         "{}",
         r#"{"model":"","channel":"ch-openai","status":"listed","max_output_tokens":4096}"#,
+        r#"{"model":"gpt\u0000mini","channel":"ch-openai","status":"listed","max_output_tokens":4096}"#,
+        r#"{"model":"gpt-4o-mini","channel":"ch\u0000openai","status":"listed","max_output_tokens":4096}"#,
         r#"{"model":"m","channel":"ch-openai","status":"listed","max_output_tokens":0}"#,
     ] {
         let r = exchange(addr, &post_json_req(UPSERT_CATALOG.path, Some(adm), body)).await;
