@@ -654,6 +654,17 @@ async fn query_ledger(State(pool): State<sqlx::PgPool>, body: Bytes) -> Response
     let Some(q) = decode::<LedgerQuery>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let exists_sql = "SELECT EXISTS (SELECT 1 FROM balances WHERE account = $1)";
+    let Ok(opened) = sqlx::query_scalar::<_, bool>(exists_sql)
+        .bind(&q.account.0)
+        .fetch_one(&pool)
+        .await
+    else {
+        return error_response(ErrorCode::Storage);
+    };
+    if !opened {
+        return error_response(ErrorCode::NotOpened);
+    }
     let Some((from, to)) = ledger_bounds(q.since, q.until) else {
         let empty = LedgerResponse { entries: vec![] };
         return json_response(StatusCode::OK, &empty);
