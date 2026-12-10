@@ -1327,6 +1327,7 @@ mod tests {
         for (cmd, code) in [
             (bal(), ErrorCode::NotOpened),
             (bal(), ErrorCode::Unauthorized),
+            (led(0, u64::MAX), ErrorCode::NotOpened),
             (led(0, u64::MAX), ErrorCode::Unauthorized),
             (led(0, u64::MAX), ErrorCode::Storage),
         ] {
