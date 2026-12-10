@@ -6,8 +6,8 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::future::Future;
 use std::hash::BuildHasher;
-use std::io::{self, Write};
-use std::net::SocketAddr;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,9 +27,10 @@ use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, Unix
 use kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
 use kernel::ports::Clock;
 use relay_admin::{
-    AccountWire, CreditResponse, CreditedOutcome, CurrencyCode, HoldWire, IssueKeyResponse,
-    KeyIdWire, ListHoldsResponse, MoneyWire, OpenAccountResponse, OpenedOutcome,
-    ReleaseHoldResponse, SettleHoldResponse,
+    AccountWire, CreditResponse, CreditedOutcome, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
+    IssueKeyResponse, KeyIdWire, ListHoldsResponse, MoneyWire, OpenAccountResponse, OpenedOutcome,
+    PriceReview, PriceReviewAction, PriceReviewList, ReleaseHoldResponse, ReviewState,
+    SettleHoldResponse,
 };
 use relay_server::identity::from_pool;
 use relay_server::{AdminCredential, AdminServices, Bound, Config, ServeError};
@@ -827,4 +828,191 @@ async fn postgres_e2e_cli_list_settle_release_holds_and_check_ledger() -> TestRe
     identity.cleanup().await?;
     billing.cleanup().await?;
     run
+}
+fn fake_http(status: u16, body: &str) -> Vec<u8> {
+    let len = body.len();
+    if body.is_empty() {
+        format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n").into_bytes()
+    } else {
+        format!(
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+             Content-Length: {len}\r\n\r\n{body}"
+        )
+        .into_bytes()
+    }
+}
+type FakeReq = (String, Vec<u8>);
+type FakeServer = std::thread::JoinHandle<io::Result<Vec<FakeReq>>>;
+fn start_fake_server(responses: Vec<Vec<u8>>) -> TestResult<(String, FakeServer)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let handle = std::thread::spawn(move || -> io::Result<Vec<FakeReq>> {
+        let mut captured = Vec::with_capacity(responses.len());
+        for resp in responses {
+            let start = std::time::Instant::now();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if start.elapsed() >= LIMIT {
+                            return Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(LIMIT))?;
+            stream.set_write_timeout(Some(LIMIT))?;
+            let (mut buf, mut chunk) = (Vec::new(), [0_u8; 512]);
+            let req = loop {
+                let n = stream.read(&mut chunk)?;
+                if n == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    break (head, buf[pos + 4..pos + 4 + len].to_vec());
+                }
+            };
+            captured.push(req);
+            drop(stream.write_all(&resp));
+            drop(stream.flush());
+            drop(stream.shutdown(Shutdown::Write));
+        }
+        Ok(captured)
+    });
+    Ok((url, handle))
+}
+#[tokio::test]
+async fn cli_price_reviews_succeed_and_map_errors_over_fake_http() -> TestResult {
+    let token = secret();
+    let token_file = TempFile::write("pr-tok", &format!("{token}\n"))?;
+    let tok_path = token_file.0.to_str().ok_or("utf8 path")?;
+    let secrets = [token.as_str()];
+    let list_json = serde_json::to_string(&PriceReviewList {
+        items: vec![PriceReview {
+            id: "p-1".to_owned(),
+            state: ReviewState::Pending,
+        }],
+    })?;
+    let conf_json = serde_json::to_string(&PriceReview {
+        id: "p-1".to_owned(),
+        state: ReviewState::Confirmed,
+    })?;
+    let rej_json = serde_json::to_string(&PriceReview {
+        id: "p-2".to_owned(),
+        state: ReviewState::Rejected,
+    })?;
+    let err_resp = |code: ErrorCode| -> TestResult<Vec<u8>> {
+        Ok(fake_http(
+            code.status(),
+            &serde_json::to_string(&ErrorBody { code })?,
+        ))
+    };
+    let responses = vec![
+        fake_http(200, &list_json),
+        fake_http(200, &conf_json),
+        fake_http(200, &rej_json),
+        fake_http(404, ""),
+        fake_http(404, ""),
+        err_resp(ErrorCode::WrongAction)?,
+        err_resp(ErrorCode::Unauthorized)?,
+        err_resp(ErrorCode::Storage)?,
+    ];
+    let (url, server) = start_fake_server(responses)?;
+    let (cli, flags) = (
+        Cli::env(&url, &token, &secrets),
+        Cli::new(None, None, &secrets),
+    );
+    let out = run_cli(&["list-price-reviews"], Some(&url), Some(&token)).await?;
+    assert!(out.status.success());
+    assert_eq!(check_redacted(&out, &secrets)?.0.trim(), list_json);
+
+    let cf_args = [
+        "--url",
+        &url,
+        "--token-file",
+        tok_path,
+        "confirm-price-review",
+        "p-1",
+    ];
+    let out = run_cli(&cf_args, None, None).await?;
+    assert!(out.status.success());
+    assert_eq!(check_redacted(&out, &secrets)?.0.trim(), conf_json);
+
+    let out = run_cli(&["reject-price-review", "p-2"], Some(&url), Some(&token)).await?;
+    assert!(out.status.success());
+    assert_eq!(check_redacted(&out, &secrets)?.0.trim(), rej_json);
+
+    cli.err(&["confirm-price-review", "missing"], 1, &["404"])
+        .await?;
+    cli.err(&["reject-price-review", "missing"], 1, &["404"])
+        .await?;
+    cli.err(
+        &["confirm-price-review", "p-2"],
+        1,
+        &["409", "wrong action"],
+    )
+    .await?;
+    cli.err(&["list-price-reviews"], 1, &["401", "unauthorized"])
+        .await?;
+    cli.err(&["reject-price-review", "p-1"], 1, &["500", "storage"])
+        .await?;
+
+    let token_flag = ["--url", &url, "--token", &token, "list-price-reviews"];
+    flags.err(&token_flag, 2, &[]).await?;
+    Cli::new(Some(&url), None, &secrets)
+        .err(&["list-price-reviews"], 1, &[])
+        .await?;
+    for bad in [
+        &["list-price-reviews", "extra"][..],
+        &["confirm-price-review"],
+        &["confirm-price-review", ""],
+        &["reject-price-review"],
+        &["reject-price-review", ""],
+    ] {
+        cli.err(bad, 2, &[]).await?;
+    }
+
+    let calls = server.join().map_err(|_| "server thread panicked")??;
+    check_pr_calls(&calls, &token)
+}
+fn check_pr_calls(calls: &[FakeReq], token: &str) -> TestResult {
+    assert_eq!(calls.len(), 8);
+    let auth_hdr = format!("\r\nAuthorization: Bearer {token}\r\n");
+    for (head, _) in calls {
+        assert!(head.contains(&auth_hdr));
+        assert!(head.contains("\r\nContent-Type: application/json\r\n"));
+    }
+    assert!(calls[0]
+        .0
+        .starts_with("POST /admin/v1/price-reviews HTTP/1.1\r\n"));
+    assert_eq!(calls[0].1, b"{}");
+    assert!(calls[1]
+        .0
+        .starts_with("POST /admin/v1/price-reviews/confirm HTTP/1.1\r\n"));
+    assert_eq!(
+        serde_json::from_slice::<PriceReviewAction>(&calls[1].1)?,
+        PriceReviewAction { id: "p-1".into() }
+    );
+    assert!(calls[2]
+        .0
+        .starts_with("POST /admin/v1/price-reviews/reject HTTP/1.1\r\n"));
+    assert_eq!(
+        serde_json::from_slice::<PriceReviewAction>(&calls[2].1)?,
+        PriceReviewAction { id: "p-2".into() }
+    );
+    Ok(())
 }
