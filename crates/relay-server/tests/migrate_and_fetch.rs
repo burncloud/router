@@ -1044,19 +1044,17 @@ async fn run_dockerfile_healthcheck(proc_root: &std::path::Path, port: u16) -> R
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn dockerfile_healthcheck_reflects_relay_pricing_liveness() -> Res {
-    use std::process::Stdio;
     let closed = {
         let ln = TcpListener::bind("127.0.0.1:0").await?;
         ln.local_addr()?.port()
     };
     let my_pid = std::process::id();
     let init_pid = if my_pid == 1 { 2 } else { 1 };
-    let mut exited = Command::new(PRC_EXE)
-        .arg("--help")
-        .stdout(Stdio::null())
-        .spawn()?;
-    let dead_pid = exited.id();
-    assert!(exited.wait()?.success());
+    let dead_pid = i32::MAX.cast_unsigned();
+    let pid_max: u32 = std::fs::read_to_string("/proc/sys/kernel/pid_max")?
+        .trim()
+        .parse()?;
+    assert!(dead_pid > pid_max);
     let live_dir = TmpDir::new("hc_live")?;
     write_fake_proc(&live_dir.0, my_pid, "relay-pricing", "S (sleeping)")?;
     assert!(run_dockerfile_healthcheck(&live_dir.0, closed).await?);
