@@ -64,7 +64,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let (cat, list, cat_pool) = catalog::connect_pair_with_pool(db.url())
             .await
             .map_err(ie)?;
-        let rt = catalog::Routes::new(cat).with_models_pool(cat_pool);
+        let rt = catalog::Routes::new(cat).with_models_pool(cat_pool.clone());
         let (pr, pr_pool) = pricing::connect_with_pool(db.url()).await.map_err(ie)?;
         migrate::migrate_price_reviews_pool(&pr_pool)
             .await
@@ -72,6 +72,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
             .with_wallet(Arc::clone(&wl))
             .with_billing_queries(wl_pool)
+            .with_catalog(supply_postgres::PostgresCatalog::new(cat_pool))
             .with_price_reviews(pr_pool);
         let lim = config.models().iter().map(ModelConfig::limit);
         let default_up = UpstreamConfig::default();

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
-//! 运营管理最小 CLI：直接调管理接口完成开户、充值、发 key、查余额与账本、处理挂起冻结与审核待确认新价。
+//! 运营管理最小 CLI：直接调管理接口完成开户、充值、发 key、查余额与账本、上架/下架目录、处理挂起冻结与审核待确认新价。
 //!
 //! 管理凭证只从 `--token-file` 或环境变量 `RELAY_ADMIN_TOKEN` 读取，不接受命令行参数，也不输出到标准输出或错误输出。
 
@@ -23,6 +23,7 @@ use relay_admin::{
     OPEN_ACCOUNT, REJECT_PRICE_REVIEW, RELEASE_HOLD, SETTLE_HOLD,
 };
 use relay_admin::{BalanceRequest, BalanceResponse, LedgerQuery, LedgerResponse, BALANCE, LEDGER};
+use relay_admin::{CatalogStatusWire, UpsertCatalogRequest, UpsertCatalogResponse, UPSERT_CATALOG};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -33,6 +34,7 @@ const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const USAGE: &str = "usage: relay-cli [--url <http://host[:port]>] [--token-file <path>] \
     <open-account <account> <USD|CNY> | credit <account> <credit_id> <USD|CNY> <minor_units> \
     | issue-key <account> | balance <account> <USD|CNY> | ledger <account> [<since> <until>] \
+    | upsert-catalog <model> <channel> <listed|delisted> <max_output_tokens> \
     | list-holds | settle-hold <hold_id> <USD|CNY> <minor_units> | release-hold <hold_id> \
     | list-price-reviews | confirm-price-review <id> | reject-price-review <id>>";
 fn main() -> ExitCode {
@@ -153,6 +155,7 @@ enum Command {
     },
     Balance(NonEmpty, CurrencyCode),
     Ledger(NonEmpty, u64, u64),
+    UpsertCatalog(NonEmpty, NonEmpty, CatalogStatusWire, u64),
     ListHolds,
     SettleHold {
         hold_id: HoldIdArg,
@@ -225,6 +228,12 @@ fn parse_command(slices: &[&str]) -> Result<Command, CliError> {
             parse_millis(s, "since")?,
             parse_millis(u, "until")?,
         )),
+        ["upsert-catalog", m, c, s, t] => Ok(Command::UpsertCatalog(
+            NonEmpty::parse(m, "model")?,
+            NonEmpty::parse(c, "channel")?,
+            parse_catalog_status(s)?,
+            parse_positive_i64(t, "max_output_tokens")?,
+        )),
         ["list-holds"] => Ok(Command::ListHolds),
         ["settle-hold", hold_id, currency, minor_units] => Ok(Command::SettleHold {
             hold_id: HoldIdArg::parse(hold_id)?,
@@ -259,6 +268,22 @@ fn parse_minor_units(raw: &str) -> Result<NonZeroU64, CliError> {
 }
 fn parse_millis(raw: &str, field: &'static str) -> Result<u64, CliError> {
     raw.parse::<u64>().map_err(|_| CliError::InvalidArg(field))
+}
+fn parse_catalog_status(raw: &str) -> Result<CatalogStatusWire, CliError> {
+    match raw {
+        "listed" => Ok(CatalogStatusWire::Listed),
+        "delisted" => Ok(CatalogStatusWire::Delisted),
+        _ => Err(CliError::InvalidArg("status")),
+    }
+}
+fn parse_positive_i64(raw: &str, field: &'static str) -> Result<u64, CliError> {
+    let val = raw
+        .parse::<i64>()
+        .map_err(|_| CliError::InvalidArg(field))?;
+    if val <= 0 {
+        return Err(CliError::InvalidArg(field));
+    }
+    Ok(val.cast_unsigned())
 }
 fn load_url(flag: Option<String>) -> Result<BaseUrl, CliError> {
     let raw = match flag {
@@ -328,6 +353,15 @@ fn execute(base: &BaseUrl, token: &AdminToken, command: Command) -> Result<Strin
                 until,
             };
             post_json::<_, LedgerResponse>(base, token, LEDGER, &r)
+        }
+        Command::UpsertCatalog(m, c, status, max_output_tokens) => {
+            let r = UpsertCatalogRequest {
+                model: m.0,
+                channel: c.0,
+                status,
+                max_output_tokens,
+            };
+            post_json::<_, UpsertCatalogResponse>(base, token, UPSERT_CATALOG, &r)
         }
         Command::ListHolds => {
             post_json::<_, ListHoldsResponse>(base, token, LIST_HOLDS, &ListHoldsRequest {})
@@ -1293,6 +1327,90 @@ mod tests {
                 matches!(out, Err(CliError::Remote { status, code: c }) if status == code.status() && c == code)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_and_execute_upsert_catalog_command() -> TestResult {
+        use relay_admin::{CatalogStatusWire as S, ErrorBody, UpsertCatalogRequest};
+        let p = parse_command;
+        let ne = |v: &str| NonEmpty(v.into());
+        assert!(USAGE.contains("upsert-catalog"));
+        let c1 = p(&["upsert-catalog", "gpt-4o-mini", "qiniu", "listed", "16384"])?;
+        assert_eq!(
+            c1,
+            Command::UpsertCatalog(ne("gpt-4o-mini"), ne("qiniu"), S::Listed, 16384)
+        );
+        let c2 = p(&["upsert-catalog", "m", "c", "delisted", "1"])?;
+        assert_eq!(c2, Command::UpsertCatalog(ne("m"), ne("c"), S::Delisted, 1));
+        let max_s = i64::MAX.to_string();
+        assert_eq!(
+            p(&["upsert-catalog", "m", "c", "listed", &max_s])?,
+            Command::UpsertCatalog(ne("m"), ne("c"), S::Listed, i64::MAX.cast_unsigned())
+        );
+        for bad in [
+            &["upsert-catalog"][..],
+            &["upsert-catalog", "m", "c", "listed"],
+            &["upsert-catalog", "m", "c", "listed", "1", "x"],
+        ] {
+            assert!(matches!(p(bad), Err(CliError::Usage)));
+        }
+        let over = (i64::MAX.cast_unsigned() + 1).to_string();
+        for (args, field) in [
+            (&["upsert-catalog", "", "c", "listed", "1"][..], "model"),
+            (&["upsert-catalog", "m", "", "listed", "1"], "channel"),
+            (&["upsert-catalog", "m", "c", "active", "1"], "status"),
+            (
+                &["upsert-catalog", "m", "c", "listed", "0"],
+                "max_output_tokens",
+            ),
+            (
+                &["upsert-catalog", "m", "c", "listed", "-1"],
+                "max_output_tokens",
+            ),
+            (
+                &["upsert-catalog", "m", "c", "listed", &over],
+                "max_output_tokens",
+            ),
+            (
+                &["upsert-catalog", "m", "c", "listed", "abc"],
+                "max_output_tokens",
+            ),
+        ] {
+            assert!(matches!(p(args), Err(CliError::InvalidArg(f)) if f == field));
+        }
+        let ops = |resp, cmd| serve_seq("/ops", "tok-c", vec![resp], cmd);
+        let ok_json = r#"{"model":"gpt-4o-mini","channel":"qiniu","status":"listed","max_output_tokens":16384,"updated_at":1700000000000}"#;
+        let (out, calls) = ops(http_json(200, ok_json), c1)?;
+        assert_eq!((out?, calls.len()), (ok_json.into(), 1));
+        assert!(calls[0]
+            .0
+            .starts_with("POST /ops/admin/v1/catalog HTTP/1.1\r\n"));
+        assert!(calls[0].0.contains("\r\nAuthorization: Bearer tok-c\r\n"));
+        let sent: UpsertCatalogRequest = serde_json::from_slice(&calls[0].1)?;
+        assert_eq!(
+            (
+                sent.model.as_str(),
+                sent.channel.as_str(),
+                sent.status,
+                sent.max_output_tokens
+            ),
+            ("gpt-4o-mini", "qiniu", S::Listed, 16384)
+        );
+        let u401 = serde_json::to_string(&ErrorBody {
+            code: ErrorCode::Unauthorized,
+        })?;
+        let (out, _) = ops(http_json(401, &u401), c2)?;
+        assert!(matches!(
+            out,
+            Err(CliError::Remote {
+                status: 401,
+                code: ErrorCode::Unauthorized
+            })
+        ));
+        let raw_400 = b"HTTP/1.1 400 Bad\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let cmd3 = Command::UpsertCatalog(ne("m"), ne("c"), S::Listed, 1);
+        assert!(matches!(ops(raw_400, cmd3)?.0, Err(CliError::Status(400))));
         Ok(())
     }
 }

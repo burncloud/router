@@ -39,7 +39,7 @@ use relay_admin::{
     SettleHoldResponse, CONFIRM_PRICE_REVIEW, CREDIT, ISSUE_KEY, LIST_HOLDS, LIST_PRICE_REVIEWS,
     OPEN_ACCOUNT, REJECT_PRICE_REVIEW, RELEASE_HOLD, SETTLE_HOLD,
 };
-use relay_admin::{BALANCE, LEDGER};
+use relay_admin::{BALANCE, LEDGER, UPSERT_CATALOG};
 use relay_server::billing::SystemClock;
 use relay_server::identity::{from_pool, KeyService};
 use relay_server::migrate::{
@@ -627,6 +627,7 @@ async fn check_issue_and_auth(
         LIST_HOLDS.path,
         BALANCE.path,
         LEDGER.path,
+        UPSERT_CATALOG.path,
         LIST_PRICE_REVIEWS.path,
         CONFIRM_PRICE_REVIEW.path,
         REJECT_PRICE_REVIEW.path,

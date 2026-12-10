@@ -25,6 +25,7 @@ use axum::Router;
 use kernel::model::{
     AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, RequestId, UnixMillis,
 };
+use kernel::ports::Clock;
 use relay_admin::{
     AccountWire, CreditRequest, CreditResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
     IssueKeyRequest, IssueKeyResponse, KeyIdWire, ListHoldsRequest, ListHoldsResponse, MoneyWire,
@@ -36,10 +37,12 @@ use relay_admin::{
     BalanceRequest, BalanceResponse, EntryRefWire, LedgerAccountWire, LedgerDirection, LedgerLine,
     LedgerQuery, LedgerResponse, BALANCE, LEDGER,
 };
+use relay_admin::{CatalogStatusWire, UpsertCatalogRequest, UpsertCatalogResponse, UPSERT_CATALOG};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use supply_postgres::{CatalogRecord, ListingStatus, PostgresCatalog};
 
 use crate::price_reviews::{self, PriceReviewEndpoints};
 use crate::ConfigError;
@@ -186,12 +189,13 @@ struct HoldEndpoints {
     ops: Arc<dyn HoldOps>,
     log: Arc<Mutex<Box<dyn Write + Send>>>,
 }
-/// 管理接口依赖的资金、密钥、可选挂起冻结、可选余额/账本查询与可选价格审核服务。
+/// 管理接口依赖的资金、密钥、可选挂起冻结、可选余额/账本查询、可选目录写入与可选价格审核服务。
 pub struct AdminServices<F, K> {
     funding: Arc<F>,
     keys: Arc<K>,
     holds: Option<AssertUnwindSafe<HoldEndpoints>>,
     pool: Option<AssertUnwindSafe<sqlx::PgPool>>,
+    catalog: Option<AssertUnwindSafe<Arc<PostgresCatalog>>>,
     price_reviews: Option<AssertUnwindSafe<PriceReviewEndpoints>>,
 }
 impl<F, K> Clone for AdminServices<F, K> {
@@ -201,6 +205,10 @@ impl<F, K> Clone for AdminServices<F, K> {
             keys: Arc::clone(&self.keys),
             holds: self.holds.as_ref().map(|h| AssertUnwindSafe(h.0.clone())),
             pool: self.pool.as_ref().map(|p| AssertUnwindSafe(p.0.clone())),
+            catalog: self
+                .catalog
+                .as_ref()
+                .map(|c| AssertUnwindSafe(Arc::clone(&c.0))),
             price_reviews: self
                 .price_reviews
                 .as_ref()
@@ -222,6 +230,7 @@ impl<F, K> AdminServices<F, K> {
             keys,
             holds: None,
             pool: None,
+            catalog: None,
             price_reviews: None,
         }
     }
@@ -252,6 +261,12 @@ impl<F, K> AdminServices<F, K> {
         self.pool = Some(AssertUnwindSafe(pool));
         self
     }
+    /// 装配模型目录管理写入接口使用的 `PostgresCatalog`，启用 `/admin/v1/catalog`。
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: PostgresCatalog) -> Self {
+        self.catalog = Some(AssertUnwindSafe(Arc::new(catalog)));
+        self
+    }
     /// 装配待确认新价审核管理接口使用的 pricing 数据库连接池，启用 `/admin/v1/price-reviews`、`/admin/v1/price-reviews/confirm` 与 `/admin/v1/price-reviews/reject`。
     #[must_use]
     pub fn with_price_reviews(mut self, pool: sqlx::PgPool) -> Self {
@@ -266,6 +281,7 @@ where
 {
     let holds = services.holds.take().map(|inner| inner.0);
     let billing_pool = services.pool.take().map(|inner| inner.0);
+    let catalog = services.catalog.take().map(|inner| inner.0);
     let price_reviews = services.price_reviews.take().map(|inner| inner.0);
     let mut router = Router::new()
         .route(OPEN_ACCOUNT.path, post(open_account::<F, K>))
@@ -287,6 +303,13 @@ where
                 .route(BALANCE.path, post(query_balance))
                 .route(LEDGER.path, post(query_ledger))
                 .with_state(pool),
+        );
+    }
+    if let Some(cat) = catalog {
+        router = router.merge(
+            Router::new()
+                .route(UPSERT_CATALOG.path, post(upsert_catalog))
+                .with_state(cat),
         );
     }
     if let Some(price_reviews) = price_reviews {
@@ -656,6 +679,48 @@ async fn query_ledger(State(pool): State<sqlx::PgPool>, body: Bytes) -> Response
         Err(code) => error_response(code),
     }
 }
+fn build_catalog_record(req: &UpsertCatalogRequest, now: UnixMillis) -> Option<CatalogRecord> {
+    if req.model.is_empty()
+        || req.channel.is_empty()
+        || req.max_output_tokens == 0
+        || i64::try_from(req.max_output_tokens).is_err()
+    {
+        return None;
+    }
+    let status = match req.status {
+        CatalogStatusWire::Listed => ListingStatus::Listed,
+        CatalogStatusWire::Delisted => ListingStatus::Delisted,
+    };
+    Some(CatalogRecord {
+        model: ModelId(req.model.clone()),
+        channel: ChannelId(req.channel.clone()),
+        status,
+        max_output_tokens: req.max_output_tokens,
+        updated_at: now,
+    })
+}
+async fn upsert_catalog(State(catalog): State<Arc<PostgresCatalog>>, body: Bytes) -> Response {
+    let Some(req) = decode::<UpsertCatalogRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let now = crate::billing::SystemClock.now();
+    let Some(record) = build_catalog_record(&req, now) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match catalog.upsert(&record).await {
+        Ok(()) => json_response(
+            StatusCode::OK,
+            &UpsertCatalogResponse {
+                model: req.model,
+                channel: req.channel,
+                status: req.status,
+                max_output_tokens: req.max_output_tokens,
+                updated_at: now.0,
+            },
+        ),
+        Err(_) => error_response(ErrorCode::Storage),
+    }
+}
 pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
     serde_json::from_slice(body).ok()
 }
@@ -896,6 +961,50 @@ mod tests {
             mk("r1", "request", "held", None, "debit", "usd", 1, -1),
         ] {
             assert_eq!(map_ledger_row("alice", bad), Err(C::Storage));
+        }
+    }
+
+    #[test]
+    fn build_catalog_record_validates_fields_and_maps_status() {
+        use relay_admin::{CatalogStatusWire as S, UpsertCatalogRequest as R};
+        use supply_postgres::ListingStatus as L;
+
+        use super::build_catalog_record;
+
+        let req = |m: &str, c: &str, status, max_output_tokens| R {
+            model: m.into(),
+            channel: c.into(),
+            status,
+            max_output_tokens,
+        };
+        let max_ok = i64::MAX.cast_unsigned();
+        let Some(rec) =
+            build_catalog_record(&req("gpt-4o", "qiniu", S::Listed, max_ok), UnixMillis(99))
+        else {
+            panic!("listed");
+        };
+        assert_eq!(
+            (rec.model.0.as_str(), rec.channel.0.as_str()),
+            ("gpt-4o", "qiniu")
+        );
+        assert_eq!(
+            (rec.status, rec.max_output_tokens, rec.updated_at),
+            (L::Listed, max_ok, UnixMillis(99))
+        );
+        let Some(del) = build_catalog_record(&req("m", "c", S::Delisted, 1), UnixMillis(5)) else {
+            panic!("delisted");
+        };
+        assert_eq!(
+            (del.status, del.max_output_tokens, del.updated_at),
+            (L::Delisted, 1, UnixMillis(5))
+        );
+        for bad in [
+            req("", "c", S::Listed, 1),
+            req("m", "", S::Listed, 1),
+            req("m", "c", S::Listed, 0),
+            req("m", "c", S::Listed, max_ok + 1),
+        ] {
+            assert_eq!(build_catalog_record(&bad, UnixMillis(1)), None);
         }
     }
 }
