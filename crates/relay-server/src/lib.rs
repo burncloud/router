@@ -501,7 +501,7 @@ impl Bound {
             .map_err(ServeError::Serve)
     }
     /// 在同一端口同时注册 `/healthz`、`GET /v1/models`、`POST /v1/chat/completions`（经 [`catalog::Routes`] 与 [`RelayGateway`]）
-    /// 和运营管理接口（经 [`AdminServices`]，含 `/admin/v1/{accounts,credits,keys}`，装配钱包时的 `/admin/v1/holds{,/settle,/release}`，以及装配价格审核时的 `/admin/v1/price-reviews{,/confirm,/reject}`）；
+    /// 和运营管理接口（经 [`AdminServices`]，含 `/admin/v1/{accounts,credits,keys}`，装配钱包时的 `/admin/v1/holds{,/settle,/release}`，装配余额/账本查询时的 `/admin/v1/{balances,ledger}`，以及装配价格审核时的 `/admin/v1/price-reviews{,/confirm,/reject}`）；
     /// `/admin` 和 `/admin/` 下的请求要带 `Authorization: Bearer <运营凭证>`，否则 401。
     ///
     /// # Errors

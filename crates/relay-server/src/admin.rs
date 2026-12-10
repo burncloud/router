@@ -32,6 +32,10 @@ use relay_admin::{
     SettleHoldRequest, SettleHoldResponse, SuspendedWire, CREDIT, ISSUE_KEY, LIST_HOLDS,
     OPEN_ACCOUNT, RELEASE_HOLD, SETTLE_HOLD,
 };
+use relay_admin::{
+    BalanceRequest, BalanceResponse, EntryRefWire, LedgerAccountWire, LedgerDirection, LedgerLine,
+    LedgerQuery, LedgerResponse, BALANCE, LEDGER,
+};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -182,11 +186,12 @@ struct HoldEndpoints {
     ops: Arc<dyn HoldOps>,
     log: Arc<Mutex<Box<dyn Write + Send>>>,
 }
-/// 管理接口依赖的资金、密钥、可选挂起冻结与可选价格审核服务。
+/// 管理接口依赖的资金、密钥、可选挂起冻结、可选余额/账本查询与可选价格审核服务。
 pub struct AdminServices<F, K> {
     funding: Arc<F>,
     keys: Arc<K>,
     holds: Option<AssertUnwindSafe<HoldEndpoints>>,
+    pool: Option<AssertUnwindSafe<sqlx::PgPool>>,
     price_reviews: Option<AssertUnwindSafe<PriceReviewEndpoints>>,
 }
 impl<F, K> Clone for AdminServices<F, K> {
@@ -195,6 +200,7 @@ impl<F, K> Clone for AdminServices<F, K> {
             funding: Arc::clone(&self.funding),
             keys: Arc::clone(&self.keys),
             holds: self.holds.as_ref().map(|h| AssertUnwindSafe(h.0.clone())),
+            pool: self.pool.as_ref().map(|p| AssertUnwindSafe(p.0.clone())),
             price_reviews: self
                 .price_reviews
                 .as_ref()
@@ -215,6 +221,7 @@ impl<F, K> AdminServices<F, K> {
             funding,
             keys,
             holds: None,
+            pool: None,
             price_reviews: None,
         }
     }
@@ -239,6 +246,12 @@ impl<F, K> AdminServices<F, K> {
         }));
         self
     }
+    /// 装配余额与账本查询管理接口使用的 billing 数据库连接池，启用 `/admin/v1/balances` 与 `/admin/v1/ledger`。
+    #[must_use]
+    pub fn with_billing_queries(mut self, pool: sqlx::PgPool) -> Self {
+        self.pool = Some(AssertUnwindSafe(pool));
+        self
+    }
     /// 装配待确认新价审核管理接口使用的 pricing 数据库连接池，启用 `/admin/v1/price-reviews`、`/admin/v1/price-reviews/confirm` 与 `/admin/v1/price-reviews/reject`。
     #[must_use]
     pub fn with_price_reviews(mut self, pool: sqlx::PgPool) -> Self {
@@ -252,6 +265,7 @@ where
     K: KeyLifecycle + Send + Sync + 'static,
 {
     let holds = services.holds.take().map(|inner| inner.0);
+    let billing_pool = services.pool.take().map(|inner| inner.0);
     let price_reviews = services.price_reviews.take().map(|inner| inner.0);
     let mut router = Router::new()
         .route(OPEN_ACCOUNT.path, post(open_account::<F, K>))
@@ -265,6 +279,14 @@ where
                 .route(SETTLE_HOLD.path, post(settle_hold))
                 .route(RELEASE_HOLD.path, post(release_hold))
                 .with_state(holds),
+        );
+    }
+    if let Some(pool) = billing_pool {
+        router = router.merge(
+            Router::new()
+                .route(BALANCE.path, post(query_balance))
+                .route(LEDGER.path, post(query_ledger))
+                .with_state(pool),
         );
     }
     if let Some(price_reviews) = price_reviews {
@@ -531,6 +553,109 @@ fn admin_settle_basis(hold: &HoldWire) -> PricingBasis {
         at: UnixMillis(hold.created_at),
     }
 }
+type S = String;
+type LedgerRow = (S, S, S, Option<S>, S, S, i64, i64);
+const fn db_currency(currency: CurrencyCode) -> &'static str {
+    match currency {
+        CurrencyCode::Usd => "usd",
+        CurrencyCode::Cny => "cny",
+    }
+}
+fn ledger_bounds(since: u64, until: u64) -> Option<(i64, i64)> {
+    let last = until.checked_sub(1).filter(|_| since < until)?;
+    let from = i64::try_from(since).ok()?;
+    Some((from, i64::try_from(last).unwrap_or(i64::MAX)))
+}
+fn map_ledger_row(acc: &str, r: LedgerRow) -> Result<LedgerLine, ErrorCode> {
+    let err = ErrorCode::Storage;
+    let reference = match r.1.as_str() {
+        "request" => EntryRefWire::Request(r.0),
+        "credit" => EntryRefWire::Credit(r.0),
+        _ => return Err(err),
+    };
+    let a = AccountWire(acc.to_owned());
+    let account = match r.2.as_str() {
+        "available" => LedgerAccountWire::Available(a),
+        "held" => LedgerAccountWire::Held(a),
+        _ => return Err(err),
+    };
+    let direction = match r.4.as_str() {
+        "debit" => LedgerDirection::Debit,
+        "credit" => LedgerDirection::Credit,
+        _ => return Err(err),
+    };
+    let currency = match r.5.as_str() {
+        "usd" => CurrencyCode::Usd,
+        "cny" => CurrencyCode::Cny,
+        _ => return Err(err),
+    };
+    let (Ok(minor_units), Ok(at)) = (u64::try_from(r.6), u64::try_from(r.7)) else {
+        return Err(err);
+    };
+    let amount = MoneyWire {
+        currency,
+        minor_units,
+    };
+    Ok(LedgerLine {
+        reference,
+        account,
+        key_id: r.3.map(KeyIdWire),
+        direction,
+        amount,
+        at,
+    })
+}
+async fn query_balance(State(pool): State<sqlx::PgPool>, body: Bytes) -> Response {
+    let Some(req) = decode::<BalanceRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let sql = "SELECT available FROM balances WHERE account = $1 AND currency = $2";
+    let row: Result<Option<i64>, _> = sqlx::query_scalar(sql)
+        .bind(&req.account.0)
+        .bind(db_currency(req.currency))
+        .fetch_optional(&pool)
+        .await;
+    match row.map(|opt| opt.map(u64::try_from)) {
+        Ok(Some(Ok(minor_units))) => {
+            let amount = MoneyWire {
+                currency: req.currency,
+                minor_units,
+            };
+            json_response(StatusCode::OK, &BalanceResponse { amount })
+        }
+        Ok(None) => error_response(ErrorCode::NotOpened),
+        _ => error_response(ErrorCode::Storage),
+    }
+}
+async fn query_ledger(State(pool): State<sqlx::PgPool>, body: Bytes) -> Response {
+    let Some(q) = decode::<LedgerQuery>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some((from, to)) = ledger_bounds(q.since, q.until) else {
+        let empty = LedgerResponse { entries: vec![] };
+        return json_response(StatusCode::OK, &empty);
+    };
+    let sql = "SELECT reference, reference_kind, account_kind, entry_key, direction, \
+        currency, amount, at FROM entries \
+        WHERE account_id = $1 AND at >= $2 AND at <= $3 ORDER BY at ASC, id ASC";
+    let Ok(rows) = sqlx::query_as::<_, LedgerRow>(sql)
+        .bind(&q.account.0)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&pool)
+        .await
+    else {
+        return error_response(ErrorCode::Storage);
+    };
+    let res = rows
+        .into_iter()
+        .map(|r| map_ledger_row(&q.account.0, r))
+        .collect::<Result<Vec<_>, _>>();
+    match res {
+        Ok(entries) => json_response(StatusCode::OK, &LedgerResponse { entries }),
+        Err(code) => error_response(code),
+    }
+}
 pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
     serde_json::from_slice(body).ok()
 }
@@ -728,5 +853,49 @@ mod tests {
         assert_traits::<AdminServices<(), ()>>();
         let svc = AdminServices::new(Arc::new(()), Arc::new(()));
         assert_eq!(format!("{:?}", svc.clone()), "AdminServices(..)");
+    }
+
+    #[test]
+    fn billing_query_helpers_map_bounds_currency_and_rows() {
+        use super::{db_currency, ledger_bounds, map_ledger_row};
+        use relay_admin::{EntryRefWire as E, LedgerAccountWire as A, LedgerDirection as D};
+        use CurrencyCode::{Cny, Usd};
+
+        assert_eq!((db_currency(Usd), db_currency(Cny)), ("usd", "cny"));
+        assert_eq!((ledger_bounds(10, 10), ledger_bounds(11, 10)), (None, None));
+        assert_eq!(ledger_bounds(10, 11), Some((10, 10)));
+        assert_eq!(ledger_bounds(0, u64::MAX), Some((0, i64::MAX)));
+        assert_eq!(ledger_bounds(i64::MAX.cast_unsigned() + 1, u64::MAX), None);
+        let mk = |r: &str, rk: &str, ak: &str, k: Option<&str>, d: &str, c: &str, a, t| {
+            let s = str::to_owned;
+            (s(r), s(rk), s(ak), k.map(s), s(d), s(c), a, t)
+        };
+        let r1 = mk("r1", "request", "held", Some("k1"), "debit", "usd", 50, 99);
+        let r2 = mk("d1", "credit", "available", None, "credit", "cny", 7, 12);
+        let (Ok(q), Ok(c)) = (map_ledger_row("alice", r1), map_ledger_row("alice", r2)) else {
+            panic!("valid rows")
+        };
+        assert_eq!(q.reference, E::Request("r1".into()));
+        assert_eq!(q.account, A::Held(AccountWire("alice".into())));
+        assert_eq!(q.key_id, Some(KeyIdWire("k1".into())));
+        assert_eq!((q.direction, q.amount.currency), (D::Debit, Usd));
+        assert_eq!((q.amount.minor_units, q.at), (50, 99));
+        assert_eq!(c.reference, E::Credit("d1".into()));
+        assert_eq!(c.account, A::Available(AccountWire("alice".into())));
+        assert_eq!((c.key_id, c.direction), (None, D::Credit));
+        assert_eq!(
+            (c.amount.currency, c.amount.minor_units, c.at),
+            (Cny, 7, 12)
+        );
+        for bad in [
+            mk("r1", "bad", "held", None, "debit", "usd", 1, 1),
+            mk("r1", "request", "rev", None, "debit", "usd", 1, 1),
+            mk("r1", "request", "held", None, "bad", "usd", 1, 1),
+            mk("r1", "request", "held", None, "debit", "eur", 1, 1),
+            mk("r1", "request", "held", None, "debit", "usd", -1, 1),
+            mk("r1", "request", "held", None, "debit", "usd", 1, -1),
+        ] {
+            assert_eq!(map_ledger_row("alice", bad), Err(C::Storage));
+        }
     }
 }

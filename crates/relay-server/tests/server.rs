@@ -643,8 +643,11 @@ fn get_req(path: &str, authorization: Option<&str>) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: h\r\n{header}Connection: close\r\n\r\n")
 }
 async fn assert_price_reviews_unmounted(addr: SocketAddr, adm: &str) {
+    use relay_admin::{BALANCE, LEDGER};
     use relay_admin::{CONFIRM_PRICE_REVIEW, LIST_PRICE_REVIEWS, REJECT_PRICE_REVIEW};
     for path in [
+        BALANCE.path,
+        LEDGER.path,
         LIST_PRICE_REVIEWS.path,
         CONFIRM_PRICE_REVIEW.path,
         REJECT_PRICE_REVIEW.path,
@@ -1107,7 +1110,63 @@ async fn verify_mounted_admin_models_and_chat(
         chat.starts_with("HTTP/1.1 200") && chat.contains("chatcmpl-adm"),
         "{chat}"
     );
+    verify_mounted_billing_queries(addr, &adm, &cust).await?;
     verify_mounted_price_reviews(addr, &adm, &cust, sb, c).await?;
+    Ok(())
+}
+#[cfg(unix)]
+async fn verify_mounted_billing_queries(
+    addr: SocketAddr,
+    adm: &str,
+    cust: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use relay_admin::{
+        BalanceResponse, CurrencyCode, EntryRefWire as E, LedgerAccountWire as A,
+        LedgerDirection as D, LedgerResponse, BALANCE, LEDGER,
+    };
+    for path in [BALANCE.path, LEDGER.path] {
+        for bad in [None, Some("Bearer wrong"), Some(cust)] {
+            assert_unauthorized(addr, path, bad).await;
+        }
+        let r = exchange(addr, &post_json_req(path, Some(adm), "{}")).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{path}: {r}");
+    }
+    let l_req = format!(r#"{{"account":"alice","since":0,"until":{}}}"#, u64::MAX);
+    let led = tokio::time::timeout(LIMIT, async {
+        loop {
+            let l: LedgerResponse = post_json_ok(addr, LEDGER.path, adm, &l_req).await?;
+            let settled = l.entries.iter().any(|e| {
+                matches!(e.reference, E::Request(_))
+                    && matches!(e.account, A::Held(_))
+                    && e.direction == D::Debit
+            });
+            if settled {
+                return Ok::<_, Box<dyn std::error::Error>>(l);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert!(led.entries.iter().any(|e| {
+        e.reference == E::Credit("d1".into())
+            && e.direction == D::Credit
+            && e.amount.minor_units == 1_000_000
+    }));
+    let b_req = r#"{"account":"alice","currency":"USD"}"#;
+    let bal: BalanceResponse = post_json_ok(addr, BALANCE.path, adm, b_req).await?;
+    assert_eq!(bal.amount.currency, CurrencyCode::Usd);
+    assert!(bal.amount.minor_units > 0 && bal.amount.minor_units < 1_000_000);
+    for m in [
+        r#"{"account":"ghost","currency":"USD"}"#,
+        r#"{"account":"alice","currency":"CNY"}"#,
+    ] {
+        let r = exchange(addr, &post_json_req(BALANCE.path, Some(adm), m)).await;
+        let ok = r.starts_with("HTTP/1.1 404") && r.contains(r#""not_opened""#);
+        assert!(ok, "{r}");
+    }
+    let e_req = r#"{"account":"alice","since":100,"until":100}"#;
+    let empty: LedgerResponse = post_json_ok(addr, LEDGER.path, adm, e_req).await?;
+    assert_eq!(empty.entries, Vec::new());
     Ok(())
 }
 #[cfg(unix)]

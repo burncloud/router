@@ -6,7 +6,7 @@
 
 当前单机编排与说明尚未跑通端到端闭环，`main` 存在以下限制（`relay-http` 现已通过 `rustls` 支持 `https://` 与 `http://` 上游）：
 
-- **`catalog` 与账务查询无管理接口**：模型目录表 `catalog` 迁移后为空，需手工用 `psql` 写入；核对扣费同样需用 `psql` 查账。
+- **`catalog` 无管理写入接口**：模型目录表 `catalog` 迁移后为空，上架模型仍需手工用 `psql` 写入（余额与账本核对现已可通过 `relay-cli` 的 `balance` 与 `ledger` 子命令完成）。
 - **尚未在 Docker 环境实测**：编写本说明的本机未安装 Docker，`docker compose config` 与实际容器拉起尚未在本机验证。
 
 ## 1. 前置条件
@@ -129,11 +129,20 @@ curl -sS -X POST http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"gpt-4o-mini","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-3. 通过 `psql` 核对余额与账本扣费分录：
+3. 通过 `relay-cli` 核对余额与账本扣费分录（同样支持在宿主机直接用 `--url http://127.0.0.1:8080 --token-file docker/admin.token` 调用，`ledger` 可按需追加 `<since_ms> <until_ms>` 限定时间范围）：
 
 ```bash
-docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
-  "SELECT account, currency, available, held, deposited FROM balances WHERE account = 'alice';"
-docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
-  "SELECT reference, reference_kind, account_kind, direction, amount, at FROM entries WHERE account_id = 'alice' ORDER BY id DESC LIMIT 10;"
+export RELAY_ADMIN_TOKEN="$(tr -d '\r\n' < docker/admin.token)"
+
+# 查可用余额
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 balance alice USD
+
+# 查账本分录（含入账、冻结与结算分录）
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 ledger alice
+
+unset RELAY_ADMIN_TOKEN
 ```

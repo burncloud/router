@@ -54,7 +54,8 @@ async fn listen(config: Config) -> Result<(), MainError> {
     #[cfg(windows)]
     let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
     let chat = if let Some(db) = config.database() {
-        let wl = Arc::new(billing::connect(db.url()).await.map_err(ie)?);
+        let (wl, wl_pool) = billing::connect_with_pool(db.url()).await.map_err(ie)?;
+        let wl = Arc::new(wl);
         let w2 = Arc::clone(&wl);
         let (ks, ct) = identity::connect_with_customers(db.identity_url(), w2)
             .await
@@ -70,6 +71,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
             .map_err(ie)?;
         let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
             .with_wallet(Arc::clone(&wl))
+            .with_billing_queries(wl_pool)
             .with_price_reviews(pr_pool);
         let lim = config.models().iter().map(ModelConfig::limit);
         let default_up = UpstreamConfig::default();
