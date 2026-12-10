@@ -104,3 +104,5 @@ docker run --rm --entrypoint /usr/local/bin/relay-migrate relay-server:local --h
 docker run --rm --entrypoint /usr/local/bin/relay-pricing relay-server:local --help
 docker run --rm -p 8080:8080 -v /path/to/config.toml:/etc/relay-server/config.toml:ro relay-server:local
 ```
+
+单机 Docker Compose 编排见根目录 [`compose.yaml`](compose.yaml)，完整的单机部署步骤与已知限制见 [`docs/deploy-single-host.md`](docs/deploy-single-host.md)。
