@@ -12,14 +12,19 @@ bytes = "=1.12.2"
 http = "=1.5.0"
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.0", default-features = false, features = ["client", "http1"] }
+hyper-rustls = { version = "=0.27.10", default-features = false, features = ["http1", "tls12"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 kernel = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
 router = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "tls12"] }
+rustls-graviola = "=0.4.6"
+rustls-native-certs = "=0.8.5"
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", default-features = false, features = ["time"] }
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["tls12"] }
 
 [lints]
 workspace = true

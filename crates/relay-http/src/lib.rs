@@ -14,12 +14,14 @@ use http::uri::Scheme;
 use http::{HeaderValue, Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use kernel::model::ChannelId;
 use router::model::{NoResponse, UpstreamReply};
 use router::ports::{ByteStream, Upstream};
+use rustls::{ClientConfig, RootCertStore};
 
 /// 默认上游连接超时（10 秒）。
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,8 +37,8 @@ pub enum ConfigError {
     /// 上游 URL 语法非法、缺失主机或包含片段。
     #[error("invalid upstream url")]
     InvalidUrl,
-    /// 上游 URL 协议不受支持（当前仅支持 `http`）。
-    #[error("unsupported upstream url scheme; only http is supported")]
+    /// 上游 URL 协议不受支持（仅支持 `http` 与 `https`）。
+    #[error("unsupported upstream url scheme; only http and https are supported")]
     UnsupportedScheme,
     /// 上游 URL 包含禁止的用户信息段。
     #[error("upstream url must not contain userinfo")]
@@ -151,7 +153,7 @@ pub enum StreamError {
 
 /// 经构造期校验的上游目标 URL。
 ///
-/// 当前仅接受 `http://`，且拒绝缺失主机、用户信息、0 端口与片段；`POST` 请求将直接发往该地址，保留其路径与查询串。
+/// 接受 `http://` 与 `https://`，且拒绝缺失主机、用户信息、0 端口与片段；`POST` 请求将直接发往该地址，保留其路径与查询串。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UpstreamUrl {
     uri: Uri,
@@ -163,7 +165,7 @@ impl UpstreamUrl {
     ///
     /// # Errors
     ///
-    /// URL 语法非法或缺失主机返回 [`ConfigError::InvalidUrl`]，协议不是 `http` 返回
+    /// URL 语法非法或缺失主机返回 [`ConfigError::InvalidUrl`]，协议不是 `http` 或 `https` 返回
     /// [`ConfigError::UnsupportedScheme`]，含用户信息返回 [`ConfigError::UserInfoNotAllowed`]，
     /// 端口为 0 返回 [`ConfigError::ZeroPort`]。
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
@@ -174,7 +176,7 @@ impl UpstreamUrl {
         let Some(scheme) = uri.scheme() else {
             return Err(ConfigError::InvalidUrl);
         };
-        if scheme != &Scheme::HTTP {
+        if scheme != &Scheme::HTTP && scheme != &Scheme::HTTPS {
             return Err(ConfigError::UnsupportedScheme);
         }
         let Some(authority) = uri.authority() else {
@@ -312,16 +314,31 @@ impl ByteStream for ResponseBody {
     }
 }
 
-/// 基于 `hyper` HTTP/1.1 的上游客户端，实现 next 的 [`Upstream`]。
+fn tls_config_with_roots(roots: RootCertStore) -> ClientConfig {
+    let _ = rustls_graviola::default_provider().install_default();
+    ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
+fn native_tls_config() -> ClientConfig {
+    let mut roots = RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    tls_config_with_roots(roots)
+}
+
+/// 基于 `hyper` HTTP/1.1 与 `rustls` 的上游客户端，实现 next 的 [`Upstream`]。
 ///
-/// 每次 [`Upstream::call`] 把请求体原样 `POST` 到配置的上游地址，收到响应头即返回状态码与 [`ResponseBody`]，不做整体缓冲与自动重试。
+/// 支持 `http://` 与 `https://` 上游。每次 [`Upstream::call`] 把请求体原样 `POST` 到配置的上游地址，收到响应头即返回状态码与 [`ResponseBody`]，不做整体缓冲与自动重试。
 #[derive(Clone)]
 pub struct HttpUpstream {
     url: UpstreamUrl,
     key: UpstreamKey,
     channels: Option<BTreeMap<String, ChannelEndpoint>>,
     timeouts: Timeouts,
-    client: Client<HttpConnector, Full<Bytes>>,
+    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
 }
 
 impl HttpUpstream {
@@ -334,8 +351,23 @@ impl HttpUpstream {
     /// 使用已校验的上游地址、密钥与超时配置创建客户端。
     #[must_use]
     pub fn with_timeouts(url: UpstreamUrl, key: UpstreamKey, timeouts: Timeouts) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_connect_timeout(Some(timeouts.connect));
+        Self::with_tls_config(url, key, timeouts, native_tls_config())
+    }
+
+    fn with_tls_config(
+        url: UpstreamUrl,
+        key: UpstreamKey,
+        timeouts: Timeouts,
+        tls_config: ClientConfig,
+    ) -> Self {
+        let mut http = HttpConnector::new();
+        http.set_connect_timeout(Some(timeouts.connect));
+        http.enforce_http(false);
+        let connector = HttpsConnectorBuilder::new()
+            .with_tls_config(tls_config)
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http);
         let client = Client::builder(TokioExecutor::new())
             .pool_max_idle_per_host(0)
             .retry_canceled_requests(false)
@@ -359,6 +391,14 @@ impl HttpUpstream {
         entries: impl IntoIterator<Item = (ChannelId, ChannelEndpoint)>,
         timeouts: Timeouts,
     ) -> Result<Self, ConfigError> {
+        Self::from_channels_with_tls(entries, timeouts, native_tls_config())
+    }
+
+    fn from_channels_with_tls(
+        entries: impl IntoIterator<Item = (ChannelId, ChannelEndpoint)>,
+        timeouts: Timeouts,
+        tls_config: ClientConfig,
+    ) -> Result<Self, ConfigError> {
         let mut map = BTreeMap::new();
         for (channel, endpoint) in entries {
             if channel.0.is_empty() {
@@ -371,7 +411,7 @@ impl HttpUpstream {
         let Some(first) = map.values().next().cloned() else {
             return Err(ConfigError::NoChannels);
         };
-        let mut upstream = Self::with_timeouts(first.url, first.key, timeouts);
+        let mut upstream = Self::with_tls_config(first.url, first.key, timeouts, tls_config);
         upstream.channels = Some(map);
         Ok(upstream)
     }
@@ -515,9 +555,10 @@ mod tests {
                 "{bad_url}"
             );
         }
+        let https_url = UpstreamUrl::parse("https://api.example.com/v1/chat/completions").unwrap();
         assert_eq!(
-            UpstreamUrl::parse("https://api.example.com/v1/chat/completions"),
-            Err(ConfigError::UnsupportedScheme)
+            https_url.as_str(),
+            "https://api.example.com/v1/chat/completions"
         );
         assert_eq!(
             UpstreamUrl::parse("ftp://127.0.0.1:8080/v1"),
@@ -617,5 +658,250 @@ mod tests {
             HttpUpstream::with_timeouts(url, key, custom).timeouts(),
             custom
         );
+    }
+
+    const TEST_CA_CERT_HEX: &str = "3082016e30820113a003020102020101300a06082a8648ce3d040302301d311b301906035504030c1272656c61792d687474702d746573742d63613020170d3230303130313030303030305a180f32313230303130313030303030305a301d311b301906035504030c1272656c61792d687474702d746573742d63613059301306072a8648ce3d020106082a8648ce3d030107034200042e6c4b5a53e85e10ddf8a8bb18ea3d146bb2f503da2a04d767211c8014df38d2b739ba62778f6e31283bfcdc6598016442b0ff80a279b89e58e88b0c2668d683a3423040300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106301d0603551d0e0416041457331665df98d2fb4e31c54df2fc87a19c5c7057300a06082a8648ce3d04030203490030460221009d464a04eab417753e589949d40bcd9a33c7452250dd20ed589b1384db0e21f6022100b9d210d9e7373d4731eeae4101abf567512d0af68e8769bfcf78ba58126e79c4";
+    const TEST_SERVER_CERT_HEX: &str = "308201b53082015ba003020102020102300a06082a8648ce3d040302301d311b301906035504030c1272656c61792d687474702d746573742d63613020170d3230303130313030303030305a180f32313230303130313030303030305a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03010703420004dd1ac07d592c70d7805a0968c55c045480da641ee4e191c0b6d2b4c6d0aba469c037a6e6a8951452ff45a51565f446db30d93b16a5605173e84b0bada5c32e6ba3819230818f300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301a0603551d110413301187047f00000182096c6f63616c686f7374301d0603551d0e04160414faaa6798327e30f7a1cd50c15e88179b8f10061d301f0603551d2304183016801457331665df98d2fb4e31c54df2fc87a19c5c7057300a06082a8648ce3d0403020348003045022014ead01b9e116e5b5a187be5264c86db9e0d60937af19b0653a3a2154fce7275022100976554e9d510c600ac5b20ad040a4412e3e0414bead507cb395371d84c81b1c0";
+    const TEST_SERVER_KEY_HEX: &str = "30770201010420f55b67752243e8502130c78e7ab6ec0d5bf634b487eb4735a1c173f2c13f4fd4a00a06082a8648ce3d030107a14403420004dd1ac07d592c70d7805a0968c55c045480da641ee4e191c0b6d2b4c6d0aba469c037a6e6a8951452ff45a51565f446db30d93b16a5605173e84b0bada5c32e6b";
+
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn test_tls_client_config() -> super::ClientConfig {
+        let mut roots = super::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(decode_hex(
+                TEST_CA_CERT_HEX,
+            )))
+            .unwrap();
+        super::tls_config_with_roots(roots)
+    }
+
+    fn test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
+        let _ = rustls_graviola::default_provider().install_default();
+        let cert = rustls::pki_types::CertificateDer::from(decode_hex(TEST_SERVER_CERT_HEX));
+        let key = rustls::pki_types::PrivateKeyDer::Sec1(
+            rustls::pki_types::PrivateSec1KeyDer::from(decode_hex(TEST_SERVER_KEY_HEX)),
+        );
+        let cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(cfg))
+    }
+
+    async fn read_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 512];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&buf[..pos]).unwrap();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    return String::from_utf8(buf).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn https_url_parsing_accepts_valid_and_rejects_invalid() {
+        for valid in [
+            "https://api.qnaigc.com/v1/chat/completions",
+            "https://127.0.0.1:8443/v1/chat/completions?v=1",
+            "https://[::1]:8443/v1",
+            "https://[::1]/v1",
+        ] {
+            assert_eq!(UpstreamUrl::parse(valid).unwrap().as_str(), valid);
+        }
+        assert_eq!(
+            UpstreamUrl::parse("https://127.0.0.1:8443")
+                .unwrap()
+                .as_str(),
+            "https://127.0.0.1:8443/"
+        );
+        for bad in [
+            "https:no-authority",
+            "https:///no-host",
+            "https://:8443/no-host",
+            "https://127.0.0.1:8443/v1#frag",
+            "https://127.0.0.1:99999/v1",
+        ] {
+            assert_eq!(UpstreamUrl::parse(bad), Err(ConfigError::InvalidUrl));
+        }
+        assert_eq!(
+            UpstreamUrl::parse("https://user:pass@example.com/v1"),
+            Err(ConfigError::UserInfoNotAllowed)
+        );
+        assert_eq!(
+            UpstreamUrl::parse("https://127.0.0.1:0/v1"),
+            Err(ConfigError::ZeroPort)
+        );
+        assert_eq!(
+            UpstreamUrl::parse("ws://127.0.0.1:8080/v1"),
+            Err(ConfigError::UnsupportedScheme)
+        );
+    }
+
+    async fn read_body(body: &mut super::ResponseBody) -> Vec<u8> {
+        use router::ports::ByteStream;
+        let limit = Duration::from_secs(5);
+        let mut out = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(limit, body.next_chunk())
+            .await
+            .unwrap()
+        {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn https_upstream_sends_request_and_reads_response_over_tls() {
+        use router::ports::Upstream;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = test_tls_acceptor();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let req = read_request(&mut tls).await;
+            let body = r#"{"id":"tls-ok","choices":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let mut tls2 = acceptor.accept(tcp2).await.unwrap();
+            let req2 = read_request(&mut tls2).await;
+            let sse =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\ndata:1\r\n0\r\n\r\n";
+            tls2.write_all(sse).await.unwrap();
+            tls2.flush().await.unwrap();
+            (req, req2)
+        });
+        let url = UpstreamUrl::parse(&format!("https://{addr}/v1/chat/completions?v=1")).unwrap();
+        let key = UpstreamKey::new("sk-tls-secret").unwrap();
+        let up =
+            HttpUpstream::with_tls_config(url, key, Timeouts::DEFAULT, test_tls_client_config());
+        let ch = kernel::model::ChannelId(String::from("ch-tls"));
+        let limit = Duration::from_secs(5);
+        let mut reply = tokio::time::timeout(limit, up.call(&ch, b"{\"m\":1}".to_vec(), false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(
+            read_body(&mut reply.body).await,
+            br#"{"id":"tls-ok","choices":[]}"#
+        );
+        let mut stream_reply = tokio::time::timeout(limit, up.call(&ch, b"{}".to_vec(), true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream_reply.status, 200);
+        assert_eq!(read_body(&mut stream_reply.body).await, b"data:1");
+        let (req, req2) = tokio::time::timeout(limit, srv).await.unwrap().unwrap();
+        assert!(req.starts_with("POST /v1/chat/completions?v=1 HTTP/1.1\r\n"));
+        assert!(req.contains("authorization: Bearer sk-tls-secret\r\n"));
+        assert!(req.ends_with("{\"m\":1}"));
+        assert!(req2.contains("accept: text/event-stream\r\n"));
+    }
+
+    #[tokio::test]
+    async fn https_upstream_rejects_untrusted_cert_and_mixes_http_and_https_channels() {
+        use router::model::NoResponse;
+        use router::ports::Upstream;
+        use tokio::io::AsyncWriteExt;
+
+        let tls_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_ln.local_addr().unwrap();
+        let acceptor = test_tls_acceptor();
+        let http_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_ln.local_addr().unwrap();
+        let tls_srv = tokio::spawn(async move {
+            let (tcp1, _) = tls_ln.accept().await.unwrap();
+            let _ = acceptor.accept(tcp1).await;
+            let (tcp2, _) = tls_ln.accept().await.unwrap();
+            let mut s = acceptor.accept(tcp2).await.unwrap();
+            let _ = read_request(&mut s).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhttps")
+                .await
+                .unwrap();
+            s.flush().await.unwrap();
+        });
+        let http_srv = tokio::spawn(async move {
+            let (mut s, _) = http_ln.accept().await.unwrap();
+            let _ = read_request(&mut s).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhttp")
+                .await
+                .unwrap();
+            s.flush().await.unwrap();
+        });
+        let secret = "sk-untrusted-tls-secret";
+        let tls_url = UpstreamUrl::parse(&format!("https://{tls_addr}/v1")).unwrap();
+        let untrusted = HttpUpstream::new(tls_url.clone(), UpstreamKey::new(secret).unwrap());
+        let ch_tls = kernel::model::ChannelId(String::from("ch-https"));
+        let ch_http = kernel::model::ChannelId(String::from("ch-http"));
+        let limit = Duration::from_secs(5);
+        let err = tokio::time::timeout(limit, untrusted.call(&ch_tls, b"{}".to_vec(), false))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, super::UpstreamError::Connect(_)), "{err:?}");
+        assert_eq!(untrusted.no_response(&err), NoResponse::ConnectFailed);
+        assert!(!format!("{err}").contains(secret) && !format!("{err:?}").contains(secret));
+
+        let http_url = UpstreamUrl::parse(&format!("http://{http_addr}/v1")).unwrap();
+        let mixed = HttpUpstream::from_channels_with_tls(
+            [
+                (
+                    ch_tls.clone(),
+                    super::ChannelEndpoint::new(tls_url, UpstreamKey::new("sk-1").unwrap()),
+                ),
+                (
+                    ch_http.clone(),
+                    super::ChannelEndpoint::new(http_url, UpstreamKey::new("sk-2").unwrap()),
+                ),
+            ],
+            Timeouts::DEFAULT,
+            test_tls_client_config(),
+        )
+        .unwrap();
+        let mut r_tls = tokio::time::timeout(limit, mixed.call(&ch_tls, b"{}".to_vec(), false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_body(&mut r_tls.body).await, b"https");
+        let mut r_http = tokio::time::timeout(limit, mixed.call(&ch_http, b"{}".to_vec(), false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_body(&mut r_http.body).await, b"http");
+        tokio::time::timeout(limit, tls_srv).await.unwrap().unwrap();
+        tokio::time::timeout(limit, http_srv)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

@@ -591,7 +591,7 @@ fn channel_upstream_config_validates_and_redacts_keys() -> Result<(), Box<dyn st
     );
     assert!(up_to.client().is_err());
     for legacy_bad in [
-        format!("{srv}{db}[upstream]\nurl = \"https://bad\"\nkey = \"{ck}\"\n{ch}{md}"),
+        format!("{srv}{db}[upstream]\nurl = \"ftp://bad\"\nkey = \"{ck}\"\n{ch}{md}"),
         format!("{srv}{db}[upstream]\nurl = \"not-a-url\"\nkey = \"\"\n{ch}{md}"),
     ] {
         let ok = load(&legacy_bad)?;
@@ -602,11 +602,18 @@ fn channel_upstream_config_validates_and_redacts_keys() -> Result<(), Box<dyn st
             .channels_client(ok.channels())
             .is_ok());
     }
+    let https_ch = format!(
+        "{srv}{db}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"https://api.qnaigc.com/v1/chat/completions\"\nkey = \"{ck}\"\n{md}"
+    );
+    let ok_https = load(&https_ch)?;
+    assert!(relay_server::UpstreamConfig::default()
+        .channels_client(ok_https.channels())
+        .is_ok());
     let empty_ch = format!(
         "{srv}{db}{up}[[channels]]\nchannel = \"\"\nurl = \"http://127.0.0.1:2/v1\"\nkey = \"{ck}\"\n{md}"
     );
     let bad_url = format!(
-        "{srv}{db}{up}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"https://bad\"\nkey = \"{ck}\"\n{md}"
+        "{srv}{db}{up}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"ftp://bad\"\nkey = \"{ck}\"\n{md}"
     );
     let bad_key = format!(
         "{srv}{db}{up}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"http://127.0.0.1:2/v1\"\nkey = \"\"\n{md}"

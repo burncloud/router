@@ -4,9 +4,8 @@
 
 ## 当前已知限制
 
-当前单机编排与说明尚未跑通端到端闭环，`main` 存在以下限制：
+当前单机编排与说明尚未跑通端到端闭环，`main` 存在以下限制（`relay-http` 现已通过 `rustls` 支持 `https://` 与 `http://` 上游）：
 
-- **`relay-http` 仅接受 `http://` 上游**：`[upstream].url` 与 `[[channels]].url` 填写 `https://` 会在启动加载配置时直接报错，当前无法直连真实 HTTPS 上游。
 - **`catalog` 与账务查询无管理接口**：模型目录表 `catalog` 迁移后为空，需手工用 `psql` 写入；核对扣费同样需用 `psql` 查账。
 - **尚未在 Docker 环境实测**：编写本说明的本机未安装 Docker，`docker compose config` 与实际容器拉起尚未在本机验证。
 
@@ -43,7 +42,7 @@ cp docker/config.example.toml docker/config.local.toml
 # 编辑 docker/config.local.toml：
 # - [database].url 与 identity_url 中的账号/密码/库名须与 .env 一致
 # - identity_url 保留 ?options=-c%20search_path%3Didentity，与 billing 隔离 _sqlx_migrations
-# - [upstream] 与 [[channels]] 的 url 必须为 http://，并填入真实密钥
+# - [upstream] 与 [[channels]] 的 url 支持 https:// 与 http://，并填入真实密钥
 ```
 
 4. 调整挂载文件权限（镜像以非 root `65532:65532` 运行，容器内需具备只读权限）：
@@ -111,7 +110,7 @@ cargo build --locked --release -p relay-cli
 
 ## 5. 上架模型、调用 `/v1` 接口与核对扣费
 
-配置可连通的 `http://` 上游后，完整调用还需满足：
+配置可连通的 `https://` 或 `http://` 上游后，完整调用还需满足：
 
 1. 在 `catalog` 表手工上架目标模型（并与 `relay-pricing` 写入的 `selling_price_versions` 渠道及模型名一致）：
 
