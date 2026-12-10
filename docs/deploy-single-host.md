@@ -28,7 +28,7 @@ cp .env.example .env
 chmod 0600 .env
 ```
 
-2. 生成运营管理凭证及 SHA-256 哈希（仅哈希挂载进 `relay-server`，明文仅留宿主机给 `relay-cli` 通过 `RELAY_ADMIN_TOKEN` 或 `--token-file` 使用；格式参考 `docker/admin.sha256.example`）：
+2. 生成运营管理凭证及 SHA-256 哈希（仅哈希挂载进 `relay-server`，宿主机上的 `docker/admin.token` 保持 `0600`；若通过第 4 节的 `docker compose run -e RELAY_ADMIN_TOKEN` 调用镜像内 `relay-cli`，明文会进入这一次 CLI 容器的环境，容器删除前能访问 Docker API 的人可通过 `docker inspect` 看到；在宿主机直接用 `relay-cli --token-file` 则不会把明文放进容器环境；格式参考 `docker/admin.sha256.example`）：
 
 ```bash
 openssl rand -hex 32 > docker/admin.token
@@ -78,7 +78,7 @@ docker compose run --rm migrate
 
 ## 4. 使用现有 CLI 开户、充值、发 key
 
-单机镜像已内置 `/usr/local/bin/relay-cli`，可直接通过 `docker compose run` 在同一 Compose 网络内调用（默认不发布端口，不会与正在运行的 `relay-server` 冲突；明文凭证通过 `-e RELAY_ADMIN_TOKEN` 从宿主机环境变量透传，不进入命令行参数，宿主机 `docker/admin.token` 保持 `0600` 权限即可；金额 `minor_units` 为 `10^-9` 纳单位，`1 USD = 1_000_000_000`）：
+单机镜像已内置 `/usr/local/bin/relay-cli`，可直接通过 `docker compose run` 在同一 Compose 网络内调用（默认不发布端口，不会与正在运行的 `relay-server` 冲突；宿主机 `docker/admin.token` 保持 `0600`，用 `docker compose run -e RELAY_ADMIN_TOKEN` 时明文不进入命令行参数，但会进入这一次 CLI 容器的环境，容器删除前能访问 Docker API 的人可用 `docker inspect` 看到；金额 `minor_units` 为 `10^-9` 纳单位，`1 USD = 1_000_000_000`）：
 
 ```bash
 export RELAY_ADMIN_TOKEN="$(tr -d '\r\n' < docker/admin.token)"
@@ -101,7 +101,7 @@ docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
 unset RELAY_ADMIN_TOKEN
 ```
 
-备选：如果宿主机已安装 Rust 工具链，也可在宿主机自行编译并直接用 `--token-file` 调用宿主机 `127.0.0.1:8080`（`relay-cli` 同样支持 `RELAY_ADMIN_URL`、`RELAY_ADMIN_TOKEN`，不支持 `--token` 命令行参数）：
+备选：如果宿主机已安装 Rust 工具链，也可在宿主机自行编译并直接用 `relay-cli --token-file` 调用宿主机 `127.0.0.1:8080`，这样不会把明文放进容器环境（`relay-cli` 同样支持 `RELAY_ADMIN_URL`、`RELAY_ADMIN_TOKEN`，不支持 `--token` 命令行参数）：
 
 ```bash
 cargo build --locked --release -p relay-cli
