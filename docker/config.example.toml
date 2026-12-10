@@ -10,7 +10,7 @@ url = "postgres://relay:REPLACE_WITH_STRONG_POSTGRES_PASSWORD@postgres:5432/rela
 identity_url = "postgres://relay:REPLACE_WITH_STRONG_POSTGRES_PASSWORD@postgres:5432/relay?options=-c%20search_path%3Didentity"
 
 [upstream]
-# 注意：当前 relay-http 仅支持 http://，拒绝 https://
+# relay-http 支持 https:// 与 http:// 上游（HTTPS 通过 rustls 使用系统 CA 证书校验）
 url = "http://127.0.0.1:9000/v1/chat/completions"
 key = "REPLACE_WITH_UPSTREAM_API_KEY"
 
