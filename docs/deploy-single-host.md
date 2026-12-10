@@ -174,3 +174,28 @@ docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
 
 unset RELAY_ADMIN_TOKEN
 ```
+
+## 7. 处理挂起冻结
+
+当请求因用量无法读取或自动结算/释放未完成而留有挂起冻结时，可通过镜像内的 `/usr/local/bin/relay-cli` 列出冻结，再按 `list-holds` 输出里的 `<hold_id>` 显式结算或释放对应冻结（`settle-hold` 需要 `<hold_id>`、币种 `USD` 或 `CNY` 及 `<minor_units>`，`release-hold` 需要 `<hold_id>`；如宿主机已安装 Rust 工具链，也可先执行 `cargo build --locked --release -p relay-cli`，再用 `./target/release/relay-cli --url http://127.0.0.1:8080 --token-file docker/admin.token` 调用，避免把明文放进一次性容器环境）：
+
+```bash
+export RELAY_ADMIN_TOKEN="$(tr -d '\r\n' < docker/admin.token)"
+
+# 列出当前冻结，获取待处理条目的 <hold_id>
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 list-holds
+
+# 显式结算一条冻结（将 <hold_id> 替换为 list-holds 输出中的实际标识，币种为 USD 或 CNY，金额为 minor_units）
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 settle-hold <hold_id> <USD|CNY> <minor_units>
+
+# 显式释放一条冻结（将 <hold_id> 替换为 list-holds 输出中的实际标识）
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 release-hold <hold_id>
+
+unset RELAY_ADMIN_TOKEN
+```
