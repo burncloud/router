@@ -1046,15 +1046,16 @@ async fn run_dockerfile_healthcheck(proc_root: &std::path::Path, port: u16) -> R
     assert_eq!(raw.matches(glob).count(), 1, "expected one {glob}");
     assert_eq!(raw.matches(strip).count(), 1, "expected one {strip}");
     assert_eq!(raw.matches(old_url).count(), 1, "expected one {old_url}");
+    let stripped = raw.replacen(glob, " ", 1).replacen(strip, " ", 1);
+    assert!(
+        !stripped.contains("/proc"),
+        "unexpected /proc remaining in healthcheck: {raw}"
+    );
     let url = format!("http://127.0.0.1:{port}/healthz");
     let script = raw
         .replacen(glob, &format!("{proc_s}/[0-9]*"), 1)
         .replacen(strip, &format!("${{p#{proc_s}/}}"), 1)
         .replacen(old_url, &url, 1);
-    assert!(
-        !script.contains("/proc"),
-        "unexpected /proc remaining in healthcheck: {script}"
-    );
     let status =
         tokio::task::spawn_blocking(move || Command::new("sh").args(["-c", &script]).status())
             .await??;
