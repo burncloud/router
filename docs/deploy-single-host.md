@@ -1,13 +1,12 @@
 # 单机 Compose 部署说明
 
-本文档说明如何通过根目录 [compose.yaml](../compose.yaml) 在单台机器上拉起 `postgres`、一次性迁移 `migrate`（`relay-migrate`）、网关服务 `relay-server` 与定时抓价进程 `relay-pricing`。本编排不包含反向代理、HTTPS 与证书，`relay-server` 默认仅监听宿主机 `127.0.0.1:8080`。
+本文档说明如何通过根目录 [compose.yaml](../compose.yaml) 在单台机器上拉起 `postgres`、一次性迁移 `migrate`（`relay-migrate`）、网关服务 `relay-server` 与定时抓价进程 `relay-pricing`（同一镜像已包含 `/usr/local/bin/relay-cli`）。本编排不包含反向代理、HTTPS 与证书，`relay-server` 默认仅监听宿主机 `127.0.0.1:8080`。
 
 ## 当前已知限制
 
 当前单机编排与说明尚未跑通端到端闭环，`main` 存在以下限制：
 
 - **`relay-http` 仅接受 `http://` 上游**：`[upstream].url` 与 `[[channels]].url` 填写 `https://` 会在启动加载配置时直接报错，当前无法直连真实 HTTPS 上游。
-- **Docker 镜像不含 `relay-cli`**：根 `Dockerfile` 仅构建 `relay-server`、`relay-migrate`、`relay-pricing`；运行 `relay-cli` 需在宿主机用 Rust 工具链单独编译。
 - **`catalog` 与账务查询无管理接口**：模型目录表 `catalog` 迁移后为空，需手工用 `psql` 写入；核对扣费同样需用 `psql` 查账。
 - **尚未在 Docker 环境实测**：编写本说明的本机未安装 Docker，`docker compose config` 与实际容器拉起尚未在本机验证。
 
@@ -15,7 +14,7 @@
 
 - 一台 Linux 主机，已安装 Docker Engine 与 Docker Compose v2（`docker compose`）。
 - 已检出本仓库代码。
-- 如需在宿主机运行 `relay-cli`，需安装与 `rust-toolchain.toml` 一致的 Rust `1.100.0` 工具链。
+- （可选）镜像已包含 `/usr/local/bin/relay-cli`，干净服务器无需 Rust 工具链；仅当希望在宿主机本地编译运行 `relay-cli` 时，才需安装与 `rust-toolchain.toml` 一致的 Rust `1.100.0` 工具链。
 
 ## 2. 准备配置与密钥
 
@@ -29,7 +28,7 @@ cp .env.example .env
 chmod 0600 .env
 ```
 
-2. 生成运营管理凭证及 SHA-256 哈希（仅哈希挂载进 `relay-server`，明文仅留宿主机给 `relay-cli --token-file` 使用；格式参考 `docker/admin.sha256.example`）：
+2. 生成运营管理凭证及 SHA-256 哈希（仅哈希挂载进 `relay-server`，明文仅留宿主机给 `relay-cli` 通过 `RELAY_ADMIN_TOKEN` 或 `--token-file` 使用；格式参考 `docker/admin.sha256.example`）：
 
 ```bash
 openssl rand -hex 32 > docker/admin.token
@@ -79,26 +78,35 @@ docker compose run --rm migrate
 
 ## 4. 使用现有 CLI 开户、充值、发 key
 
-先在宿主机编译 `relay-cli`：
+单机镜像已内置 `/usr/local/bin/relay-cli`，可直接通过 `docker compose run` 在同一 Compose 网络内调用（默认不发布端口，不会与正在运行的 `relay-server` 冲突；明文凭证通过 `-e RELAY_ADMIN_TOKEN` 从宿主机环境变量透传，不进入命令行参数，宿主机 `docker/admin.token` 保持 `0600` 权限即可；金额 `minor_units` 为 `10^-9` 纳单位，`1 USD = 1_000_000_000`）：
+
+```bash
+export RELAY_ADMIN_TOKEN="$(tr -d '\r\n' < docker/admin.token)"
+
+# 开户（当前仅支持 USD）
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 open-account alice USD
+
+# 充值（例：10 USD = 10000000000 纳单位，credit_id 幂等）
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 credit alice dep-001 USD 10000000000
+
+# 发 key（响应里的 plaintext 仅展示一次）
+docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
+  --entrypoint /usr/local/bin/relay-cli relay-server \
+  --url http://relay-server:8080 issue-key alice
+
+unset RELAY_ADMIN_TOKEN
+```
+
+备选：如果宿主机已安装 Rust 工具链，也可在宿主机自行编译并直接用 `--token-file` 调用宿主机 `127.0.0.1:8080`（`relay-cli` 同样支持 `RELAY_ADMIN_URL`、`RELAY_ADMIN_TOKEN`，不支持 `--token` 命令行参数）：
 
 ```bash
 cargo build --locked --release -p relay-cli
-```
-
-现有 `relay-cli` 实际参数（也可改用环境变量 `RELAY_ADMIN_URL`、`RELAY_ADMIN_TOKEN`，不支持 `--token` 命令行参数；金额 `minor_units` 为 `10^-9` 纳单位，`1 USD = 1_000_000_000`）：
-
-```bash
-# 开户（当前仅支持 USD）
 ./target/release/relay-cli --url http://127.0.0.1:8080 --token-file docker/admin.token \
   open-account alice USD
-
-# 充值（例：10 USD = 10000000000 纳单位，credit_id 幂等）
-./target/release/relay-cli --url http://127.0.0.1:8080 --token-file docker/admin.token \
-  credit alice dep-001 USD 10000000000
-
-# 发 key（响应里的 plaintext 仅展示一次）
-./target/release/relay-cli --url http://127.0.0.1:8080 --token-file docker/admin.token \
-  issue-key alice
 ```
 
 ## 5. 上架模型、调用 `/v1` 接口与核对扣费

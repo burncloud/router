@@ -6,7 +6,8 @@ COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
 RUN cargo build --locked --release -p relay-server \
-    && chmod 0555 /src/target/release/relay-server /src/target/release/relay-migrate /src/target/release/relay-pricing
+    && cargo build --locked --release -p relay-cli \
+    && chmod 0555 /src/target/release/relay-server /src/target/release/relay-migrate /src/target/release/relay-pricing /src/target/release/relay-cli
 
 FROM debian:bookworm-slim AS runtime
 
@@ -20,6 +21,7 @@ RUN apt-get update \
 COPY --from=builder --chown=0:65532 /src/target/release/relay-server /usr/local/bin/relay-server
 COPY --from=builder --chown=0:65532 /src/target/release/relay-migrate /usr/local/bin/relay-migrate
 COPY --from=builder --chown=0:65532 /src/target/release/relay-pricing /usr/local/bin/relay-pricing
+COPY --from=builder --chown=0:65532 /src/target/release/relay-cli /usr/local/bin/relay-cli
 COPY --chown=0:65532 docker/config.toml /etc/relay-server/config.toml
 
 RUN chmod 0440 /etc/relay-server/config.toml
