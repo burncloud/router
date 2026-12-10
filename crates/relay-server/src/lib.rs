@@ -472,7 +472,7 @@ impl Bound {
             .await
             .map_err(ServeError::Serve)
     }
-    /// 注册 `/healthz` 和 `POST /v1/chat/completions`（经 [`catalog::Routes`] 与 [`RelayGateway`]）；`/admin` 仍需运营凭证，否则 401。
+    /// 注册 `/healthz`、`GET /v1/models` 和 `POST /v1/chat/completions`（经 [`catalog::Routes`] 与 [`RelayGateway`]）；`/admin` 仍需运营凭证，否则 401。
     ///
     /// # Errors
     /// `axum::serve` 失败时返回 `ServeError::Serve`。
