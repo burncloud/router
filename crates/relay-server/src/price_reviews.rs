@@ -99,9 +99,7 @@ impl PriceReviewEndpoints {
         let Some((channel, model, Some(cand_ms))) = row else {
             return Err(ReviewFailure::NotFound);
         };
-        if cand_ms < 0 {
-            return Err(STORAGE);
-        }
+        let _ = u64::try_from(cand_ms).map_err(|_| STORAGE)?;
         Ok(PendingTarget {
             channel,
             model,
