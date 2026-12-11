@@ -207,3 +207,11 @@ docker compose run --rm --no-deps -e RELAY_ADMIN_TOKEN \
 
 unset RELAY_ADMIN_TOKEN
 ```
+
+## 8. 停止编排
+
+停止并移除本次 Compose 创建的容器和网络，可执行 `docker compose down`。`compose.yaml` 里 `postgres` 使用命名卷 `pgdata`，`docker compose down` 默认不删除命名卷，数据库数据会留在 `pgdata` 中：
+
+```bash
+docker compose down
+```
