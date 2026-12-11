@@ -43,7 +43,8 @@ use relay_admin::{BALANCE, LEDGER, UPSERT_CATALOG};
 use relay_server::billing::SystemClock;
 use relay_server::identity::{from_pool, KeyService};
 use relay_server::migrate::{
-    migrate_price_reviews, migrate_price_reviews_pool, PriceReviewsMigrateError,
+    migrate_channel_metrics_pool, migrate_price_reviews, migrate_price_reviews_pool,
+    PriceReviewsMigrateError,
 };
 use relay_server::{pricing, AdminCredential, AdminServices, Bound, Config, ServeError};
 use serde::Deserialize;
@@ -1351,6 +1352,36 @@ async fn price_reviews_migration_is_idempotent_and_insert_only() -> TestResult {
         store.insert_selling(later).await.map_err(|e| format!("{e:?}"))?;
         assert_eq!(pr_count(&pool, "router_price_review_decisions").await?, 1);
         assert_eq!(pr_count(&pool, "pending_auto_promotions").await?, 0);
+        Ok(())
+    }
+    .await;
+    let clean = guard.cleanup().await;
+    run?;
+    clean
+}
+
+#[tokio::test]
+async fn channel_metrics_migration_is_idempotent() -> TestResult {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let (guard, pool) = schema_pool(&url, "chmi").await?;
+    let run: TestResult = async {
+        migrate_channel_metrics_pool(&pool).await?;
+        migrate_channel_metrics_pool(&pool).await?;
+
+        let table_exists: bool =
+            sqlx::query_scalar("SELECT to_regclass('router_channel_metric_samples') IS NOT NULL")
+                .fetch_one(&pool)
+                .await?;
+        assert!(table_exists);
+
+        let index_exists: bool = sqlx::query_scalar(
+            "SELECT to_regclass('router_channel_metric_samples_window_idx') IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(index_exists);
         Ok(())
     }
     .await;

@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::billing::{self, BillingError};
 use crate::catalog::{self, CatalogConnectError};
+use crate::channel_metrics;
 use crate::identity::{self, IdentityError};
 use crate::price_reviews;
 use crate::pricing::{self, PricingConnectError};
@@ -102,6 +103,43 @@ pub async fn migrate_price_reviews(url: &str) -> Result<(), PriceReviewsMigrateE
         .await
         .map_err(PriceReviewsMigrateError::Connect)?;
     let res = migrate_price_reviews_pool(&pool).await;
+    pool.close().await;
+    res
+}
+
+/// 渠道指标样本表（`router_channel_metric_samples`）建表失败，错误文本不含数据库连接串或口令。
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum ChannelMetricsMigrateError {
+    /// 连接 pricing 数据库失败。
+    #[error("channel metrics migration failed")]
+    Connect(#[source] sqlx::Error),
+    /// 执行渠道指标样本表或索引建表语句失败。
+    #[error("channel metrics migration failed")]
+    Execute(#[source] sqlx::Error),
+}
+
+/// 在已连接的 pricing 数据库连接池上幂等创建渠道指标样本表及时间窗口索引。
+///
+/// # Errors
+/// 建表或索引语句执行失败时返回 [`ChannelMetricsMigrateError::Execute`]。
+pub async fn migrate_channel_metrics_pool(
+    pool: &sqlx::PgPool,
+) -> Result<(), ChannelMetricsMigrateError> {
+    channel_metrics::migrate_pool(pool)
+        .await
+        .map_err(ChannelMetricsMigrateError::Execute)
+}
+
+/// 连接 pricing 使用的数据库并幂等创建渠道指标样本表及时间窗口索引。
+///
+/// # Errors
+/// 连不上数据库时返回 [`ChannelMetricsMigrateError::Connect`]，建表失败时返回 [`ChannelMetricsMigrateError::Execute`]。
+pub async fn migrate_channel_metrics(url: &str) -> Result<(), ChannelMetricsMigrateError> {
+    let pool = sqlx::PgPool::connect(url)
+        .await
+        .map_err(ChannelMetricsMigrateError::Connect)?;
+    let res = migrate_channel_metrics_pool(&pool).await;
     pool.close().await;
     res
 }
