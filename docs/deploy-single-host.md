@@ -96,6 +96,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 镜像内系统用户：根目录 `Dockerfile` 运行段用 `groupadd --system --gid 65532 relay` 创建系统组 `relay`，并用 `useradd --system --uid 65532 --gid 65532 --no-create-home --no-log-init --home-dir /nonexistent --shell /usr/sbin/nologin relay` 创建系统用户 `relay`。
 
+镜像安装软件包后的清理：根目录 `Dockerfile` 运行段先执行 `apt-get update`，再以 `DEBIAN_FRONTEND=noninteractive` 带 `--no-install-recommends` 安装 `ca-certificates` 和 `curl`，安装后执行 `rm -rf /var/lib/apt/lists/*` 删除 apt 列表缓存。
+
 基础检查与重复迁移验证：
 
 ```bash
