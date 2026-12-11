@@ -80,6 +80,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 镜像健康检查参数：根目录 `Dockerfile` 为 `relay-server:local` 定义的 `HEALTHCHECK` 参数为 `--interval=30s`、`--timeout=3s`、`--start-period=5s`、`--retries=3`。`compose.yaml` 未覆盖 `relay-server` 和 `relay-pricing` 的健康检查，因此这两个服务沿用镜像中的这些参数；`migrate` 设置了 `healthcheck.disable: true`，不使用它们。
 
+镜像健康检查的判定：`HEALTHCHECK` 命令遍历 `/proc` 下的进程。进程名（`comm`）为 `relay-server` 时，记为发现网关进程；进程名为 `relay-pricing`、其 `/proc/<pid>/status` 的 `State` 为 `R`、`S` 或 `D`，且 `kill -0` 能确认该进程仍在时，记为发现仍在运行的抓价进程。未发现 `relay-server` 进程且发现仍在运行的 `relay-pricing` 进程时（即容器里跑的是抓价进程而不是网关进程），健康检查直接成功退出；其他情况用 `curl -sS --noproxy '*' --max-time 2` 请求 `http://127.0.0.1:8080/healthz`，并把状态码接在响应后面，只有输出恰好为 `ok:200` 才成功，否则失败。
+
 镜像内可执行文件：根目录 `Dockerfile` 将 `relay-server`、`relay-migrate`、`relay-pricing` 和 `relay-cli` 四个可执行文件复制到镜像内的 `/usr/local/bin/`。
 
 镜像内默认配置：根目录 `Dockerfile` 将 `docker/config.toml` 复制到镜像内的 `/etc/relay-server/config.toml`，该文件仅包含 `[server]` 段的 `listen = "0.0.0.0:8080"`。`compose.yaml` 中 `migrate`、`relay-server` 和 `relay-pricing` 均将宿主机 `./docker/config.local.toml` 以只读方式挂载到 `/etc/relay-server/config.toml`，因此这三个服务实际读取的是宿主机上的 `docker/config.local.toml`，而不是镜像内的 `docker/config.toml`。
