@@ -74,6 +74,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 镜像来源：`compose.yaml` 中 `postgres` 使用 `postgres:17-alpine` 镜像；其余三个服务共用的 `relay-server:local` 镜像由根目录 `Dockerfile` 构建。
 
+`postgres` 健康检查参数：`compose.yaml` 中 `postgres` 的健康检查命令为 `pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"`，参数为 `interval` `5s`、`timeout` `3s`、`retries` `12`、`start_period` `5s`。
+
 基础检查与重复迁移验证：
 
 ```bash
