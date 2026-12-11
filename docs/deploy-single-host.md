@@ -88,6 +88,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 基础镜像：根目录 `Dockerfile` 为两段构建，构建段使用 `FROM rust:1.100.0-bookworm AS builder`，运行段使用 `FROM debian:bookworm-slim AS runtime`；运行段带 `--no-install-recommends` 安装 `ca-certificates` 和 `curl`。
 
+镜像声明端口：根目录 `Dockerfile` 声明了 `EXPOSE 8080`，标明镜像监听容器内的 `8080` 端口；这仅是镜像声明，不改变 `compose.yaml` 将宿主机端口映射为 `127.0.0.1:${RELAY_PORT:-8080}:8080` 的配置。
+
 基础检查与重复迁移验证：
 
 ```bash
