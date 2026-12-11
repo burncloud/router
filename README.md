@@ -32,6 +32,8 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 
 数据库迁移命令：`relay-migrate <config>` 与 `relay-server` 共用同一份 TOML 配置文件，从中读取 `[database]`；参数为 `--help` 或 `-h` 时向 stdout 打印 `usage: relay-migrate <config>`。配置文件读不到、TOML 不合法、缺少 `[database]` 或数据库连接串为空白时，`relay-migrate` 失败。迁移按 `billing` → `identity` → `supply` → `pricing` 顺序执行，每个阶段向 stderr 写一条事件名为 `migration_stage` 的结构化 JSON 日志；随后幂等创建只插入决定表 `router_price_review_decisions` 及其触发器，重复执行无变化。单机 Compose 中对应 `migrate` 服务，步骤见 [`docs/deploy-single-host.md`](docs/deploy-single-host.md)。
 
+独立抓价进程：`relay-pricing <config>` 从配置文件读取 `[database]` 与可选 `[pricing]`；参数为 `--help` 或 `-h` 时向 stdout 打印 `usage: relay-pricing <config>`。配置文件读不到、TOML 不合法、缺少 `[database]` 或数据库/抓价配置不合法时，`relay-pricing` 失败。启动后连接 pricing 数据库，按计划定时抓取官网价，并向 stderr 写结构化 JSON 日志；收到 Ctrl-C 或 SIGTERM 后停止抓价循环。单机 Compose 中对应 `relay-pricing` 服务，步骤见 [`docs/deploy-single-host.md`](docs/deploy-single-host.md)。
+
 ## relay-openai
 
 `OpenAiChat::new` 接收允许的模型和各自的最大输出 token 数。模型名按原样精确匹配，区分大小写，不做前缀或别名回退。
