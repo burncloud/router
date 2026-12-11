@@ -100,6 +100,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 镜像安装软件包后的清理：根目录 `Dockerfile` 运行段先执行 `apt-get update`，再以 `DEBIAN_FRONTEND=noninteractive` 带 `--no-install-recommends` 安装 `ca-certificates` 和 `curl`，安装后执行 `rm -rf /var/lib/apt/lists/*` 删除 apt 列表缓存。
 
+构建上下文的排除规则：`compose.yaml` 中共用镜像的构建上下文为 `.`，构建文件为根目录 `Dockerfile`。根目录 `.dockerignore` 排除 `.git`、`.github`、`target/`、测试目录 `crates/*/tests/`、Markdown 文件，以及 `.env`、证书和私钥类文件；它排除 `*.toml`，但用 `!Cargo.toml` 和 `!rust-toolchain.toml` 放行这两个文件；它排除 `docker/*`，但用 `!docker/config.toml` 放行镜像内默认配置 `docker/config.toml`，因此 `docker/config.local.toml` 和 `docker/admin.sha256` 不进入构建上下文。
+
 基础检查与重复迁移验证：
 
 ```bash
