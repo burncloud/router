@@ -84,6 +84,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 镜像内默认配置：根目录 `Dockerfile` 将 `docker/config.toml` 复制到镜像内的 `/etc/relay-server/config.toml`，该文件仅包含 `[server]` 段的 `listen = "0.0.0.0:8080"`。`compose.yaml` 中 `migrate`、`relay-server` 和 `relay-pricing` 均将宿主机 `./docker/config.local.toml` 以只读方式挂载到 `/etc/relay-server/config.toml`，因此这三个服务实际读取的是宿主机上的 `docker/config.local.toml`，而不是镜像内的 `docker/config.toml`。
 
+各服务入口程序：根目录 `Dockerfile` 的 `ENTRYPOINT` 为 `["/usr/local/bin/relay-server"]`、`CMD` 为 `["/etc/relay-server/config.toml"]`。`compose.yaml` 中 `relay-server` 未改写 `entrypoint`，沿用镜像默认入口；`migrate` 将 `entrypoint` 设为 `["/usr/local/bin/relay-migrate"]`，`relay-pricing` 将 `entrypoint` 设为 `["/usr/local/bin/relay-pricing"]`，两者的 `command` 均为 `["/etc/relay-server/config.toml"]`。
+
 基础检查与重复迁移验证：
 
 ```bash
