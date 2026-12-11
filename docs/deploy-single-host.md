@@ -102,6 +102,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 构建上下文的排除规则：`compose.yaml` 中共用镜像的构建上下文为 `.`，构建文件为根目录 `Dockerfile`。根目录 `.dockerignore` 排除 `.git`、`.github`、`target/`、测试目录 `crates/*/tests/`、Markdown 文件，以及 `.env`、证书和私钥类文件；它排除 `*.toml`，但用 `!Cargo.toml` 和 `!rust-toolchain.toml` 放行这两个文件；它排除 `docker/*`，但用 `!docker/config.toml` 放行镜像内默认配置 `docker/config.toml`，因此 `docker/config.local.toml` 和 `docker/admin.sha256` 不进入构建上下文。
 
+镜像的运行身份：根目录 `Dockerfile` 在声明端口（`EXPOSE 8080`）之后、健康检查（`HEALTHCHECK`）之前设置 `USER 65532:65532`，之后的进程以用户 ID `65532`、组 ID `65532` 运行，对应运行段创建的系统用户和系统组 `relay`。
+
 基础检查与重复迁移验证：
 
 ```bash
