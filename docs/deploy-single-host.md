@@ -86,6 +86,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 各服务入口程序：根目录 `Dockerfile` 的 `ENTRYPOINT` 为 `["/usr/local/bin/relay-server"]`、`CMD` 为 `["/etc/relay-server/config.toml"]`。`compose.yaml` 中 `relay-server` 未改写 `entrypoint`，沿用镜像默认入口；`migrate` 将 `entrypoint` 设为 `["/usr/local/bin/relay-migrate"]`，`relay-pricing` 将 `entrypoint` 设为 `["/usr/local/bin/relay-pricing"]`，两者的 `command` 均为 `["/etc/relay-server/config.toml"]`。
 
+基础镜像：根目录 `Dockerfile` 为两段构建，构建段使用 `FROM rust:1.100.0-bookworm AS builder`，运行段使用 `FROM debian:bookworm-slim AS runtime`；运行段带 `--no-install-recommends` 安装 `ca-certificates` 和 `curl`。
+
 基础检查与重复迁移验证：
 
 ```bash
