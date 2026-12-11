@@ -1,4 +1,3 @@
-
 //! 按固定顺序执行 `billing`、`identity`、`supply`、`pricing` 四个模块的数据库迁移。
 
 use std::io::{self, Write};
@@ -182,4 +181,3 @@ pub async fn insert_channel_metric_sample_pool(
         .await
         .map_err(ChannelMetricSampleWriteError::Insert)
 }
-

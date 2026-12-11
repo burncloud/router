@@ -1,4 +1,3 @@
-
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
@@ -1392,6 +1391,85 @@ async fn channel_metrics_migration_is_idempotent() -> TestResult {
     clean
 }
 
+type ChannelMetricSampleRow = (
+    String,
+    String,
+    i64,
+    bool,
+    bool,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
+fn successful_channel_metric_sample() -> ChannelMetricSample<'static> {
+    ChannelMetricSample {
+        channel: "channel-a",
+        model: "model-a",
+        recorded_at: 1_700_000_000_000,
+        counted: true,
+        failed: false,
+        ttft_millis: Some(125),
+        output_tokens: Some(42),
+        output_millis: Some(840),
+    }
+}
+
+fn failed_channel_metric_sample() -> ChannelMetricSample<'static> {
+    ChannelMetricSample {
+        channel: "channel-a",
+        model: "model-a",
+        recorded_at: 1_700_000_000_001,
+        counted: true,
+        failed: true,
+        ttft_millis: Some(250),
+        output_tokens: Some(8),
+        output_millis: Some(400),
+    }
+}
+
+fn client_4xx_channel_metric_sample() -> ChannelMetricSample<'static> {
+    ChannelMetricSample {
+        channel: "channel-a",
+        model: "model-a",
+        recorded_at: 1_700_000_000_002,
+        counted: false,
+        failed: false,
+        ttft_millis: None,
+        output_tokens: None,
+        output_millis: None,
+    }
+}
+
+fn invalid_channel_metric_sample() -> ChannelMetricSample<'static> {
+    ChannelMetricSample {
+        channel: "channel-a",
+        model: "model-a",
+        recorded_at: 1_700_000_000_003,
+        counted: false,
+        failed: true,
+        ttft_millis: None,
+        output_tokens: None,
+        output_millis: None,
+    }
+}
+
+async fn assert_channel_metric_sample_row(
+    pool: &PgPool,
+    id: i64,
+    expected: ChannelMetricSampleRow,
+) -> TestResult {
+    let actual: ChannelMetricSampleRow = sqlx::query_as(
+        "SELECT channel, model, recorded_at, counted, failed, ttft_millis, \
+         output_tokens, output_millis FROM router_channel_metric_samples WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn channel_metric_samples_insert_one_row_per_request() -> TestResult {
     let Some(url) = database_url() else {
@@ -1400,41 +1478,11 @@ async fn channel_metric_samples_insert_one_row_per_request() -> TestResult {
     let (guard, pool) = schema_pool(&url, "chmw").await?;
     let run: TestResult = async {
         migrate_channel_metrics_pool(&pool).await?;
-
-        type SampleRow = (
-            String,
-            String,
-            i64,
-            bool,
-            bool,
-            Option<i64>,
-            Option<i64>,
-            Option<i64>,
-        );
-
-        let first_id = insert_channel_metric_sample_pool(
+        let first_id =
+            insert_channel_metric_sample_pool(&pool, successful_channel_metric_sample()).await?;
+        assert_channel_metric_sample_row(
             &pool,
-            ChannelMetricSample {
-                channel: "channel-a",
-                model: "model-a",
-                recorded_at: 1_700_000_000_000,
-                counted: true,
-                failed: false,
-                ttft_millis: Some(125),
-                output_tokens: Some(42),
-                output_millis: Some(840),
-            },
-        )
-        .await?;
-        let first: SampleRow = sqlx::query_as(
-            "SELECT channel, model, recorded_at, counted, failed, ttft_millis, \
-             output_tokens, output_millis FROM router_channel_metric_samples WHERE id = $1",
-        )
-        .bind(first_id)
-        .fetch_one(&pool)
-        .await?;
-        assert_eq!(
-            first,
+            first_id,
             (
                 "channel-a".to_owned(),
                 "model-a".to_owned(),
@@ -1444,38 +1492,14 @@ async fn channel_metric_samples_insert_one_row_per_request() -> TestResult {
                 Some(125),
                 Some(42),
                 Some(840),
-            )
-        );
-
-        let second_id = insert_channel_metric_sample_pool(
-            &pool,
-            ChannelMetricSample {
-                channel: "channel-a",
-                model: "model-a",
-                recorded_at: 1_700_000_000_001,
-                counted: true,
-                failed: true,
-                ttft_millis: Some(250),
-                output_tokens: Some(8),
-                output_millis: Some(400),
-            },
-        )
-        .await?;
-        let client_4xx_id = insert_channel_metric_sample_pool(
-            &pool,
-            ChannelMetricSample {
-                channel: "channel-a",
-                model: "model-a",
-                recorded_at: 1_700_000_000_002,
-                counted: false,
-                failed: false,
-                ttft_millis: None,
-                output_tokens: None,
-                output_millis: None,
-            },
+            ),
         )
         .await?;
 
+        let second_id =
+            insert_channel_metric_sample_pool(&pool, failed_channel_metric_sample()).await?;
+        let client_4xx_id =
+            insert_channel_metric_sample_pool(&pool, client_4xx_channel_metric_sample()).await?;
         let rows: Vec<(i64, i64, bool, bool)> = sqlx::query_as(
             "SELECT id, recorded_at, counted, failed FROM router_channel_metric_samples \
              WHERE channel = $1 AND model = $2 ORDER BY recorded_at",
@@ -1493,20 +1517,8 @@ async fn channel_metric_samples_insert_one_row_per_request() -> TestResult {
             ]
         );
 
-        let invalid = insert_channel_metric_sample_pool(
-            &pool,
-            ChannelMetricSample {
-                channel: "channel-a",
-                model: "model-a",
-                recorded_at: 1_700_000_000_003,
-                counted: false,
-                failed: true,
-                ttft_millis: None,
-                output_tokens: None,
-                output_millis: None,
-            },
-        )
-        .await;
+        let invalid =
+            insert_channel_metric_sample_pool(&pool, invalid_channel_metric_sample()).await;
         assert!(matches!(
             invalid,
             Err(ChannelMetricSampleWriteError::InvalidFlags)
@@ -1645,4 +1657,3 @@ async fn pr_check_crash_and_races(
     }
     Ok(())
 }
-

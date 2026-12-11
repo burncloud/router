@@ -1,4 +1,3 @@
-
 //! 渠道指标请求样本表及其幂等建表逻辑。
 
 use sqlx::PgPool;
@@ -55,4 +54,3 @@ pub(crate) async fn insert_sample(
         .fetch_one(pool)
         .await
 }
-
