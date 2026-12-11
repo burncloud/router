@@ -76,6 +76,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 `postgres` 健康检查参数：`compose.yaml` 中 `postgres` 的健康检查命令为 `pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"`，参数为 `interval` `5s`、`timeout` `3s`、`retries` `12`、`start_period` `5s`。
 
+`postgres` 卷挂载：`compose.yaml` 中 `postgres` 将宿主机 `./docker/init-identity.sql` 以只读方式（`:ro`）挂载到容器内 `/docker-entrypoint-initdb.d/01-init-identity.sql`，并将命名卷 `pgdata` 挂载到 `/var/lib/postgresql/data`。
+
 基础检查与重复迁移验证：
 
 ```bash
