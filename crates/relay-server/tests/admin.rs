@@ -1657,10 +1657,7 @@ async fn channel_metric_reads_aggregate_rolling_hour() -> TestResult {
 
         let averages = read_model_averages_pool(&pool, "model-a", now).await?;
         assert_eq!(
-            (
-                averages.ttft_p50_millis,
-                averages.output_tokens_per_second,
-            ),
+            (averages.ttft_p50_millis, averages.output_tokens_per_second,),
             (Some(200), Some(60)),
         );
         Ok(())
@@ -1692,10 +1689,7 @@ async fn channel_metric_reads_return_empty_values_without_samples() -> TestResul
         );
         let averages = read_model_averages_pool(&pool, "model-empty", now).await?;
         assert_eq!(
-            (
-                averages.ttft_p50_millis,
-                averages.output_tokens_per_second,
-            ),
+            (averages.ttft_p50_millis, averages.output_tokens_per_second,),
             (None, None),
         );
         Ok(())
