@@ -26,6 +26,8 @@ cp .env.example .env
 chmod 0600 .env
 ```
 
+`.env.example` 含 `POSTGRES_USER=relay` 和 `POSTGRES_DB=relay`，`compose.yaml` 的 `postgres` 使用 `${POSTGRES_USER:-relay}` 和 `${POSTGRES_DB:-relay}`，未设置时数据库用户和库名都是 `relay`。`docker/config.example.toml` 的 `[database].url` 与 `identity_url` 使用用户 `relay`、库名 `relay`；按第 2 节第 3 步的一致性要求，如果修改了 `POSTGRES_USER` 或 `POSTGRES_DB`，这两条连接串里的账号或库名也要改成同一个值。
+
 2. 生成运营管理凭证及 SHA-256 哈希（仅哈希挂载进 `relay-server`，宿主机上的 `docker/admin.token` 保持 `0600`；若通过第 4 节的 `docker compose run -e RELAY_ADMIN_TOKEN` 调用镜像内 `relay-cli`，明文会进入这一次 CLI 容器的环境，容器删除前能访问 Docker API 的人可通过 `docker inspect` 看到；在宿主机直接用 `relay-cli --token-file` 则不会把明文放进容器环境；格式参考 `docker/admin.sha256.example`）：
 
 ```bash
