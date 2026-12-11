@@ -90,6 +90,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 镜像声明端口：根目录 `Dockerfile` 声明了 `EXPOSE 8080`，标明镜像监听容器内的 `8080` 端口；这仅是镜像声明，不改变 `compose.yaml` 将宿主机端口映射为 `127.0.0.1:${RELAY_PORT:-8080}:8080` 的配置。
 
+镜像内文件属主与权限：根目录 `Dockerfile` 将 `relay-server`、`relay-migrate`、`relay-pricing` 和 `relay-cli` 四个可执行文件以 `--chown=0:65532` 复制到 `/usr/local/bin/`，权限设为 `0555`；将 `docker/config.toml` 以 `--chown=0:65532` 复制到 `/etc/relay-server/config.toml`，权限设为 `0440`；运行段用 `install -d -o 0 -g 65532 -m 0550` 创建目录 `/etc/relay-server`。
+
 基础检查与重复迁移验证：
 
 ```bash
