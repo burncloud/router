@@ -92,6 +92,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 镜像内文件属主与权限：根目录 `Dockerfile` 将 `relay-server`、`relay-migrate`、`relay-pricing` 和 `relay-cli` 四个可执行文件以 `--chown=0:65532` 复制到 `/usr/local/bin/`，权限设为 `0555`；将 `docker/config.toml` 以 `--chown=0:65532` 复制到 `/etc/relay-server/config.toml`，权限设为 `0440`；运行段用 `install -d -o 0 -g 65532 -m 0550` 创建目录 `/etc/relay-server`。
 
+镜像构建步骤：根目录 `Dockerfile` 构建段的工作目录为 `/src`，先复制 `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock`，再复制 `crates`，随后执行 `cargo build --locked --release -p relay-server` 和 `cargo build --locked --release -p relay-cli`。
+
 基础检查与重复迁移验证：
 
 ```bash
