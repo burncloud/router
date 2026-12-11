@@ -72,6 +72,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 健康检查：`migrate`、`relay-server` 和 `relay-pricing` 共用镜像 `relay-server:local`，`Dockerfile` 为该镜像定义了 `HEALTHCHECK`。`compose.yaml` 中 `migrate` 设置了 `healthcheck.disable: true`，因此不会沿用镜像自带的健康检查；`compose.yaml` 未对 `relay-server` 和 `relay-pricing` 关闭健康检查，`postgres` 则使用自己的 `pg_isready` 健康检查（见上文启动顺序）。
 
+镜像来源：`compose.yaml` 中 `postgres` 使用 `postgres:17-alpine` 镜像；其余三个服务共用的 `relay-server:local` 镜像由根目录 `Dockerfile` 构建。
+
 基础检查与重复迁移验证：
 
 ```bash
