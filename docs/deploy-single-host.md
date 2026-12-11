@@ -80,6 +80,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 镜像健康检查参数：根目录 `Dockerfile` 为 `relay-server:local` 定义的 `HEALTHCHECK` 参数为 `--interval=30s`、`--timeout=3s`、`--start-period=5s`、`--retries=3`。`compose.yaml` 未覆盖 `relay-server` 和 `relay-pricing` 的健康检查，因此这两个服务沿用镜像中的这些参数；`migrate` 设置了 `healthcheck.disable: true`，不使用它们。
 
+镜像内可执行文件：根目录 `Dockerfile` 将 `relay-server`、`relay-migrate`、`relay-pricing` 和 `relay-cli` 四个可执行文件复制到镜像内的 `/usr/local/bin/`。
+
 基础检查与重复迁移验证：
 
 ```bash
