@@ -34,6 +34,8 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 
 独立抓价进程：`relay-pricing <config>` 从配置文件读取 `[database]` 与可选 `[pricing]`；参数为 `--help` 或 `-h` 时向 stdout 打印 `usage: relay-pricing <config>`。配置文件读不到、TOML 不合法、缺少 `[database]` 或数据库/抓价配置不合法时，`relay-pricing` 失败。启动后连接 pricing 数据库，按计划定时抓取官网价，并向 stderr 写结构化 JSON 日志；收到 Ctrl-C 或 SIGTERM 后停止抓价循环。单机 Compose 中对应 `relay-pricing` 服务，步骤见 [`docs/deploy-single-host.md`](docs/deploy-single-host.md)。
 
+运营管理 CLI：`relay-cli` 直接调用管理接口，子命令为 `open-account`、`credit`、`issue-key`、`balance`、`ledger`、`upsert-catalog`、`list-holds`、`settle-hold`、`release-hold`、`list-price-reviews`、`confirm-price-review`、`reject-price-review`。选项只有 `--url` 与 `--token-file`：服务地址取自 `--url`，未提供时读环境变量 `RELAY_ADMIN_URL`；管理凭证取自 `--token-file`，未提供时读环境变量 `RELAY_ADMIN_TOKEN`，不从命令行明文传入。以 `-` 开头且不是 `--url` 或 `--token-file` 的参数按用法错误处理，`relay-cli` 没有 `--help`；用法错误或参数不合法时向 stderr 打印错误并以退出码 2 退出，成功时将响应写到 stdout。单机部署中的调用步骤见 [`docs/deploy-single-host.md`](docs/deploy-single-host.md)。
+
 ## relay-openai
 
 `OpenAiChat::new` 接收允许的模型和各自的最大输出 token 数。模型名按原样精确匹配，区分大小写，不做前缀或别名回退。
