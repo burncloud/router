@@ -68,6 +68,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 重启策略：`compose.yaml` 中 `postgres`、`relay-server` 和 `relay-pricing` 的 `restart` 为 `unless-stopped`（除非被手动停止，否则会重启）；`migrate` 的 `restart` 为 `"no"`，迁移进程退出后不会按重启策略再拉起。停止并移除容器见第 8 节。
 
+只读根文件系统与配置挂载：`compose.yaml` 中 `migrate`、`relay-server` 和 `relay-pricing` 均设置了 `read_only: true`，这三个容器的根文件系统是只读的；`postgres` 未设置 `read_only`。与容器根文件系统只读独立，这三个服务还从宿主机以只读方式（`:ro`）挂载配置：三者都将 `./docker/config.local.toml` 挂载到 `/etc/relay-server/config.toml`，`relay-server` 另外将 `./docker/admin.sha256` 以只读方式挂载到 `/etc/relay-server/admin.sha256`（宿主机挂载文件权限见第 2 节第 4 步）。
+
 基础检查与重复迁移验证：
 
 ```bash
