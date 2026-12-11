@@ -81,6 +81,10 @@ IO 依赖由 `crates/relay-openai/bans.toml` 禁止，`cargo test` 会核对清�
 
 IO 依赖和 `relay-openai` 由 `crates/relay-gateway/bans.toml` 和清单测试禁止。
 
+## relay-http
+
+`relay-http` 实现 next 的 `Upstream` 与 `ByteStream`，支持 `http://` 与 `https://` 上游。每次 `Upstream::call` 把请求体原样 `POST` 到配置的上游地址，并保留该地址的路径与查询串；收到响应头后返回状态码与按块读取的响应体流，不整体缓冲响应体，也不做自动重试或渠道切换。默认超时为连接 10 秒、首字节 30 秒、响应体读空闲 30 秒，三项都必须大于 0。上游密钥发送时写入 `Authorization: Bearer <key>`。按渠道登记时，调用未登记的渠道返回 `UnknownChannel`。
+
 ## 本地复现
 
 需要 `rust-toolchain.toml` 里的 `1.100.0`（含 `clippy` 和 `rustfmt`）。在仓库根执行：
