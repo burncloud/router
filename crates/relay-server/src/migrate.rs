@@ -16,6 +16,10 @@ use crate::{load_db_section, ConfigError, DatabaseConfig};
 
 /// 一条待写入的渠道指标请求样本。
 pub use crate::channel_metrics::ChannelMetricSample;
+/// 单渠道滚动窗口读取结果。
+pub use crate::channel_metrics::ChannelMetricSummary;
+/// 模型级滚动窗口读取结果。
+pub use crate::channel_metrics::ModelAverageSummary;
 
 /// 迁移执行失败，错误文本不含数据库连接串或口令。
 ///
@@ -180,4 +184,33 @@ pub async fn insert_channel_metric_sample_pool(
     channel_metrics::insert_sample(pool, sample)
         .await
         .map_err(ChannelMetricSampleWriteError::Insert)
+}
+
+/// 读取指定渠道和模型在滚动 1 小时窗口内的请求指标。
+///
+/// `now` 是窗口结束时刻，单位为 Unix 毫秒；窗口左边界不包含，右边界包含。
+///
+/// # Errors
+/// 数据库查询或指标值解码失败时返回 `sqlx::Error`。
+pub async fn read_channel_metrics_pool(
+    pool: &sqlx::PgPool,
+    channel: &str,
+    model: &str,
+    now: i64,
+) -> Result<ChannelMetricSummary, sqlx::Error> {
+    channel_metrics::read_channel_metrics(pool, channel, model, now).await
+}
+
+/// 读取同一模型全部渠道在滚动 1 小时窗口内的合并均值。
+///
+/// `now` 是窗口结束时刻，单位为 Unix 毫秒；窗口左边界不包含，右边界包含。
+///
+/// # Errors
+/// 数据库查询或指标值解码失败时返回 `sqlx::Error`。
+pub async fn read_model_averages_pool(
+    pool: &sqlx::PgPool,
+    model: &str,
+    now: i64,
+) -> Result<ModelAverageSummary, sqlx::Error> {
+    channel_metrics::read_model_averages(pool, model, now).await
 }
