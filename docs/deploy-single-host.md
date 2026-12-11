@@ -132,6 +132,12 @@ curl -sS -X POST http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"gpt-4o-mini","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
+也可以用同一把客户 API key 调用 `GET /v1/models` 查看当前已上架模型。该接口须带客户 API key（`Authorization: Bearer <CUSTOMER_API_KEY>`），缺少或无效返回 401，错误码 `unauthenticated`；身份查询失败返回 503，错误码 `identity_unavailable`；目录查询失败返回 503，错误码 `catalog_unavailable`。成功时按 OpenAI 列表格式返回：顶层 `object` 为 `list`，`data` 里每项 `object` 为 `model`、`owned_by` 为 `burncloud`，只返回当前已上架的模型。未配置 `[database]` 时进程只注册 `GET /healthz`，没有 `GET /v1/models`；单机 Compose 会配置数据库，按本文启动服务后即可调用：
+
+```bash
+curl -sS http://127.0.0.1:8080/v1/models -H "Authorization: Bearer <CUSTOMER_API_KEY>"
+```
+
 3. 通过 `relay-cli` 核对余额与账本扣费分录（同样支持在宿主机直接用 `--url http://127.0.0.1:8080 --token-file docker/admin.token` 调用，`ledger` 可按需追加 `<since_ms> <until_ms>` 限定时间范围；`relay-cli` 读取的响应（含 HTTP 头）超过 1 MiB 会失败且不输出分录，账本很大时用 `<since_ms> <until_ms>` 缩小范围）：
 
 ```bash
