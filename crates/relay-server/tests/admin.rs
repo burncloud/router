@@ -1,3 +1,4 @@
+
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
@@ -44,7 +45,8 @@ use relay_server::billing::SystemClock;
 use relay_server::identity::{from_pool, KeyService};
 use relay_server::migrate::{
     insert_channel_metric_sample_pool, migrate_channel_metrics_pool, migrate_price_reviews,
-    migrate_price_reviews_pool, ChannelMetricSampleWriteError, PriceReviewsMigrateError,
+    migrate_price_reviews_pool, ChannelMetricSample, ChannelMetricSampleWriteError,
+    PriceReviewsMigrateError,
 };
 use relay_server::{pricing, AdminCredential, AdminServices, Bound, Config, ServeError};
 use serde::Deserialize;
@@ -1412,14 +1414,16 @@ async fn channel_metric_samples_insert_one_row_per_request() -> TestResult {
 
         let first_id = insert_channel_metric_sample_pool(
             &pool,
-            "channel-a",
-            "model-a",
-            1_700_000_000_000,
-            true,
-            false,
-            Some(125),
-            Some(42),
-            Some(840),
+            ChannelMetricSample {
+                channel: "channel-a",
+                model: "model-a",
+                recorded_at: 1_700_000_000_000,
+                counted: true,
+                failed: false,
+                ttft_millis: Some(125),
+                output_tokens: Some(42),
+                output_millis: Some(840),
+            },
         )
         .await?;
         let first: SampleRow = sqlx::query_as(
@@ -1445,26 +1449,30 @@ async fn channel_metric_samples_insert_one_row_per_request() -> TestResult {
 
         let second_id = insert_channel_metric_sample_pool(
             &pool,
-            "channel-a",
-            "model-a",
-            1_700_000_000_001,
-            true,
-            true,
-            Some(250),
-            Some(8),
-            Some(400),
+            ChannelMetricSample {
+                channel: "channel-a",
+                model: "model-a",
+                recorded_at: 1_700_000_000_001,
+                counted: true,
+                failed: true,
+                ttft_millis: Some(250),
+                output_tokens: Some(8),
+                output_millis: Some(400),
+            },
         )
         .await?;
         let client_4xx_id = insert_channel_metric_sample_pool(
             &pool,
-            "channel-a",
-            "model-a",
-            1_700_000_000_002,
-            false,
-            false,
-            None,
-            None,
-            None,
+            ChannelMetricSample {
+                channel: "channel-a",
+                model: "model-a",
+                recorded_at: 1_700_000_000_002,
+                counted: false,
+                failed: false,
+                ttft_millis: None,
+                output_tokens: None,
+                output_millis: None,
+            },
         )
         .await?;
 
@@ -1487,14 +1495,16 @@ async fn channel_metric_samples_insert_one_row_per_request() -> TestResult {
 
         let invalid = insert_channel_metric_sample_pool(
             &pool,
-            "channel-a",
-            "model-a",
-            1_700_000_000_003,
-            false,
-            true,
-            None,
-            None,
-            None,
+            ChannelMetricSample {
+                channel: "channel-a",
+                model: "model-a",
+                recorded_at: 1_700_000_000_003,
+                counted: false,
+                failed: true,
+                ttft_millis: None,
+                output_tokens: None,
+                output_millis: None,
+            },
         )
         .await;
         assert!(matches!(
@@ -1635,3 +1645,4 @@ async fn pr_check_crash_and_races(
     }
     Ok(())
 }
+
