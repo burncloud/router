@@ -78,6 +78,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 `postgres` 卷挂载：`compose.yaml` 中 `postgres` 将宿主机 `./docker/init-identity.sql` 以只读方式（`:ro`）挂载到容器内 `/docker-entrypoint-initdb.d/01-init-identity.sql`，并将命名卷 `pgdata` 挂载到 `/var/lib/postgresql/data`。
 
+镜像健康检查参数：根目录 `Dockerfile` 为 `relay-server:local` 定义的 `HEALTHCHECK` 参数为 `--interval=30s`、`--timeout=3s`、`--start-period=5s`、`--retries=3`。`compose.yaml` 未覆盖 `relay-server` 和 `relay-pricing` 的健康检查，因此这两个服务沿用镜像中的这些参数；`migrate` 设置了 `healthcheck.disable: true`，不使用它们。
+
 基础检查与重复迁移验证：
 
 ```bash
