@@ -94,6 +94,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 镜像构建步骤：根目录 `Dockerfile` 构建段的工作目录为 `/src`，先复制 `rust-toolchain.toml`、`Cargo.toml`、`Cargo.lock`，再复制 `crates`，随后执行 `cargo build --locked --release -p relay-server` 和 `cargo build --locked --release -p relay-cli`。
 
+镜像内系统用户：根目录 `Dockerfile` 运行段用 `groupadd --system --gid 65532 relay` 创建系统组 `relay`，并用 `useradd --system --uid 65532 --gid 65532 --no-create-home --no-log-init --home-dir /nonexistent --shell /usr/sbin/nologin relay` 创建系统用户 `relay`。
+
 基础检查与重复迁移验证：
 
 ```bash
