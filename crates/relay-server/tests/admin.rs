@@ -43,8 +43,8 @@ use relay_admin::{BALANCE, LEDGER, UPSERT_CATALOG};
 use relay_server::billing::SystemClock;
 use relay_server::identity::{from_pool, KeyService};
 use relay_server::migrate::{
-    migrate_channel_metrics_pool, migrate_price_reviews, migrate_price_reviews_pool,
-    PriceReviewsMigrateError,
+    insert_channel_metric_sample_pool, migrate_channel_metrics_pool, migrate_price_reviews,
+    migrate_price_reviews_pool, ChannelMetricSampleWriteError, PriceReviewsMigrateError,
 };
 use relay_server::{pricing, AdminCredential, AdminServices, Bound, Config, ServeError};
 use serde::Deserialize;
@@ -1382,6 +1382,125 @@ async fn channel_metrics_migration_is_idempotent() -> TestResult {
         .fetch_one(&pool)
         .await?;
         assert!(index_exists);
+        Ok(())
+    }
+    .await;
+    let clean = guard.cleanup().await;
+    run?;
+    clean
+}
+
+#[tokio::test]
+async fn channel_metric_samples_insert_one_row_per_request() -> TestResult {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let (guard, pool) = schema_pool(&url, "chmw").await?;
+    let run: TestResult = async {
+        migrate_channel_metrics_pool(&pool).await?;
+
+        type SampleRow = (
+            String,
+            String,
+            i64,
+            bool,
+            bool,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        );
+
+        let first_id = insert_channel_metric_sample_pool(
+            &pool,
+            "channel-a",
+            "model-a",
+            1_700_000_000_000,
+            true,
+            false,
+            Some(125),
+            Some(42),
+            Some(840),
+        )
+        .await?;
+        let first: SampleRow = sqlx::query_as(
+            "SELECT channel, model, recorded_at, counted, failed, ttft_millis, \
+             output_tokens, output_millis FROM router_channel_metric_samples WHERE id = $1",
+        )
+        .bind(first_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            first,
+            (
+                "channel-a".to_owned(),
+                "model-a".to_owned(),
+                1_700_000_000_000,
+                true,
+                false,
+                Some(125),
+                Some(42),
+                Some(840),
+            )
+        );
+
+        let second_id = insert_channel_metric_sample_pool(
+            &pool,
+            "channel-a",
+            "model-a",
+            1_700_000_000_001,
+            true,
+            true,
+            Some(250),
+            Some(8),
+            Some(400),
+        )
+        .await?;
+        let client_4xx_id = insert_channel_metric_sample_pool(
+            &pool,
+            "channel-a",
+            "model-a",
+            1_700_000_000_002,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await?;
+
+        let rows: Vec<(i64, i64, bool, bool)> = sqlx::query_as(
+            "SELECT id, recorded_at, counted, failed FROM router_channel_metric_samples \
+             WHERE channel = $1 AND model = $2 ORDER BY recorded_at",
+        )
+        .bind("channel-a")
+        .bind("model-a")
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            rows,
+            vec![
+                (first_id, 1_700_000_000_000, true, false),
+                (second_id, 1_700_000_000_001, true, true),
+                (client_4xx_id, 1_700_000_000_002, false, false),
+            ]
+        );
+
+        let invalid = insert_channel_metric_sample_pool(
+            &pool,
+            "channel-a",
+            "model-a",
+            1_700_000_000_003,
+            false,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            invalid,
+            Err(ChannelMetricSampleWriteError::InvalidFlags)
+        ));
         Ok(())
     }
     .await;

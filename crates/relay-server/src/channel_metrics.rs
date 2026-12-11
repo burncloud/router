@@ -14,3 +14,29 @@ pub(crate) async fn migrate_pool(pool: &PgPool) -> Result<(), sqlx::Error> {
     }
     tx.commit().await
 }
+
+const INSERT_SAMPLE_SQL: &str = "INSERT INTO router_channel_metric_samples (channel, model, recorded_at, counted, failed, ttft_millis, output_tokens, output_millis) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id";
+
+pub(crate) async fn insert_sample(
+    pool: &PgPool,
+    channel: &str,
+    model: &str,
+    recorded_at: i64,
+    counted: bool,
+    failed: bool,
+    ttft_millis: Option<i64>,
+    output_tokens: Option<i64>,
+    output_millis: Option<i64>,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(INSERT_SAMPLE_SQL)
+        .bind(channel)
+        .bind(model)
+        .bind(recorded_at)
+        .bind(counted)
+        .bind(failed)
+        .bind(ttft_millis)
+        .bind(output_tokens)
+        .bind(output_millis)
+        .fetch_one(pool)
+        .await
+}

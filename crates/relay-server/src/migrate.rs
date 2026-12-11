@@ -143,3 +143,55 @@ pub async fn migrate_channel_metrics(url: &str) -> Result<(), ChannelMetricsMigr
     pool.close().await;
     res
 }
+
+/// 渠道指标请求样本写入失败，错误文本不含数据库连接串或口令。
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum ChannelMetricSampleWriteError {
+    /// counted 为 false 且 failed 为 true。
+    #[error("channel metric sample flags are invalid")]
+    InvalidFlags,
+    /// 数据库插入样本失败。
+    #[error("channel metric sample insert failed")]
+    Insert(#[source] sqlx::Error),
+}
+
+/// 将一条请求样本追加到已连接的 pricing 数据库。
+///
+/// recorded_at 使用 Unix 毫秒。failed 为 true 表示连接失败、超时、5xx 或 429。
+/// 有效组合为成功 (true, false)、失败 (true, true) 和客户端 4xx (false, false)。
+///
+/// # Returns
+/// 成功时返回新样本的自增 id。
+///
+/// # Errors
+/// 如果 counted 为 false 且 failed 为 true，返回 [ChannelMetricSampleWriteError::InvalidFlags]。
+/// 数据库插入失败时返回 [ChannelMetricSampleWriteError::Insert]。
+pub async fn insert_channel_metric_sample_pool(
+    pool: &sqlx::PgPool,
+    channel: &str,
+    model: &str,
+    recorded_at: i64,
+    counted: bool,
+    failed: bool,
+    ttft_millis: Option<i64>,
+    output_tokens: Option<i64>,
+    output_millis: Option<i64>,
+) -> Result<i64, ChannelMetricSampleWriteError> {
+    if !counted && failed {
+        return Err(ChannelMetricSampleWriteError::InvalidFlags);
+    }
+    channel_metrics::insert_sample(
+        pool,
+        channel,
+        model,
+        recorded_at,
+        counted,
+        failed,
+        ttft_millis,
+        output_tokens,
+        output_millis,
+    )
+    .await
+    .map_err(ChannelMetricSampleWriteError::Insert)
+}
