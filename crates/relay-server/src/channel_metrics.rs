@@ -7,12 +7,6 @@ const MIGRATE_STATEMENTS: [&str; 2] = [
     "CREATE INDEX IF NOT EXISTS router_channel_metric_samples_window_idx ON router_channel_metric_samples (channel, model, recorded_at DESC)",
 ];
 
-/// 在指定数据库连接池上幂等创建渠道指标请求样本表及时间窗口索引。
-///
-/// 每次请求对应一行样本，不覆盖已有记录。
-///
-/// # Errors
-/// 建表或索引语句执行失败时返回 [`sqlx::Error`]。
 pub(crate) async fn migrate_pool(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     for stmt in MIGRATE_STATEMENTS {
