@@ -85,6 +85,10 @@ IO 依赖和 `relay-openai` 由 `crates/relay-gateway/bans.toml` 和清单测试
 
 `relay-http` 实现 next 的 `Upstream` 与 `ByteStream`，支持 `http://` 与 `https://` 上游。每次 `Upstream::call` 把请求体原样 `POST` 到配置的上游地址，并保留该地址的路径与查询串；收到响应头后返回状态码与按块读取的响应体流，不整体缓冲响应体，也不做自动重试或渠道切换。默认超时为连接 10 秒、首字节 30 秒、响应体读空闲 30 秒，三项都必须大于 0。上游密钥发送时写入 `Authorization: Bearer <key>`。按渠道登记时，调用未登记的渠道返回 `UnknownChannel`。
 
+## relay-admin
+
+`relay-admin` 只定义运营管理接口的 HTTP 契约：路径、请求与响应类型、错误码；本 crate 不鉴权、不接路由、不写处理器。契约说明 `/admin/v1/` 下的路径认运营凭证、不认客户 API key，实际鉴权由 `relay-server` 完成。除上文 `relay-server` 已注册的管理接口外，契约里还定义了 `POST /admin/v1/keys/revoke`、`POST /admin/v1/keys/disable`、`POST /admin/v1/usage`、`POST /admin/v1/ledger/export`、`POST /admin/v1/upstream-checks` 与 `POST /admin/v1/upstream-checks/lookup`；这六条路径未在 `relay-server` 中注册，通过鉴权后，已注册路径之外的 `/admin` 路径仍返回 404。
+
 ## 本地复现
 
 需要 `rust-toolchain.toml` 里的 `1.100.0`（含 `clippy` 和 `rustfmt`）。在仓库根执行：
