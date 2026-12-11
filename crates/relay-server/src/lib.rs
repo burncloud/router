@@ -31,6 +31,7 @@ mod admin;
 pub use admin::{AdminCredential, AdminServices};
 pub mod billing;
 pub mod catalog;
+mod channel_metrics;
 pub mod chat;
 pub mod fetcher;
 pub mod identity;

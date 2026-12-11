@@ -5,7 +5,9 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use relay_server::migrate::{self, MigrateError, PriceReviewsMigrateError};
+use relay_server::migrate::{
+    self, ChannelMetricsMigrateError, MigrateError, PriceReviewsMigrateError,
+};
 use relay_server::ConfigError;
 use tokio::runtime::Builder;
 
@@ -36,7 +38,10 @@ fn run() -> Result<(), ErrKind> {
             .map_err(ErrKind::Migrate)?;
         migrate::migrate_price_reviews(db.url())
             .await
-            .map_err(ErrKind::PriceReviews)
+            .map_err(ErrKind::PriceReviews)?;
+        migrate::migrate_channel_metrics(db.url())
+            .await
+            .map_err(ErrKind::ChannelMetrics)
     })
 }
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +54,8 @@ enum ErrKind {
     Migrate(MigrateError),
     #[error("{0}")]
     PriceReviews(PriceReviewsMigrateError),
+    #[error("{0}")]
+    ChannelMetrics(ChannelMetricsMigrateError),
     #[error("{0}")]
     Io(io::Error),
 }
