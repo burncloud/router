@@ -54,3 +54,109 @@ pub(crate) async fn insert_sample(
         .fetch_one(pool)
         .await
 }
+
+const WINDOW_MILLIS: i64 = 3_600_000;
+
+const READ_AGGREGATE_SQL: &str = "
+SELECT
+    COUNT(*) FILTER (WHERE counted),
+    COUNT(*) FILTER (WHERE counted AND failed),
+    percentile_disc(0.5) WITHIN GROUP (ORDER BY ttft_millis)
+        FILTER (WHERE counted AND ttft_millis IS NOT NULL),
+    FLOOR(
+        (SUM(output_tokens) FILTER (
+            WHERE counted
+                AND output_tokens IS NOT NULL
+                AND output_millis IS NOT NULL
+                AND output_millis > 0
+        )) * 1000
+        / NULLIF(
+            SUM(output_millis) FILTER (
+                WHERE counted
+                    AND output_tokens IS NOT NULL
+                    AND output_millis IS NOT NULL
+                    AND output_millis > 0
+            ),
+            0
+        )
+    )::BIGINT
+FROM router_channel_metric_samples
+WHERE ($1::TEXT IS NULL OR channel = $1)
+    AND model = $2
+    AND recorded_at > $3
+    AND recorded_at <= $4
+";
+
+/// 单个渠道在滚动 1 小时窗口内的请求指标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelMetricSummary {
+    /// 窗口内计入统计的请求数。
+    pub requests: u64,
+    /// 窗口内计入统计且失败的请求数。
+    pub failures: u64,
+    /// 窗口内首 token 延迟的离散 p50，单位为毫秒。
+    pub ttft_p50_millis: Option<u64>,
+    /// 窗口内按总输出 token 数除以总输出耗时计算的吞吐率。
+    pub output_tokens_per_second: Option<u64>,
+}
+
+/// 同一模型全部渠道在滚动 1 小时窗口内的合并指标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelAverageSummary {
+    /// 同一模型全部渠道样本合并后的离散 p50，单位为毫秒。
+    pub ttft_p50_millis: Option<u64>,
+    /// 同一模型全部渠道样本合并后的输出吞吐率。
+    pub output_tokens_per_second: Option<u64>,
+}
+
+async fn read_aggregate(
+    pool: &PgPool,
+    channel: Option<&str>,
+    model: &str,
+    now: i64,
+) -> Result<(i64, i64, Option<i64>, Option<i64>), sqlx::Error> {
+    sqlx::query_as(READ_AGGREGATE_SQL)
+        .bind(channel)
+        .bind(model)
+        .bind(now.saturating_sub(WINDOW_MILLIS))
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+fn decode_nonnegative(value: i64) -> Result<u64, sqlx::Error> {
+    u64::try_from(value).map_err(|error| sqlx::Error::Decode(Box::new(error)))
+}
+
+pub(crate) async fn read_channel_metrics(
+    pool: &PgPool,
+    channel: &str,
+    model: &str,
+    now: i64,
+) -> Result<ChannelMetricSummary, sqlx::Error> {
+    let (requests, failures, ttft_p50_millis, output_tokens_per_second) =
+        read_aggregate(pool, Some(channel), model, now).await?;
+    Ok(ChannelMetricSummary {
+        requests: decode_nonnegative(requests)?,
+        failures: decode_nonnegative(failures)?,
+        ttft_p50_millis: ttft_p50_millis.map(decode_nonnegative).transpose()?,
+        output_tokens_per_second: output_tokens_per_second
+            .map(decode_nonnegative)
+            .transpose()?,
+    })
+}
+
+pub(crate) async fn read_model_averages(
+    pool: &PgPool,
+    model: &str,
+    now: i64,
+) -> Result<ModelAverageSummary, sqlx::Error> {
+    let (_, _, ttft_p50_millis, output_tokens_per_second) =
+        read_aggregate(pool, None, model, now).await?;
+    Ok(ModelAverageSummary {
+        ttft_p50_millis: ttft_p50_millis.map(decode_nonnegative).transpose()?,
+        output_tokens_per_second: output_tokens_per_second
+            .map(decode_nonnegative)
+            .transpose()?,
+    })
+}

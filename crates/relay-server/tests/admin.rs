@@ -44,8 +44,8 @@ use relay_server::billing::SystemClock;
 use relay_server::identity::{from_pool, KeyService};
 use relay_server::migrate::{
     insert_channel_metric_sample_pool, migrate_channel_metrics_pool, migrate_price_reviews,
-    migrate_price_reviews_pool, ChannelMetricSample, ChannelMetricSampleWriteError,
-    PriceReviewsMigrateError,
+    migrate_price_reviews_pool, read_channel_metrics_pool, read_model_averages_pool,
+    ChannelMetricSample, ChannelMetricSampleWriteError, PriceReviewsMigrateError,
 };
 use relay_server::{pricing, AdminCredential, AdminServices, Bound, Config, ServeError};
 use serde::Deserialize;
@@ -1523,6 +1523,175 @@ async fn channel_metric_samples_insert_one_row_per_request() -> TestResult {
             invalid,
             Err(ChannelMetricSampleWriteError::InvalidFlags)
         ));
+        Ok(())
+    }
+    .await;
+    let clean = guard.cleanup().await;
+    run?;
+    clean
+}
+
+fn metric_sample(
+    channel: &'static str,
+    model: &'static str,
+    recorded_at: i64,
+    flags: (bool, bool),
+    ttft_millis: Option<i64>,
+    output: (Option<i64>, Option<i64>),
+) -> ChannelMetricSample<'static> {
+    ChannelMetricSample {
+        channel,
+        model,
+        recorded_at,
+        counted: flags.0,
+        failed: flags.1,
+        ttft_millis,
+        output_tokens: output.0,
+        output_millis: output.1,
+    }
+}
+
+async fn insert_channel_a_metric_samples(pool: &PgPool, now: i64) -> TestResult {
+    let window_start = now - 3_600_000;
+    for sample in [
+        metric_sample(
+            "channel-a",
+            "model-a",
+            window_start,
+            (true, true),
+            Some(1),
+            (Some(100), Some(100)),
+        ),
+        metric_sample(
+            "channel-a",
+            "model-a",
+            window_start + 1,
+            (true, false),
+            Some(100),
+            (Some(40), Some(800)),
+        ),
+        metric_sample(
+            "channel-a",
+            "model-a",
+            now - 3_000_000,
+            (true, true),
+            Some(300),
+            (Some(10), Some(200)),
+        ),
+        metric_sample(
+            "channel-a",
+            "model-a",
+            now - 2_000_000,
+            (false, false),
+            Some(1),
+            (Some(1_000), Some(1)),
+        ),
+        metric_sample(
+            "channel-a",
+            "model-a",
+            now,
+            (true, false),
+            Some(500),
+            (Some(5), Some(100)),
+        ),
+        metric_sample(
+            "channel-a",
+            "model-a",
+            now + 1,
+            (true, true),
+            Some(1),
+            (Some(1_000), Some(1)),
+        ),
+    ] {
+        insert_channel_metric_sample_pool(pool, sample).await?;
+    }
+    Ok(())
+}
+
+async fn insert_other_metric_samples(pool: &PgPool, now: i64) -> TestResult {
+    for sample in [
+        metric_sample(
+            "channel-b",
+            "model-a",
+            now - 1_000_000,
+            (true, false),
+            Some(200),
+            (Some(30), Some(300)),
+        ),
+        metric_sample(
+            "channel-b",
+            "model-b",
+            now - 500_000,
+            (true, false),
+            Some(1),
+            (Some(1_000), Some(1)),
+        ),
+    ] {
+        insert_channel_metric_sample_pool(pool, sample).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn channel_metric_reads_aggregate_rolling_hour() -> TestResult {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let (guard, pool) = schema_pool(&url, "chmr").await?;
+    let run: TestResult = async {
+        migrate_channel_metrics_pool(&pool).await?;
+        let now = 1_700_003_600_000_i64;
+        insert_channel_a_metric_samples(&pool, now).await?;
+        insert_other_metric_samples(&pool, now).await?;
+
+        let channel = read_channel_metrics_pool(&pool, "channel-a", "model-a", now).await?;
+        assert_eq!(
+            (
+                channel.requests,
+                channel.failures,
+                channel.ttft_p50_millis,
+                channel.output_tokens_per_second,
+            ),
+            (3, 1, Some(300), Some(50)),
+        );
+
+        let averages = read_model_averages_pool(&pool, "model-a", now).await?;
+        assert_eq!(
+            (averages.ttft_p50_millis, averages.output_tokens_per_second,),
+            (Some(200), Some(60)),
+        );
+        Ok(())
+    }
+    .await;
+    let clean = guard.cleanup().await;
+    run?;
+    clean
+}
+
+#[tokio::test]
+async fn channel_metric_reads_return_empty_values_without_samples() -> TestResult {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let (guard, pool) = schema_pool(&url, "chre").await?;
+    let run: TestResult = async {
+        migrate_channel_metrics_pool(&pool).await?;
+        let now = 1_700_003_600_000_i64;
+        let channel = read_channel_metrics_pool(&pool, "channel-empty", "model-empty", now).await?;
+        assert_eq!(
+            (
+                channel.requests,
+                channel.failures,
+                channel.ttft_p50_millis,
+                channel.output_tokens_per_second,
+            ),
+            (0, 0, None, None),
+        );
+        let averages = read_model_averages_pool(&pool, "model-empty", now).await?;
+        assert_eq!(
+            (averages.ttft_p50_millis, averages.output_tokens_per_second,),
+            (None, None),
+        );
         Ok(())
     }
     .await;
