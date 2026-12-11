@@ -14,6 +14,9 @@ use crate::price_reviews;
 use crate::pricing::{self, PricingConnectError};
 use crate::{load_db_section, ConfigError, DatabaseConfig};
 
+/// 一条待写入的渠道指标请求样本。
+pub use crate::channel_metrics::ChannelMetricSample;
+
 /// 迁移执行失败，错误文本不含数据库连接串或口令。
 ///
 /// 四个变体依次对应 `billing`、`identity`、`supply`、`pricing` 阶段的连接或迁移失败。
@@ -142,4 +145,39 @@ pub async fn migrate_channel_metrics(url: &str) -> Result<(), ChannelMetricsMigr
     let res = migrate_channel_metrics_pool(&pool).await;
     pool.close().await;
     res
+}
+
+/// 渠道指标请求样本写入失败，错误文本不含数据库连接串或口令。
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum ChannelMetricSampleWriteError {
+    /// `counted` 为 `false` 且 `failed` 为 `true`。
+    #[error("channel metric sample flags are invalid")]
+    InvalidFlags,
+    /// 数据库插入样本失败。
+    #[error("channel metric sample insert failed")]
+    Insert(#[source] sqlx::Error),
+}
+
+/// 将一条请求样本追加到已连接的 pricing 数据库。
+///
+/// `recorded_at` 使用 Unix 毫秒。`failed` 为 `true` 表示连接失败、超时、5xx 或 429。
+/// 有效组合为成功 (true, false)、失败 (true, true) 和客户端 4xx (false, false)。
+///
+/// # Returns
+/// 成功时返回新样本的自增 id。
+///
+/// # Errors
+/// 如果 `counted` 为 `false` 且 `failed` 为 `true`，返回 [`ChannelMetricSampleWriteError::InvalidFlags`]。
+/// 数据库插入失败时返回 [`ChannelMetricSampleWriteError::Insert`]。
+pub async fn insert_channel_metric_sample_pool(
+    pool: &sqlx::PgPool,
+    sample: ChannelMetricSample<'_>,
+) -> Result<i64, ChannelMetricSampleWriteError> {
+    if !sample.counted && sample.failed {
+        return Err(ChannelMetricSampleWriteError::InvalidFlags);
+    }
+    channel_metrics::insert_sample(pool, sample)
+        .await
+        .map_err(ChannelMetricSampleWriteError::Insert)
 }
