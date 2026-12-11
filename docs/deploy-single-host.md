@@ -74,6 +74,8 @@ docker compose logs --tail=20 relay-pricing
 docker compose run --rm migrate
 ```
 
+宿主机监听端口说明：`.env.example` 含 `RELAY_PORT=8080`，`compose.yaml` 的 `relay-server` 将宿主机端口映射为 `127.0.0.1:${RELAY_PORT:-8080}:8080`（容器内仍是 `8080`）；未设置 `RELAY_PORT` 时宿主机端口为 `8080`，设置后使用该端口。本文从宿主机访问的示例使用 `http://127.0.0.1:8080`，如修改了 `RELAY_PORT`，这些宿主机地址里的端口也要改成同一个值；通过 Compose 网络在容器内调用 `relay-cli` 时，地址仍是 `http://relay-server:8080`，不受宿主机 `RELAY_PORT` 影响。
+
 ## 4. 使用现有 CLI 开户、充值、发 key
 
 单机镜像已内置 `/usr/local/bin/relay-cli`，可直接通过 `docker compose run` 在同一 Compose 网络内调用（默认不发布端口，不会与正在运行的 `relay-server` 冲突；宿主机 `docker/admin.token` 保持 `0600`，用 `docker compose run -e RELAY_ADMIN_TOKEN` 时明文不进入命令行参数，但会进入这一次 CLI 容器的环境，容器删除前能访问 Docker API 的人可用 `docker inspect` 看到；金额 `minor_units` 为 `10^-9` 纳单位，`1 USD = 1_000_000_000`）：
