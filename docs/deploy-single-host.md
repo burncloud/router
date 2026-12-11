@@ -66,6 +66,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 2. `migrate`：等待 `postgres` 健康后执行 `relay-migrate /etc/relay-server/config.toml`，按 `billing` → `identity` → `supply` → `pricing` 顺序完成迁移并退出 `0`。
 3. `relay-server` 与 `relay-pricing`：均等待 `migrate` 成功退出后启动。
 
+重启策略：`compose.yaml` 中 `postgres`、`relay-server` 和 `relay-pricing` 的 `restart` 为 `unless-stopped`（除非被手动停止，否则会重启）；`migrate` 的 `restart` 为 `"no"`，迁移进程退出后不会按重启策略再拉起。停止并移除容器见第 8 节。
+
 基础检查与重复迁移验证：
 
 ```bash
