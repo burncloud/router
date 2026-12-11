@@ -70,6 +70,8 @@ Compose 通过 `depends_on` 固定启动顺序：
 
 只读根文件系统与配置挂载：`compose.yaml` 中 `migrate`、`relay-server` 和 `relay-pricing` 均设置了 `read_only: true`，这三个容器的根文件系统是只读的；`postgres` 未设置 `read_only`。与容器根文件系统只读独立，这三个服务还从宿主机以只读方式（`:ro`）挂载配置：三者都将 `./docker/config.local.toml` 挂载到 `/etc/relay-server/config.toml`，`relay-server` 另外将 `./docker/admin.sha256` 以只读方式挂载到 `/etc/relay-server/admin.sha256`（宿主机挂载文件权限见第 2 节第 4 步）。
 
+健康检查：`migrate`、`relay-server` 和 `relay-pricing` 共用镜像 `relay-server:local`，`Dockerfile` 为该镜像定义了 `HEALTHCHECK`。`compose.yaml` 中 `migrate` 设置了 `healthcheck.disable: true`，因此不会沿用镜像自带的健康检查；`compose.yaml` 未对 `relay-server` 和 `relay-pricing` 关闭健康检查，`postgres` 则使用自己的 `pg_isready` 健康检查（见上文启动顺序）。
+
 基础检查与重复迁移验证：
 
 ```bash
