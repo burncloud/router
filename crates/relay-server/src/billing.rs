@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{cell::RefCell, collections::HashMap, future::Future, pin::pin, str::FromStr as _};
 
-use billing::errors::{BillingRejection, WalletError};
 use billing::errors::BillingRejection::{AlreadyReleased as Ar, AlreadySettled as As};
+use billing::errors::{BillingRejection, WalletError};
 use billing::model::{HoldId, KeyCap, PendingHold, PricingBasis};
 use billing::ports::Wallet;
 use billing_postgres::{
@@ -410,7 +410,8 @@ fn spawn_renew_loop(
         alive.store(false, Ordering::Release);
         let clean = cleanup_own_lease(&pool, key, &holder, &app);
         let _ = tokio::time::timeout(ttl, clean).await;
-        for p in std::mem::take(&mut *lock_m(&pools)) {
+        let to_close = std::mem::take(&mut *lock_m(&pools));
+        for p in to_close {
             let _ = tokio::time::timeout(op_limit, p.close()).await;
         }
         pool.close().await;
