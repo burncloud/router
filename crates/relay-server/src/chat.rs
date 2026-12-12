@@ -601,16 +601,10 @@ where
         }
     }
     let handled = scope_active_hold(async {
+        let handle = runtime::ports::Gateway::handle(gateway, key, idem, &body);
         match model {
-            Some(m) => {
-                CURRENT_MODEL
-                    .scope(
-                        m.0,
-                        runtime::ports::Gateway::handle(gateway, key, idem, &body),
-                    )
-                    .await
-            }
-            None => runtime::ports::Gateway::handle(gateway, key, idem, &body).await,
+            Some(m) => CURRENT_MODEL.scope(m.0, handle).await,
+            None => handle.await,
         }
     });
     match handled.await {

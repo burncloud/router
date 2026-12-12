@@ -197,8 +197,7 @@ const fn conn_err(e: sqlx::Error) -> BillingError {
     BillingError::Connect(e)
 }
 async fn exec_tx(tx: &mut PgTx<'_>, sql: &'static str) -> Result<(), BillingError> {
-    let q = sqlx::query(sql);
-    let _ = q.execute(&mut **tx).await.map_err(conn_err)?;
+    sqlx::query(sql).execute(&mut **tx).await.map_err(conn_err)?;
     Ok(())
 }
 async fn lock_schema_tx(pool: &sqlx::PgPool, key: i64) -> Result<PgTx<'_>, BillingError> {
@@ -241,13 +240,11 @@ async fn acquire_in_tx(
 }
 async fn cleanup_own_lease(pool: &sqlx::PgPool, key: i64, holder: &str, app: &str) {
     let _ = sqlx::query(FENCE_OWN_SQL).bind(app).fetch_all(pool).await;
-    let qc = sqlx::query("SELECT pg_stat_clear_snapshot()");
-    let _ = qc.execute(pool).await;
+    let _ = sqlx::query("SELECT pg_stat_clear_snapshot()").execute(pool).await;
     let qa = sqlx::query_scalar::<_, bool>(OWN_ALIVE_SQL).bind(app);
     if matches!(qa.fetch_one(pool).await, Ok(false)) {
         if let Ok(mut tx) = lock_schema_tx(pool, key).await {
-            let qr = sqlx::query(RELEASE_LEASE_SQL).bind(holder);
-            let _ = qr.execute(&mut *tx).await;
+            let _ = sqlx::query(RELEASE_LEASE_SQL).bind(holder).execute(&mut *tx).await;
             let _ = tx.commit().await;
         }
     }
@@ -309,8 +306,7 @@ impl InstanceLock {
         let pool = sqlx::PgPool::connect(url).await.map_err(conn_err)?;
         let q_sc = sqlx::query_scalar::<_, String>("SELECT current_schema()");
         let schema = q_sc.fetch_one(&pool).await.map_err(conn_err)?;
-        let ns = SystemTime::now().duration_since(UNIX_EPOCH);
-        let ns = ns.map_or(0, |d| d.as_nanos());
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let seq = HOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
         let holder = short_hex(&format!("{}-{ns}-{seq}", std::process::id()));
         let key = schema_lock_key(&schema);
@@ -327,8 +323,7 @@ impl InstanceLock {
         let meta = LeaseMeta(pool, String::from(url), holder, app, key);
         let st = (Arc::clone(&alive), Arc::clone(&wps));
         let task = spawn_renew_loop(meta.clone(), ttl, st, rx);
-        let sl = Arc::default();
-        let lock = Self(meta, alive, sl, wps, Some(tx), Some(task));
+        let lock = Self(meta, alive, Arc::default(), wps, Some(tx), Some(task));
         Ok(Some(lock))
     }
     /// 使用本租约绑定的数据库连接配置构造受围栏保护的 [`FencedWallet`]。
@@ -355,8 +350,7 @@ impl InstanceLock {
             .connect_with(opts)
             .await
             .map_err(conn_err)?;
-        let mig = PostgresWallet::<C>::migrate(&pool);
-        mig.await.map_err(BillingError::Migrate)?;
+        PostgresWallet::<C>::migrate(&pool).await.map_err(BillingError::Migrate)?;
         let mut tx = lock_schema_tx(lpool, ddl_lock_key(*key)).await?;
         let check = |held| lease_ok(held, self.1.load(Ordering::Acquire));
         let mut ok = check(check_holder(&mut tx, holder).await?);
@@ -467,8 +461,7 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
             };
             if let Some(st) = &ctx {
                 if let Some(amt) = st.resolved_amount {
-                    let res = wl.settle(&ph.account, &ph.request, &ph.hold, amt, &st.basis);
-                    let res = res.await;
+                    let res = wl.settle(&ph.account, &ph.request, &ph.hold, amt, &st.basis).await;
                     sc.apply_settle(ph, amt, od, res);
                     continue;
                 }
@@ -476,8 +469,7 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
             let z = |m: Money| m.minor_units == 0 && m.currency == Currency::Usd;
             match lookup.lookup(&ph, ctx.as_ref().map(|st| &st.basis)).await {
                 Ok(Some(ru)) if z(ru.amount) => {
-                    let res = wl.release_if_unreadable(&ph.account, &ph.request, &ph.hold);
-                    let res = res.await;
+                    let res = wl.release_if_unreadable(&ph.account, &ph.request, &ph.hold).await;
                     sc.apply_release(ph, None, res);
                 }
                 Ok(Some(ru)) => {
@@ -485,14 +477,12 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
                     let rec = wl.record_hold_settlement(ac, rq, hd, ru.amount, &ru.basis);
                     let rec = rec.await.map(|st| (st.resolved_amount, st.basis));
                     if let Some((ph, amt, bas)) = sc.apply_record(ph, ru.amount, od, rec) {
-                        let res = wl.settle(&ph.account, &ph.request, &ph.hold, amt, &bas);
-                        let res = res.await;
+                        let res = wl.settle(&ph.account, &ph.request, &ph.hold, amt, &bas).await;
                         sc.apply_settle(ph, amt, od, res);
                     }
                 }
                 Ok(None) if od => {
-                    let res = wl.release_if_unreadable(&ph.account, &ph.request, &ph.hold);
-                    let res = res.await;
+                    let res = wl.release_if_unreadable(&ph.account, &ph.request, &ph.hold).await;
                     sc.apply_release(ph, Some(now), res);
                 }
                 Ok(None) => sc.0.kept_pending += 1,
@@ -663,19 +653,10 @@ mod tests {
     use relay_gateway::{ChannelFailed, MeterFailed, Shortfall, UsageUnreadableRatio};
     use runtime::events::{SettlementCapped, UsageUnreadable};
 
-    use super::{
-        alive_ok, ddl_lock_key, is_overdue_24h, lease_ok, oneshot, renew_timings, schema_lock_key,
-        scope_active_hold, short_hex, take_pending_hold_guard, take_pools, AccountId, ActiveHolds,
-        ActiveWallet, Arc, AtomicBool, BillingRejection, Currency, Duration, Fault,
-        HoldExpiredReleased, HoldId, InstanceLock, KeyId, LeaseMeta, Money, Mutex, PendingHold,
-        PostgresError, Report, RequestId, Riu, ScanAcc, ScanReport, Stage, UnixMillis, Wallet,
-        WalletError, EXPIRE_AGE_MILLIS,
-    };
+    #[allow(clippy::wildcard_imports, reason = "unit tests exercise private module helpers")]
+    use super::*;
     fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
+        Money { currency: Currency::Usd, minor_units }
     }
     #[derive(Default)]
     struct Sink(Mutex<Vec<HoldExpiredReleased>>, Mutex<Vec<Fault>>);
