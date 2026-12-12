@@ -9,7 +9,7 @@ use std::{cell::RefCell, collections::HashMap, future::Future, pin::pin, str::Fr
 use billing::errors::BillingRejection::{AlreadyReleased as Ar, AlreadySettled as As};
 use billing::errors::{BillingRejection, WalletError};
 use billing::model::{HoldId, KeyCap, PendingHold, PricingBasis};
-use billing::ports::Wallet;
+use billing::ports::{Funding, Wallet};
 use billing_postgres::{
     HoldUsageLookup, NoExternalUsageLookup, PostgresError, PostgresWallet, ReleaseIfUnreadable,
     ScanAlert, ScanReport, EXPIRE_AGE_MILLIS, SETTLE_AGE_MILLIS,
@@ -183,7 +183,13 @@ const fn lease_ok(held: bool, local: bool) -> bool {
 }
 fn renew_shift(now: Instant, ttl: Duration) -> (Instant, Instant, Duration, Duration, Instant) {
     let (period, op) = (ttl / 3, (ttl / 5).min(Duration::from_secs(5)));
-    (now + ttl - op, now + period, period, op, now + op.min(ttl / 10))
+    (
+        now + ttl - op,
+        now + period,
+        period,
+        op,
+        now + op.min(ttl / 10),
+    )
 }
 fn alive_ok<T>(a: &AtomicBool, v: T) -> Result<T, sqlx::Error> {
     use sqlx::Error::PoolClosed;
