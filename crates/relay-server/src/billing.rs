@@ -215,27 +215,24 @@ async fn acquire_in_tx(
     ttl: Duration,
 ) -> Result<bool, BillingError> {
     let mut tx = lock_schema_tx(pool, key).await?;
-    let create_lease = exec_tx(&mut tx, CREATE_LEASE_SQL).await;
-    create_lease.map_err(BillingError::Connect)?;
+    exec_tx(&mut tx, CREATE_LEASE_SQL).await.map_err(BillingError::Connect)?;
     let qp = sqlx::query_scalar::<_, bool>(PEEK_LEASE_SQL);
     let lease_expired = qp.fetch_optional(&mut *tx).await;
     if lease_expired.map_err(BillingError::Connect)? == Some(false) {
         return Ok(false);
     }
     let qo = sqlx::query(FENCE_OLD_SQL).bind(prefix).bind(app);
-    let fenced_sessions = qo.fetch_all(&mut *tx).await;
-    let _ = fenced_sessions.map_err(BillingError::Connect)?;
-    let snapshot_result = exec_tx(&mut tx, "SELECT pg_stat_clear_snapshot()").await;
-    snapshot_result.map_err(BillingError::Connect)?;
+    qo.fetch_all(&mut *tx).await.map_err(BillingError::Connect)?;
+    exec_tx(&mut tx, "SELECT pg_stat_clear_snapshot()")
+        .await
+        .map_err(BillingError::Connect)?;
     let qa = sqlx::query_scalar::<_, bool>(OLD_ALIVE_SQL).bind(prefix);
-    let old_alive = qa.bind(app).fetch_one(&mut *tx);
-    if old_alive.await.map_err(BillingError::Connect)? {
+    if qa.bind(app).fetch_one(&mut *tx).await.map_err(BillingError::Connect)? {
         return Err(BillingError::Connect(sqlx::Error::PoolTimedOut));
     }
     let qw = sqlx::query_scalar::<_, String>(ACQUIRE_LEASE_SQL).bind(holder);
     let qw = qw.bind(app).bind(ttl.as_secs_f64());
-    let won_result = qw.fetch_optional(&mut *tx).await;
-    let won = won_result.map_err(BillingError::Connect)?;
+    let won = qw.fetch_optional(&mut *tx).await.map_err(BillingError::Connect)?;
     if won.as_deref() == Some(holder) {
         tx.commit().await.map_err(BillingError::Connect)?;
         return Ok(true);
@@ -244,9 +241,7 @@ async fn acquire_in_tx(
 }
 async fn cleanup_own_lease(pool: &sqlx::PgPool, key: i64, holder: &str, app: &str) {
     let _ = sqlx::query(FENCE_OWN_SQL).bind(app).fetch_all(pool).await;
-    let _ = sqlx::query("SELECT pg_stat_clear_snapshot()")
-        .execute(pool)
-        .await;
+    let _ = sqlx::query("SELECT pg_stat_clear_snapshot()").execute(pool).await;
     let qa = sqlx::query_scalar::<_, bool>(OWN_ALIVE_SQL).bind(app);
     if matches!(qa.fetch_one(pool).await, Ok(false)) {
         if let Ok(mut tx) = lock_schema_tx(pool, key).await {
@@ -259,8 +254,12 @@ async fn cleanup_own_lease(pool: &sqlx::PgPool, key: i64, holder: &str, app: &st
     }
 }
 /// 受单实例租约与数据库提交时延迟约束触发器保护的 Postgres 钱包句柄。
-#[derive(Clone)]
 pub struct FencedWallet<C = SystemClock>(Arc<PostgresWallet<C>>, Arc<tokio::sync::Mutex<()>>);
+impl<C> Clone for FencedWallet<C> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0), Arc::clone(&self.1))
+    }
+}
 impl<C> fmt::Debug for FencedWallet<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("FencedWallet(..)")
@@ -308,8 +307,7 @@ impl InstanceLock {
     /// 连接数据库、建表、围栏旧会话或写入租约失败时返回 [`BillingError::Connect`]。
     pub async fn try_acquire(url: &str, ttl: Duration) -> Result<Option<Self>, BillingError> {
         let ttl = ttl.max(Duration::from_millis(300));
-        let pool_result = sqlx::PgPool::connect(url).await;
-        let pool = pool_result.map_err(BillingError::Connect)?;
+        let pool = sqlx::PgPool::connect(url).await.map_err(BillingError::Connect)?;
         let q_sc = sqlx::query_scalar::<_, String>("SELECT current_schema()");
         let schema = q_sc.fetch_one(&pool).await.map_err(BillingError::Connect)?;
         let ns = SystemTime::now()
