@@ -181,8 +181,9 @@ fn short_hex(s: &str) -> String {
 const fn lease_ok(held: bool, local: bool) -> bool {
     held && local
 }
-fn renew_timings(ttl: Duration) -> (Duration, Duration) {
-    (ttl / 3, (ttl / 5).min(Duration::from_secs(5)))
+fn renew_shift(now: Instant, ttl: Duration) -> (Instant, Instant, Duration, Duration, Instant) {
+    let (period, op) = (ttl / 3, (ttl / 5).min(Duration::from_secs(5)));
+    (now + ttl - op, now + period, period, op, now + op.min(ttl / 10))
 }
 fn alive_ok<T>(a: &AtomicBool, v: T) -> Result<T, sqlx::Error> {
     use sqlx::Error::PoolClosed;
@@ -264,6 +265,7 @@ impl<C> fmt::Debug for FencedWallet<C> {
     }
 }
 impl<C> FencedWallet<C> {
+    /// 返回受单实例租约围栏保护的底层 [`PostgresWallet`]。
     #[must_use]
     pub fn wallet(&self) -> Arc<PostgresWallet<C>> {
         Arc::clone(&self.0)
@@ -391,9 +393,9 @@ fn spawn_renew_loop(
     mut stop: oneshot::Receiver<()>,
     acquired_at: tokio::time::Instant,
 ) -> JoinHandle<()> {
-    let (period, op_limit) = renew_timings(ttl);
     tokio::spawn(async move {
-        let (mut deadline, mut next) = (acquired_at + ttl, acquired_at + period);
+        let (_, mut next, _, op_limit, _) = renew_shift(acquired_at, ttl);
+        let mut deadline = acquired_at + ttl;
         loop {
             let result = tokio::select! {
                 biased;
@@ -414,13 +416,13 @@ fn spawn_renew_loop(
                 } => result,
             };
             let Some(renewed) = result.ok().flatten() else {
-                next = Instant::now() + op_limit.min(ttl / 10);
+                next = renew_shift(Instant::now(), ttl).4;
                 continue;
             };
             if !renewed {
                 break;
             }
-            (deadline, next) = (Instant::now() + ttl - op_limit, Instant::now() + period);
+            (deadline, next, _, _, _) = renew_shift(Instant::now(), ttl);
         }
         alive.store(false, Ordering::Release);
         let _ = tokio::time::timeout(ttl, cleanup_own_lease(&pool, key, &holder, &app)).await;
@@ -674,10 +676,7 @@ mod tests {
     use relay_gateway::{ChannelFailed, MeterFailed, Shortfall, UsageUnreadableRatio};
     use runtime::events::{SettlementCapped, UsageUnreadable};
 
-    #[allow(
-        clippy::wildcard_imports,
-        reason = "unit tests exercise private module helpers"
-    )]
+    #[allow(clippy::wildcard_imports, reason = "unit tests exercise private module helpers")]
     use super::*;
     fn usd(minor_units: u64) -> Money {
         Money {
@@ -716,9 +715,10 @@ mod tests {
         assert_eq!(format!("{lock:?}"), "InstanceLock(..)");
         drop(lock);
         assert!(alive_ok(&alive, 1).is_err() && rx.try_recv().is_ok());
-        let ms = Duration::from_millis;
-        assert_eq!(renew_timings(ms(600)), (ms(200), ms(120)));
-        assert_eq!(renew_timings(Duration::from_secs(60)).1.as_secs(), 5);
+        let (t0, ms) = (Instant::now(), Duration::from_millis);
+        let (d1, n0, p, op, r0) = renew_shift(t0, ms(600));
+        assert_eq!((p, op, d1, n0, r0), (ms(200), ms(120), t0 + ms(480), t0 + p, t0 + ms(60)));
+        assert_eq!(renew_shift(t0, Duration::from_secs(60)).3.as_secs(), 5);
         assert!(schema_lock_key("s1") != schema_lock_key("s2") && short_hex("a").len() == 16);
         assert_ne!(short_hex("a"), short_hex("b"));
         let (active, cur) = (ActiveHolds::default(), Currency::Usd);
