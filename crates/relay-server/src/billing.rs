@@ -206,34 +206,29 @@ async fn acquire_in_tx(
     key: i64,
     (holder, prefix, app): (&str, &str, &str),
     ttl: Duration,
-) -> Result<bool, BillingError> {
+) -> Result<Option<Instant>, BillingError> {
     let mut tx = lock_schema_tx(pool, key).await?;
-    let create_lease = exec_tx(&mut tx, CREATE_LEASE_SQL).await;
-    create_lease.map_err(BillingError::Connect)?;
+    exec_tx(&mut tx, CREATE_LEASE_SQL).await.map_err(BillingError::Connect)?;
     let qp = sqlx::query_scalar::<_, bool>(PEEK_LEASE_SQL);
-    let lease_expired = qp.fetch_optional(&mut *tx).await;
-    if lease_expired.map_err(BillingError::Connect)? == Some(false) {
-        return Ok(false);
+    if qp.fetch_optional(&mut *tx).await.map_err(BillingError::Connect)? == Some(false) {
+        return Ok(None);
     }
     let qo = sqlx::query(FENCE_OLD_SQL).bind(prefix).bind(app);
-    let fenced_sessions = qo.fetch_all(&mut *tx).await;
-    let _ = fenced_sessions.map_err(BillingError::Connect)?;
-    let snapshot_result = exec_tx(&mut tx, "SELECT pg_stat_clear_snapshot()").await;
-    snapshot_result.map_err(BillingError::Connect)?;
+    let _ = qo.fetch_all(&mut *tx).await.map_err(BillingError::Connect)?;
+    exec_tx(&mut tx, "SELECT pg_stat_clear_snapshot()").await.map_err(BillingError::Connect)?;
     let qa = sqlx::query_scalar::<_, bool>(OLD_ALIVE_SQL).bind(prefix);
-    let old_alive = qa.bind(app).fetch_one(&mut *tx);
-    if old_alive.await.map_err(BillingError::Connect)? {
+    if qa.bind(app).fetch_one(&mut *tx).await.map_err(BillingError::Connect)? {
         return Err(BillingError::Connect(sqlx::Error::PoolTimedOut));
     }
     let qw = sqlx::query_scalar::<_, String>(ACQUIRE_LEASE_SQL).bind(holder);
     let qw = qw.bind(app).bind(ttl.as_secs_f64());
-    let won_result = qw.fetch_optional(&mut *tx).await;
-    let won = won_result.map_err(BillingError::Connect)?;
+    let acquired_at = Instant::now();
+    let won = qw.fetch_optional(&mut *tx).await.map_err(BillingError::Connect)?;
     if won.as_deref() == Some(holder) {
         tx.commit().await.map_err(BillingError::Connect)?;
-        return Ok(true);
+        return Ok(Some(acquired_at));
     }
-    Ok(false)
+    Ok(None)
 }
 async fn cleanup_own_lease(pool: &sqlx::PgPool, key: i64, holder: &str, app: &str) {
     let _ = sqlx::query(FENCE_OWN_SQL).bind(app).fetch_all(pool).await;
@@ -317,12 +312,13 @@ impl InstanceLock {
         let key = schema_lock_key(&schema);
         let pfx = format!("bc-relay:{}:", short_hex(&schema));
         let app = format!("{pfx}{holder}");
-        let acquired_at = tokio::time::Instant::now();
-        let won = acquire_in_tx(&pool, key, (&holder, &pfx, &app), ttl).await;
-        if !matches!(won, Ok(true)) {
-            pool.close().await;
-            return won.map(|_| None);
-        }
+        let acquired_at = match acquire_in_tx(&pool, key, (&holder, &pfx, &app), ttl).await {
+            Ok(Some(at)) => at,
+            other => {
+                pool.close().await;
+                return other.map(|_| None);
+            }
+        };
         let alive = Arc::new(AtomicBool::new(true));
         let wps = Arc::new(Mutex::new(vec![]));
         let (tx, rx) = oneshot::channel();
@@ -394,6 +390,7 @@ fn spawn_renew_loop(
     acquired_at: tokio::time::Instant,
 ) -> JoinHandle<()> {
     let (period, op_limit) = renew_timings(ttl);
+    let retry = op_limit.min(ttl / 10);
     tokio::spawn(async move {
         let (mut deadline, mut next) = (acquired_at + ttl, acquired_at + period);
         loop {
@@ -416,10 +413,12 @@ fn spawn_renew_loop(
                 } => result,
             };
             let Some(renewed) = result.ok().flatten() else {
-                next = tokio::time::Instant::now() + op_limit;
+                next = Instant::now() + retry;
                 continue;
             };
-            if !renewed { break; }
+            if !renewed {
+                break;
+            }
             (deadline, next) = (Instant::now() + ttl - op_limit, Instant::now() + period);
         }
         alive.store(false, Ordering::Release);
