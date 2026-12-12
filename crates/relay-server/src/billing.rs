@@ -418,14 +418,13 @@ fn spawn_renew_loop(
                 next = Instant::now() + op_limit.min(ttl / 10);
                 continue;
             };
-            if !renewed {
-                break;
-            }
+            if !renewed { break; }
             (deadline, next) = (Instant::now() + ttl - op_limit, Instant::now() + period);
         }
         alive.store(false, Ordering::Release);
         let _ = tokio::time::timeout(ttl, cleanup_own_lease(&pool, key, &holder, &app)).await;
-        for p in std::mem::take(&mut *lock_m(&pools)) {
+        let closing = std::mem::take(&mut *lock_m(&pools));
+        for p in closing {
             let _ = tokio::time::timeout(op_limit, p.close()).await;
         }
         pool.close().await;
