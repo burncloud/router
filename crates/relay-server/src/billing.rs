@@ -400,7 +400,7 @@ fn spawn_renew_loop(
             let result = tokio::select! {
                 biased;
                 _ = &mut stop => break,
-                _ = tokio::time::sleep_until(deadline) => break,
+                () = tokio::time::sleep_until(deadline) => break,
                 result = async {
                     tokio::time::sleep_until(next).await;
                     tokio::time::timeout(op_limit, async {
@@ -411,7 +411,7 @@ fn spawn_renew_loop(
                             .fetch_optional(&mut *tx)
                             .await
                             .ok()?;
-                        tx.commit().await.ok().map(|_| held.is_some())
+                        tx.commit().await.ok().map(|()| held.is_some())
                     }).await
                 } => result,
             };
@@ -419,9 +419,7 @@ fn spawn_renew_loop(
                 next = tokio::time::Instant::now() + op_limit;
                 continue;
             };
-            if !renewed {
-                break;
-            }
+            if !renewed { break; }
             (deadline, next) = (Instant::now() + ttl - op_limit, Instant::now() + period);
         }
         alive.store(false, Ordering::Release);

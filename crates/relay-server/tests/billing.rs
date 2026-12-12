@@ -489,7 +489,10 @@ impl HoldUsageLookup for TestLookup {
             _ => return Ok(None),
         };
         let amount = usd(amount);
-        Ok(Some(ResolvedHoldUsage { amount, basis: self.0.clone() }))
+        Ok(Some(ResolvedHoldUsage {
+            amount,
+            basis: self.0.clone(),
+        }))
     }
 }
 #[tokio::test]
