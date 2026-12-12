@@ -475,7 +475,7 @@ struct TestLookup(PricingBasis, Option<(Arc<Notify>, Arc<Notify>)>);
 impl HoldUsageLookup for TestLookup {
     type Error = &'static str;
     async fn lookup(&self, p: &PendingHold, _: Option<&PricingBasis>) -> LookupResult {
-        let amount = match p.request.0.as_str() {
+        let amount = usd(match p.request.0.as_str() {
             "ext" => 40,
             "zero" => 0,
             "err" => return Err("upstream_down"),
@@ -487,12 +487,8 @@ impl HoldUsageLookup for TestLookup {
                 40
             }
             _ => return Ok(None),
-        };
-        let amount = usd(amount);
-        Ok(Some(ResolvedHoldUsage {
-            amount,
-            basis: self.0.clone(),
-        }))
+        });
+        Ok(Some(ResolvedHoldUsage { amount, basis: self.0.clone() }))
     }
 }
 #[tokio::test]
