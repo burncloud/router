@@ -563,7 +563,10 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
         let wl = lock.connect_wallet_with_clock(clk).await?.wallet();
         let (acc, key) = (AccountId("b".into()), KeyId("k".into()));
         let (req, credit) = (RequestId("e".into()), CreditId("c".into()));
-        let amt = Money { currency: Currency::Usd, minor_units: 50 };
+        let amt = Money {
+            currency: Currency::Usd,
+            minor_units: 50,
+        };
         wl.open_account(&acc, Currency::Usd).await.expect("open");
         wl.credit(&acc, &credit, amt).await.expect("credit");
         let _ = wl.hold(&acc, &req, &key, None, amt).await.expect("hold");
