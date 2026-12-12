@@ -609,9 +609,11 @@ async fn renewal_notifies_after_local_deadline_but_not_transient_failure() {
     let ttl = Duration::from_secs(6);
     let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock");
     let mut blocked = ok(pool.begin().await);
-    ok(sqlx::query("LOCK TABLE relay_instance_lease IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *blocked)
-        .await);
+    ok(
+        sqlx::query("LOCK TABLE relay_instance_lease IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocked)
+            .await,
+    );
     assert!(timeout(Duration::from_secs(4), lock.wait_lost())
         .await
         .is_err());
@@ -622,9 +624,11 @@ async fn renewal_notifies_after_local_deadline_but_not_transient_failure() {
         .await
         .is_err());
     let mut blocked = ok(pool.begin().await);
-    ok(sqlx::query("LOCK TABLE relay_instance_lease IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *blocked)
-        .await);
+    ok(
+        sqlx::query("LOCK TABLE relay_instance_lease IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocked)
+            .await,
+    );
     ok(timeout(ttl + Duration::from_secs(2), lock.wait_lost()).await);
     ok(blocked.rollback().await);
     assert!(lock.ensure_live().await.is_err());

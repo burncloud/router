@@ -1446,13 +1446,27 @@ impl LeaseProcessFixture {
     async fn create(label: &str) -> Option<Self> {
         use sqlx::AssertSqlSafe;
         let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
-            assert!(std::env::var_os("CI").is_none(), "DATABASE_URL is required in CI");
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "DATABASE_URL is required in CI"
+            );
             return None;
         };
         let pid = std::process::id();
         let billing = format!("lease_b_{label}_{pid}");
         let identity = format!("lease_i_{label}_{pid}");
-        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET statement_timeout = '5s'")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
         for schema in [&billing, &identity] {
             sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
                 .execute(&pool)
@@ -1569,9 +1583,8 @@ async fn lease_takeover_stops_http_and_exits_nonzero() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn transient_renewal_failure_keeps_service_and_local_deadline_stops_it() {
-    let Some(fixture) = LeaseProcessFixture::create("deadline").await else {
+async fn transient_renewal_failure_keeps_service() {
+    let Some(fixture) = LeaseProcessFixture::create("transient").await else {
         return;
     };
     let cfg = fixture.config(SocketAddr::from(([127, 0, 0, 1], 0)));
@@ -1590,12 +1603,37 @@ async fn transient_renewal_failure_keeps_service_and_local_deadline_stops_it() {
     .await
     .expect("lease did not recover before its deadline");
     assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
+    let pid = child.0.as_ref().unwrap().id().to_string();
+    let killed = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(killed.success(), "{killed:?}");
+    assert_eq!(wait_exit(&mut child).await.code(), Some(0));
+    fixture.cleanup().await;
+}
+
+#[cfg(unix)]
+async fn local_lease_deadline_stops_http_and_exits_nonzero() {
+    let Some(fixture) = LeaseProcessFixture::create("deadline").await else {
+        return;
+    };
+    let cfg = fixture.config(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let mut child = launch_lease_process(&cfg);
+    let addr = child.addr().await;
+    assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
     let blocked = fixture.block_renewal().await;
     let status = wait_lease_process_exit(&mut child, Duration::from_secs(40)).await;
     assert_eq!(status.code(), Some(1));
     assert!(TcpStream::connect(addr).await.is_err());
     blocked.rollback().await.unwrap();
     fixture.cleanup().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transient_renewal_failure_keeps_service_and_local_deadline_stops_it() {
+    tokio::join!(
+        transient_renewal_failure_keeps_service(),
+        local_lease_deadline_stops_http_and_exits_nonzero(),
+    );
 }
 
 #[cfg(unix)]

@@ -133,7 +133,9 @@ where
             .with_customer_types(ct)
             .with_active_holds(active.clone());
         lock.ensure_live().await.map_err(ie)?;
-        let bound = Bound::bind(config.listen()).await.map_err(MainError::Serve)?;
+        let bound = Bound::bind(config.listen())
+            .await
+            .map_err(MainError::Serve)?;
         Ok::<_, MainError>((bound, rt, RelayGateway::new(svc), admin_svc, fenced, active))
     };
     let (bound, routes, gateway, admin, fenced, active) = tokio::select! {

@@ -335,7 +335,15 @@ impl InstanceLock {
         let st = (Arc::clone(&alive), Arc::clone(&wps));
         let (lost_tx, lost_rx) = watch::channel(false);
         let task = spawn_renew_loop(meta.clone(), ttl, st, rx, lost_tx, Instant::now());
-        let lock = Self(meta, alive, Arc::default(), wps, Some(tx), Some(task), lost_rx);
+        let lock = Self(
+            meta,
+            alive,
+            Arc::default(),
+            wps,
+            Some(tx),
+            Some(task),
+            lost_rx,
+        );
         Ok(Some(lock))
     }
     /// 等待续约循环确认失锁或到达本地截止时间；通知先于数据库清理。
