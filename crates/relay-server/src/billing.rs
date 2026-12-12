@@ -135,8 +135,12 @@ pub async fn connect(database_url: &str) -> Result<PostgresWallet<SystemClock>, 
 pub async fn connect_with_pool(
     database_url: &str,
 ) -> Result<(PostgresWallet<SystemClock>, sqlx::PgPool), BillingError> {
-    let pool = sqlx::PgPool::connect(database_url).await?;
-    PostgresWallet::<SystemClock>::migrate(&pool).await?;
+    let pool = sqlx::PgPool::connect(database_url)
+        .await
+        .map_err(BillingError::Connect)?;
+    PostgresWallet::<SystemClock>::migrate(&pool)
+        .await
+        .map_err(BillingError::Migrate)?;
     Ok((PostgresWallet::new(pool.clone(), SystemClock), pool))
 }
 const CREATE_LEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_instance_lease (id SMALLINT PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, app_name TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL)";
@@ -342,16 +346,14 @@ impl InstanceLock {
         clock: C,
     ) -> Result<FencedWallet<C>, BillingError> {
         let LeaseMeta(lpool, url, holder, app, key) = &self.0;
-        let opts = sqlx::postgres::PgConnectOptions::from_str(url)
-            .map(|o| o.application_name(app))
-            ?;
+        let opts = sqlx::postgres::PgConnectOptions::from_str(url)?
+            .application_name(app);
         let (a1, a2) = (Arc::clone(&self.1), Arc::clone(&self.1));
         let pool = sqlx::postgres::PgPoolOptions::new()
             .before_acquire(move |_, _| Box::pin(std::future::ready(alive_ok(&a1, true))))
             .after_connect(move |_, _| Box::pin(std::future::ready(alive_ok(&a2, ()))))
             .connect_with(opts)
-            .await
-            ?;
+            .await?;
         PostgresWallet::<C>::migrate(&pool).await?;
         let mut tx = lock_schema_tx(lpool, key.wrapping_add(1)).await?;
         let check = |held| lease_ok(held, self.1.load(Ordering::Acquire));
