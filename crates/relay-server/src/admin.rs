@@ -25,18 +25,26 @@ use axum::Router;
 use kernel::model::{
     AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, RequestId, UnixMillis,
 };
+use kernel::ports::Clock;
 use relay_admin::{
     AccountWire, CreditRequest, CreditResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
     IssueKeyRequest, IssueKeyResponse, KeyIdWire, ListHoldsRequest, ListHoldsResponse, MoneyWire,
     OpenAccountRequest, OpenAccountResponse, QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse,
-    SettleHoldRequest, SettleHoldResponse, SuspendedWire, CREDIT, ISSUE_KEY, LIST_HOLDS,
-    OPEN_ACCOUNT, RELEASE_HOLD, SETTLE_HOLD,
+    SettleHoldRequest, SettleHoldResponse, SignedMoneyWire, SuspendedWire, CREDIT, ISSUE_KEY,
+    LIST_HOLDS, OPEN_ACCOUNT, RELEASE_HOLD, SETTLE_HOLD,
 };
+use relay_admin::{
+    BalanceRequest, BalanceResponse, EntryRefWire, LedgerAccountWire, LedgerDirection, LedgerLine,
+    LedgerQuery, LedgerResponse, BALANCE, LEDGER,
+};
+use relay_admin::{CatalogStatusWire, UpsertCatalogRequest, UpsertCatalogResponse, UPSERT_CATALOG};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use supply_postgres::{CatalogRecord, ListingStatus, PostgresCatalog};
 
+use crate::price_reviews::{self, PriceReviewEndpoints};
 use crate::ConfigError;
 
 const ALL_OPEN_HOLDS_CUTOFF: UnixMillis = UnixMillis(i64::MAX.cast_unsigned());
@@ -203,11 +211,14 @@ struct HoldEndpoints {
     ops: Arc<dyn HoldOps>,
     log: Arc<Mutex<Box<dyn Write + Send>>>,
 }
-/// 管理接口依赖的资金、密钥与可选挂起冻结服务。
+/// 管理接口依赖的资金、密钥、可选挂起冻结、可选余额/账本查询、可选目录写入与可选价格审核服务。
 pub struct AdminServices<F, K> {
     funding: Arc<F>,
     keys: Arc<K>,
     holds: Option<AssertUnwindSafe<HoldEndpoints>>,
+    pool: Option<AssertUnwindSafe<sqlx::PgPool>>,
+    catalog: Option<AssertUnwindSafe<Arc<PostgresCatalog>>>,
+    price_reviews: Option<AssertUnwindSafe<PriceReviewEndpoints>>,
 }
 impl<F, K> Clone for AdminServices<F, K> {
     fn clone(&self) -> Self {
@@ -215,6 +226,15 @@ impl<F, K> Clone for AdminServices<F, K> {
             funding: Arc::clone(&self.funding),
             keys: Arc::clone(&self.keys),
             holds: self.holds.as_ref().map(|h| AssertUnwindSafe(h.0.clone())),
+            pool: self.pool.as_ref().map(|p| AssertUnwindSafe(p.0.clone())),
+            catalog: self
+                .catalog
+                .as_ref()
+                .map(|c| AssertUnwindSafe(Arc::clone(&c.0))),
+            price_reviews: self
+                .price_reviews
+                .as_ref()
+                .map(|p| AssertUnwindSafe(p.0.clone())),
         }
     }
 }
@@ -231,6 +251,9 @@ impl<F, K> AdminServices<F, K> {
             funding,
             keys,
             holds: None,
+            pool: None,
+            catalog: None,
+            price_reviews: None,
         }
     }
     /// 装配挂起冻结管理接口使用的 `Wallet` 实现，操作日志默认写到标准错误。
@@ -254,6 +277,24 @@ impl<F, K> AdminServices<F, K> {
         }));
         self
     }
+    /// 装配余额与账本查询管理接口使用的 billing 数据库连接池，启用 `/admin/v1/balances` 与 `/admin/v1/ledger`。
+    #[must_use]
+    pub fn with_billing_queries(mut self, pool: sqlx::PgPool) -> Self {
+        self.pool = Some(AssertUnwindSafe(pool));
+        self
+    }
+    /// 装配模型目录管理写入接口使用的 `PostgresCatalog`，启用 `/admin/v1/catalog`。
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: PostgresCatalog) -> Self {
+        self.catalog = Some(AssertUnwindSafe(Arc::new(catalog)));
+        self
+    }
+    /// 装配待确认新价审核管理接口使用的 pricing 数据库连接池，启用 `/admin/v1/price-reviews`、`/admin/v1/price-reviews/confirm` 与 `/admin/v1/price-reviews/reject`。
+    #[must_use]
+    pub fn with_price_reviews(mut self, pool: sqlx::PgPool) -> Self {
+        self.price_reviews = Some(AssertUnwindSafe(PriceReviewEndpoints::new(pool)));
+        self
+    }
 }
 pub(crate) fn routes<F, K>(mut services: AdminServices<F, K>) -> Router
 where
@@ -261,22 +302,42 @@ where
     K: KeyLifecycle + Send + Sync + 'static,
 {
     let holds = services.holds.take().map(|inner| inner.0);
-    let router = Router::new()
+    let billing_pool = services.pool.take().map(|inner| inner.0);
+    let catalog = services.catalog.take().map(|inner| inner.0);
+    let price_reviews = services.price_reviews.take().map(|inner| inner.0);
+    let mut router = Router::new()
         .route(OPEN_ACCOUNT.path, post(open_account::<F, K>))
         .route(CREDIT.path, post(credit::<F, K>))
         .route(ISSUE_KEY.path, post(issue_key::<F, K>))
         .with_state(services);
     if let Some(holds) = holds {
-        router.merge(
+        router = router.merge(
             Router::new()
                 .route(LIST_HOLDS.path, post(list_holds))
                 .route(SETTLE_HOLD.path, post(settle_hold))
                 .route(RELEASE_HOLD.path, post(release_hold))
                 .with_state(holds),
-        )
-    } else {
-        router
+        );
     }
+    if let Some(pool) = billing_pool {
+        router = router.merge(
+            Router::new()
+                .route(BALANCE.path, post(query_balance))
+                .route(LEDGER.path, post(query_ledger))
+                .with_state(pool),
+        );
+    }
+    if let Some(cat) = catalog {
+        router = router.merge(
+            Router::new()
+                .route(UPSERT_CATALOG.path, post(upsert_catalog))
+                .with_state(cat),
+        );
+    }
+    if let Some(price_reviews) = price_reviews {
+        router = router.merge(price_reviews::routes(price_reviews));
+    }
+    router
 }
 async fn open_account<F, K>(State(services): State<AdminServices<F, K>>, body: Bytes) -> Response
 where
@@ -537,7 +598,165 @@ fn admin_settle_basis(hold: &HoldWire) -> PricingBasis {
         at: UnixMillis(hold.created_at),
     }
 }
-fn decode<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
+type S = String;
+type LedgerRow = (S, S, S, Option<S>, S, S, i64, i64);
+const fn db_currency(currency: CurrencyCode) -> &'static str {
+    match currency {
+        CurrencyCode::Usd => "usd",
+        CurrencyCode::Cny => "cny",
+    }
+}
+fn ledger_bounds(since: u64, until: u64) -> Option<(i64, i64)> {
+    let last = until.checked_sub(1).filter(|_| since < until)?;
+    let from = i64::try_from(since).ok()?;
+    Some((from, i64::try_from(last).unwrap_or(i64::MAX)))
+}
+fn map_ledger_row(acc: &str, r: LedgerRow) -> Result<LedgerLine, ErrorCode> {
+    let err = ErrorCode::Storage;
+    let reference = match r.1.as_str() {
+        "request" => EntryRefWire::Request(r.0),
+        "credit" => EntryRefWire::Credit(r.0),
+        _ => return Err(err),
+    };
+    let a = AccountWire(acc.to_owned());
+    let account = match r.2.as_str() {
+        "available" => LedgerAccountWire::Available(a),
+        "held" => LedgerAccountWire::Held(a),
+        _ => return Err(err),
+    };
+    let direction = match r.4.as_str() {
+        "debit" => LedgerDirection::Debit,
+        "credit" => LedgerDirection::Credit,
+        _ => return Err(err),
+    };
+    let currency = match r.5.as_str() {
+        "usd" => CurrencyCode::Usd,
+        "cny" => CurrencyCode::Cny,
+        _ => return Err(err),
+    };
+    let (Ok(minor_units), Ok(at)) = (u64::try_from(r.6), u64::try_from(r.7)) else {
+        return Err(err);
+    };
+    let amount = MoneyWire {
+        currency,
+        minor_units,
+    };
+    Ok(LedgerLine {
+        reference,
+        account,
+        key_id: r.3.map(KeyIdWire),
+        direction,
+        amount,
+        at,
+    })
+}
+async fn query_balance(State(pool): State<sqlx::PgPool>, body: Bytes) -> Response {
+    let Some(req) = decode::<BalanceRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let sql = "SELECT available FROM balances WHERE account = $1 AND currency = $2";
+    let row: Result<Option<i64>, _> = sqlx::query_scalar(sql)
+        .bind(&req.account.0)
+        .bind(db_currency(req.currency))
+        .fetch_optional(&pool)
+        .await;
+    match row {
+        Ok(Some(minor_units)) => {
+            let amount = SignedMoneyWire {
+                currency: req.currency,
+                minor_units,
+            };
+            json_response(StatusCode::OK, &BalanceResponse { amount })
+        }
+        Ok(None) => error_response(ErrorCode::NotOpened),
+        Err(_) => error_response(ErrorCode::Storage),
+    }
+}
+async fn query_ledger(State(pool): State<sqlx::PgPool>, body: Bytes) -> Response {
+    let Some(q) = decode::<LedgerQuery>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let exists_sql = "SELECT EXISTS (SELECT 1 FROM balances WHERE account = $1)";
+    let Ok(opened) = sqlx::query_scalar::<_, bool>(exists_sql)
+        .bind(&q.account.0)
+        .fetch_one(&pool)
+        .await
+    else {
+        return error_response(ErrorCode::Storage);
+    };
+    if !opened {
+        return error_response(ErrorCode::NotOpened);
+    }
+    let Some((from, to)) = ledger_bounds(q.since, q.until) else {
+        let empty = LedgerResponse { entries: vec![] };
+        return json_response(StatusCode::OK, &empty);
+    };
+    let sql = "SELECT reference, reference_kind, account_kind, entry_key, direction, \
+        currency, amount, at FROM entries \
+        WHERE account_id = $1 AND at >= $2 AND at <= $3 ORDER BY at ASC, id ASC";
+    let Ok(rows) = sqlx::query_as::<_, LedgerRow>(sql)
+        .bind(&q.account.0)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&pool)
+        .await
+    else {
+        return error_response(ErrorCode::Storage);
+    };
+    let res = rows
+        .into_iter()
+        .map(|r| map_ledger_row(&q.account.0, r))
+        .collect::<Result<Vec<_>, _>>();
+    match res {
+        Ok(entries) => json_response(StatusCode::OK, &LedgerResponse { entries }),
+        Err(code) => error_response(code),
+    }
+}
+fn build_catalog_record(req: &UpsertCatalogRequest, now: UnixMillis) -> Option<CatalogRecord> {
+    if req.model.is_empty()
+        || req.model.contains('\0')
+        || req.channel.is_empty()
+        || req.channel.contains('\0')
+        || req.max_output_tokens == 0
+        || i64::try_from(req.max_output_tokens).is_err()
+    {
+        return None;
+    }
+    let status = match req.status {
+        CatalogStatusWire::Listed => ListingStatus::Listed,
+        CatalogStatusWire::Delisted => ListingStatus::Delisted,
+    };
+    Some(CatalogRecord {
+        model: ModelId(req.model.clone()),
+        channel: ChannelId(req.channel.clone()),
+        status,
+        max_output_tokens: req.max_output_tokens,
+        updated_at: now,
+    })
+}
+async fn upsert_catalog(State(catalog): State<Arc<PostgresCatalog>>, body: Bytes) -> Response {
+    let Some(req) = decode::<UpsertCatalogRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let now = crate::billing::SystemClock.now();
+    let Some(record) = build_catalog_record(&req, now) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match catalog.upsert(&record).await {
+        Ok(()) => json_response(
+            StatusCode::OK,
+            &UpsertCatalogResponse {
+                model: req.model,
+                channel: req.channel,
+                status: req.status,
+                max_output_tokens: req.max_output_tokens,
+                updated_at: now.0,
+            },
+        ),
+        Err(_) => error_response(ErrorCode::Storage),
+    }
+}
+pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
     serde_json::from_slice(body).ok()
 }
 const fn map_currency(currency: CurrencyCode) -> Currency {
@@ -559,7 +778,7 @@ const fn map_funding_error<E>(error: &FundingError<E>) -> ErrorCode {
         FundingError::Storage(_) => ErrorCode::Storage,
     }
 }
-fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response {
+pub(crate) fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response {
     match serde_json::to_string(body) {
         Ok(payload) => (status, [(CONTENT_TYPE, "application/json")], payload).into_response(),
         Err(_) => (
@@ -570,7 +789,7 @@ fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response {
             .into_response(),
     }
 }
-fn error_response(code: ErrorCode) -> Response {
+pub(crate) fn error_response(code: ErrorCode) -> Response {
     let status = StatusCode::from_u16(code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     json_response(status, &ErrorBody { code })
 }
@@ -732,5 +951,112 @@ mod tests {
         assert!(!exceeds_held(usd(100), usd(100)));
         assert!(exceeds_held(usd(101), usd(100)));
         assert!(!exceeds_held(cny(101), usd(100)));
+    }
+
+    #[test]
+    fn admin_services_preserves_unwind_safe_auto_traits() {
+        use std::fmt::Debug;
+        use std::panic::{RefUnwindSafe, UnwindSafe};
+        use std::sync::Arc;
+
+        use super::AdminServices;
+
+        const fn assert_traits<
+            T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe + Clone + Debug,
+        >() {
+        }
+        assert_traits::<AdminServices<(), ()>>();
+        let svc = AdminServices::new(Arc::new(()), Arc::new(()));
+        assert_eq!(format!("{:?}", svc.clone()), "AdminServices(..)");
+    }
+
+    #[test]
+    fn billing_query_helpers_map_bounds_currency_and_rows() {
+        use super::{db_currency, ledger_bounds, map_ledger_row};
+        use relay_admin::{EntryRefWire as E, LedgerAccountWire as A, LedgerDirection as D};
+        use CurrencyCode::{Cny, Usd};
+
+        assert_eq!((db_currency(Usd), db_currency(Cny)), ("usd", "cny"));
+        assert_eq!((ledger_bounds(10, 10), ledger_bounds(11, 10)), (None, None));
+        assert_eq!(ledger_bounds(10, 11), Some((10, 10)));
+        assert_eq!(ledger_bounds(0, u64::MAX), Some((0, i64::MAX)));
+        assert_eq!(ledger_bounds(i64::MAX.cast_unsigned() + 1, u64::MAX), None);
+        let mk = |r: &str, rk: &str, ak: &str, k: Option<&str>, d: &str, c: &str, a, t| {
+            let s = str::to_owned;
+            (s(r), s(rk), s(ak), k.map(s), s(d), s(c), a, t)
+        };
+        let r1 = mk("r1", "request", "held", Some("k1"), "debit", "usd", 50, 99);
+        let r2 = mk("d1", "credit", "available", None, "credit", "cny", 7, 12);
+        let (Ok(q), Ok(c)) = (map_ledger_row("alice", r1), map_ledger_row("alice", r2)) else {
+            panic!("valid rows")
+        };
+        assert_eq!(q.reference, E::Request("r1".into()));
+        assert_eq!(q.account, A::Held(AccountWire("alice".into())));
+        assert_eq!(q.key_id, Some(KeyIdWire("k1".into())));
+        assert_eq!((q.direction, q.amount.currency), (D::Debit, Usd));
+        assert_eq!((q.amount.minor_units, q.at), (50, 99));
+        assert_eq!(c.reference, E::Credit("d1".into()));
+        assert_eq!(c.account, A::Available(AccountWire("alice".into())));
+        assert_eq!((c.key_id, c.direction), (None, D::Credit));
+        assert_eq!(
+            (c.amount.currency, c.amount.minor_units, c.at),
+            (Cny, 7, 12)
+        );
+        for bad in [
+            mk("r1", "bad", "held", None, "debit", "usd", 1, 1),
+            mk("r1", "request", "rev", None, "debit", "usd", 1, 1),
+            mk("r1", "request", "held", None, "bad", "usd", 1, 1),
+            mk("r1", "request", "held", None, "debit", "eur", 1, 1),
+            mk("r1", "request", "held", None, "debit", "usd", -1, 1),
+            mk("r1", "request", "held", None, "debit", "usd", 1, -1),
+        ] {
+            assert_eq!(map_ledger_row("alice", bad), Err(C::Storage));
+        }
+    }
+
+    #[test]
+    fn build_catalog_record_validates_fields_and_maps_status() {
+        use relay_admin::{CatalogStatusWire as S, UpsertCatalogRequest as R};
+        use supply_postgres::ListingStatus as L;
+
+        use super::build_catalog_record;
+
+        let req = |m: &str, c: &str, status, max_output_tokens| R {
+            model: m.into(),
+            channel: c.into(),
+            status,
+            max_output_tokens,
+        };
+        let max_ok = i64::MAX.cast_unsigned();
+        let Some(rec) =
+            build_catalog_record(&req("gpt-4o", "qiniu", S::Listed, max_ok), UnixMillis(99))
+        else {
+            panic!("listed");
+        };
+        assert_eq!(
+            (rec.model.0.as_str(), rec.channel.0.as_str()),
+            ("gpt-4o", "qiniu")
+        );
+        assert_eq!(
+            (rec.status, rec.max_output_tokens, rec.updated_at),
+            (L::Listed, max_ok, UnixMillis(99))
+        );
+        let Some(del) = build_catalog_record(&req("m", "c", S::Delisted, 1), UnixMillis(5)) else {
+            panic!("delisted");
+        };
+        assert_eq!(
+            (del.status, del.max_output_tokens, del.updated_at),
+            (L::Delisted, 1, UnixMillis(5))
+        );
+        for bad in [
+            req("", "c", S::Listed, 1),
+            req("m\0x", "c", S::Listed, 1),
+            req("m", "", S::Listed, 1),
+            req("m", "c\0x", S::Listed, 1),
+            req("m", "c", S::Listed, 0),
+            req("m", "c", S::Listed, max_ok + 1),
+        ] {
+            assert_eq!(build_catalog_record(&bad, UnixMillis(1)), None);
+        }
     }
 }

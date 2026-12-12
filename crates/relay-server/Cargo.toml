@@ -15,14 +15,17 @@ futures-util = { version = "=0.3.34", default-features = false }
 identity = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
 identity-postgres = { git = "https://github.com/burncloud/identity", rev = "eb883ce547323bf0d987c22b54d975bf69fdd85e", version = "=0.2.0" }
 kernel = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
-pricing-postgres = { git = "https://github.com/burncloud/pricing", rev = "64d7b2f7b7f06e1bfc51ee9643cf8eb1aa2ab376", version = "=0.2.0" }
+pricing-fetch = { git = "https://github.com/burncloud/pricing", rev = "e4b1163f7cd0885a57eb36b7feede5394b10b9dd", version = "=0.1.0" }
+pricing-guard = { git = "https://github.com/burncloud/pricing", rev = "e4b1163f7cd0885a57eb36b7feede5394b10b9dd", version = "=0.1.0" }
+pricing-openai = { git = "https://github.com/burncloud/pricing", rev = "e4b1163f7cd0885a57eb36b7feede5394b10b9dd", version = "=0.1.0" }
+pricing-postgres = { git = "https://github.com/burncloud/pricing", rev = "e4b1163f7cd0885a57eb36b7feede5394b10b9dd", version = "=0.3.0" }
 relay-admin = { path = "../relay-admin", version = "=0.7.0" }
 relay-gateway = { path = "../relay-gateway", version = "=0.7.0" }
 relay-http = { path = "../relay-http", version = "=0.7.0" }
 relay-openai = { path = "../relay-openai", version = "=0.7.0" }
 router = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
 runtime = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = { version = "=0.11.3", default-features = false }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }

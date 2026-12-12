@@ -1,0 +1,32 @@
+# 复制为 docker/config.local.toml 并填入真实值（已加入 .gitignore 与 .dockerignore，禁止提交）
+[server]
+listen = "0.0.0.0:8080"
+
+[admin]
+credential_sha256_file = "admin.sha256"
+
+[database]
+url = "postgres://relay:REPLACE_WITH_STRONG_POSTGRES_PASSWORD@postgres:5432/relay"
+identity_url = "postgres://relay:REPLACE_WITH_STRONG_POSTGRES_PASSWORD@postgres:5432/relay?options=-c%20search_path%3Didentity"
+
+[upstream]
+# relay-http 支持 https:// 与 http:// 上游（HTTPS 通过 rustls 使用系统 CA 证书校验）
+url = "http://127.0.0.1:9000/v1/chat/completions"
+key = "REPLACE_WITH_UPSTREAM_API_KEY"
+
+[[channels]]
+channel = "qiniu"
+url = "http://127.0.0.1:9000/v1/chat/completions"
+key = "REPLACE_WITH_CHANNEL_API_KEY"
+
+[[models]]
+id = "gpt-4o-mini"
+max_output_tokens = 16384
+# 以下三项单价仅保留配置兼容，运行时售价一律从 Postgres pricing 表读取
+input_minor = 1
+cached_minor = 0
+output_minor = 1
+
+[pricing]
+channel = "qiniu"
+interval_secs = 3600

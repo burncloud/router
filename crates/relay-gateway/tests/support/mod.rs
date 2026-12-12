@@ -751,6 +751,7 @@ pub struct LedgerWallet {
     pub release_rejection: Mutex<Option<BillingRejection>>,
     pub settle_calls: AtomicUsize,
     pub release_calls: AtomicUsize,
+    pub release_delay_ms: AtomicU64,
     pub caps: Mutex<Vec<Option<KeyCap>>>,
     pub clock: AtomicU64,
 }
@@ -1102,6 +1103,10 @@ impl Wallet for LedgerWallet {
         request: &RequestId,
         presented: &HoldId,
     ) -> impl Future<Output = Result<(), WalletError<StoreDown>>> + Send {
+        let delay = self.release_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
         self.release_calls.fetch_add(1, Ordering::SeqCst);
         let at = self.clock.load(Ordering::SeqCst);
         let result = (|| {
@@ -1271,6 +1276,8 @@ pub struct Stack {
     pub config: GatewayConfig,
     pub routes: Mutex<Option<Vec<CandidateRoute>>>,
     pub routes_err: Mutex<Option<String>>,
+    pub routes_missing: AtomicBool,
+    pub not_found_err: AtomicBool,
     pub customer: Mutex<Result<CustomerType, String>>,
     pub metrics: Mutex<HashMap<ChannelId, ChannelMetrics>>,
     pub averages: Mutex<ModelAverages>,
@@ -1343,6 +1350,25 @@ impl Services for Stack {
         };
         ready(result)
     }
+    fn resolve_routes(
+        &self,
+        model: &ModelId,
+    ) -> impl Future<Output = Result<Option<Vec<CandidateRoute>>, String>> + Send {
+        let result = if self.routes_missing.load(Ordering::SeqCst) {
+            Ok(None)
+        } else {
+            match lock(&self.routes_err).clone() {
+                Some(err) => Err(err),
+                None => Ok(Some(self.candidate_routes(model))),
+            }
+        };
+        ready(result)
+    }
+    fn model_not_found_error(&self) -> Option<Unsupported> {
+        self.not_found_err
+            .load(Ordering::SeqCst)
+            .then_some(Unsupported)
+    }
     fn customer_type(
         &self,
         _account: &AccountId,
@@ -1389,6 +1415,8 @@ pub fn stack_with(limit: Option<KeyLimit>, settings: GatewayConfig) -> RelayGate
         config: settings,
         routes: Mutex::new(None),
         routes_err: Mutex::new(None),
+        routes_missing: AtomicBool::new(false),
+        not_found_err: AtomicBool::new(false),
         customer: Mutex::new(Ok(CustomerType::Stable)),
         metrics: Mutex::new(HashMap::new()),
         averages: Mutex::new(EMPTY_AVERAGES),

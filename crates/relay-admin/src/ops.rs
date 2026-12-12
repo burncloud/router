@@ -82,6 +82,7 @@ pub mod model {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct KeyStateRequest {
+        /// 待吊销或禁用的 API key 标识。
         pub key_id: KeyIdWire,
     }
     impl KeyStateRequest {
@@ -95,6 +96,7 @@ pub mod model {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct KeyStateResponse {
+        /// 已变更状态的 API key 标识。
         pub key_id: KeyIdWire,
     }
     /// 查余额。查询参数对齐 `Wallet::balance`。HTTP 层对尚未开户返回 `ErrorCode::NotOpened`（404），读失败返回 `ErrorCode::Storage`（500），不把未开户或读失败当成 `0`。
@@ -103,7 +105,9 @@ pub mod model {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct BalanceRequest {
+        /// 待查询的账户标识。
         pub account: AccountWire,
+        /// 待查询的币种。
         pub currency: CurrencyCode,
     }
     impl BalanceRequest {
@@ -117,6 +121,7 @@ pub mod model {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct BalanceResponse {
+        /// 账户当前可用余额。
         pub amount: SignedMoneyWire,
     }
     impl BalanceResponse {
@@ -166,11 +171,16 @@ pub mod model {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct UsageRequest {
+        /// 待查询的 API key 标识。
         pub key_id: KeyIdWire,
+        /// 统计口径对应的币种。
         pub currency: CurrencyCode,
+        /// 统计起始时间（Unix 毫秒时间戳）。
         pub since: u64,
+        /// 可选的账户过滤标识。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub account: Option<AccountWire>,
+        /// 可选的统计截止时间（Unix 毫秒时间戳）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub until: Option<u64>,
     }
@@ -189,6 +199,7 @@ pub mod model {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct UsageResponse {
+        /// 统计区间内的用量合计金额。
         pub amount: MoneyWire,
     }
     impl From<Money> for UsageResponse {
@@ -202,11 +213,17 @@ pub mod model {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct HoldWire {
+        /// 冻结记录标识。
         pub hold_id: String,
+        /// 冻结所属账户标识。
         pub account: AccountWire,
+        /// 触发该冻结的请求标识。
         pub request_id: String,
+        /// 触发该冻结的 API key 标识。
         pub key_id: KeyIdWire,
+        /// 冻结金额。
         pub amount: MoneyWire,
+        /// 冻结创建时间（Unix 毫秒时间戳）。
         pub created_at: u64,
     }
     impl From<PendingHold> for HoldWire {
@@ -237,8 +254,16 @@ pub mod model {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case", deny_unknown_fields)]
     pub enum SuspendedWire {
+        /// 上游用量无法读取，等待人工核对后结算或释放。
         UsageUnreadable(HoldWire),
-        SettleUnfinished { hold: HoldWire, amount: MoneyWire },
+        /// 自动结算未完成，等待按目标金额重试结算。
+        SettleUnfinished {
+            /// 挂起的冻结记录。
+            hold: HoldWire,
+            /// 待结算的目标金额。
+            amount: MoneyWire,
+        },
+        /// 自动释放未完成，等待显式释放。
         ReleaseUnfinished(HoldWire),
     }
     impl SuspendedWire {
@@ -270,8 +295,11 @@ pub mod model {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum QuoteWire {
+        /// 缺少可用报价。
         Missing,
+        /// 报价金额为 0。
         Zero,
+        /// 有效的非零报价金额。
         Priced(MoneyWire),
     }
     impl From<QuoteWire> for ReconcileQuote {
@@ -295,13 +323,16 @@ pub mod model {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct ListHoldsResponse {
+        /// 当前挂起的冻结记录列表。
         pub holds: Vec<SuspendedWire>,
     }
     /// 显式结算。必须带名单里的 `HoldId` 和 `ReconcileQuote`。不规定超额补收或自动释放。
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct SettleHoldRequest {
+        /// 待结算的冻结记录。
         pub hold: HoldWire,
+        /// 本次显式结算采用的报价。
         pub quote: QuoteWire,
     }
     impl SettleHoldRequest {
@@ -315,13 +346,16 @@ pub mod model {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct SettleHoldResponse {
+        /// 已完成结算的冻结记录标识。
         pub hold_id: String,
+        /// 实际结算金额。
         pub amount: MoneyWire,
     }
     /// 显式释放，不扣费。必须带名单里的 `HoldId`。不因时间过去而释放。
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct ReleaseHoldRequest {
+        /// 待释放的冻结记录。
         pub hold: HoldWire,
     }
     impl ReleaseHoldRequest {
@@ -335,6 +369,7 @@ pub mod model {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct ReleaseHoldResponse {
+        /// 已完成释放的冻结记录标识。
         pub hold_id: String,
     }
 }

@@ -15,8 +15,10 @@ use sqlx::PgPool;
 /// 查询账户是否可发 key 时的失败。
 #[derive(Debug, thiserror::Error)]
 pub enum AccountCheckError {
+    /// 查询计费存储失败。
     #[error("billing storage failed while checking account: {0}")]
     Storage(#[source] PostgresError),
+    /// 计费层返回非预期的业务拒绝。
     #[error("unexpected billing rejection while checking account: {0:?}")]
     Rejected(BillingRejection),
 }
@@ -57,8 +59,10 @@ impl<C: Clock + Send + Sync> Accounts for WalletAccounts<C> {
 /// 密钥存储的装配失败。
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
+    /// 连接密钥数据库失败。
     #[error("failed to connect identity database: {0}")]
     Connect(#[source] sqlx::Error),
+    /// 执行密钥数据库迁移失败。
     #[error("failed to migrate identity database: {0}")]
     Migrate(#[source] StoreError),
 }

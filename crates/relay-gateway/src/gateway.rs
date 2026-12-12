@@ -29,12 +29,14 @@ use crate::task::{relay, Job, PricedCandidate};
 /// `Idempotency-Key` 的最大字节数。
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
 
+/// 网关运行期参数配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GatewayConfig {
     /// 后台任务和 `Reply::body` 之间最多缓存的块数。
     pub channel_capacity: NonZeroUsize,
     /// 结算或释放遇到存储失败时，连同第一次在内最多尝试的次数。用完后冻结留给对账。
     pub settle_attempts: NonZeroU32,
+    /// 结算或释放失败后的重试等待间隔。
     pub retry_delay: Duration,
     /// 已决次数和读不出用量的比例。默认是 `UnreadableThreshold::DEFAULT`。
     pub unreadable_threshold: UnreadableThreshold,
@@ -43,33 +45,56 @@ pub struct GatewayConfig {
 /// 供网关按顺序尝试的单条候选渠道路由。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CandidateRoute {
+    /// 候选上游渠道标识。
     pub channel: ChannelId,
+    /// 转发到该渠道时使用的上游模型名。
     pub upstream_model: ModelId,
 }
 
 /// 编排用到的全部端口。实现方把各个实现放进一个结构体里交给 [`RelayGateway`]。
 pub trait Services: Send + Sync + 'static {
+    /// API key 鉴权与限额查询端口类型。
     type Keys: ApiKeys<Error: Debug + Send> + Sync;
+    /// 速率限制端口类型。
     type Limiter: RateLimiter<Error: Debug + Send> + Sync;
+    /// 请求适配与用量计量端口类型。
     type Adapter: Adapter<Error: Send, Meter: 'static> + Sync;
+    /// 上游转发客户端端口类型。
     type Upstream: Upstream<Error: Debug + Send, Body: 'static> + Sync;
+    /// 价格快照来源端口类型。
     type Prices: PriceSource;
+    /// 钱包冻结、结算与释放端口类型。
     type Wallet: Wallet<Error: Debug + Send> + Sync;
+    /// 时钟端口类型。
     type Clock: Clock + Sync;
+    /// 后台异步任务派生端口类型。
     type Spawn: Spawn;
+    /// 请求标识生成端口类型。
     type Ids: RequestIds;
+    /// 异常与事件上报端口类型。
     type Report: Report;
 
+    /// 返回 API key 查询端口。
     fn keys(&self) -> &Self::Keys;
+    /// 返回速率限制端口。
     fn limiter(&self) -> &Self::Limiter;
+    /// 返回协议适配器端口。
     fn adapter(&self) -> &Self::Adapter;
+    /// 返回上游转发客户端端口。
     fn upstream(&self) -> &Self::Upstream;
+    /// 返回价格快照来源端口。
     fn prices(&self) -> &Self::Prices;
+    /// 返回钱包端口。
     fn wallet(&self) -> &Self::Wallet;
+    /// 返回时钟端口。
     fn clock(&self) -> &Self::Clock;
+    /// 返回后台任务派生端口。
     fn spawner(&self) -> &Self::Spawn;
+    /// 返回请求标识生成端口。
     fn ids(&self) -> &Self::Ids;
+    /// 返回事件与故障上报端口。
     fn report(&self) -> &Self::Report;
+    /// 返回网关运行期配置。
     fn config(&self) -> &GatewayConfig;
 
     /// 判断 `channel` 是否已在上游登记；未登记渠道按内部失败记 `Fault`，不调用 `Upstream::no_response`，也不发 `ChannelFailed`。
@@ -94,6 +119,22 @@ pub trait Services: Send + Sync + 'static {
         Self: Sized,
     {
         core::future::ready(Ok(self.candidate_routes(model)))
+    }
+
+    /// 异步查询官网模型已上架的候选渠道，区分模型不存在/已下架（`Ok(None)`）与存储失败（`Err`）；默认委托给 [`Self::list_routes`]。
+    fn resolve_routes(
+        &self,
+        model: &ModelId,
+    ) -> impl core::future::Future<Output = Result<Option<Vec<CandidateRoute>>, String>> + Send
+    where
+        Self: Sized,
+    {
+        async move { self.list_routes(model).await.map(Some) }
+    }
+
+    /// 目录确认官网模型不存在或无已上架渠道时返回的适配层错误；默认返回 `None`（退回 [`GatewayError::PricesUnavailable`]）。
+    fn model_not_found_error(&self) -> Option<<Self::Adapter as Adapter>::Error> {
+        None
     }
 
     /// 读取账户的客户类型；读取失败时返回 `Err`，默认退回 [`CustomerType::Stable`]。
@@ -133,6 +174,7 @@ type AdapterError<S> = <<S as Services>::Adapter as Adapter>::Error;
 type PricingError<S> = <<<S as Services>::Prices as PriceSource>::Prices as Pricing>::Error;
 type Failure<S> = GatewayError<AdapterError<S>, PricingError<S>>;
 
+/// 串联鉴权、取价、冻结、上游转发与结算释放的网关编排器。
 pub struct RelayGateway<S> {
     services: Arc<S>,
     watch: Arc<Watch>,
@@ -156,6 +198,7 @@ impl<S> core::fmt::Debug for RelayGateway<S> {
 }
 
 impl<S: Services> RelayGateway<S> {
+    /// 用已装配的端口集合构造网关实例。
     #[must_use]
     pub fn new(services: S) -> Self {
         let watch = Arc::new(Watch::new(services.config().unreadable_threshold));
@@ -165,6 +208,7 @@ impl<S: Services> RelayGateway<S> {
         }
     }
 
+    /// 返回底层装配的端口集合引用。
     #[must_use]
     pub fn services(&self) -> &S {
         &self.services
@@ -236,52 +280,60 @@ impl<S: Services> RelayGateway<S> {
         at: UnixMillis,
     ) -> Result<(Money, Vec<PricedCandidate<S>>), Failure<S>> {
         let services = &*self.services;
-        let routes = match services.list_routes(&limit.model).await {
-            Ok(routes) => routes,
-            Err(error) => {
-                self.fault(Stage::Prices, Some(principal), &error);
+        let m = &limit.model.0;
+        let skip = |st, r, ch: &str| {
+            let msg = format!("reason={r} channel={ch} model={m}");
+            self.fault(st, Some(principal), &msg);
+        };
+        let routes = match services.resolve_routes(&limit.model).await {
+            Ok(Some(routes)) => routes,
+            Ok(None) => {
+                return Err(services
+                    .model_not_found_error()
+                    .map_or(GatewayError::PricesUnavailable, GatewayError::Prepare));
+            }
+            Err(_) => {
+                self.fault(
+                    Stage::Prices,
+                    Some(principal),
+                    &format!("reason=list_routes_failed model={m}"),
+                );
                 return Err(GatewayError::PricesUnavailable);
             }
         };
         let mut entries = Vec::with_capacity(routes.len());
         let mut last_error: Option<Failure<S>> = None;
         for route in routes {
+            let ch = &route.channel.0;
             if !services.channel_registered(&route.channel) {
-                self.fault(
-                    Stage::Upstream,
-                    Some(principal),
-                    &format!("unregistered channel: {}", route.channel.0),
-                );
+                skip(Stage::Upstream, "unregistered_channel", ch);
                 last_error = Some(GatewayError::Upstream);
                 continue;
             }
-            let prices = match services
+            let Ok(prices) = services
                 .prices()
                 .snapshot(&route.channel, &limit.model, at)
                 .await
-            {
-                Ok(prices) => prices,
-                Err(error) => {
-                    self.fault(Stage::Prices, Some(principal), &error);
-                    last_error = Some(GatewayError::PricesUnavailable);
-                    continue;
-                }
+            else {
+                skip(Stage::Prices, "price_snapshot_failed", ch);
+                last_error = Some(GatewayError::PricesUnavailable);
+                continue;
             };
             let quoted = match prices.price(limit) {
                 Ok(quoted) => quoted,
                 Err(error) => {
-                    self.fault(Stage::Prices, Some(principal), &"pricing failed");
+                    skip(Stage::Prices, "pricing_failed", ch);
                     last_error = Some(GatewayError::Price(error));
                     continue;
                 }
             };
             if quoted.currency != Currency::Usd || !all_usd(prices.version()) {
-                self.fault(Stage::Prices, Some(principal), &"unsupported currency");
+                skip(Stage::Prices, "unsupported_currency", ch);
                 last_error = Some(GatewayError::UnsupportedCurrency);
                 continue;
             }
             if quoted.minor_units == 0 || has_zero_selling(prices.version()) {
-                self.fault(Stage::Prices, Some(principal), &"zero price");
+                skip(Stage::Prices, "zero_price", ch);
                 last_error = Some(GatewayError::ZeroPrice);
                 continue;
             }

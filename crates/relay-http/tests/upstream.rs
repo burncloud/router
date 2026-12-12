@@ -567,7 +567,13 @@ fn key_is_redacted_in_debug_output_and_traits_match_contract() {
     assert!(!debug.contains(secret));
 
     assert_eq!(
-        UpstreamUrl::parse("https://api.example.com/v1"),
+        UpstreamUrl::parse("https://api.example.com/v1")
+            .unwrap()
+            .as_str(),
+        "https://api.example.com/v1"
+    );
+    assert_eq!(
+        UpstreamUrl::parse("ftp://api.example.com/v1"),
         Err(ConfigError::UnsupportedScheme)
     );
 }
