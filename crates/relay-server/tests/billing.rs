@@ -487,12 +487,16 @@ impl HoldUsageLookup for TestLookup {
             }
             _ => return Ok(None),
         });
-        Ok(Some(ResolvedHoldUsage { amount, basis: self.0.clone() }))
+        Ok(Some(ResolvedHoldUsage {
+            amount,
+            basis: self.0.clone(),
+        }))
     }
 }
 #[tokio::test]
 async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     use relay_server::chat::NoLimitReport as Nr;
+    use BillingRejection::OverdraftLimitExceeded as Ode;
     let Some(url) = database_url() else { return };
     let (t0, hour, ttl) = (1_000_u64, 3_600_000_u64, Duration::from_millis(1_800));
     let (schema, pool) = schema_pool(&url).await;
@@ -528,7 +532,7 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     active.insert(acct.clone(), reqs[0].clone());
     active.insert(acct.clone(), reqs[1].clone());
     let od = wallet.settle(&acct, ro, &hs[3], big, &basis).await;
-    assert!(matches!(od, Err(WalletError::Rejected(BillingRejection::OverdraftLimitExceeded))));
+    assert!(matches!(od, Err(WalletError::Rejected(Ode))));
     let r2 = ok(scan_holds_once(&fenced, &active, UnixMillis(t0 + 2 * hour), &Nr).await);
     assert_eq!((r2.scanned, r2.settled, r2.released_expired), (7, 0, 0));
     assert_eq!(r2.kept_pending, 5);
