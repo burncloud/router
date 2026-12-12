@@ -488,7 +488,8 @@ impl HoldUsageLookup for TestLookup {
             }
             _ => return Ok(None),
         };
-        Ok(Some(ResolvedHoldUsage { amount: usd(amount), basis: self.0.clone() }))
+        let amount = usd(amount);
+        Ok(Some(ResolvedHoldUsage { amount, basis: self.0.clone() }))
     }
 }
 #[tokio::test]
@@ -508,9 +509,8 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     assert_eq!(format!("{:?}", fenced.clone()), "FencedWallet(..)");
     let (wallet, rogue) = (fenced.wallet(), PostgresWallet::new(pool.clone(), c0()));
     let mut blocked = ok(pool.begin().await);
-    ok(sqlx::query("LOCK TABLE relay_instance_lease IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *blocked)
-        .await);
+    let lease_table = sqlx::query("LOCK TABLE relay_instance_lease IN ACCESS EXCLUSIVE MODE");
+    ok(lease_table.execute(&mut *blocked).await);
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     ok(blocked.rollback().await);
     tokio::time::sleep(Duration::from_millis(600)).await;

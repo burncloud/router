@@ -19,7 +19,7 @@ use kernel::ports::Clock;
 use runtime::events::{Fault, HoldExpiredReleased, Stage};
 use runtime::ports::Report;
 use sha2::{Digest as _, Sha256};
-use tokio::{sync::oneshot, task::JoinHandle};
+use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
 
 fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -152,7 +152,7 @@ const FENCE_OLD_SQL: &str = "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat
 const OLD_ALIVE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND left(application_name, 26) = $1 AND application_name <> $2)";
 const FENCE_OWN_SQL: &str = "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1";
 const OWN_ALIVE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1)";
-const RENEW_LEASE_SQL: &str = "UPDATE relay_instance_lease SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp()";
+const RENEW_LEASE_SQL: &str = "UPDATE relay_instance_lease SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp() RETURNING holder";
 const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 AND holder = $1";
 const FENCE_DDL: [&str; 9] = [
     "CREATE OR REPLACE FUNCTION relay_enforce_instance_lease() RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$ BEGIN IF NOT EXISTS (SELECT 1 FROM relay_instance_lease WHERE id = 1 AND app_name = current_setting('application_name', true) AND expires_at > clock_timestamp() FOR SHARE) THEN RAISE EXCEPTION 'instance lease lost' USING ERRCODE = 'P0001'; END IF; RETURN NULL; END; $$",
@@ -317,6 +317,7 @@ impl InstanceLock {
         let key = schema_lock_key(&schema);
         let pfx = format!("bc-relay:{}:", short_hex(&schema));
         let app = format!("{pfx}{holder}");
+        let acquired_at = tokio::time::Instant::now();
         let won = acquire_in_tx(&pool, key, (&holder, &pfx, &app), ttl).await;
         if !matches!(won, Ok(true)) {
             pool.close().await;
@@ -327,7 +328,7 @@ impl InstanceLock {
         let (tx, rx) = oneshot::channel();
         let meta = LeaseMeta(pool, String::from(url), holder, app, key);
         let st = (Arc::clone(&alive), Arc::clone(&wps));
-        let task = spawn_renew_loop(meta.clone(), ttl, st, rx);
+        let task = spawn_renew_loop(meta.clone(), ttl, st, rx, acquired_at);
         let lock = Self(meta, alive, Arc::default(), wps, Some(tx), Some(task));
         Ok(Some(lock))
     }
@@ -390,33 +391,41 @@ fn spawn_renew_loop(
     ttl: Duration,
     (alive, pools): (Arc<AtomicBool>, Arc<Mutex<Vec<sqlx::PgPool>>>),
     mut stop: oneshot::Receiver<()>,
+    acquired_at: tokio::time::Instant,
 ) -> JoinHandle<()> {
     let (period, op_limit) = renew_timings(ttl);
     tokio::spawn(async move {
+        let (mut deadline, mut next) = (acquired_at + ttl, acquired_at + period);
         loop {
-            tokio::select! {
+            let result = tokio::select! {
                 biased;
                 _ = &mut stop => break,
-                () = tokio::time::sleep(period) => {}
-            }
-            let work = async {
-                let mut tx = lock_schema_tx(&pool, key).await?;
-                let q = sqlx::query(RENEW_LEASE_SQL).bind(&holder);
-                let done = q.bind(ttl.as_secs_f64()).execute(&mut *tx).await;
-                let rows = done.map_err(BillingError::Connect)?.rows_affected();
-                if !lease_ok(rows == 1, alive.load(Ordering::Acquire)) {
-                    return Ok::<bool, BillingError>(false);
-                }
-                tx.commit().await.map_err(BillingError::Connect)?;
-                Ok(true)
+                _ = tokio::time::sleep_until(deadline) => break,
+                result = async {
+                    tokio::time::sleep_until(next).await;
+                    tokio::time::timeout(op_limit, async {
+                        let mut tx = lock_schema_tx(&pool, key).await.ok()?;
+                        let held = sqlx::query_scalar::<_, String>(RENEW_LEASE_SQL)
+                            .bind(&holder)
+                            .bind(ttl.as_secs_f64())
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .ok()?;
+                        tx.commit().await.ok().map(|_| held.is_some())
+                    }).await
+                } => result,
             };
-            if !matches!(tokio::time::timeout(op_limit, work).await, Ok(Ok(true))) {
+            let Some(renewed) = result.ok().flatten() else {
+                next = tokio::time::Instant::now() + op_limit;
+                continue;
+            };
+            if !renewed {
                 break;
             }
+            (deadline, next) = (Instant::now() + ttl - op_limit, Instant::now() + period);
         }
         alive.store(false, Ordering::Release);
-        let clean = cleanup_own_lease(&pool, key, &holder, &app);
-        let _ = tokio::time::timeout(ttl, clean).await;
+        let _ = tokio::time::timeout(ttl, cleanup_own_lease(&pool, key, &holder, &app)).await;
         let to_close = std::mem::take(&mut *lock_m(&pools));
         for p in to_close {
             let _ = tokio::time::timeout(op_limit, p.close()).await;

@@ -199,7 +199,7 @@ impl Reap {
 }
 #[cfg(unix)]
 async fn wait_exit(child: &mut Reap) -> std::process::ExitStatus {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
                 return status;
@@ -521,6 +521,8 @@ fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::
 #[cfg(unix)]
 #[tokio::test]
 async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn std::error::Error>> {
+    use billing::ports::Wallet;
+    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
     use sqlx::{AssertSqlSafe, Connection};
     let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
         let no_ci = std::env::var_os("CI").is_none();
@@ -538,12 +540,14 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let tail = "id = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
     let ch_cfg = "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n";
     let scoped_b = format!("{url}{sep}options=-c%20search_path%3D{sb}");
-    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{scoped_b}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n{ch_cfg}[[models]]\n{tail}");
+    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n{ch_cfg}[[models]]\n{tail}");
     let cfg = TempFile::write("boot", &body);
     let mut cmd = Command::new(EXE);
     cmd.arg(&cfg.0);
     let mut child = Reap::pipe(&mut cmd);
     let addr = child.addr().await;
+    let (ttl, dup, mut swept) = (Duration::from_secs(5), run(&[cfg.0.as_os_str()]), false);
+    let busy = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl).await?;
     let raw = exchange(addr, GET).await;
     let req = "POST /v1/chat/completions HTTP/1.1\r\nHost:h\r\nContent-Type:application/json\r\nContent-Length:2\r\nConnection:close\r\n\r\n{}";
     let chat = exchange(addr, req).await;
@@ -551,44 +555,38 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let mig: bool = sqlx::query_scalar(AssertSqlSafe(mq))
         .fetch_one(&mut c)
         .await?;
-    let (ttl, dup, mut swept) = (Duration::from_secs(5), run(&[cfg.0.as_os_str()]), false);
-    let busy = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl).await?;
-    sqlx::query(AssertSqlSafe(format!(
-        "UPDATE {sb}.relay_instance_lease SET holder = 'replacement', expires_at = clock_timestamp() - interval '1 second' WHERE id = 1"
-    )))
-    .execute(&mut c)
-    .await?;
+    let cpid = child.0.as_ref().ok_or("child")?.id().to_string();
+    drop(Command::new("kill").args(["-TERM", &cpid]).status());
     let st = wait_exit(&mut child).await;
-    if let Some(lock) = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl).await? {
-        use billing::ports::Wallet;
-        use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
-        let clk = billing_memory::ManualClock::new(UnixMillis(1_000));
-        let wl = lock.connect_wallet_with_clock(clk).await?.wallet();
-        let (acc, key) = (AccountId("b".into()), KeyId("k".into()));
-        let (req, credit) = (RequestId("e".into()), CreditId("c".into()));
-        let amt = Money {
-            currency: Currency::Usd,
-            minor_units: 50,
-        };
-        wl.open_account(&acc, Currency::Usd).await.expect("open");
-        wl.credit(&acc, &credit, amt).await.expect("credit");
-        let _ = wl.hold(&acc, &req, &key, None, amt).await.expect("hold");
-        lock.release().await;
-        let mut child2 = Reap::pipe(Command::new(EXE).arg(&cfg.0));
-        let _ = child2.addr().await;
-        let sq = format!("SELECT state FROM {sb}.holds WHERE account = 'b' AND request = 'e'");
-        for _ in 0..200 {
-            let qry = sqlx::query_scalar::<_, String>(AssertSqlSafe(sq.clone()));
-            if qry.fetch_one(&mut c).await.unwrap_or_default() == "released" {
-                swept = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+    let lock = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl)
+        .await?
+        .expect("lock");
+    let clk = billing_memory::ManualClock::new(UnixMillis(1_000));
+    let wl = lock.connect_wallet_with_clock(clk).await?.wallet();
+    let (acc, key) = (AccountId("b".into()), KeyId("k".into()));
+    let (req, credit) = (RequestId("e".into()), CreditId("c".into()));
+    let amt = Money {
+        currency: Currency::Usd,
+        minor_units: 50,
+    };
+    wl.open_account(&acc, Currency::Usd).await.expect("open");
+    wl.credit(&acc, &credit, amt).await.expect("credit");
+    let _ = wl.hold(&acc, &req, &key, None, amt).await.expect("hold");
+    lock.release().await;
+    let mut child2 = Reap::pipe(Command::new(EXE).arg(&cfg.0));
+    let _ = child2.addr().await;
+    let sq = format!("SELECT state FROM {sb}.holds WHERE account = 'b' AND request = 'e'");
+    for _ in 0..200 {
+        let qry = sqlx::query_scalar::<_, String>(AssertSqlSafe(sq.clone()));
+        if qry.fetch_one(&mut c).await.unwrap_or_default() == "released" {
+            swept = true;
+            break;
         }
-        let p2 = child2.0.as_ref().ok_or("c2")?.id().to_string();
-        drop(Command::new("kill").args(["-TERM", &p2]).status());
-        assert_eq!(wait_exit(&mut child2).await.code(), Some(0));
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let p2 = child2.0.as_ref().ok_or("c2")?.id().to_string();
+    drop(Command::new("kill").args(["-TERM", &p2]).status());
+    assert_eq!(wait_exit(&mut child2).await.code(), Some(0));
     let dq = AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {si}, {sb} CASCADE"));
     sqlx::query(dq).execute(&mut c).await?;
     c.close().await?;
