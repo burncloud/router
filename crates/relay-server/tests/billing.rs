@@ -675,11 +675,58 @@ async fn pending_settlement_recovers_after_storage_failure() {
     wallet.retry(&NoLimitReport).await;
     assert_eq!(ok(raw.balance(&account, Currency::Usd).await).minor_units, 80);
     assert!(wallet.settle(&account, &request, &hold, usd(20), &basis).await.is_err());
-    let report = JsonReport::new(std::io::sink());
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let report = JsonReport::new(PendingReportWriter(Arc::clone(&output)));
     wallet.retry(&report).await;
     assert!(pending.is_empty());
+    for (label, released) in [("released", true), ("mismatch", false)] {
+        let req = RequestId(label.into());
+        let id = ok(wallet.hold(&account, &req, &key, None, usd(10)).await);
+        let bad = if released {
+            ok(raw.release(&account, &req, &id).await);
+            id.clone()
+        } else {
+            billing::model::HoldId("invalid".into())
+        };
+        let err = wallet.settle(&account, &req, &bad, usd(5), &basis).await;
+        assert!(matches!(
+            err,
+            Err(WalletError::Rejected(
+                BillingRejection::AlreadyReleased | BillingRejection::HoldMismatch
+            ))
+        ));
+        wallet.retry(&report).await;
+        assert!(pending.is_empty());
+        if !released {
+            ok(raw.release(&account, &req, &id).await);
+        }
+    }
+    let first = output.lock().unwrap().clone();
+    let logs = String::from_utf8(first.clone()).unwrap();
+    for rejection in ["AlreadySettled", "AlreadyReleased", "HoldMismatch"] {
+        assert!(logs.contains(rejection), "{logs}");
+    }
+    for line in logs.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["account"], account.0);
+        assert!(line.contains("pending_permanent"));
+    }
+    wallet.retry(&report).await;
+    assert_eq!(*output.lock().unwrap(), first);
     assert_eq!(ok(raw.balance(&account, Currency::Usd).await).minor_units, 80);
     lock.release().await;
     assert!(wallet.settle(&account, &request, &hold, usd(20), &basis).await.is_err());
     schema.cleanup().await;
+}
+
+struct PendingReportWriter(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for PendingReportWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

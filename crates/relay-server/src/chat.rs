@@ -1335,3 +1335,54 @@ mod tests {
         assert_eq!(super::bearer_key(&h), Some("sk-demo-1"));
     }
 }
+
+#[cfg(test)]
+mod tracked_task_tests {
+    use super::{ActiveTasks, Spawn};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn tracked_tasks_drain_and_close_admission() {
+        let tasks = ActiveTasks::default();
+        let completed = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&completed);
+        tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            done.store(true, Ordering::SeqCst);
+        });
+        tokio::time::timeout(Duration::from_secs(1), tasks.drain())
+            .await
+            .unwrap();
+        assert!(completed.load(Ordering::SeqCst));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _ = tx.send(());
+        });
+        assert!(rx.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tracked_tasks_abort_and_close_admission() {
+        let tasks = ActiveTasks::default();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tasks.spawn(async move {
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+            let _ = tx.send(());
+        });
+        ready.await.unwrap();
+        tasks.abort_all();
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .unwrap()
+            .is_err());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _ = tx.send(());
+        });
+        assert!(rx.await.is_err());
+    }
+}
