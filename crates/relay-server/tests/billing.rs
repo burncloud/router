@@ -26,15 +26,23 @@ use sqlx::{Connection, PgConnection, PgPool, Row};
 use tokio::{sync::Notify, time::timeout};
 
 fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|error| panic!("{error:?}"))
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{error:?}"),
+    }
 }
 
 fn database_url() -> Option<String> {
-    let url = std::env::var("DATABASE_URL").ok().filter(|url| !url.is_empty());
-    if url.is_none() && std::env::var_os("CI").is_some() {
-        panic!("DATABASE_URL is required in CI");
+    match std::env::var("DATABASE_URL") {
+        Ok(url) if !url.is_empty() => Some(url),
+        _ => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "DATABASE_URL is required in CI"
+            );
+            None
+        }
     }
-    url
 }
 
 #[derive(Clone)]
@@ -43,8 +51,12 @@ struct SchemaName(String);
 impl SchemaName {
     fn new(raw: String) -> Self {
         let bytes = raw.as_bytes();
-        let valid = bytes.first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-            && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        let valid = bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
         assert!(valid, "invalid schema identifier: {raw:?}");
         Self(raw)
     }
@@ -108,8 +120,11 @@ impl Drop for SchemaGuard {
 
 fn next_schema() -> SchemaName {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let (pid, id) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-    SchemaName::new(format!("b{pid}_{id:x}"))
+    SchemaName::new(format!(
+        "b{}_{:x}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 static FAIL_DROP_SCHEMA: Mutex<Option<String>> = Mutex::new(None);

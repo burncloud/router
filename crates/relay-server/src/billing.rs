@@ -114,10 +114,10 @@ impl Clock for SystemClock {
 pub enum BillingError {
     /// 连接计费数据库失败。
     #[error("failed to connect billing database: {0}")]
-    Connect(#[source] sqlx::Error),
+    Connect(#[from] sqlx::Error),
     /// 执行计费数据库迁移失败。
     #[error("failed to migrate billing database: {0}")]
-    Migrate(#[source] PostgresError),
+    Migrate(#[from] PostgresError),
 }
 /// 连接 `database_url`，执行 billing 的迁移，返回网关服务用的 Postgres 钱包。
 /// # Errors
@@ -135,12 +135,8 @@ pub async fn connect(database_url: &str) -> Result<PostgresWallet<SystemClock>, 
 pub async fn connect_with_pool(
     database_url: &str,
 ) -> Result<(PostgresWallet<SystemClock>, sqlx::PgPool), BillingError> {
-    let pool = sqlx::PgPool::connect(database_url)
-        .await
-        .map_err(BillingError::Connect)?;
-    PostgresWallet::<SystemClock>::migrate(&pool)
-        .await
-        .map_err(BillingError::Migrate)?;
+    let pool = sqlx::PgPool::connect(database_url).await?;
+    PostgresWallet::<SystemClock>::migrate(&pool).await?;
     Ok((PostgresWallet::new(pool.clone(), SystemClock), pool))
 }
 const CREATE_LEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_instance_lease (id SMALLINT PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, app_name TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL)";
@@ -199,14 +195,14 @@ async fn exec_tx(tx: &mut PgTx<'_>, sql: &'static str) -> Result<(), sqlx::Error
     sqlx::query(sql).execute(&mut **tx).await.map(|_| ())
 }
 async fn lock_schema_tx(pool: &sqlx::PgPool, key: i64) -> Result<PgTx<'_>, BillingError> {
-    let mut tx = pool.begin().await.map_err(BillingError::Connect)?;
+    let mut tx = pool.begin().await?;
     let q = sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(key);
-    let _ = q.execute(&mut *tx).await.map_err(BillingError::Connect)?;
+    let _ = q.execute(&mut *tx).await?;
     Ok(tx)
 }
 async fn check_holder(tx: &mut PgTx<'_>, holder: &str) -> Result<bool, BillingError> {
     let q = sqlx::query_scalar::<_, bool>(CHECK_LEASE_SQL).bind(holder);
-    q.fetch_one(&mut **tx).await.map_err(BillingError::Connect)
+    Ok(q.fetch_one(&mut **tx).await?)
 }
 async fn acquire_in_tx(
     pool: &sqlx::PgPool,
@@ -215,38 +211,24 @@ async fn acquire_in_tx(
     ttl: Duration,
 ) -> Result<bool, BillingError> {
     let mut tx = lock_schema_tx(pool, key).await?;
-    exec_tx(&mut tx, CREATE_LEASE_SQL)
-        .await
-        .map_err(BillingError::Connect)?;
+    exec_tx(&mut tx, CREATE_LEASE_SQL).await?;
     let qp = sqlx::query_scalar::<_, bool>(PEEK_LEASE_SQL);
-    let lease_expired = qp.fetch_optional(&mut *tx).await;
-    if lease_expired.map_err(BillingError::Connect)? == Some(false) {
+    let lease_expired = qp.fetch_optional(&mut *tx).await?;
+    if lease_expired == Some(false) {
         return Ok(false);
     }
     let qo = sqlx::query(FENCE_OLD_SQL).bind(prefix).bind(app);
-    qo.fetch_all(&mut *tx)
-        .await
-        .map_err(BillingError::Connect)?;
-    exec_tx(&mut tx, "SELECT pg_stat_clear_snapshot()")
-        .await
-        .map_err(BillingError::Connect)?;
+    qo.fetch_all(&mut *tx).await?;
+    exec_tx(&mut tx, "SELECT pg_stat_clear_snapshot()").await?;
     let qa = sqlx::query_scalar::<_, bool>(OLD_ALIVE_SQL).bind(prefix);
-    if qa
-        .bind(app)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(BillingError::Connect)?
-    {
+    if qa.bind(app).fetch_one(&mut *tx).await? {
         return Err(BillingError::Connect(sqlx::Error::PoolTimedOut));
     }
     let qw = sqlx::query_scalar::<_, String>(ACQUIRE_LEASE_SQL).bind(holder);
     let qw = qw.bind(app).bind(ttl.as_secs_f64());
-    let won = qw
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(BillingError::Connect)?;
+    let won = qw.fetch_optional(&mut *tx).await?;
     if won.as_deref() == Some(holder) {
-        tx.commit().await.map_err(BillingError::Connect)?;
+        tx.commit().await?;
         return Ok(true);
     }
     Ok(false)
@@ -321,11 +303,9 @@ impl InstanceLock {
     /// 连接数据库、建表、围栏旧会话或写入租约失败时返回 [`BillingError::Connect`]。
     pub async fn try_acquire(url: &str, ttl: Duration) -> Result<Option<Self>, BillingError> {
         let ttl = ttl.max(Duration::from_millis(300));
-        let pool = sqlx::PgPool::connect(url)
-            .await
-            .map_err(BillingError::Connect)?;
+        let pool = sqlx::PgPool::connect(url).await?;
         let q_sc = sqlx::query_scalar::<_, String>("SELECT current_schema()");
-        let schema = q_sc.fetch_one(&pool).await.map_err(BillingError::Connect)?;
+        let schema = q_sc.fetch_one(&pool).await?;
         let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -364,23 +344,21 @@ impl InstanceLock {
         let LeaseMeta(lpool, url, holder, app, key) = &self.0;
         let opts = sqlx::postgres::PgConnectOptions::from_str(url)
             .map(|o| o.application_name(app))
-            .map_err(BillingError::Connect)?;
+            ?;
         let (a1, a2) = (Arc::clone(&self.1), Arc::clone(&self.1));
         let pool = sqlx::postgres::PgPoolOptions::new()
             .before_acquire(move |_, _| Box::pin(std::future::ready(alive_ok(&a1, true))))
             .after_connect(move |_, _| Box::pin(std::future::ready(alive_ok(&a2, ()))))
             .connect_with(opts)
             .await
-            .map_err(BillingError::Connect)?;
-        PostgresWallet::<C>::migrate(&pool)
-            .await
-            .map_err(BillingError::Migrate)?;
+            ?;
+        PostgresWallet::<C>::migrate(&pool).await?;
         let mut tx = lock_schema_tx(lpool, key.wrapping_add(1)).await?;
         let check = |held| lease_ok(held, self.1.load(Ordering::Acquire));
         let mut ok = check(check_holder(&mut tx, holder).await?);
         if ok {
             for ddl in FENCE_DDL {
-                exec_tx(&mut tx, ddl).await.map_err(BillingError::Connect)?;
+                exec_tx(&mut tx, ddl).await?;
             }
             ok = check(check_holder(&mut tx, holder).await?);
         }
@@ -390,7 +368,7 @@ impl InstanceLock {
             pool.close().await;
             return Err(BillingError::Connect(sqlx::Error::PoolClosed));
         }
-        tx.commit().await.map_err(BillingError::Connect)?;
+        tx.commit().await?;
         let w = Arc::new(PostgresWallet::new(pool, clock));
         Ok(FencedWallet(w, Arc::clone(&self.2)))
     }
