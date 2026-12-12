@@ -6,6 +6,7 @@ use crate::error::MeterError;
 use crate::sse::EventSplitter;
 use crate::usage::{check_error, check_service_tier, token_usage};
 
+/// `OpenAI` 聊天补全响应的 token 用量计量器，支持流式 SSE 与完整 JSON 两种模式。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiMeter {
     mode: Mode,

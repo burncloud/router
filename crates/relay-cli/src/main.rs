@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
-//! 运营管理最小 CLI：直接调管理接口完成开户、充值、发 key 与列出/结算/释放挂起冻结。
+//! 运营管理最小 CLI：直接调管理接口完成开户、充值、发 key、查余额与账本、上架/下架目录、处理挂起冻结与审核待确认新价。
 //!
 //! 管理凭证只从 `--token-file` 或环境变量 `RELAY_ADMIN_TOKEN` 读取，不接受命令行参数，也不输出到标准输出或错误输出。
 
@@ -17,10 +17,13 @@ use std::time::Duration;
 use relay_admin::{
     AccountWire, CreditIdWire, CreditRequest, CreditResponse, CurrencyCode, ErrorBody, ErrorCode,
     HoldWire, IssueKeyRequest, IssueKeyResponse, ListHoldsRequest, ListHoldsResponse, MoneyWire,
-    OpenAccountRequest, OpenAccountResponse, QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse,
-    Route, SettleHoldRequest, SettleHoldResponse, CREDIT, ISSUE_KEY, LIST_HOLDS, OPEN_ACCOUNT,
-    RELEASE_HOLD, SETTLE_HOLD,
+    OpenAccountRequest, OpenAccountResponse, PriceReview, PriceReviewAction, PriceReviewList,
+    QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse, Route, SettleHoldRequest,
+    SettleHoldResponse, CONFIRM_PRICE_REVIEW, CREDIT, ISSUE_KEY, LIST_HOLDS, LIST_PRICE_REVIEWS,
+    OPEN_ACCOUNT, REJECT_PRICE_REVIEW, RELEASE_HOLD, SETTLE_HOLD,
 };
+use relay_admin::{BalanceRequest, BalanceResponse, LedgerQuery, LedgerResponse, BALANCE, LEDGER};
+use relay_admin::{CatalogStatusWire, UpsertCatalogRequest, UpsertCatalogResponse, UPSERT_CATALOG};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -30,8 +33,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const USAGE: &str = "usage: relay-cli [--url <http://host[:port]>] [--token-file <path>] \
     <open-account <account> <USD|CNY> | credit <account> <credit_id> <USD|CNY> <minor_units> \
-    | issue-key <account> | list-holds | settle-hold <hold_id> <USD|CNY> <minor_units> \
-    | release-hold <hold_id>>";
+    | issue-key <account> | balance <account> <USD|CNY> | ledger <account> [<since> <until>] \
+    | upsert-catalog <model> <channel> <listed|delisted> <max_output_tokens> \
+    | list-holds | settle-hold <hold_id> <USD|CNY> <minor_units> | release-hold <hold_id> \
+    | list-price-reviews | confirm-price-review <id> | reject-price-review <id>>";
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -148,6 +153,9 @@ enum Command {
     IssueKey {
         account: NonEmpty,
     },
+    Balance(NonEmpty, CurrencyCode),
+    Ledger(NonEmpty, u64, u64),
+    UpsertCatalog(NonEmpty, NonEmpty, CatalogStatusWire, u64),
     ListHolds,
     SettleHold {
         hold_id: HoldIdArg,
@@ -156,6 +164,13 @@ enum Command {
     },
     ReleaseHold {
         hold_id: HoldIdArg,
+    },
+    ListPriceReviews,
+    ConfirmPriceReview {
+        id: NonEmpty,
+    },
+    RejectPriceReview {
+        id: NonEmpty,
     },
 }
 struct Options {
@@ -203,6 +218,22 @@ fn parse_command(slices: &[&str]) -> Result<Command, CliError> {
         ["issue-key", account] => Ok(Command::IssueKey {
             account: NonEmpty::parse(account, "account")?,
         }),
+        ["balance", a, c] => Ok(Command::Balance(
+            NonEmpty::parse(a, "account")?,
+            parse_currency(c)?,
+        )),
+        ["ledger", a] => Ok(Command::Ledger(NonEmpty::parse(a, "account")?, 0, u64::MAX)),
+        ["ledger", a, s, u] => Ok(Command::Ledger(
+            NonEmpty::parse(a, "account")?,
+            parse_millis(s, "since")?,
+            parse_millis(u, "until")?,
+        )),
+        ["upsert-catalog", m, c, s, t] => Ok(Command::UpsertCatalog(
+            NonEmpty::parse(m, "model")?,
+            NonEmpty::parse(c, "channel")?,
+            parse_catalog_status(s)?,
+            parse_positive_i64(t, "max_output_tokens")?,
+        )),
         ["list-holds"] => Ok(Command::ListHolds),
         ["settle-hold", hold_id, currency, minor_units] => Ok(Command::SettleHold {
             hold_id: HoldIdArg::parse(hold_id)?,
@@ -211,6 +242,13 @@ fn parse_command(slices: &[&str]) -> Result<Command, CliError> {
         }),
         ["release-hold", hold_id] => Ok(Command::ReleaseHold {
             hold_id: HoldIdArg::parse(hold_id)?,
+        }),
+        ["list-price-reviews"] => Ok(Command::ListPriceReviews),
+        ["confirm-price-review", id] => Ok(Command::ConfirmPriceReview {
+            id: NonEmpty::parse(id, "id")?,
+        }),
+        ["reject-price-review", id] => Ok(Command::RejectPriceReview {
+            id: NonEmpty::parse(id, "id")?,
         }),
         _ => Err(CliError::Usage),
     }
@@ -227,6 +265,25 @@ fn parse_minor_units(raw: &str) -> Result<NonZeroU64, CliError> {
         return Err(CliError::InvalidArg("minor_units"));
     };
     NonZeroU64::new(units).ok_or(CliError::InvalidArg("minor_units"))
+}
+fn parse_millis(raw: &str, field: &'static str) -> Result<u64, CliError> {
+    raw.parse::<u64>().map_err(|_| CliError::InvalidArg(field))
+}
+fn parse_catalog_status(raw: &str) -> Result<CatalogStatusWire, CliError> {
+    match raw {
+        "listed" => Ok(CatalogStatusWire::Listed),
+        "delisted" => Ok(CatalogStatusWire::Delisted),
+        _ => Err(CliError::InvalidArg("status")),
+    }
+}
+fn parse_positive_i64(raw: &str, field: &'static str) -> Result<u64, CliError> {
+    let val = raw
+        .parse::<i64>()
+        .map_err(|_| CliError::InvalidArg(field))?;
+    if val <= 0 {
+        return Err(CliError::InvalidArg(field));
+    }
+    Ok(val.cast_unsigned())
 }
 fn load_url(flag: Option<String>) -> Result<BaseUrl, CliError> {
     let raw = match flag {
@@ -282,6 +339,30 @@ fn execute(base: &BaseUrl, token: &AdminToken, command: Command) -> Result<Strin
             };
             post_json::<_, IssueKeyResponse>(base, token, ISSUE_KEY, &req)
         }
+        Command::Balance(a, currency) => {
+            let r = BalanceRequest {
+                account: AccountWire(a.0),
+                currency,
+            };
+            post_json::<_, BalanceResponse>(base, token, BALANCE, &r)
+        }
+        Command::Ledger(a, since, until) => {
+            let r = LedgerQuery {
+                account: AccountWire(a.0),
+                since,
+                until,
+            };
+            post_json::<_, LedgerResponse>(base, token, LEDGER, &r)
+        }
+        Command::UpsertCatalog(m, c, status, max_output_tokens) => {
+            let r = UpsertCatalogRequest {
+                model: m.0,
+                channel: c.0,
+                status,
+                max_output_tokens,
+            };
+            post_json::<_, UpsertCatalogResponse>(base, token, UPSERT_CATALOG, &r)
+        }
         Command::ListHolds => {
             post_json::<_, ListHoldsResponse>(base, token, LIST_HOLDS, &ListHoldsRequest {})
         }
@@ -305,6 +386,21 @@ fn execute(base: &BaseUrl, token: &AdminToken, command: Command) -> Result<Strin
             let req = ReleaseHoldRequest { hold };
             post_json::<_, ReleaseHoldResponse>(base, token, RELEASE_HOLD, &req)
         }
+        Command::ListPriceReviews => {
+            post_json::<_, PriceReviewList>(base, token, LIST_PRICE_REVIEWS, &serde_json::json!({}))
+        }
+        Command::ConfirmPriceReview { id } => post_json::<_, PriceReview>(
+            base,
+            token,
+            CONFIRM_PRICE_REVIEW,
+            &PriceReviewAction { id: id.0 },
+        ),
+        Command::RejectPriceReview { id } => post_json::<_, PriceReview>(
+            base,
+            token,
+            REJECT_PRICE_REVIEW,
+            &PriceReviewAction { id: id.0 },
+        ),
     }
 }
 fn find_hold(
@@ -352,10 +448,10 @@ fn send_json<Req: Serialize, Resp: DeserializeOwned>(
     let mut limited = stream.take(MAX_RESPONSE_BYTES + 1);
     limited.read_to_end(&mut raw).map_err(CliError::Io)?;
     let Ok(read_len) = u64::try_from(raw.len()) else {
-        return Err(CliError::InvalidResponse);
+        return Err(CliError::ResponseTooLarge);
     };
     if read_len > MAX_RESPONSE_BYTES {
-        return Err(CliError::InvalidResponse);
+        return Err(CliError::ResponseTooLarge);
     }
     parse_response(&raw)
 }
@@ -446,6 +542,8 @@ enum CliError {
     Json(serde_json::Error),
     #[error("invalid HTTP response from server")]
     InvalidResponse,
+    #[error("server response exceeded 1 MiB limit; for `ledger`, narrow the range with <since_ms> <until_ms>")]
+    ResponseTooLarge,
     #[error("hold not found")]
     HoldNotFound,
     #[error("multiple open holds matched hold_id")]
@@ -469,6 +567,7 @@ impl CliError {
             | Self::Io(_)
             | Self::Json(_)
             | Self::InvalidResponse
+            | Self::ResponseTooLarge
             | Self::HoldNotFound
             | Self::AmbiguousHold
             | Self::Remote { .. }
@@ -490,13 +589,14 @@ mod tests {
 
     use relay_admin::{
         AccountWire, CurrencyCode, ErrorCode, HoldWire, KeyIdWire, ListHoldsResponse, MoneyWire,
-        OpenAccountRequest, OpenAccountResponse, OpenedOutcome, QuoteWire, ReleaseHoldRequest,
-        ReleaseHoldResponse, SettleHoldRequest, SettleHoldResponse, SuspendedWire, OPEN_ACCOUNT,
+        OpenAccountRequest, OpenAccountResponse, OpenedOutcome, PriceReview, PriceReviewAction,
+        PriceReviewList, QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse, ReviewState,
+        SettleHoldRequest, SettleHoldResponse, SuspendedWire, OPEN_ACCOUNT,
     };
 
     use super::{
         decode_chunked, execute, parse_authority, parse_command, parse_currency, parse_response,
-        post_json, AdminToken, BaseUrl, CliError, Command, HoldIdArg, NonEmpty,
+        post_json, AdminToken, BaseUrl, CliError, Command, HoldIdArg, NonEmpty, USAGE,
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -659,7 +759,13 @@ mod tests {
         over.resize(ONE_MIB + 1, b' ');
         assert_eq!(over.len(), ONE_MIB + 1);
         let err_res = serve_once_and_post(over)?;
-        assert!(matches!(err_res, Err(CliError::InvalidResponse)));
+        let Err(err) = err_res else {
+            return Err("expected ResponseTooLarge".into());
+        };
+        assert!(matches!(err, CliError::ResponseTooLarge));
+        let msg = err.to_string();
+        assert!(msg.contains("1 MiB") && msg.contains("<since_ms> <until_ms>"));
+        assert_eq!(err.exit_code(), ExitCode::FAILURE);
         Ok(())
     }
 
@@ -1013,6 +1119,308 @@ mod tests {
             );
             assert_eq!(calls.len(), want);
         }
+        Ok(())
+    }
+
+    fn confirm_pr_cmd(id: &str) -> Command {
+        Command::ConfirmPriceReview {
+            id: NonEmpty(id.to_owned()),
+        }
+    }
+
+    fn reject_pr_cmd(id: &str) -> Command {
+        Command::RejectPriceReview {
+            id: NonEmpty(id.to_owned()),
+        }
+    }
+
+    #[test]
+    fn parse_price_review_commands_handles_valid_missing_and_invalid_args() -> TestResult {
+        let (l, c, r) = (
+            "list-price-reviews",
+            "confirm-price-review",
+            "reject-price-review",
+        );
+        assert!(USAGE.contains(l) && USAGE.contains(c) && USAGE.contains(r));
+        assert_eq!(parse_command(&[l])?, Command::ListPriceReviews);
+        assert_eq!(parse_command(&[c, "p-1"])?, confirm_pr_cmd("p-1"));
+        assert_eq!(parse_command(&[r, "p-2"])?, reject_pr_cmd("p-2"));
+        let bad_usage: [&[&str]; 5] = [
+            &[l, "extra"],
+            &[c],
+            &[c, "p-1", "extra"],
+            &[r],
+            &[r, "p-2", "extra"],
+        ];
+        for bad in bad_usage {
+            assert!(
+                matches!(parse_command(bad), Err(CliError::Usage)),
+                "{bad:?}"
+            );
+        }
+        for bad in [[c, ""], [r, ""]] {
+            assert!(matches!(
+                parse_command(&bad),
+                Err(CliError::InvalidArg("id"))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn execute_price_review_commands_verify_paths_headers_and_request_bodies() -> TestResult {
+        let check = |req: &RawReq, path: &str| {
+            assert!(req.0.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
+            assert!(req.0.contains("\r\nAuthorization: Bearer tok-pr\r\n"));
+            assert!(req.0.contains("\r\nContent-Type: application/json\r\n"));
+        };
+        let ops = |resps, cmd| serve_seq("/ops", "tok-pr", resps, cmd);
+
+        let empty_json = serde_json::to_string(&PriceReviewList { items: vec![] })?;
+        let (out, calls) = ops(vec![http_json(200, &empty_json)], Command::ListPriceReviews)?;
+        assert_eq!((out?, calls.len()), (empty_json, 1));
+        assert_eq!(calls[0].1, b"{}");
+        check(&calls[0], "/ops/admin/v1/price-reviews");
+
+        let list_json = serde_json::to_string(&PriceReviewList {
+            items: vec![PriceReview {
+                id: "p-1".to_owned(),
+                state: ReviewState::Pending,
+            }],
+        })?;
+        let (out, calls) = ops(vec![http_json(200, &list_json)], Command::ListPriceReviews)?;
+        assert_eq!((out?, calls.len()), (list_json, 1));
+        assert_eq!(calls[0].1, b"{}");
+        check(&calls[0], "/ops/admin/v1/price-reviews");
+
+        let conf_json = serde_json::to_string(&PriceReview {
+            id: "p-1".to_owned(),
+            state: ReviewState::Confirmed,
+        })?;
+        let (out, calls) = ops(vec![http_json(200, &conf_json)], confirm_pr_cmd("p-1"))?;
+        assert_eq!((out?, calls.len()), (conf_json, 1));
+        check(&calls[0], "/ops/admin/v1/price-reviews/confirm");
+        let sent_c: PriceReviewAction = serde_json::from_slice(&calls[0].1)?;
+        assert_eq!(sent_c, PriceReviewAction { id: "p-1".into() });
+
+        let rej_json = serde_json::to_string(&PriceReview {
+            id: "p-2".to_owned(),
+            state: ReviewState::Rejected,
+        })?;
+        let (out, calls) = ops(vec![http_json(200, &rej_json)], reject_pr_cmd("p-2"))?;
+        assert_eq!((out?, calls.len()), (rej_json, 1));
+        check(&calls[0], "/ops/admin/v1/price-reviews/reject");
+        let sent_r: PriceReviewAction = serde_json::from_slice(&calls[0].1)?;
+        assert_eq!(sent_r, PriceReviewAction { id: "p-2".into() });
+        Ok(())
+    }
+
+    #[test]
+    fn execute_price_review_commands_handle_bare_404_and_server_errors() -> TestResult {
+        use relay_admin::ErrorBody;
+        let run = |resp, cmd| serve_seq("", "tok", vec![resp], cmd);
+        let bare_404 = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+        for cmd in [confirm_pr_cmd("missing"), reject_pr_cmd("missing")] {
+            let (out, calls) = run(bare_404.clone(), cmd)?;
+            assert_eq!(calls.len(), 1);
+            let Err(err) = out else {
+                return Err("expected 404 error".into());
+            };
+            assert!(matches!(err, CliError::Status(404)));
+            assert_eq!(err.exit_code(), ExitCode::FAILURE);
+            assert_eq!(err.to_string(), "server returned HTTP 404");
+        }
+        let cases = [
+            (Command::ListPriceReviews, ErrorCode::Unauthorized),
+            (Command::ListPriceReviews, ErrorCode::Storage),
+            (confirm_pr_cmd("p-1"), ErrorCode::WrongAction),
+            (confirm_pr_cmd("p-1"), ErrorCode::Unauthorized),
+            (confirm_pr_cmd("p-1"), ErrorCode::Storage),
+            (confirm_pr_cmd("p-1"), ErrorCode::MissingPrice),
+            (confirm_pr_cmd("p-1"), ErrorCode::ZeroPrice),
+            (reject_pr_cmd("p-2"), ErrorCode::WrongAction),
+            (reject_pr_cmd("p-2"), ErrorCode::Unauthorized),
+            (reject_pr_cmd("p-2"), ErrorCode::Storage),
+        ];
+        for (cmd, expected) in cases {
+            let body = serde_json::to_string(&ErrorBody { code: expected })?;
+            let (out, calls) = run(http_json(expected.status(), &body), cmd)?;
+            assert_eq!(calls.len(), 1);
+            let Err(err) = out else {
+                return Err("expected remote error".into());
+            };
+            assert!(
+                matches!(err, CliError::Remote { status, code } if status == expected.status() && code == expected)
+            );
+            assert_eq!(err.exit_code(), ExitCode::FAILURE);
+        }
+        for cmd in [
+            Command::ListPriceReviews,
+            confirm_pr_cmd("p-1"),
+            reject_pr_cmd("p-2"),
+        ] {
+            let bad = http_json(200, r#"{"unexpected":1}"#);
+            assert!(matches!(run(bad, cmd)?.0, Err(CliError::InvalidResponse)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_balance_and_ledger_commands() -> TestResult {
+        let p = parse_command;
+        let (a, u) = (|| NonEmpty("alice".into()), CurrencyCode::Usd);
+        assert!(USAGE.contains("balance") && USAGE.contains("ledger"));
+        assert_eq!(p(&["balance", "alice", "USD"])?, Command::Balance(a(), u));
+        assert_eq!(p(&["ledger", "alice"])?, Command::Ledger(a(), 0, u64::MAX));
+        let win = p(&["ledger", "alice", "10", "20"])?;
+        assert_eq!(win, Command::Ledger(a(), 10, 20));
+        for bad in [
+            &["balance"][..],
+            &["balance", "a"],
+            &["balance", "a", "USD", "x"],
+            &["ledger"],
+            &["ledger", "a", "10"],
+            &["ledger", "a", "10", "20", "30"],
+        ] {
+            assert!(matches!(p(bad), Err(CliError::Usage)));
+        }
+        for (args, field) in [
+            (&["balance", "", "USD"][..], "account"),
+            (&["balance", "a", "EUR"], "currency"),
+            (&["ledger", ""], "account"),
+            (&["ledger", "a", "x", "20"], "since"),
+            (&["ledger", "a", "10", "-1"], "until"),
+        ] {
+            assert!(matches!(p(args), Err(CliError::InvalidArg(f)) if f == field));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn execute_balance_and_ledger_commands_verify_wire_and_errors() -> TestResult {
+        use relay_admin::{BalanceRequest, ErrorBody, LedgerQuery};
+        let u = CurrencyCode::Usd;
+        let ops = |resp, cmd| serve_seq("/ops", "tok-q", vec![resp], cmd);
+        let bal = || Command::Balance(NonEmpty("alice".into()), u);
+        let led = |s, e| Command::Ledger(NonEmpty("alice".into()), s, e);
+        let bj = r#"{"amount":{"currency":"USD","minor_units":900}}"#;
+        let (out, c) = ops(http_json(200, bj), bal())?;
+        let head = &c[0].0;
+        assert_eq!((out?, c.len()), (bj.into(), 1));
+        assert!(head.starts_with("POST /ops/admin/v1/balances HTTP/1.1\r\n"));
+        assert!(head.contains("\r\nAuthorization: Bearer tok-q\r\n"));
+        let sb: BalanceRequest = serde_json::from_slice(&c[0].1)?;
+        assert_eq!((sb.account.0.as_str(), sb.currency), ("alice", u));
+        let lj = r#"{"entries":[{"reference":{"credit":"d1"},"account":{"available":"alice"},"key_id":null,"direction":"credit","amount":{"currency":"USD","minor_units":1000},"at":15}]}"#;
+        let (out, c) = ops(http_json(200, lj), led(10, 20))?;
+        assert_eq!((out?, c.len()), (lj.into(), 1));
+        assert!(c[0].0.starts_with("POST /ops/admin/v1/ledger HTTP/1.1\r\n"));
+        let sl: LedgerQuery = serde_json::from_slice(&c[0].1)?;
+        assert_eq!(
+            (sl.account.0.as_str(), sl.since, sl.until),
+            ("alice", 10, 20)
+        );
+        let (out, c) = ops(http_json(200, r#"{"entries":[]}"#), led(0, u64::MAX))?;
+        assert_eq!((out?, c.len()), (r#"{"entries":[]}"#.into(), 1));
+        let sa: LedgerQuery = serde_json::from_slice(&c[0].1)?;
+        assert_eq!((sa.since, sa.until), (0, u64::MAX));
+        for (cmd, code) in [
+            (bal(), ErrorCode::NotOpened),
+            (bal(), ErrorCode::Unauthorized),
+            (led(0, u64::MAX), ErrorCode::NotOpened),
+            (led(0, u64::MAX), ErrorCode::Unauthorized),
+            (led(0, u64::MAX), ErrorCode::Storage),
+        ] {
+            let body = serde_json::to_string(&ErrorBody { code })?;
+            let (out, _) = ops(http_json(code.status(), &body), cmd)?;
+            assert!(
+                matches!(out, Err(CliError::Remote { status, code: c }) if status == code.status() && c == code)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_and_execute_upsert_catalog_command() -> TestResult {
+        use relay_admin::{CatalogStatusWire as S, ErrorBody, UpsertCatalogRequest};
+        let p = parse_command;
+        let ne = |v: &str| NonEmpty(v.into());
+        assert!(USAGE.contains("upsert-catalog"));
+        let c1 = p(&["upsert-catalog", "gpt-4o-mini", "qiniu", "listed", "16384"])?;
+        assert_eq!(
+            c1,
+            Command::UpsertCatalog(ne("gpt-4o-mini"), ne("qiniu"), S::Listed, 16384)
+        );
+        let c2 = p(&["upsert-catalog", "m", "c", "delisted", "1"])?;
+        assert_eq!(c2, Command::UpsertCatalog(ne("m"), ne("c"), S::Delisted, 1));
+        let max_s = i64::MAX.to_string();
+        assert_eq!(
+            p(&["upsert-catalog", "m", "c", "listed", &max_s])?,
+            Command::UpsertCatalog(ne("m"), ne("c"), S::Listed, i64::MAX.cast_unsigned())
+        );
+        for bad in [
+            &["upsert-catalog"][..],
+            &["upsert-catalog", "m", "c", "listed"],
+            &["upsert-catalog", "m", "c", "listed", "1", "x"],
+        ] {
+            assert!(matches!(p(bad), Err(CliError::Usage)));
+        }
+        let over = (i64::MAX.cast_unsigned() + 1).to_string();
+        for (args, field) in [
+            (&["upsert-catalog", "", "c", "listed", "1"][..], "model"),
+            (&["upsert-catalog", "m", "", "listed", "1"], "channel"),
+            (&["upsert-catalog", "m", "c", "active", "1"], "status"),
+            (
+                &["upsert-catalog", "m", "c", "listed", "0"],
+                "max_output_tokens",
+            ),
+            (
+                &["upsert-catalog", "m", "c", "listed", "-1"],
+                "max_output_tokens",
+            ),
+            (
+                &["upsert-catalog", "m", "c", "listed", &over],
+                "max_output_tokens",
+            ),
+            (
+                &["upsert-catalog", "m", "c", "listed", "abc"],
+                "max_output_tokens",
+            ),
+        ] {
+            assert!(matches!(p(args), Err(CliError::InvalidArg(f)) if f == field));
+        }
+        let ops = |resp, cmd| serve_seq("/ops", "tok-c", vec![resp], cmd);
+        let ok_json = r#"{"model":"gpt-4o-mini","channel":"qiniu","status":"listed","max_output_tokens":16384,"updated_at":1700000000000}"#;
+        let (out, calls) = ops(http_json(200, ok_json), c1)?;
+        assert_eq!((out?, calls.len()), (ok_json.into(), 1));
+        assert!(calls[0]
+            .0
+            .starts_with("POST /ops/admin/v1/catalog HTTP/1.1\r\n"));
+        assert!(calls[0].0.contains("\r\nAuthorization: Bearer tok-c\r\n"));
+        let sent: UpsertCatalogRequest = serde_json::from_slice(&calls[0].1)?;
+        assert_eq!(
+            (
+                sent.model.as_str(),
+                sent.channel.as_str(),
+                sent.status,
+                sent.max_output_tokens
+            ),
+            ("gpt-4o-mini", "qiniu", S::Listed, 16384)
+        );
+        let u401 = serde_json::to_string(&ErrorBody {
+            code: ErrorCode::Unauthorized,
+        })?;
+        let (out, _) = ops(http_json(401, &u401), c2)?;
+        assert!(matches!(
+            out,
+            Err(CliError::Remote {
+                status: 401,
+                code: ErrorCode::Unauthorized
+            })
+        ));
+        let raw_400 = b"HTTP/1.1 400 Bad\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let cmd3 = Command::UpsertCatalog(ne("m"), ne("c"), S::Listed, 1);
+        assert!(matches!(ops(raw_400, cmd3)?.0, Err(CliError::Status(400))));
         Ok(())
     }
 }

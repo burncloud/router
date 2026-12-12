@@ -86,6 +86,7 @@ pub(crate) async fn relay<S: Services>(
         services,
         &principal,
         &request,
+        &model,
         &upstream_body,
         streaming,
         candidates,
@@ -95,6 +96,7 @@ pub(crate) async fn relay<S: Services>(
         AttemptResult::Selected { reply, prices } => (reply, Some(prices)),
         AttemptResult::ExhaustedRetryable(reply) => (reply, None),
         AttemptResult::ExhaustedNoResponse { attempts, detail } => {
+            let called = detail.is_some();
             if let Some(detail) = detail {
                 services.report().fault(&Fault {
                     stage: Stage::Upstream,
@@ -106,15 +108,17 @@ pub(crate) async fn relay<S: Services>(
             }
             release(services, &principal, &request, &hold_id).await;
             forward.send(Message::Failed).await;
-            count(services, watch, false, services.clock().now());
+            if called {
+                count(services, watch, false, services.clock().now());
+            }
             return;
         }
     };
     let success = (200..300).contains(&reply.status);
-    forward.send(Message::Head(reply.status)).await;
     if !success {
         release(services, &principal, &request, &hold_id).await;
     }
+    forward.send(Message::Head(reply.status)).await;
     let mut body = reply.body;
     let (finished, meter_failed) = stream_body(&mut body, &mut meter, &mut forward, success).await;
     drop(forward);
@@ -158,6 +162,7 @@ async fn try_candidates<S: Services>(
     services: &S,
     principal: &Principal,
     request: &RequestId,
+    model: &ModelId,
     upstream_body: &[u8],
     streaming: bool,
     candidates: Vec<PricedCandidate<S>>,
@@ -170,14 +175,11 @@ async fn try_candidates<S: Services>(
             .adapter()
             .rewrite_model(upstream_body, &candidate.upstream_model)
         else {
-            fault(
-                services,
-                Stage::Upstream,
-                principal,
-                request,
-                1,
-                &"rewrite_model failed",
+            let msg = format!(
+                "reason=rewrite_model_failed channel={} model={}",
+                candidate.channel.0, model.0
             );
+            fault(services, Stage::Upstream, principal, request, 1, &msg);
             continue;
         };
         match services

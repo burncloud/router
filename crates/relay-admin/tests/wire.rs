@@ -14,6 +14,9 @@ mod cases {
         OPEN_ACCOUNT, REJECT_PRICE_REVIEW, RELEASE_HOLD, REVOKE_KEY, SETTLE_HOLD,
         START_UPSTREAM_CHECK, USAGE,
     };
+    use relay_admin::{
+        CatalogStatusWire, UpsertCatalogRequest, UpsertCatalogResponse, UPSERT_CATALOG,
+    };
     use std::collections::BTreeSet;
     fn acc(name: &str) -> AccountWire {
         AccountWire(name.to_owned())
@@ -51,6 +54,7 @@ mod cases {
             (LIST_PRICE_REVIEWS, "/admin/v1/price-reviews"),
             (CONFIRM_PRICE_REVIEW, "/admin/v1/price-reviews/confirm"),
             (REJECT_PRICE_REVIEW, "/admin/v1/price-reviews/reject"),
+            (UPSERT_CATALOG, "/admin/v1/catalog"),
         ];
         let mut seen = BTreeSet::new();
         for (route, expected_path) in all {
@@ -63,7 +67,7 @@ mod cases {
             );
             assert!(seen.insert(route.path), "duplicate path: {}", route.path);
         }
-        assert_eq!(seen.len(), 17);
+        assert_eq!(seen.len(), 18);
     }
     #[test]
     fn paths_and_json_roundtrip() {
@@ -74,6 +78,19 @@ mod cases {
         );
         common::lock::<IssueKeyRequest>(r#"{"account":"a"}"#);
         common::lock::<MoneyWire>(r#"{"currency":"USD","minor_units":0}"#);
+        common::lock::<UpsertCatalogRequest>(
+            r#"{"model":"gpt-4o-mini","channel":"qiniu","status":"listed","max_output_tokens":16384}"#,
+        );
+        common::lock::<UpsertCatalogRequest>(
+            r#"{"model":"gpt-4o-mini","channel":"qiniu","status":"delisted","max_output_tokens":4096}"#,
+        );
+        common::lock::<UpsertCatalogResponse>(
+            r#"{"model":"gpt-4o-mini","channel":"qiniu","status":"listed","max_output_tokens":16384,"updated_at":1700000000000}"#,
+        );
+        assert_ne!(CatalogStatusWire::Listed, CatalogStatusWire::Delisted);
+        common::rejects::<UpsertCatalogRequest>(
+            r#"{"model":"m","channel":"c","status":"active","max_output_tokens":1}"#,
+        );
         for (opened, json) in [
             (Opened::Created, r#"{"outcome":"created"}"#),
             (Opened::AlreadyOpen, r#"{"outcome":"already_open"}"#),

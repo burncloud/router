@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
+//! 网关服务端装配层：加载配置、连接存储与迁移，并对外提供聊天转发、健康检查与运营管理 HTTP 服务。
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
@@ -30,8 +31,12 @@ mod admin;
 pub use admin::{AdminCredential, AdminServices};
 pub mod billing;
 pub mod catalog;
+mod channel_metrics;
 pub mod chat;
+pub mod fetcher;
 pub mod identity;
+pub mod migrate;
+mod price_reviews;
 pub mod pricing;
 /// 数据库连接配置。`Debug` 脱敏，不输出连接串。
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -56,13 +61,16 @@ impl DatabaseConfig {
     pub fn identity_url(&self) -> &str {
         &self.identity_url
     }
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.url.trim().is_empty() && !self.identity_url.trim().is_empty()
+    }
 }
-/// 单个固定上游 HTTP 目标与鉴权密钥配置。`Debug` 脱敏，不输出密钥。
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+/// 上游超时参数与向后兼容的单地址/密钥配置。`Debug` 脱敏，不输出密钥。
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
-    url: String,
-    key: String,
+    url: Option<String>,
+    key: Option<String>,
     connect_timeout_ms: Option<u64>,
     first_byte_timeout_ms: Option<u64>,
     idle_timeout_ms: Option<u64>,
@@ -127,7 +135,8 @@ impl UpstreamConfig {
     /// # Errors
     /// URL、密钥或超时配置不合法时返回 [`relay_http::ConfigError`]。
     pub fn client(&self) -> Result<HttpUpstream, relay_http::ConfigError> {
-        let (url, key) = (UpstreamUrl::parse(&self.url)?, UpstreamKey::new(&self.key)?);
+        let url = UpstreamUrl::parse(self.url.as_deref().unwrap_or_default())?;
+        let key = UpstreamKey::new(self.key.as_deref().unwrap_or_default())?;
         let timeouts = self.timeouts()?;
         Ok(HttpUpstream::with_timeouts(url, key, timeouts))
     }
@@ -164,10 +173,15 @@ impl UpstreamConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
+    /// 模型标识。
     pub id: String,
+    /// 允许的最大输出 token 数。
     pub max_output_tokens: u64,
+    /// 输入单价（USD `10^-9` 最小单位）。
     pub input_minor: u64,
+    /// 缓存命中输入单价（USD `10^-9` 最小单位）。
     pub cached_minor: u64,
+    /// 输出单价（USD `10^-9` 最小单位）。
     pub output_minor: u64,
 }
 impl ModelConfig {
@@ -181,6 +195,7 @@ impl ModelConfig {
         }
     }
 }
+/// 经加载与校验后的网关服务端配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     listen: SocketAddr,
@@ -189,8 +204,10 @@ pub struct Config {
     upstream: Option<UpstreamConfig>,
     channels: Vec<ChannelUpstreamConfig>,
     models: Vec<ModelConfig>,
+    pricing: Option<fetcher::PricingConfig>,
 }
 impl Config {
+    /// 返回服务端监听地址。
     #[must_use]
     pub const fn listen(&self) -> SocketAddr {
         self.listen
@@ -220,8 +237,13 @@ impl Config {
     pub fn models(&self) -> &[ModelConfig] {
         &self.models
     }
+    /// 没有 `[pricing]` 时是 `None`。
+    #[must_use]
+    pub const fn pricing(&self) -> Option<&fetcher::PricingConfig> {
+        self.pricing.as_ref()
+    }
     /// # Errors
-    /// 文件或其引用的凭证哈希文件读不到，TOML 不合法，数据库/上游/模型配置不完整或不合法，或哈希文件不是 64 位十六进制。
+    /// 文件或其引用的凭证哈希文件读不到，TOML 不合法，数据库/上游/模型/抓价配置不完整或不合法，或哈希文件不是 64 位十六进制。
     /// 解析错误只给出出错位置，不回显配置值。
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -242,6 +264,10 @@ impl Config {
         let pe = || ConfigError::Parse {
             path: path.to_path_buf(),
         };
+        let pricing = parsed
+            .pricing
+            .map(|raw| raw.resolve().map_err(|_| pe()))
+            .transpose()?;
         let (database, upstream, channels, models) = match (
             parsed.database,
             parsed.upstream,
@@ -249,13 +275,14 @@ impl Config {
             parsed.models,
         ) {
             (None, None, ch, m) if ch.is_empty() && m.is_empty() => (None, None, ch, m),
-            (Some(d), Some(u), ch, m)
-                if !d.url.trim().is_empty() && !d.identity_url.trim().is_empty() =>
-            {
-                u.client().map_err(|_| pe())?;
-                u.channels_client(&ch).map_err(|_| pe())?;
+            (Some(d), up, ch, m) if d.is_valid() => {
+                let default_up = UpstreamConfig::default();
+                up.as_ref()
+                    .unwrap_or(&default_up)
+                    .channels_client(&ch)
+                    .map_err(|_| pe())?;
                 OpenAiChat::new(m.iter().map(ModelConfig::limit)).map_err(|_| pe())?;
-                (Some(d), Some(u), ch, m)
+                (Some(d), up, ch, m)
             }
             _ => return Err(pe()),
         };
@@ -266,23 +293,81 @@ impl Config {
             upstream,
             channels,
             models,
+            pricing,
         })
     }
 }
+pub(crate) fn load_db_section(
+    path: &Path,
+) -> Result<(DatabaseConfig, Option<fetcher::PricingToml>), ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let file: DbSectionFile = toml::from_str(&text).map_err(|error| {
+        let path = path.to_path_buf();
+        let Some((line, column)) = position(&text, error.span()) else {
+            return ConfigError::Parse { path };
+        };
+        ConfigError::ParseAt { path, line, column }
+    })?;
+    if !file.database.is_valid() {
+        return Err(ConfigError::Parse {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok((file.database, file.pricing))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DbSectionFile {
+    #[serde(default, rename = "server")]
+    _server: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "admin")]
+    _admin: Option<serde::de::IgnoredAny>,
+    database: DatabaseConfig,
+    #[serde(default, rename = "upstream")]
+    _upstream: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "channels")]
+    _channels: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "models")]
+    _models: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    pricing: Option<fetcher::PricingToml>,
+}
+/// 加载或校验服务端配置文件时的错误。
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    /// 读取配置文件或其引用的文件失败。
     #[error("failed to read config {path}: {source}")]
-    Read { path: PathBuf, source: io::Error },
+    Read {
+        /// 读取失败的文件路径。
+        path: PathBuf,
+        /// 底层 I/O 错误。
+        source: io::Error,
+    },
+    /// 解析或语义校验配置文件失败（无具体行列号）。
     #[error("failed to parse config {path}")]
-    Parse { path: PathBuf },
+    Parse {
+        /// 解析失败的配置文件路径。
+        path: PathBuf,
+    },
+    /// 解析配置文件失败并定位到具体行列号。
     #[error("failed to parse config {path} at line {line} column {column}")]
     ParseAt {
+        /// 解析失败的配置文件路径。
         path: PathBuf,
+        /// 从 1 开始的出错行号。
         line: u32,
+        /// 从 1 开始的出错列号。
         column: u32,
     },
+    /// 运营凭证哈希文件内容不是 64 位十六进制字符串。
     #[error("admin credential hash file {path} must contain 64 hex digits")]
-    Credential { path: PathBuf },
+    Credential {
+        /// 运营凭证哈希文件路径。
+        path: PathBuf,
+    },
 }
 fn position(text: &str, span: Option<Range<usize>>) -> Option<(u32, u32)> {
     let before = text.get(..span?.start)?;
@@ -301,6 +386,7 @@ struct ConfigFile {
     channels: Vec<ChannelUpstreamConfig>,
     #[serde(default)]
     models: Vec<ModelConfig>,
+    pricing: Option<fetcher::PricingToml>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -312,6 +398,7 @@ struct AdminFile {
 struct ServerFile {
     listen: SocketAddr,
 }
+/// 已绑定本地监听端口并可启动 HTTP 服务的句柄。
 #[derive(Debug)]
 pub struct Bound {
     listener: TcpListener,
@@ -336,6 +423,7 @@ impl Bound {
             local_addr,
         })
     }
+    /// 返回实际绑定的本地套接字地址。
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -362,6 +450,8 @@ impl Bound {
     /// 注册 `/healthz` 和 `/admin/v1/{accounts,credits,keys}` 并提供服务。
     /// 装配 `AdminServices::with_wallet` 时同时注册 `/admin/v1/holds`、`/admin/v1/holds/settle`、
     /// `/admin/v1/holds/release`。
+    /// 装配 `AdminServices::with_price_reviews` 时同时注册 `/admin/v1/price-reviews`、
+    /// `/admin/v1/price-reviews/confirm`、`/admin/v1/price-reviews/reject`。
     /// `/admin` 和 `/admin/` 下的请求要带 `Authorization: Bearer <运营凭证>`，否则 401。
     ///
     /// # Errors
@@ -386,7 +476,7 @@ impl Bound {
             .await
             .map_err(ServeError::Serve)
     }
-    /// 注册 `/healthz` 和 `POST /v1/chat/completions`（经 [`catalog::Routes`] 与 [`RelayGateway`]）；`/admin` 仍需运营凭证，否则 401。
+    /// 注册 `/healthz`、`GET /v1/models` 和 `POST /v1/chat/completions`（经 [`catalog::Routes`] 与 [`RelayGateway`]）；`/admin` 仍需运营凭证，否则 401。
     ///
     /// # Errors
     /// `axum::serve` 失败时返回 `ServeError::Serve`。
@@ -411,13 +501,48 @@ impl Bound {
             .await
             .map_err(ServeError::Serve)
     }
+    /// 在同一端口同时注册 `/healthz`、`GET /v1/models`、`POST /v1/chat/completions`（经 [`catalog::Routes`] 与 [`RelayGateway`]）
+    /// 和运营管理接口（经 [`AdminServices`]，含 `/admin/v1/{accounts,credits,keys}`，装配钱包时的 `/admin/v1/holds{,/settle,/release}`，装配余额/账本查询时的 `/admin/v1/{balances,ledger}`，以及装配价格审核时的 `/admin/v1/price-reviews{,/confirm,/reject}`）；
+    /// `/admin` 和 `/admin/` 下的请求要带 `Authorization: Bearer <运营凭证>`，否则 401。
+    ///
+    /// # Errors
+    /// `axum::serve` 失败时返回 `ServeError::Serve`。
+    pub async fn serve_chat_with_admin<C, S, AF, AK, F>(
+        self,
+        admin: Option<AdminCredential>,
+        routes: catalog::Routes<C>,
+        gateway: RelayGateway<S>,
+        admin_services: AdminServices<AF, AK>,
+        shutdown: F,
+    ) -> Result<(), ServeError>
+    where
+        C: Catalog + Send + Sync + 'static,
+        S: Services<Adapter = OpenAiChat>,
+        AF: Funding + Send + Sync + 'static,
+        AK: KeyLifecycle + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let guard = from_fn_with_state(Arc::new(admin), admin::guard);
+        let app = chat::routes(routes, gateway)
+            .merge(admin::routes(admin_services))
+            .route("/healthz", get(healthz))
+            .layer(guard);
+        axum::serve(self.listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .map_err(ServeError::Serve)
+    }
 }
+/// 绑定监听端口或运行 HTTP 服务时的错误。
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
+    /// 绑定监听套接字或读取本地地址失败。
     #[error("failed to bind {0}: {1}")]
     Bind(SocketAddr, #[source] io::Error),
+    /// 向标准输出写入就绪监听地址失败。
     #[error("failed to write listen address: {0}")]
     Ready(#[source] io::Error),
+    /// HTTP 服务主循环异常退出。
     #[error("serve failed: {0}")]
     Serve(#[source] io::Error),
 }

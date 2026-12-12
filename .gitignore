@@ -2,3 +2,7 @@
 .burncloud-ci/
 /mutants.out/
 /mutants.out.old/
+/.env
+/docker/config.local.toml
+/docker/admin.sha256
+/docker/admin.token

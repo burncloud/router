@@ -24,8 +24,10 @@ impl Clock for SystemClock {
 /// 计费存储的装配失败。
 #[derive(Debug, thiserror::Error)]
 pub enum BillingError {
+    /// 连接计费数据库失败。
     #[error("failed to connect billing database: {0}")]
     Connect(#[source] sqlx::Error),
+    /// 执行计费数据库迁移失败。
     #[error("failed to migrate billing database: {0}")]
     Migrate(#[source] PostgresError),
 }
@@ -36,11 +38,23 @@ pub enum BillingError {
 ///
 /// 连不上数据库时返回 [`BillingError::Connect`]。迁移失败时返回 [`BillingError::Migrate`]。
 pub async fn connect(database_url: &str) -> Result<PostgresWallet<SystemClock>, BillingError> {
+    let (wallet, _) = connect_with_pool(database_url).await?;
+    Ok(wallet)
+}
+
+/// 连接 `database_url`，执行 billing 的迁移，返回 Postgres 钱包及同一连接池克隆（供余额与账本管理查询共用）。
+///
+/// # Errors
+///
+/// 连不上数据库时返回 [`BillingError::Connect`]。迁移失败时返回 [`BillingError::Migrate`]。
+pub async fn connect_with_pool(
+    database_url: &str,
+) -> Result<(PostgresWallet<SystemClock>, sqlx::PgPool), BillingError> {
     let pool = sqlx::PgPool::connect(database_url)
         .await
         .map_err(BillingError::Connect)?;
     PostgresWallet::<SystemClock>::migrate(&pool)
         .await
         .map_err(BillingError::Migrate)?;
-    Ok(PostgresWallet::new(pool, SystemClock))
+    Ok((PostgresWallet::new(pool.clone(), SystemClock), pool))
 }

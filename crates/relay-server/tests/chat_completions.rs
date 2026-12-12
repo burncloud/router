@@ -4,10 +4,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{error::Error, fmt::Debug, net::SocketAddr, sync::Arc, time::Duration};
 
+use billing::errors::{BillingRejection, WalletError};
+use billing::model::HoldId;
 use billing::ports::Wallet;
 use billing_postgres::PostgresWallet;
 use kernel::model::{
-    AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, UnixMillis,
+    AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, RequestId, UnixMillis,
 };
 use relay_gateway::Services as _;
 use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
@@ -239,6 +241,7 @@ async fn check_channel_wiring(
     );
     let bare_routes = bare.list_routes(&ModelId(MODEL.into())).await;
     assert!(bare_routes.is_err());
+    assert!(bare.resolve_routes(&ModelId(MODEL.into())).await.is_err());
     let bare_customer = bare.customer_type(alice).await;
     assert!(bare_customer.is_err());
     let ch_svc = ChatServices::new(
@@ -257,14 +260,71 @@ async fn check_channel_wiring(
     let routes = ch_svc.list_routes(&ModelId(MODEL.into())).await?;
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].channel, ChannelId("ch-openai".into()));
+    assert_eq!(
+        ch_svc.resolve_routes(&ModelId(MODEL.into())).await?,
+        Some(routes)
+    );
     assert!(ch_svc
         .list_routes(&ModelId("qwen-old".into()))
         .await
         .is_err());
+    assert_eq!(
+        ch_svc.resolve_routes(&ModelId("qwen-old".into())).await?,
+        None
+    );
+    assert_eq!(
+        ch_svc.model_not_found_error(),
+        Some(relay_openai::PrepareError::ModelNotFound)
+    );
     assert_eq!(ch_svc.customer_type(alice).await?, CustomerType::Stable);
     Ok(())
 }
 
+struct AllowCat;
+impl supply::ports::Catalog for AllowCat {
+    type Error = std::convert::Infallible;
+    fn lookup(
+        &self,
+        m: &ModelId,
+    ) -> impl std::future::Future<
+        Output = Result<supply::model::ModelRoute, supply::errors::CatalogError<Self::Error>>,
+    > + Send {
+        std::future::ready(Ok(supply::model::ModelRoute {
+            model: m.clone(),
+            channel: ChannelId("ch-openai".into()),
+            upstream_model: m.clone(),
+        }))
+    }
+}
+async fn check_listings_race<S: relay_gateway::Services<Adapter = relay_openai::OpenAiChat>>(
+    gw: relay_gateway::RelayGateway<S>,
+    bp: &PgPool,
+    auth: &str,
+) -> Res {
+    let rb = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let raddr = rb.local_addr();
+    let (rtx, rrx) = oneshot::channel::<()>();
+    let rsrv = tokio::spawn(
+        rb.serve_chat(None, catalog::Routes::new(AllowCat), gw, async move {
+            drop(rrx.await);
+        }),
+    );
+    let del = r#"{"model":"qwen-old","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#;
+    err_eq(
+        raddr,
+        auth,
+        del,
+        404,
+        "invalid_request_error",
+        "model_not_found",
+    )
+    .await?;
+    bp.close().await;
+    err_eq(raddr, auth, del, 503, "server_error", "prices_unavailable").await?;
+    let _ = rtx.send(());
+    timeout(LIM, rsrv).await???;
+    Ok(())
+}
 #[tokio::test]
 async fn chat_completions_end_to_end_with_real_postgres() -> Res {
     let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
@@ -298,8 +358,11 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let hits = Arc::new(AtomicUsize::new(0));
         let ((g1t, g1r), (g2t, g2r), (dt, dr)) = (oneshot::channel(), oneshot::channel(), oneshot::channel());
         let up_t = tokio::spawn(run_upstream(ln, Arc::clone(&hits), (g1r, g2r), dt));
-        let mc = [ModelConfig { id: MODEL.into(), max_output_tokens: 4096, input_minor: 2, cached_minor: 1, output_minor: 10 }];
-        let ad = relay_openai::OpenAiChat::new([mc[0].limit()])?;
+        let mc = [
+            ModelConfig { id: MODEL.into(), max_output_tokens: 4096, input_minor: 2, cached_minor: 1, output_minor: 10 },
+            ModelConfig { id: "qwen-old".into(), max_output_tokens: 4096, input_minor: 2, cached_minor: 1, output_minor: 10 },
+        ];
+        let ad = relay_openai::OpenAiChat::new(mc.iter().map(ModelConfig::limit))?;
         let endpoint = ChannelEndpoint::new(up_url.clone(), UpstreamKey::new(UP_KEY)?);
         let up = HttpUpstream::from_channels(
             [(ChannelId("ch-openai".into()), endpoint)],
@@ -317,6 +380,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let addr = bound.local_addr();
         let (stx, srx) = oneshot::channel::<()>();
         let gw = relay_gateway::RelayGateway::new(svc);
+        let gw_race = gw.clone();
         let srv = tokio::spawn(bound.serve_chat(None, catalog::Routes::new(cat), gw, async move { drop(srx.await); }));
         let ns = format!(r#"{{"model":"{MODEL}","max_tokens":100,"messages":[{{"role":"user","content":"hi"}}]}}"#);
         let sr = format!(r#"{{"model":"{MODEL}","stream":true,"max_tokens":100,"messages":[{{"role":"user","content":"hi"}}]}}"#);
@@ -325,8 +389,8 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let (st, head, body) = post(addr, CHAT, &idem, &ns).await?;
         assert!(st == 200 && head.to_ascii_lowercase().contains("content-type: application/json"));
         assert_eq!(serde_json::from_slice::<Value>(&body)?["id"], "chatcmpl-ns");
-        settled_bal(&bp, &wallet, 1, 10_000 - i64::try_from(COST)?).await?;
-        err_eq(addr, &idem, &ns, 409, "invalid_request_error", "duplicate_request").await?;
+        let want = 10_000 - i64::try_from(COST)?;
+        check_settled_replay((addr, &idem, &ns), (&bp, &wallet, &hits), want).await?;
         let mut s1 = timeout(LIM, TcpStream::connect(addr)).await??;
         s1.write_all(wire(CHAT, &auth, &sr).as_bytes()).await?;
         let mut buf = Vec::new();
@@ -349,7 +413,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         timeout(LIM, dr).await??;
         settled_bal(&bp, &wallet, 3, 10_000 - i64::try_from(COST * 3)?).await?;
         assert_eq!(hits.load(Ordering::SeqCst), 3);
-        bp.close().await;
+        check_listings_race(gw_race, &bp, &auth).await?;
         err_eq(addr, &auth, &ns, 503, "server_error", "catalog_unavailable").await?;
         let _ = stx.send(());
         timeout(LIM, srv).await???;
@@ -362,4 +426,343 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
     sqlx::query(drop_q).execute(&mut adm).await?;
     adm.close().await?;
     run
+}
+
+struct GatewayFixture {
+    bp: PgPool,
+    ip: PgPool,
+    bs: String,
+    is: String,
+    wallet: Arc<PostgresWallet<SystemClock>>,
+    addr: SocketAddr,
+    auth: String,
+    stx: Tx,
+    srv: tokio::task::JoinHandle<Result<(), relay_server::ServeError>>,
+}
+
+async fn start_gateway(
+    adm: &mut PgConnection,
+    url: &str,
+    (bpfx, ipfx): (&str, &str),
+    deposit: u64,
+    up_addr: SocketAddr,
+) -> Res<GatewayFixture> {
+    let ((bs, bp), (is, ip)) = (
+        pool_in(adm, url, bpfx).await?,
+        pool_in(adm, url, ipfx).await?,
+    );
+    let init: Res<GatewayFixture> = async {
+        PostgresWallet::<SystemClock>::migrate(&bp).await?;
+        let wallet = Arc::new(PostgresWallet::new(bp.clone(), SystemClock));
+        let (cat, list) = catalog::from_pool_pair(bp.clone()).await?;
+        cat.upsert(&CatalogRecord {
+            model: ModelId(MODEL.into()),
+            channel: ChannelId("ch-openai".into()),
+            status: ListingStatus::Listed,
+            max_output_tokens: 4096,
+            updated_at: UnixMillis(1),
+        })
+        .await?;
+        let (ks_raw, ct) =
+            identity::from_pool_with_customers(ip.clone(), Arc::clone(&wallet)).await?;
+        let keys = Arc::new(ks_raw);
+        let alice = AccountId("alice".into());
+        ok(wallet.open_account(&alice, Currency::Usd).await)?;
+        ok(wallet
+            .credit(
+                &alice,
+                &CreditId("d1".into()),
+                Money {
+                    currency: Currency::Usd,
+                    minor_units: deposit,
+                },
+            )
+            .await)?;
+        let issued = ok(::identity::ports::KeyLifecycle::issue(&*keys, &alice).await)?;
+        let auth = format!("Authorization: Bearer {}\r\n", issued.plaintext.0);
+        let mc = [ModelConfig {
+            id: MODEL.into(),
+            max_output_tokens: 4096,
+            input_minor: 2,
+            cached_minor: 1,
+            output_minor: 10,
+        }];
+        let ad = relay_openai::OpenAiChat::new([mc[0].limit()])?;
+        let ep = ChannelEndpoint::new(
+            UpstreamUrl::parse(&format!("http://{up_addr}{CHAT}"))?,
+            UpstreamKey::new(UP_KEY)?,
+        );
+        let up =
+            HttpUpstream::from_channels([(ChannelId("ch-openai".into()), ep)], Timeouts::DEFAULT)?;
+        let svc = ChatServices::new(
+            keys,
+            Arc::clone(&wallet),
+            ad,
+            up,
+            StaticPrices::new(&mc),
+            NoLimitReport,
+            NoLimitReport,
+        )
+        .with_listings(list)
+        .with_customer_types(ct);
+        let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let addr = bound.local_addr();
+        let (stx, srx) = oneshot::channel::<()>();
+        let srv = tokio::spawn(bound.serve_chat(
+            None,
+            catalog::Routes::new(cat),
+            relay_gateway::RelayGateway::new(svc),
+            async move {
+                drop(srx.await);
+            },
+        ));
+        Ok(GatewayFixture {
+            bp: bp.clone(),
+            ip: ip.clone(),
+            bs: bs.clone(),
+            is: is.clone(),
+            wallet,
+            addr,
+            auth,
+            stx,
+            srv,
+        })
+    }
+    .await;
+    if init.is_err() {
+        tokio::join!(ip.close(), bp.close());
+        let dq = sqlx::AssertSqlSafe(format!("DROP SCHEMA IF EXISTS {is}, {bs} CASCADE"));
+        let _ = sqlx::query(dq).execute(adm).await;
+    }
+    init
+}
+
+async fn teardown_gateway(fx: GatewayFixture, adm: &mut PgConnection) -> Res {
+    let _ = fx.stx.send(());
+    let srv_res = timeout(LIM, fx.srv).await;
+    tokio::join!(fx.ip.close(), fx.bp.close());
+    let dq = sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {}, {} CASCADE",
+        fx.is, fx.bs
+    ));
+    sqlx::query(dq).execute(adm).await?;
+    srv_res???;
+    Ok(())
+}
+
+async fn balance_row(pool: &PgPool) -> Res<(i64, i64, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT available, held, deposited FROM balances WHERE account = 'alice' AND currency = 'usd'",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn entries_count(pool: &PgPool) -> Res<i64> {
+    Ok(sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM entries")
+        .fetch_one(pool)
+        .await?)
+}
+
+async fn check_settled_replay(
+    (addr, idem, body): (SocketAddr, &str, &str),
+    (pool, wallet, hits): (&PgPool, &PostgresWallet<SystemClock>, &AtomicUsize),
+    want_bal: i64,
+) -> Res {
+    settled_bal(pool, wallet, 1, want_bal).await?;
+    let before_entries = entries_count(pool).await?;
+    err_eq(
+        addr,
+        idem,
+        body,
+        409,
+        "invalid_request_error",
+        "duplicate_request",
+    )
+    .await?;
+    settled_bal(pool, wallet, 1, want_bal).await?;
+    assert_eq!(entries_count(pool).await?, before_entries);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_holds_allow_only_one_within_balance_over_http() -> Res {
+    let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "DATABASE_URL is required in CI"
+        );
+        return Ok(());
+    };
+    let ln = TcpListener::bind("127.0.0.1:0").await?;
+    let up_addr = ln.local_addr()?;
+    let body = format!(
+        r#"{{"model":"{MODEL}","max_tokens":100,"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
+    let hold_amt = u64::try_from(body.len())? * 2 + 100 * 10;
+    let deposit: u64 = 2_000;
+    assert!(hold_amt <= deposit && deposit < hold_amt * 2);
+    let mut adm = PgConnection::connect(&url).await?;
+    let fx = start_gateway(&mut adm, &url, ("cc_b", "cc_i"), deposit, up_addr).await?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let ((arrived_tx, arrived_rx), (go_tx, go_rx)) = (oneshot::channel(), oneshot::channel());
+    let up_hits = Arc::clone(&hits);
+    let up_t = tokio::spawn(async move {
+        let (mut stream, _) = timeout(LIM, ln.accept()).await??;
+        up_hits.fetch_add(1, Ordering::SeqCst);
+        let _ = read_req(&mut stream).await?;
+        let _ = arrived_tx.send(());
+        drop(go_rx.await);
+        let payload = format!(r#"{{"id":"chatcmpl-conc","choices":[],"usage":{USAGE}}}"#);
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+        stream.write_all(resp.as_bytes()).await?;
+        Ok::<(), Box<dyn Error + Send + Sync>>(())
+    });
+    let run: Res = async {
+        let (hdr1, hdr2) = (format!("{}Idempotency-Key: conc-1\r\n", fx.auth), format!("{}Idempotency-Key: conc-2\r\n", fx.auth));
+        let (addr1, body1, addr2, body2) = (fx.addr, body.clone(), fx.addr, body);
+        let mut req1 = tokio::spawn(async move { post(addr1, CHAT, &hdr1, &body1).await });
+        let mut req2 = tokio::spawn(async move { post(addr2, CHAT, &hdr2, &body2).await });
+        timeout(LIM, arrived_rx).await??;
+        let (loser_res, winner_task) = timeout(LIM, async {
+            tokio::select! {
+                res = &mut req1 => (res, req2),
+                res = &mut req2 => (res, req1),
+            }
+        })
+        .await?;
+        let (lost_st, _, lost_body) = loser_res??;
+        let lost_json: Value = serde_json::from_slice(&lost_body)?;
+        assert_eq!((lost_st, lost_json["error"]["type"].as_str(), lost_json["error"]["code"].as_str()), (402, Some("insufficient_quota"), Some("insufficient_balance")));
+        let (open_cnt, open_sum): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(amount), 0)::BIGINT FROM holds WHERE account = 'alice' AND state = 'open'",
+        )
+        .fetch_one(&fx.bp)
+        .await?;
+        let (hold_i64, dep_i64) = (i64::try_from(hold_amt)?, i64::try_from(deposit)?);
+        assert_eq!((open_cnt, open_sum), (1, hold_i64));
+        assert_eq!(balance_row(&fx.bp).await?, (dep_i64 - hold_i64, hold_i64, dep_i64));
+        assert!(open_sum <= dep_i64 && hits.load(Ordering::SeqCst) == 1);
+        let _ = go_tx.send(());
+        let (win_st, _, win_body) = timeout(LIM, winner_task).await???;
+        assert_eq!(win_st, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&win_body)?["id"], "chatcmpl-conc");
+        settled_bal(&fx.bp, &fx.wallet, 1, i64::try_from(deposit - COST)?).await?;
+        let (total_cnt, total_held_sum): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*)::BIGINT, COALESCE(SUM(amount), 0)::BIGINT FROM holds WHERE account = 'alice'",
+        )
+        .fetch_one(&fx.bp)
+        .await?;
+        assert_eq!((total_cnt, total_held_sum), (1, hold_i64));
+        assert_eq!(balance_row(&fx.bp).await?, (dep_i64 - i64::try_from(COST)?, 0, dep_i64));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        timeout(LIM, up_t).await???;
+        Ok(())
+    }
+    .await;
+    let clean = teardown_gateway(fx, &mut adm).await;
+    adm.close().await?;
+    run?;
+    clean
+}
+
+async fn assert_release_idempotent(
+    fx: &GatewayFixture,
+    req_id: &str,
+    body: &str,
+    hits: &AtomicUsize,
+    want_hits: usize,
+    deposit: i64,
+) -> Res {
+    let (state, token): (String, String) = sqlx::query_as(
+        "SELECT state, hold_token FROM holds WHERE account = 'alice' AND request = $1",
+    )
+    .bind(req_id)
+    .fetch_one(&fx.bp)
+    .await?;
+    assert_eq!(state, "released");
+    assert_eq!(balance_row(&fx.bp).await?, (deposit, 0, deposit));
+    let before_entries = entries_count(&fx.bp).await?;
+    let hdr = format!("{}Idempotency-Key: {req_id}\r\n", fx.auth);
+    err_eq(
+        fx.addr,
+        &hdr,
+        body,
+        409,
+        "invalid_request_error",
+        "duplicate_request",
+    )
+    .await?;
+    assert_eq!(hits.load(Ordering::SeqCst), want_hits);
+    assert_eq!(balance_row(&fx.bp).await?, (deposit, 0, deposit));
+    assert_eq!(entries_count(&fx.bp).await?, before_entries);
+    let alice = AccountId("alice".into());
+    let dup = fx
+        .wallet
+        .release(&alice, &RequestId(req_id.into()), &HoldId(token))
+        .await;
+    assert!(matches!(
+        dup,
+        Err(WalletError::Rejected(BillingRejection::AlreadyReleased))
+    ));
+    assert_eq!(
+        ok(fx.wallet.balance(&alice, Currency::Usd).await)?.minor_units,
+        deposit
+    );
+    assert_eq!(balance_row(&fx.bp).await?, (deposit, 0, deposit));
+    assert_eq!(entries_count(&fx.bp).await?, before_entries);
+    Ok(())
+}
+
+#[tokio::test]
+async fn upstream_failure_release_and_replay_do_not_double_credit_over_http() -> Res {
+    let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "DATABASE_URL is required in CI"
+        );
+        return Ok(());
+    };
+    let ln = TcpListener::bind("127.0.0.1:0").await?;
+    let up_addr = ln.local_addr()?;
+    let deposit: u64 = 10_000;
+    let mut adm = PgConnection::connect(&url).await?;
+    let fx = start_gateway(&mut adm, &url, ("cr_b", "cr_i"), deposit, up_addr).await?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let up_hits = Arc::clone(&hits);
+    let up_t = tokio::spawn(async move {
+        {
+            let (mut s1, _) = timeout(LIM, ln.accept()).await??;
+            up_hits.fetch_add(1, Ordering::SeqCst);
+            let _ = read_req(&mut s1).await?;
+            s1.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail")
+                .await?;
+        }
+        let (mut s2, _) = timeout(LIM, ln.accept()).await??;
+        up_hits.fetch_add(1, Ordering::SeqCst);
+        let _ = read_req(&mut s2).await?;
+        drop(s2);
+        Ok::<(), Box<dyn Error + Send + Sync>>(())
+    });
+    let body = format!(
+        r#"{{"model":"{MODEL}","max_tokens":100,"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
+    let run: Res = async {
+        let h500 = format!("{}Idempotency-Key: req-rel-500\r\n", fx.auth);
+        let (st500, _, resp500) = post(fx.addr, CHAT, &h500, &body).await?;
+        assert_eq!((st500, resp500.as_slice()), (500, b"fail".as_slice()));
+        let dep_i64 = i64::try_from(deposit)?;
+        assert_release_idempotent(&fx, "req-rel-500", &body, &hits, 1, dep_i64).await?;
+        let heof = format!("{}Idempotency-Key: req-rel-eof\r\n", fx.auth);
+        err_eq(fx.addr, &heof, &body, 502, "server_error", "upstream_error").await?;
+        assert_release_idempotent(&fx, "req-rel-eof", &body, &hits, 2, dep_i64).await?;
+        timeout(LIM, up_t).await???;
+        Ok(())
+    }
+    .await;
+    let clean = teardown_gateway(fx, &mut adm).await;
+    adm.close().await?;
+    run?;
+    clean
 }

@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
-use relay_server::chat::{ChatServices, NoLimitReport};
-use relay_server::{billing, catalog, identity, pricing, ModelConfig};
-use relay_server::{Bound, Config, ConfigError, ServeError};
+use relay_server::chat::{ChatServices, JsonReport, NoLimitReport};
+use relay_server::{billing, catalog, identity, migrate, pricing, ModelConfig, UpstreamConfig};
+use relay_server::{AdminServices, Bound, Config, ConfigError, ServeError};
 use tokio::runtime::Builder;
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
@@ -53,25 +53,38 @@ async fn listen(config: Config) -> Result<(), MainError> {
     let mut interrupt = signal(SignalKind::interrupt()).map_err(MainError::Signal)?;
     #[cfg(windows)]
     let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
-    let chat = if let Some((db, up)) = config.database().zip(config.upstream()) {
-        let wl = Arc::new(billing::connect(db.url()).await.map_err(ie)?);
+    let chat = if let Some(db) = config.database() {
+        let (wl, wl_pool) = billing::connect_with_pool(db.url()).await.map_err(ie)?;
+        let wl = Arc::new(wl);
         let w2 = Arc::clone(&wl);
         let (ks, ct) = identity::connect_with_customers(db.identity_url(), w2)
             .await
             .map_err(ie)?;
         let ks = Arc::new(ks);
-        let (cat, list) = catalog::connect_pair(db.url()).await.map_err(ie)?;
-        let rt = catalog::Routes::new(cat);
-        let pr = pricing::connect(db.url()).await.map_err(ie)?;
+        let (cat, list, cat_pool) = catalog::connect_pair_with_pool(db.url())
+            .await
+            .map_err(ie)?;
+        let rt = catalog::Routes::new(cat).with_models_pool(cat_pool.clone());
+        let (pr, pr_pool) = pricing::connect_with_pool(db.url()).await.map_err(ie)?;
+        migrate::migrate_price_reviews_pool(&pr_pool)
+            .await
+            .map_err(ie)?;
+        let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
+            .with_wallet(Arc::clone(&wl))
+            .with_billing_queries(wl_pool)
+            .with_catalog(supply_postgres::PostgresCatalog::new(cat_pool))
+            .with_price_reviews(pr_pool);
         let lim = config.models().iter().map(ModelConfig::limit);
+        let default_up = UpstreamConfig::default();
+        let up = config.upstream().unwrap_or(&default_up);
         let (ad, uc) = (
             OpenAiChat::new(lim).map_err(ie)?,
             up.channels_client(config.channels()).map_err(ie)?,
         );
-        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, NoLimitReport)
+        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, JsonReport::stderr())
             .with_listings(list)
             .with_customer_types(ct);
-        Some((rt, RelayGateway::new(svc)))
+        Some((rt, RelayGateway::new(svc), admin_svc))
     } else {
         None
     };
@@ -89,7 +102,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let _pressed = ctrl_c.recv().await;
     };
     match chat {
-        Some((r, g)) => bound.serve_chat(admin, r, g, shutdown).await,
+        Some((r, g, a)) => bound.serve_chat_with_admin(admin, r, g, a, shutdown).await,
         None => bound.serve(admin, shutdown).await,
     }
     .map_err(MainError::Serve)

@@ -53,8 +53,10 @@ impl PriceSource for PostgresPrices {
 /// 取价存储的装配失败。
 #[derive(Debug, thiserror::Error)]
 pub enum PricingConnectError {
+    /// 连接取价数据库失败。
     #[error("failed to connect pricing database: {0}")]
     Connect(#[source] sqlx::Error),
+    /// 执行取价数据库迁移失败。
     #[error("failed to migrate pricing database: {0}")]
     Migrate(#[source] StoreError),
 }
@@ -79,8 +81,21 @@ pub async fn from_pool(pool: sqlx::PgPool) -> Result<PostgresPrices, PricingConn
 ///
 /// 连不上数据库时返回 [`PricingConnectError::Connect`]。迁移失败时返回 [`PricingConnectError::Migrate`]。
 pub async fn connect(database_url: &str) -> Result<PostgresPrices, PricingConnectError> {
+    let (prices, _) = connect_with_pool(database_url).await?;
+    Ok(prices)
+}
+
+/// 连接 `database_url`，执行 pricing 迁移，返回 [`PostgresPrices`] 及同一连接池克隆（供待确认新价管理接口共用）。
+///
+/// # Errors
+///
+/// 连不上数据库时返回 [`PricingConnectError::Connect`]。迁移失败时返回 [`PricingConnectError::Migrate`]。
+pub async fn connect_with_pool(
+    database_url: &str,
+) -> Result<(PostgresPrices, sqlx::PgPool), PricingConnectError> {
     let pool = sqlx::PgPool::connect(database_url)
         .await
         .map_err(PricingConnectError::Connect)?;
-    from_pool(pool).await
+    let prices = from_pool(pool.clone()).await?;
+    Ok((prices, pool))
 }

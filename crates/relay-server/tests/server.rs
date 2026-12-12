@@ -13,6 +13,7 @@ const GET: &str = "GET /healthz HTTP/1.1\r\nHost:h\r\nConnection:close\r\n\r\n";
 const MISS: &str = "GET /missing HTTP/1.1\r\nHost:h\r\nConnection:close\r\n\r\n";
 const POST: &str = "POST /healthz HTTP/1.0\r\nContent-Length:0\r\n\r\n";
 const LIMIT: Duration = Duration::from_secs(5);
+const UPSTREAM_ACCEPT_LIMIT: Duration = Duration::from_secs(60);
 struct TempFile(PathBuf);
 impl TempFile {
     fn write(name: &str, body: &str) -> Self {
@@ -503,8 +504,7 @@ fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::
         format!("{srv}[database]\nurl = \"\"\nidentity_url = \"x\"\n{up}{ch}{md}"),
         format!("{srv}[database]\nurl = \"x\"\nidentity_url = \"  \"\n{up}{ch}{md}"),
         format!("{srv}{db}extra = 1\n{up}{ch}{md}"),
-        format!("{srv}{db}[upstream]\nurl = \"https://x\"\nkey = \"{uk}\"\n{ch}{md}"),
-        format!("{srv}{db}[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"\"\n{ch}{md}"),
+        format!("{srv}{db}[upstream]\nconnect_timeout_ms = 0\n{ch}{md}"),
         format!("{srv}{db}{up}{ch}[[models]]\nid = \"m\"\nmax_output_tokens = 0\ninput_minor = 1\ncached_minor = 0\noutput_minor = 1\n"),
     ] {
         let msg = load(&bad).err().ok_or("expected parse error")?.to_string();
@@ -537,7 +537,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let sep = if url.contains('?') { '&' } else { '?' };
     let tail = "id = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
     let ch_cfg = "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n";
-    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n[upstream]\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n{ch_cfg}[[models]]\n{tail}");
+    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n{ch_cfg}[[models]]\n{tail}");
     let cfg = TempFile::write("boot", &body);
     let mut cmd = Command::new(EXE);
     cmd.arg(&cfg.0);
@@ -546,7 +546,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let raw = exchange(addr, GET).await;
     let req = "POST /v1/chat/completions HTTP/1.1\r\nHost:h\r\nContent-Type:application/json\r\nContent-Length:2\r\nConnection:close\r\n\r\n{}";
     let chat = exchange(addr, req).await;
-    let mq = format!("SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL");
+    let mq = format!("SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.router_price_review_decisions') IS NOT NULL");
     let mig: bool = sqlx::query_scalar(AssertSqlSafe(mq))
         .fetch_one(&mut c)
         .await?;
@@ -576,11 +576,44 @@ fn channel_upstream_config_validates_and_redacts_keys() -> Result<(), Box<dyn st
     assert_eq!(cfg.channels()[0].channel(), "ch-qiniu");
     let dbg = format!("{cfg:?}");
     assert!(dbg.contains("ChannelUpstreamConfig(..)") && !dbg.contains(&ck));
+    let no_up = load(&format!("{srv}{db}{ch}{md}"))?;
+    assert!(no_up.upstream().is_none() && no_up.channels().len() == 1);
+    let only_to = load(&format!(
+        "{srv}{db}[upstream]\nconnect_timeout_ms = 1500\n{ch}{md}"
+    ))?;
+    let up_to = only_to.upstream().ok_or("upstream")?;
+    assert_eq!(
+        up_to
+            .channels_client(only_to.channels())?
+            .timeouts()
+            .connect(),
+        Duration::from_millis(1500)
+    );
+    assert!(up_to.client().is_err());
+    for legacy_bad in [
+        format!("{srv}{db}[upstream]\nurl = \"ftp://bad\"\nkey = \"{ck}\"\n{ch}{md}"),
+        format!("{srv}{db}[upstream]\nurl = \"not-a-url\"\nkey = \"\"\n{ch}{md}"),
+    ] {
+        let ok = load(&legacy_bad)?;
+        assert!(!format!("{ok:?}").contains(&ck));
+        assert!(ok
+            .upstream()
+            .ok_or("up")?
+            .channels_client(ok.channels())
+            .is_ok());
+    }
+    let https_ch = format!(
+        "{srv}{db}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"https://api.qnaigc.com/v1/chat/completions\"\nkey = \"{ck}\"\n{md}"
+    );
+    let ok_https = load(&https_ch)?;
+    assert!(relay_server::UpstreamConfig::default()
+        .channels_client(ok_https.channels())
+        .is_ok());
     let empty_ch = format!(
         "{srv}{db}{up}[[channels]]\nchannel = \"\"\nurl = \"http://127.0.0.1:2/v1\"\nkey = \"{ck}\"\n{md}"
     );
     let bad_url = format!(
-        "{srv}{db}{up}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"https://bad\"\nkey = \"{ck}\"\n{md}"
+        "{srv}{db}{up}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"ftp://bad\"\nkey = \"{ck}\"\n{md}"
     );
     let bad_key = format!(
         "{srv}{db}{up}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"http://127.0.0.1:2/v1\"\nkey = \"\"\n{md}"
@@ -595,5 +628,771 @@ fn channel_upstream_config_validates_and_redacts_keys() -> Result<(), Box<dyn st
         let msg = load(&bad).err().ok_or("expected parse error")?.to_string();
         assert!(msg.contains("failed to parse config") && !msg.contains(&ck));
     }
+    Ok(())
+}
+fn post_json_req(path: &str, authorization: Option<&str>, body: &str) -> String {
+    let header = authorization.map_or(String::new(), |v| format!("Authorization: {v}\r\n"));
+    let len = body.len();
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: h\r\n{header}Content-Type: application/json\r\n\
+         Content-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+    )
+}
+fn get_req(path: &str, authorization: Option<&str>) -> String {
+    let header = authorization.map_or(String::new(), |v| format!("Authorization: {v}\r\n"));
+    format!("GET {path} HTTP/1.1\r\nHost: h\r\n{header}Connection: close\r\n\r\n")
+}
+async fn assert_price_reviews_unmounted(addr: SocketAddr, adm: &str) {
+    use relay_admin::{BALANCE, LEDGER, UPSERT_CATALOG};
+    use relay_admin::{CONFIRM_PRICE_REVIEW, LIST_PRICE_REVIEWS, REJECT_PRICE_REVIEW};
+    for path in [
+        BALANCE.path,
+        LEDGER.path,
+        UPSERT_CATALOG.path,
+        LIST_PRICE_REVIEWS.path,
+        CONFIRM_PRICE_REVIEW.path,
+        REJECT_PRICE_REVIEW.path,
+    ] {
+        assert_unauthorized(addr, path, None).await;
+        let resp = exchange(addr, &post_json_req(path, Some(adm), "{}")).await;
+        assert!(resp.starts_with("HTTP/1.1 404"), "{path}: {resp}");
+    }
+}
+type UpstreamTask = tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>;
+async fn start_fake_chat_upstream() -> Result<(SocketAddr, UpstreamTask), Box<dyn std::error::Error>>
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let task = tokio::spawn(async move {
+        let (mut stream, _) =
+            tokio::time::timeout(UPSTREAM_ACCEPT_LIMIT, listener.accept()).await??;
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 512];
+        loop {
+            let n = tokio::time::timeout(LIMIT, stream.read(&mut chunk)).await??;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    break;
+                }
+            }
+        }
+        let body = r#"{"id":"chatcmpl-adm","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await?;
+        Ok(())
+    });
+    Ok((addr, task))
+}
+#[derive(Default)]
+struct StubKeys(std::sync::Mutex<Vec<(String, String)>>);
+impl identity::ports::ApiKeys for StubKeys {
+    type Error = std::convert::Infallible;
+    fn authenticate(
+        &self,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<Option<identity::model::Principal>, Self::Error>> + Send
+    {
+        let guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let found =
+            guard
+                .iter()
+                .find(|(_, raw)| raw == key)
+                .map(|(acc, _)| identity::model::Principal {
+                    account: kernel::model::AccountId(acc.clone()),
+                    key: kernel::model::KeyId(String::from("k-stub-1")),
+                });
+        std::future::ready(Ok(found))
+    }
+    fn limit(
+        &self,
+        _key: &kernel::model::KeyId,
+    ) -> impl std::future::Future<Output = Result<Option<identity::model::KeyLimit>, Self::Error>> + Send
+    {
+        std::future::ready(Ok(Some(identity::model::KeyLimit {
+            spend: None,
+            requests_per_minute: None,
+        })))
+    }
+}
+impl identity::ports::KeyLifecycle for StubKeys {
+    type Error = std::convert::Infallible;
+    fn issue(
+        &self,
+        account: &kernel::model::AccountId,
+    ) -> impl std::future::Future<
+        Output = Result<
+            identity::model::IssuedKey,
+            identity::errors::KeyLifecycleError<Self::Error>,
+        >,
+    > + Send {
+        let raw = format!("sk-stub-{}", account.0);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((account.0.clone(), raw.clone()));
+        std::future::ready(Ok(identity::model::IssuedKey {
+            key: kernel::model::KeyId(String::from("k-stub-1")),
+            plaintext: identity::model::KeyPlaintext(raw),
+            prefix: identity::model::KeyPrefix(String::from("sk-stub")),
+        }))
+    }
+    fn revoke(
+        &self,
+        _key: &kernel::model::KeyId,
+    ) -> impl std::future::Future<
+        Output = Result<(), identity::errors::KeyLifecycleError<Self::Error>>,
+    > + Send {
+        std::future::ready(Ok(()))
+    }
+    fn disable(
+        &self,
+        _key: &kernel::model::KeyId,
+    ) -> impl std::future::Future<
+        Output = Result<(), identity::errors::KeyLifecycleError<Self::Error>>,
+    > + Send {
+        std::future::ready(Ok(()))
+    }
+}
+struct StubCatalog;
+impl supply::ports::Catalog for StubCatalog {
+    type Error = std::convert::Infallible;
+    fn lookup(
+        &self,
+        model: &kernel::model::ModelId,
+    ) -> impl std::future::Future<
+        Output = Result<supply::model::ModelRoute, supply::errors::CatalogError<Self::Error>>,
+    > + Send {
+        let out = if model.0 == "gpt-4o-mini" {
+            Ok(supply::model::ModelRoute {
+                model: model.clone(),
+                channel: kernel::model::ChannelId(String::from("ch-openai")),
+                upstream_model: model.clone(),
+            })
+        } else {
+            Err(supply::errors::CatalogError::Rejected(
+                supply::errors::CatalogRejection::UnknownModel,
+            ))
+        };
+        std::future::ready(out)
+    }
+}
+type StubWallet = billing_memory::MemoryWallet<billing_memory::ManualClock>;
+struct StubGateway {
+    keys: std::sync::Arc<StubKeys>,
+    limiter: relay_server::chat::NoLimitReport,
+    adapter: relay_openai::OpenAiChat,
+    upstream: relay_http::HttpUpstream,
+    prices: relay_server::chat::StaticPrices,
+    wallet: std::sync::Arc<StubWallet>,
+    clock: relay_server::billing::SystemClock,
+    spawner: relay_server::chat::TokioSpawn,
+    ids: relay_server::chat::AtomicRequestIds,
+    config: relay_gateway::GatewayConfig,
+}
+impl relay_gateway::Services for StubGateway {
+    type Keys = StubKeys;
+    type Limiter = relay_server::chat::NoLimitReport;
+    type Adapter = relay_openai::OpenAiChat;
+    type Upstream = relay_http::HttpUpstream;
+    type Prices = relay_server::chat::StaticPrices;
+    type Wallet = StubWallet;
+    type Clock = relay_server::billing::SystemClock;
+    type Spawn = relay_server::chat::TokioSpawn;
+    type Ids = relay_server::chat::AtomicRequestIds;
+    type Report = relay_server::chat::NoLimitReport;
+    fn keys(&self) -> &Self::Keys {
+        &self.keys
+    }
+    fn limiter(&self) -> &Self::Limiter {
+        &self.limiter
+    }
+    fn adapter(&self) -> &Self::Adapter {
+        &self.adapter
+    }
+    fn upstream(&self) -> &Self::Upstream {
+        &self.upstream
+    }
+    fn prices(&self) -> &Self::Prices {
+        &self.prices
+    }
+    fn wallet(&self) -> &Self::Wallet {
+        &self.wallet
+    }
+    fn clock(&self) -> &Self::Clock {
+        &self.clock
+    }
+    fn spawner(&self) -> &Self::Spawn {
+        &self.spawner
+    }
+    fn ids(&self) -> &Self::Ids {
+        &self.ids
+    }
+    fn report(&self) -> &Self::Report {
+        &self.limiter
+    }
+    fn config(&self) -> &relay_gateway::GatewayConfig {
+        &self.config
+    }
+    fn candidate_routes(
+        &self,
+        model: &kernel::model::ModelId,
+    ) -> Vec<relay_gateway::CandidateRoute> {
+        vec![relay_gateway::CandidateRoute {
+            channel: kernel::model::ChannelId(String::from("ch-openai")),
+            upstream_model: model.clone(),
+        }]
+    }
+}
+fn stub_gateway(
+    keys: std::sync::Arc<StubKeys>,
+    wallet: std::sync::Arc<StubWallet>,
+    up_addr: SocketAddr,
+) -> Result<StubGateway, Box<dyn std::error::Error>> {
+    let mc = [relay_server::ModelConfig {
+        id: String::from("gpt-4o-mini"),
+        max_output_tokens: 4096,
+        input_minor: 2,
+        cached_minor: 1,
+        output_minor: 10,
+    }];
+    let ep = relay_http::ChannelEndpoint::new(
+        relay_http::UpstreamUrl::parse(&format!("http://{up_addr}/v1/chat/completions"))?,
+        relay_http::UpstreamKey::new("sk-up-stub")?,
+    );
+    let ch = kernel::model::ChannelId(String::from("ch-openai"));
+    let upstream =
+        relay_http::HttpUpstream::from_channels([(ch, ep)], relay_http::Timeouts::DEFAULT)?;
+    let config = relay_gateway::GatewayConfig {
+        channel_capacity: std::num::NonZeroUsize::MIN.saturating_add(15),
+        settle_attempts: std::num::NonZeroU32::MIN.saturating_add(2),
+        retry_delay: Duration::from_millis(50),
+        unreadable_threshold: relay_gateway::UnreadableThreshold::DEFAULT,
+    };
+    Ok(StubGateway {
+        keys,
+        limiter: relay_server::chat::NoLimitReport,
+        adapter: relay_openai::OpenAiChat::new([mc[0].limit()])?,
+        upstream,
+        prices: relay_server::chat::StaticPrices::new(&mc),
+        wallet,
+        clock: relay_server::billing::SystemClock,
+        spawner: relay_server::chat::TokioSpawn,
+        ids: relay_server::chat::AtomicRequestIds::new(),
+        config,
+    })
+}
+#[tokio::test]
+async fn serve_chat_with_admin_mounts_admin_and_chat_on_same_port(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use relay_admin::{CREDIT, ISSUE_KEY, LIST_HOLDS, OPEN_ACCOUNT};
+    use relay_server::chat::{CHAT_COMPLETIONS_PATH, MODELS_PATH};
+    use relay_server::AdminServices;
+    let (up_addr, up_task) = start_fake_chat_upstream().await?;
+    let token = secret();
+    let cfg = Config::load(&admin_files(&sha256_hex(&token)).config.0)?;
+    let wallet = std::sync::Arc::new(StubWallet::default());
+    let keys = std::sync::Arc::new(StubKeys::default());
+    let admin_svc =
+        AdminServices::new(std::sync::Arc::clone(&wallet), std::sync::Arc::clone(&keys))
+            .with_wallet(std::sync::Arc::clone(&wallet));
+    let gw = stub_gateway(keys, wallet, up_addr)?;
+    let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    let addr = bound.local_addr();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(bound.serve_chat_with_admin(
+        cfg.admin().cloned(),
+        relay_server::catalog::Routes::new(StubCatalog),
+        relay_gateway::RelayGateway::new(gw),
+        admin_svc,
+        async move { drop(rx.await) },
+    ));
+    let adm = format!("Bearer {token}");
+    assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
+    assert_unauthorized(addr, OPEN_ACCOUNT.path, None).await;
+    assert_unauthorized(addr, OPEN_ACCOUNT.path, Some("Bearer wrong")).await;
+    let open = exchange(
+        addr,
+        &post_json_req(
+            OPEN_ACCOUNT.path,
+            Some(&adm),
+            r#"{"account":"alice","currency":"USD"}"#,
+        ),
+    )
+    .await;
+    assert!(
+        open.starts_with("HTTP/1.1 200") && open.contains(r#""created""#),
+        "{open}"
+    );
+    let cred = exchange(
+        addr,
+        &post_json_req(
+            CREDIT.path,
+            Some(&adm),
+            r#"{"account":"alice","credit_id":"c1","amount":{"currency":"USD","minor_units":1000000}}"#,
+        ),
+    )
+    .await;
+    assert!(
+        cred.starts_with("HTTP/1.1 200") && cred.contains(r#""applied""#),
+        "{cred}"
+    );
+    let issued = exchange(
+        addr,
+        &post_json_req(ISSUE_KEY.path, Some(&adm), r#"{"account":"alice"}"#),
+    )
+    .await;
+    assert!(issued.starts_with("HTTP/1.1 200"), "{issued}");
+    let (_, key_body) = issued.split_once("\r\n\r\n").ok_or("body")?;
+    let key_json: serde_json::Value = serde_json::from_str(key_body)?;
+    let cust = format!(
+        "Bearer {}",
+        key_json["plaintext"].as_str().ok_or("plaintext")?
+    );
+    assert_unauthorized(addr, OPEN_ACCOUNT.path, Some(&cust)).await;
+    let holds = exchange(addr, &post_json_req(LIST_HOLDS.path, Some(&adm), "{}")).await;
+    assert!(
+        holds.starts_with("HTTP/1.1 200") && holds.contains(r#""holds":[]"#),
+        "{holds}"
+    );
+    assert_price_reviews_unmounted(addr, &adm).await;
+    let m_unauth = exchange(addr, &get_req(MODELS_PATH, None)).await;
+    assert!(m_unauth.starts_with("HTTP/1.1 401"), "{m_unauth}");
+    let chat_req =
+        r#"{"model":"gpt-4o-mini","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let chat = exchange(
+        addr,
+        &post_json_req(CHAT_COMPLETIONS_PATH, Some(&cust), chat_req),
+    )
+    .await;
+    assert!(
+        chat.starts_with("HTTP/1.1 200") && chat.contains("chatcmpl-adm"),
+        "{chat}"
+    );
+    assert!(up_task.await?.is_ok());
+    tx.send(()).map_err(|()| "shutdown")?;
+    assert!(tokio::time::timeout(LIMIT, srv).await??.is_ok());
+    Ok(())
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn binary_without_database_serves_only_healthz() -> Result<(), Box<dyn std::error::Error>> {
+    let token = secret();
+    let files = admin_files(&sha256_hex(&token));
+    let mut cmd = Command::new(EXE);
+    cmd.arg(&files.config.0);
+    let mut child = Reap::pipe(&mut cmd);
+    let addr = child.addr().await;
+    assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
+    assert_unauthorized(addr, relay_admin::OPEN_ACCOUNT.path, None).await;
+    let auth = format!("Bearer {token}");
+    let resp = exchange(
+        addr,
+        &post_json_req(
+            relay_admin::OPEN_ACCOUNT.path,
+            Some(&auth),
+            r#"{"account":"alice","currency":"USD"}"#,
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+    assert_price_reviews_unmounted(addr, &auth).await;
+    let pid = child.0.as_ref().ok_or("child")?.id().to_string();
+    drop(Command::new("kill").args(["-TERM", &pid]).status());
+    assert_eq!(wait_exit(&mut child).await.code(), Some(0));
+    Ok(())
+}
+#[cfg(unix)]
+async fn verify_mounted_admin_models_and_chat(
+    addr: SocketAddr,
+    token: &str,
+    sb: &str,
+    c: &mut sqlx::PgConnection,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use relay_admin::{CREDIT, ISSUE_KEY, LIST_HOLDS, OPEN_ACCOUNT, RELEASE_HOLD, SETTLE_HOLD};
+    use relay_server::chat::{CHAT_COMPLETIONS_PATH, MODELS_PATH};
+    use sqlx::AssertSqlSafe;
+    let adm = format!("Bearer {token}");
+    assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
+    assert_unauthorized(addr, OPEN_ACCOUNT.path, None).await;
+    assert_unauthorized(addr, LIST_HOLDS.path, Some("Bearer wrong")).await;
+    let open = exchange(
+        addr,
+        &post_json_req(
+            OPEN_ACCOUNT.path,
+            Some(&adm),
+            r#"{"account":"alice","currency":"USD"}"#,
+        ),
+    )
+    .await;
+    assert!(
+        open.starts_with("HTTP/1.1 200") && open.contains(r#""created""#),
+        "{open}"
+    );
+    let cred = exchange(
+        addr,
+        &post_json_req(
+            CREDIT.path,
+            Some(&adm),
+            r#"{"account":"alice","credit_id":"d1","amount":{"currency":"USD","minor_units":1000000}}"#,
+        ),
+    )
+    .await;
+    assert!(
+        cred.starts_with("HTTP/1.1 200") && cred.contains(r#""applied""#),
+        "{cred}"
+    );
+    let issued = exchange(
+        addr,
+        &post_json_req(ISSUE_KEY.path, Some(&adm), r#"{"account":"alice"}"#),
+    )
+    .await;
+    assert!(issued.starts_with("HTTP/1.1 200"), "{issued}");
+    let (_, kb) = issued.split_once("\r\n\r\n").ok_or("key body")?;
+    let kj: serde_json::Value = serde_json::from_str(kb)?;
+    let cust = format!("Bearer {}", kj["plaintext"].as_str().ok_or("plaintext")?);
+    assert_unauthorized(addr, OPEN_ACCOUNT.path, Some(&cust)).await;
+    let holds = exchange(addr, &post_json_req(LIST_HOLDS.path, Some(&adm), "{}")).await;
+    assert!(
+        holds.starts_with("HTTP/1.1 200") && holds.contains(r#""holds":[]"#),
+        "{holds}"
+    );
+    for p in [SETTLE_HOLD.path, RELEASE_HOLD.path] {
+        let r = exchange(addr, &post_json_req(p, Some(&adm), "{}")).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{p}: {r}");
+    }
+    verify_mounted_catalog_upsert(addr, &adm, &cust).await?;
+    let pr_sql = format!(
+        "INSERT INTO {sb}.selling_price_versions (id, channel, model, input_currency, \
+         input_minor, cached_input_currency, cached_input_minor, output_currency, \
+         output_minor, effective_at, official, discount, cost_currency, cost_input_minor, \
+         cost_cached_input_minor, cost_output_minor) VALUES ('sp-1', 'ch-openai', \
+         'gpt-4o-mini', 'USD', 2, 'USD', 1, 'USD', 10, 1, 'off-1', 'pricing:no-discount', \
+         'USD', 2, 1, 10)"
+    );
+    sqlx::query(AssertSqlSafe(pr_sql)).execute(&mut *c).await?;
+    let models = exchange(addr, &get_req(MODELS_PATH, Some(&cust))).await;
+    assert!(
+        models.starts_with("HTTP/1.1 200") && models.contains("gpt-4o-mini"),
+        "{models}"
+    );
+    let chat_body =
+        r#"{"model":"gpt-4o-mini","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let chat = exchange(
+        addr,
+        &post_json_req(CHAT_COMPLETIONS_PATH, Some(&cust), chat_body),
+    )
+    .await;
+    assert!(
+        chat.starts_with("HTTP/1.1 200") && chat.contains("chatcmpl-adm"),
+        "{chat}"
+    );
+    verify_mounted_billing_queries(addr, &adm, &cust).await?;
+    verify_mounted_price_reviews(addr, &adm, &cust, sb, c).await?;
+    Ok(())
+}
+#[cfg(unix)]
+async fn verify_mounted_catalog_upsert(
+    addr: SocketAddr,
+    adm: &str,
+    cust: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use relay_admin::{CatalogStatusWire as S, UpsertCatalogResponse, UPSERT_CATALOG};
+    use relay_server::chat::MODELS_PATH;
+    for bad in [None, Some("Bearer wrong"), Some(cust)] {
+        assert_unauthorized(addr, UPSERT_CATALOG.path, bad).await;
+    }
+    for body in [
+        "{}",
+        r#"{"model":"","channel":"ch-openai","status":"listed","max_output_tokens":4096}"#,
+        r#"{"model":"gpt\u0000mini","channel":"ch-openai","status":"listed","max_output_tokens":4096}"#,
+        r#"{"model":"gpt-4o-mini","channel":"ch\u0000openai","status":"listed","max_output_tokens":4096}"#,
+        r#"{"model":"m","channel":"ch-openai","status":"listed","max_output_tokens":0}"#,
+    ] {
+        let r = exchange(addr, &post_json_req(UPSERT_CATALOG.path, Some(adm), body)).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{body}: {r}");
+    }
+    let up = r#"{"model":"gpt-4o-mini","channel":"ch-openai","status":"listed","max_output_tokens":4096}"#;
+    let resp: UpsertCatalogResponse = post_json_ok(addr, UPSERT_CATALOG.path, adm, up).await?;
+    assert_eq!(
+        (
+            resp.model.as_str(),
+            resp.channel.as_str(),
+            resp.status,
+            resp.max_output_tokens
+        ),
+        ("gpt-4o-mini", "ch-openai", S::Listed, 4096)
+    );
+    assert!(resp.updated_at > 0);
+    let tmp_on = r#"{"model":"temp-delist","channel":"ch-openai","status":"listed","max_output_tokens":1024}"#;
+    let _: UpsertCatalogResponse = post_json_ok(addr, UPSERT_CATALOG.path, adm, tmp_on).await?;
+    let m1 = exchange(addr, &get_req(MODELS_PATH, Some(cust))).await;
+    assert!(
+        m1.starts_with("HTTP/1.1 200") && m1.contains("temp-delist"),
+        "{m1}"
+    );
+    let tmp_off = r#"{"model":"temp-delist","channel":"ch-openai","status":"delisted","max_output_tokens":1024}"#;
+    let del: UpsertCatalogResponse = post_json_ok(addr, UPSERT_CATALOG.path, adm, tmp_off).await?;
+    assert_eq!(del.status, S::Delisted);
+    let m2 = exchange(addr, &get_req(MODELS_PATH, Some(cust))).await;
+    assert!(
+        m2.starts_with("HTTP/1.1 200") && !m2.contains("temp-delist"),
+        "{m2}"
+    );
+    Ok(())
+}
+#[cfg(unix)]
+async fn verify_mounted_billing_queries(
+    addr: SocketAddr,
+    adm: &str,
+    cust: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use relay_admin::{
+        BalanceResponse, CurrencyCode, EntryRefWire as E, LedgerAccountWire as A,
+        LedgerDirection as D, LedgerResponse, BALANCE, LEDGER,
+    };
+    for path in [BALANCE.path, LEDGER.path] {
+        for bad in [None, Some("Bearer wrong"), Some(cust)] {
+            assert_unauthorized(addr, path, bad).await;
+        }
+        let r = exchange(addr, &post_json_req(path, Some(adm), "{}")).await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{path}: {r}");
+    }
+    let l_req = format!(r#"{{"account":"alice","since":0,"until":{}}}"#, u64::MAX);
+    let led = tokio::time::timeout(LIMIT, async {
+        loop {
+            let l: LedgerResponse = post_json_ok(addr, LEDGER.path, adm, &l_req).await?;
+            let settled = l.entries.iter().any(|e| {
+                matches!(e.reference, E::Request(_))
+                    && matches!(e.account, A::Held(_))
+                    && e.direction == D::Debit
+            });
+            if settled {
+                return Ok::<_, Box<dyn std::error::Error>>(l);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert!(led.entries.iter().any(|e| {
+        e.reference == E::Credit("d1".into())
+            && e.direction == D::Credit
+            && e.amount.minor_units == 1_000_000
+    }));
+    let b_req = r#"{"account":"alice","currency":"USD"}"#;
+    let bal: BalanceResponse = post_json_ok(addr, BALANCE.path, adm, b_req).await?;
+    assert_eq!(bal.amount.currency, CurrencyCode::Usd);
+    assert!(bal.amount.minor_units > 0 && bal.amount.minor_units < 1_000_000);
+    for m in [
+        r#"{"account":"ghost","currency":"USD"}"#,
+        r#"{"account":"alice","currency":"CNY"}"#,
+    ] {
+        let r = exchange(addr, &post_json_req(BALANCE.path, Some(adm), m)).await;
+        let ok = r.starts_with("HTTP/1.1 404") && r.contains(r#""not_opened""#);
+        assert!(ok, "{r}");
+    }
+    let ghost_all = format!(r#"{{"account":"ghost","since":0,"until":{}}}"#, u64::MAX);
+    for g in [
+        ghost_all.as_str(),
+        r#"{"account":"ghost","since":100,"until":100}"#,
+    ] {
+        let r = exchange(addr, &post_json_req(LEDGER.path, Some(adm), g)).await;
+        let ok = r.starts_with("HTTP/1.1 404") && r.contains(r#""not_opened""#);
+        assert!(ok, "{g}: {r}");
+    }
+    for e_req in [
+        r#"{"account":"alice","since":100,"until":100}"#,
+        r#"{"account":"alice","since":1,"until":2}"#,
+    ] {
+        let empty: LedgerResponse = post_json_ok(addr, LEDGER.path, adm, e_req).await?;
+        assert_eq!(empty.entries, Vec::new());
+    }
+    Ok(())
+}
+#[cfg(unix)]
+async fn post_json_ok<T: serde::de::DeserializeOwned>(
+    addr: SocketAddr,
+    path: &str,
+    adm: &str,
+    body: &str,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let raw = exchange(addr, &post_json_req(path, Some(adm), body)).await;
+    assert!(raw.starts_with("HTTP/1.1 200"), "{path}: {raw}");
+    let (_, payload) = raw.split_once("\r\n\r\n").ok_or("missing body")?;
+    Ok(serde_json::from_str(payload)?)
+}
+#[cfg(unix)]
+async fn verify_mounted_price_reviews(
+    addr: SocketAddr,
+    adm: &str,
+    cust: &str,
+    sb: &str,
+    c: &mut sqlx::PgConnection,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use relay_admin::{
+        PriceReview, PriceReviewList, ReviewState, CONFIRM_PRICE_REVIEW, LIST_PRICE_REVIEWS,
+        REJECT_PRICE_REVIEW,
+    };
+    use sqlx::AssertSqlSafe;
+    for path in [
+        LIST_PRICE_REVIEWS.path,
+        CONFIRM_PRICE_REVIEW.path,
+        REJECT_PRICE_REVIEW.path,
+    ] {
+        for bad in [None, Some("Bearer wrong"), Some(cust)] {
+            assert_unauthorized(addr, path, bad).await;
+        }
+    }
+    let empty: PriceReviewList = post_json_ok(addr, LIST_PRICE_REVIEWS.path, adm, "{}").await?;
+    assert_eq!(empty.items, Vec::new());
+    let cand_sql = format!(
+        "INSERT INTO {sb}.selling_candidate_versions (id, channel, model, input_currency, \
+         input_minor, cached_input_currency, cached_input_minor, output_currency, \
+         output_minor, effective_at, official, discount, cost_currency, cost_input_minor, \
+         cost_cached_input_minor, cost_output_minor) VALUES \
+         ('cand-cf', 'ch-openai', 'gpt-4o-mini', 'USD', 20, 'USD', 1, 'USD', 80, 200, \
+          'off-cf', 'pricing:no-discount', 'USD', 20, 1, 80), \
+         ('cand-rj', 'ch-openai', 'gpt-4o-mini', 'USD', 30, 'USD', 1, 'USD', 90, 250, \
+          'off-rj', 'pricing:no-discount', 'USD', 30, 1, 90)"
+    );
+    sqlx::query(AssertSqlSafe(cand_sql))
+        .execute(&mut *c)
+        .await?;
+    let pend_sql = format!(
+        "INSERT INTO {sb}.pending_confirmations (id, channel, model, candidate_at, \
+         created_at, reasons) VALUES \
+         ('p-bin-cf', 'ch-openai', 'gpt-4o-mini', 200, 200, 'price_spike'), \
+         ('p-bin-rj', 'ch-openai', 'gpt-4o-mini', 250, 250, 'price_spike')"
+    );
+    sqlx::query(AssertSqlSafe(pend_sql))
+        .execute(&mut *c)
+        .await?;
+    let listed: PriceReviewList = post_json_ok(addr, LIST_PRICE_REVIEWS.path, adm, "{}").await?;
+    assert_eq!(
+        listed.items,
+        vec![
+            PriceReview {
+                id: String::from("p-bin-cf"),
+                state: ReviewState::Pending,
+            },
+            PriceReview {
+                id: String::from("p-bin-rj"),
+                state: ReviewState::Pending,
+            },
+        ]
+    );
+    let cf: PriceReview =
+        post_json_ok(addr, CONFIRM_PRICE_REVIEW.path, adm, r#"{"id":"p-bin-cf"}"#).await?;
+    assert_eq!(
+        cf,
+        PriceReview {
+            id: String::from("p-bin-cf"),
+            state: ReviewState::Confirmed,
+        }
+    );
+    let rj: PriceReview =
+        post_json_ok(addr, REJECT_PRICE_REVIEW.path, adm, r#"{"id":"p-bin-rj"}"#).await?;
+    assert_eq!(
+        rj,
+        PriceReview {
+            id: String::from("p-bin-rj"),
+            state: ReviewState::Rejected,
+        }
+    );
+    let after: PriceReviewList = post_json_ok(addr, LIST_PRICE_REVIEWS.path, adm, "{}").await?;
+    assert_eq!(after.items, Vec::new());
+    let live: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM {sb}.selling_price_versions \
+         WHERE channel = 'ch-openai' AND model = 'gpt-4o-mini' AND effective_at = 200) \
+         AND NOT EXISTS (SELECT 1 FROM {sb}.selling_price_versions \
+         WHERE channel = 'ch-openai' AND model = 'gpt-4o-mini' AND effective_at = 250)"
+    )))
+    .fetch_one(c)
+    .await?;
+    assert!(live);
+    let miss = exchange(
+        addr,
+        &post_json_req(CONFIRM_PRICE_REVIEW.path, Some(adm), r#"{"id":"missing"}"#),
+    )
+    .await;
+    let (miss_head, miss_body) = miss.split_once("\r\n\r\n").ok_or("missing 404 body")?;
+    assert!(
+        miss_head.starts_with("HTTP/1.1 404") && miss_body.is_empty(),
+        "{miss}"
+    );
+    Ok(())
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn binary_database_mode_mounts_admin_models_and_chat_on_same_port(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sqlx::{AssertSqlSafe, Connection};
+    let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        let no_ci = std::env::var_os("CI").is_none();
+        assert!(no_ci, "DATABASE_URL is required in CI");
+        return Ok(());
+    };
+    let pid = std::process::id();
+    let (sb, si) = (format!("admb_{pid}"), format!("admi_{pid}"));
+    let mut c = sqlx::PgConnection::connect(&url).await?;
+    for sc in [&sb, &si] {
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {sc}")))
+            .execute(&mut c)
+            .await?;
+    }
+    let token = secret();
+    let hash = TempFile::write("adm-hash", &sha256_hex(&token));
+    let hname = hash.0.file_name().and_then(OsStr::to_str).ok_or("hname")?;
+    let (up_addr, up_task) = start_fake_chat_upstream().await?;
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let body = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\n[admin]\ncredential_sha256_file = \"{hname}\"\n\
+         [database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\n\
+         identity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n\
+         [[channels]]\nchannel = \"ch-openai\"\nurl = \"http://{up_addr}/v1/chat/completions\"\n\
+         key = \"sk-up-test\"\n[[models]]\nid = \"gpt-4o-mini\"\nmax_output_tokens = 4096\n\
+         input_minor = 2\ncached_minor = 1\noutput_minor = 10\n"
+    );
+    let cfg = TempFile::write("adm-boot", &body);
+    let mut cmd = Command::new(EXE);
+    cmd.arg(&cfg.0);
+    let mut child = Reap::pipe(&mut cmd);
+    let addr = child.addr().await;
+    let run = verify_mounted_admin_models_and_chat(addr, &token, &sb, &mut c).await;
+    let cpid = child.0.as_ref().ok_or("child")?.id().to_string();
+    drop(Command::new("kill").args(["-TERM", &cpid]).status());
+    let st = wait_exit(&mut child).await;
+    sqlx::query(AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS {si}, {sb} CASCADE"
+    )))
+    .execute(&mut c)
+    .await?;
+    c.close().await?;
+    if run.is_err() {
+        up_task.abort();
+    }
+    run?;
+    assert!(up_task.await?.is_ok());
+    assert_eq!(st.code(), Some(0));
     Ok(())
 }
