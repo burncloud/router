@@ -46,7 +46,8 @@ use supply::ports::Listings;
 use supply_postgres::PostgresCatalog;
 
 use crate::billing::{
-    scope_active_hold, take_pending_hold_guard, ActiveHolds, ActiveWallet, SystemClock,
+    scope_active_hold, take_pending_hold_guard, ActiveHolds, ActiveWallet, PersistingWallet,
+    SystemClock,
 };
 use crate::catalog::{RouteError, Routes};
 use crate::{admin, identity::KeyService, ModelConfig};
@@ -277,6 +278,65 @@ impl Spawn for TokioSpawn {
         tokio::time::sleep(duration)
     }
 }
+
+/// 跟踪网关后台任务，在停机时关闭准入并排空或中止。
+#[derive(Debug, Clone, Default)]
+pub struct ActiveTasks(Arc<Mutex<TaskState>>);
+#[derive(Debug, Default)]
+struct TaskState {
+    closed: bool,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+impl ActiveTasks {
+    /// 关闭准入，并中止所有尚未完成的任务。
+    pub fn abort_all(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        for task in &state.tasks {
+            task.abort();
+        }
+    }
+
+    /// 关闭准入，等待全部任务结束；调用方负责限定等待时间。
+    pub async fn drain(&self) {
+        {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+        }
+        loop {
+            {
+                let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                state.tasks.retain(|task| !task.is_finished());
+                if state.tasks.is_empty() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+impl Spawn for ActiveTasks {
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
+        let model = CURRENT_MODEL.try_with(Clone::clone).ok();
+        let hold = take_pending_hold_guard();
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.closed {
+            state.tasks.retain(|task| !task.is_finished());
+            state.tasks.push(tokio::spawn(async move {
+                let _hold = hold;
+                match model {
+                    Some(model) => CURRENT_MODEL.scope(model, task).await,
+                    None => task.await,
+                }
+            }));
+        }
+    }
+
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(duration)
+    }
+}
+
 /// 进程内递增请求标识生成器，附带启动时间戳与进程号以避免重启后冲突。
 #[derive(Debug)]
 pub struct AtomicRequestIds(String, AtomicU64);
@@ -392,6 +452,16 @@ impl<L, P, R> ChatServices<L, P, R> {
         self.wallet = ActiveWallet(Arc::clone(&self.wallet.0), active);
         self
     }
+    /// 注入与租约、扫描器共享的钱包和后台任务追踪。
+    #[must_use]
+    pub fn with_persisting(
+        self,
+        wallet: PersistingWallet,
+        tasks: ActiveTasks,
+    ) -> TrackedChatServices<L, P, R> {
+        TrackedChatServices(self, wallet, tasks)
+    }
+
     /// 注入实现 [`CustomerTypes`] 的账户存储，按账户读取客户类型用于选渠排序与计价依据。
     #[must_use]
     pub fn with_customer_types(mut self, customer_types: PostgresKeys) -> Self {
@@ -399,6 +469,61 @@ impl<L, P, R> ChatServices<L, P, R> {
         self
     }
 }
+/// 生产聊天服务，在保持原有路由行为的同时跟踪后台任务与待补结记录。
+pub struct TrackedChatServices<L, P, R>(ChatServices<L, P, R>, PersistingWallet, ActiveTasks);
+
+impl<L, P, R> fmt::Debug for TrackedChatServices<L, P, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TrackedChatServices(..)")
+    }
+}
+
+impl<L, P, R> Services for TrackedChatServices<L, P, R>
+where
+    L: RateLimiter<Error: fmt::Debug + Send> + Send + Sync + 'static,
+    P: PriceSource + Send + Sync + 'static,
+    R: Report + Send + Sync + 'static,
+{
+    type Keys = ChatKeys;
+    type Limiter = L;
+    type Adapter = OpenAiChat;
+    type Upstream = HttpUpstream;
+    type Prices = P;
+    type Wallet = PersistingWallet;
+    type Clock = SystemClock;
+    type Spawn = ActiveTasks;
+    type Ids = AtomicRequestIds;
+    type Report = R;
+    crate::chat::svc_ref!(self;
+        keys -> Self::Keys : &self.0.keys;
+        limiter -> Self::Limiter : &self.0.limiter;
+        adapter -> Self::Adapter : &self.0.adapter;
+        upstream -> Self::Upstream : &self.0.upstream;
+        prices -> Self::Prices : &self.0.prices;
+        wallet -> Self::Wallet : &self.1;
+        clock -> Self::Clock : &SystemClock;
+        spawner -> Self::Spawn : &self.2;
+        ids -> Self::Ids : &self.0.ids;
+        report -> Self::Report : &self.0.report;
+        config -> GatewayConfig : &self.0.config;
+    );
+    fn channel_registered(&self, channel: &ChannelId) -> bool {
+        self.0.channel_registered(channel)
+    }
+    async fn list_routes(&self, model: &ModelId) -> Result<Vec<CandidateRoute>, String> {
+        self.0.list_routes(model).await
+    }
+    async fn resolve_routes(&self, model: &ModelId) -> Result<Option<Vec<CandidateRoute>>, String> {
+        self.0.resolve_routes(model).await
+    }
+    fn model_not_found_error(&self) -> Option<PrepareError> {
+        self.0.model_not_found_error()
+    }
+    async fn customer_type(&self, account: &AccountId) -> Result<CustomerType, String> {
+        self.0.customer_type(account).await
+    }
+}
+
 impl<L, P, R> Services for ChatServices<L, P, R>
 where
     L: RateLimiter<Error: fmt::Debug + Send> + Send + Sync + 'static,

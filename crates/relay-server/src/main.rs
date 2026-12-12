@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
-use relay_server::chat::{ChatServices, JsonReport, NoLimitReport};
+use relay_server::chat::{ActiveTasks, ChatServices, JsonReport, NoLimitReport};
 use relay_server::{billing, catalog, identity, migrate, pricing, ModelConfig, UpstreamConfig};
 use relay_server::{AdminServices, Bound, Config, ConfigError, DatabaseConfig, ServeError};
 use tokio::runtime::Builder;
@@ -147,6 +147,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let log = log_writer().map_err(ie)?;
+    let tasks = ActiveTasks::default();
     let init = async {
         let fenced = lock.connect_wallet().await.map_err(ie)?;
         let (active, wl) = (billing::ActiveHolds::default(), fenced.wallet());
@@ -176,17 +177,18 @@ where
             OpenAiChat::new(lim).map_err(ie)?,
             up.channels_client(config.channels()).map_err(ie)?,
         );
+        let wallet = billing::PersistingWallet::fenced(&fenced, active.clone());
         let report = JsonReport::new(LogWriter(log.0.clone(), Vec::new()));
         let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, report)
             .with_listings(list)
             .with_customer_types(ct)
-            .with_active_holds(active.clone());
+            .with_persisting(wallet.clone(), tasks.clone());
         lock.ensure_live().await.map_err(ie)?;
         let bound = bind_database(config.listen()).await?;
         lock.ensure_live().await.map_err(ie)?;
-        Ok::<_, MainError>((bound, rt, RelayGateway::new(svc), admin_svc, fenced, active))
+        Ok::<_, MainError>((bound, rt, RelayGateway::new(svc), admin_svc, fenced, active, wallet))
     };
-    let (bound, routes, gateway, admin, fenced, active) = tokio::select! {
+    let (bound, routes, gateway, admin, fenced, active, wallet) = tokio::select! {
         biased;
         () = lock.wait_lost() => return Err(MainError::LeaseLost),
         result = init => result?,
@@ -196,7 +198,7 @@ where
         fenced,
         active,
         billing::SystemClock,
-        JsonReport::new(log),
+        JsonReport::new(LogWriter(log.0.clone(), Vec::new())),
         billing_postgres::DEFAULT_SCAN_INTERVAL,
         scan_rx,
     );
@@ -213,7 +215,28 @@ where
             }
         },
     );
-    let result = supervise(lock, serve, stop_http).await;
+    let retry_wallet = wallet.clone();
+    let retry_report = JsonReport::new(LogWriter(log.0.clone(), Vec::new()));
+    let retry = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            retry_wallet.retry(&retry_report).await;
+        }
+    });
+    let mut result = supervise(lock, serve, stop_http, &tasks).await;
+    if result.is_ok() {
+        tokio::select! {
+            biased;
+            () = lock.wait_lost() => result = Err(MainError::LeaseLost),
+            _ = tokio::time::timeout(Duration::from_secs(5), tasks.drain()) => {}
+        }
+    }
+    tasks.abort_all();
+    retry.abort();
+    let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, retry).await;
+    wallet.pending().report_unfinished(&JsonReport::new(log));
     let _ = stop_scan.send(());
     if tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut scan)
         .await
@@ -229,6 +252,7 @@ async fn supervise<F>(
     lock: &billing::InstanceLock,
     serve: F,
     stop_http: tokio::sync::oneshot::Sender<()>,
+    tasks: &ActiveTasks,
 ) -> Result<(), MainError>
 where
     F: Future<Output = Result<(), ServeError>>,
@@ -237,6 +261,7 @@ where
     tokio::select! {
         biased;
         () = lock.wait_lost() => {
+            tasks.abort_all();
             let _ = stop_http.send(());
             let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut serve).await;
             Err(MainError::LeaseLost)

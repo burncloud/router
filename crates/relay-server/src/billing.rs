@@ -258,10 +258,14 @@ async fn cleanup_own_lease(pool: &sqlx::PgPool, key: i64, holder: &str, app: &st
     }
 }
 /// 受单实例租约与数据库提交时延迟约束触发器保护的 Postgres 钱包句柄。
-pub struct FencedWallet<C = SystemClock>(Arc<PostgresWallet<C>>, Arc<tokio::sync::Mutex<()>>);
+pub struct FencedWallet<C = SystemClock>(
+    Arc<PostgresWallet<C>>,
+    Arc<tokio::sync::Mutex<()>>,
+    Arc<AtomicBool>,
+);
 impl<C> Clone for FencedWallet<C> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0), Arc::clone(&self.1))
+        Self(Arc::clone(&self.0), Arc::clone(&self.1), Arc::clone(&self.2))
     }
 }
 impl<C> fmt::Debug for FencedWallet<C> {
@@ -407,7 +411,7 @@ impl InstanceLock {
         }
         tx.commit().await?;
         let w = Arc::new(PostgresWallet::new(pool, clock));
-        Ok(FencedWallet(w, Arc::clone(&self.2)))
+        Ok(FencedWallet(w, Arc::clone(&self.2), Arc::clone(&self.1)))
     }
     /// 停止续约、终止本实例全部钱包会话并删除租约行，确保释放后已借出的事务也无法提交。
     pub async fn release(mut self) {
@@ -564,6 +568,211 @@ fn emit_fault<R: Report>(r: &R, stage: Stage, p: Option<&PendingHold>, detail: S
         detail,
     });
 }
+
+/// 进程内待补结记录；每条记录持有活跃冻结守卫，防止扫描器误释放。
+type PendingKey = (AccountId, RequestId, HoldId);
+struct PendingEntry {
+    amount: Money,
+    basis: PricingBasis,
+    _guard: ActiveGuard,
+}
+
+/// 内存待补结队列，不提供跨进程持久化。
+#[derive(Clone, Default)]
+pub struct PendingSettlements(Arc<Mutex<HashMap<PendingKey, PendingEntry>>>);
+impl PendingSettlements {
+    /// 返回尚未处理完的记录数。
+    #[must_use]
+    pub fn len(&self) -> usize {
+        lock_m(&self.0).len()
+    }
+
+    /// 判断是否还有待补结记录。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn record(
+        &self,
+        active: &ActiveHolds,
+        key: PendingKey,
+        amount: Money,
+        basis: &PricingBasis,
+    ) -> (Money, PricingBasis) {
+        let mut entries = lock_m(&self.0);
+        let entry = entries.entry(key.clone()).or_insert_with(|| {
+            active.insert(key.0.clone(), key.1.clone());
+            PendingEntry {
+                amount,
+                basis: basis.clone(),
+                _guard: ActiveGuard(active.clone(), key.0, key.1),
+            }
+        });
+        (entry.amount, entry.basis.clone())
+    }
+
+    fn keys(&self) -> Vec<PendingKey> {
+        lock_m(&self.0).keys().cloned().collect()
+    }
+
+    fn get(&self, key: &PendingKey) -> Option<(Money, PricingBasis)> {
+        lock_m(&self.0)
+            .get(key)
+            .map(|entry| (entry.amount, entry.basis.clone()))
+    }
+
+    fn finish(&self, key: &PendingKey) {
+        lock_m(&self.0).remove(key);
+    }
+
+    /// 上报尚未完成的结算，包含已确认金额，不含凭据。
+    pub fn report_unfinished<R: Report>(&self, report: &R) {
+        for key in self.keys() {
+            if let Some((amount, _)) = self.get(&key) {
+                pending_fault(report, &key, format!("pending_unfinished:{}", amount.minor_units));
+            }
+        }
+    }
+}
+
+fn pending_fault<R: Report>(report: &R, key: &PendingKey, detail: String) {
+    report.fault(&Fault {
+        stage: Stage::Settle,
+        account: Some(key.0.clone()),
+        request: Some(key.1.clone()),
+        attempts: 1,
+        detail: format!("hold={}:{}", key.2.0, detail),
+    });
+}
+
+/// 在已有数据库围栏内暂存并补写结算上下文的钱包。
+pub struct PersistingWallet<C = SystemClock> {
+    active: ActiveWallet<PostgresWallet<C>>,
+    pending: PendingSettlements,
+    lease: Option<Arc<AtomicBool>>,
+    serial: Arc<tokio::sync::Mutex<()>>,
+}
+impl<C> Clone for PersistingWallet<C> {
+    fn clone(&self) -> Self {
+        Self {
+            active: ActiveWallet(Arc::clone(&self.active.0), self.active.1.clone()),
+            pending: self.pending.clone(),
+            lease: self.lease.clone(),
+            serial: Arc::clone(&self.serial),
+        }
+    }
+}
+impl<C> PersistingWallet<C> {
+    /// 装配非租约测试或嵌入式服务的钱包。
+    #[must_use]
+    pub fn new(raw: Arc<PostgresWallet<C>>, active: ActiveHolds) -> Self {
+        Self {
+            active: ActiveWallet(raw, active),
+            pending: PendingSettlements::default(),
+            lease: None,
+            serial: Arc::default(),
+        }
+    }
+
+    /// 装配与现有租约及扫描器共享围栏的钱包。
+    #[must_use]
+    pub fn fenced(fenced: &FencedWallet<C>, active: ActiveHolds) -> Self {
+        let mut wallet = Self::new(fenced.wallet(), active);
+        wallet.lease = Some(Arc::clone(&fenced.2));
+        wallet.serial = Arc::clone(&fenced.1);
+        wallet
+    }
+
+    /// 返回共享待补结记录。
+    #[must_use]
+    pub fn pending(&self) -> PendingSettlements {
+        self.pending.clone()
+    }
+
+    fn check(&self) -> PRes<()> {
+        if let Some(lease) = &self.lease {
+            alive_ok(lease, ()).map_err(|err| WalletError::Storage(PostgresError::Database(err)))?;
+        }
+        Ok(())
+    }
+}
+impl<C: Clock + Send + Sync> PersistingWallet<C> {
+    async fn write(&self, key: &PendingKey, amount: Money, basis: &PricingBasis) -> PRes<()> {
+        self.check()?;
+        let raw = &self.active.0;
+        let ctx = raw.record_hold_settlement(&key.0, &key.1, &key.2, amount, basis).await?;
+        self.check()?;
+        raw.settle(
+            &key.0,
+            &key.1,
+            &key.2,
+            ctx.resolved_amount.unwrap_or(amount),
+            &ctx.basis,
+        ).await
+    }
+
+    fn complete<R: Report>(&self, key: &PendingKey, result: &PRes<()>, report: &R) {
+        match result {
+            Ok(()) => self.pending.finish(key),
+            Err(WalletError::Rejected(Ar | As | BillingRejection::HoldMismatch)) => {
+                pending_fault(report, key, format!("pending_permanent:{result:?}"));
+                self.pending.finish(key);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// 重试当前待补结记录；永久拒绝报告后移除。
+    pub async fn retry<R: Report>(&self, report: &R) {
+        for key in self.pending.keys() {
+            let _serial = self.serial.lock().await;
+            if self.check().is_err() {
+                break;
+            }
+            if let Some((amount, basis)) = self.pending.get(&key) {
+                let result = self.write(&key, amount, &basis).await;
+                self.complete(&key, &result, report);
+            }
+        }
+    }
+}
+impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
+    type Error = PostgresError;
+    fn balance(&self, a: &AccountId, c: Currency) -> impl Future<Output = PRes<SignedMoney>> + Send {
+        self.active.balance(a, c)
+    }
+    fn held(&self, a: &AccountId, r: &RequestId) -> impl Future<Output = PRes<Money>> + Send {
+        self.active.held(a, r)
+    }
+    fn spent(&self, k: &KeyId, c: Currency, s: UnixMillis) -> impl Future<Output = PRes<Money>> + Send {
+        self.active.spent(k, c, s)
+    }
+    fn open_holds_created_before(&self, cutoff: UnixMillis) -> impl Future<Output = PRes<Vec<PendingHold>>> + Send {
+        self.active.open_holds_created_before(cutoff)
+    }
+    async fn hold(&self, a: &AccountId, r: &RequestId, k: &KeyId, cap: Option<KeyCap>, amount: Money) -> PRes<HoldId> {
+        self.check()?;
+        self.active.hold(a, r, k, cap, amount).await
+    }
+    async fn release(&self, a: &AccountId, r: &RequestId, h: &HoldId) -> PRes<()> {
+        self.check()?;
+        self.active.release(a, r, h).await
+    }
+    async fn settle(&self, a: &AccountId, r: &RequestId, h: &HoldId, amount: Money, basis: &PricingBasis) -> PRes<()> {
+        self.check()?;
+        let _serial = self.serial.lock().await;
+        self.check()?;
+        let key = (a.clone(), r.clone(), h.clone());
+        let (amount, basis) = self.pending.record(&self.active.1, key.clone(), amount, basis);
+        let result = self.write(&key, amount, &basis).await;
+        if result.is_ok() {
+            self.pending.finish(&key);
+        }
+        result
+    }
+}
+
 type PRes<T> = WRes<T, PostgresError>;
 type Ph = PendingHold;
 type Riu = ReleaseIfUnreadable;

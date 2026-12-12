@@ -637,3 +637,49 @@ async fn renewal_notifies_after_local_deadline_but_not_transient_failure() {
     successor.release().await;
     schema.cleanup().await;
 }
+
+#[tokio::test]
+async fn pending_settlement_recovers_after_storage_failure() {
+    use relay_server::billing::PersistingWallet;
+    use relay_server::chat::{JsonReport, NoLimitReport};
+
+    let Some(url) = database_url() else { return };
+    let (schema, pool) = schema_pool(&url).await;
+    let scoped = lease_test_url(&url, &schema);
+    let lock = ok(InstanceLock::try_acquire(&scoped, Duration::from_secs(30)).await)
+        .expect("lock");
+    let fenced = ok(lock.connect_wallet().await);
+    let raw = fenced.wallet();
+    let active = ActiveHolds::default();
+    let wallet = PersistingWallet::fenced(&fenced, active.clone());
+    let pending = wallet.pending();
+    let (account, key, request) = ids("pending");
+    ok(raw.open_account(&account, Currency::Usd).await);
+    ok(raw.credit(&account, &CreditId("fund".into()), usd(100)).await);
+    let hold = ok(wallet.hold(&account, &request, &key, None, usd(40)).await);
+    ok(sqlx::query("CREATE FUNCTION fail_pending() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected storage failure'; END; $$").execute(&pool).await);
+    ok(sqlx::query("CREATE TRIGGER fail_pending BEFORE INSERT OR UPDATE ON hold_settlement_contexts FOR EACH ROW EXECUTE FUNCTION fail_pending()").execute(&pool).await);
+    let basis = test_basis();
+    assert!(matches!(
+        wallet.settle(&account, &request, &hold, usd(20), &basis).await,
+        Err(WalletError::Storage(_))
+    ));
+    assert_eq!(pending.len(), 1);
+    assert!(active.contains(&account, &request));
+    assert_eq!(ok(raw.held(&account, &request).await), usd(40));
+    ok(sqlx::query("DROP TRIGGER fail_pending ON hold_settlement_contexts").execute(&pool).await);
+    wallet.retry(&NoLimitReport).await;
+    assert!(pending.is_empty());
+    assert!(!active.contains(&account, &request));
+    assert_eq!(ok(raw.balance(&account, Currency::Usd).await).minor_units, 80);
+    wallet.retry(&NoLimitReport).await;
+    assert_eq!(ok(raw.balance(&account, Currency::Usd).await).minor_units, 80);
+    assert!(wallet.settle(&account, &request, &hold, usd(20), &basis).await.is_err());
+    let report = JsonReport::new(std::io::sink());
+    wallet.retry(&report).await;
+    assert!(pending.is_empty());
+    assert_eq!(ok(raw.balance(&account, Currency::Usd).await).minor_units, 80);
+    lock.release().await;
+    assert!(wallet.settle(&account, &request, &hold, usd(20), &basis).await.is_err());
+    schema.cleanup().await;
+}
