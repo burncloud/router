@@ -1664,3 +1664,52 @@ async fn database_startup_bind_failure_releases_lease() {
     drop(listener);
     fixture.cleanup().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn normal_shutdown_keeps_zero_exit_when_lease_cleanup_is_blocked() {
+    let Some(fixture) = LeaseProcessFixture::create("shutdown").await else {
+        return;
+    };
+    let cfg = fixture.config(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let mut child = launch_lease_process(&cfg);
+    let addr = child.addr().await;
+    assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
+    let blocked = fixture.block_renewal().await;
+    let pid = child.0.as_ref().unwrap().id().to_string();
+    let killed = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(killed.success(), "{killed:?}");
+    let status = wait_lease_process_exit(&mut child, Duration::from_secs(10)).await;
+    assert_eq!(status.code(), Some(0));
+    assert!(TcpStream::connect(addr).await.is_err());
+    blocked.rollback().await.unwrap();
+    fixture.cleanup().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn blocked_stderr_does_not_prevent_error_exit() {
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let payload = [b'x'; 4096];
+    loop {
+        match writer.write(&payload) {
+            Ok(n) => assert!(n > 0),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => panic!("{err}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+    let fd: OwnedFd = writer.into();
+    let mut cmd = Command::new(EXE);
+    cmd.stderr(Stdio::from(fd));
+    let mut child = Reap(Some(cmd.spawn().unwrap()));
+    let status = wait_exit(&mut child).await;
+    assert_eq!(status.code(), Some(2));
+    drop(reader);
+}

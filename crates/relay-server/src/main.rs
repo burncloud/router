@@ -2,10 +2,10 @@
 #![deny(warnings)]
 use std::env;
 use std::future::Future;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use relay_gateway::RelayGateway;
@@ -20,11 +20,52 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            report_exit_error(&error);
             ExitCode::from(1 + u8::from(matches!(error, MainError::Usage)))
         }
     }
 }
+fn report_exit_error(error: &MainError) {
+    let message = error.to_string();
+    let (done, finished) = mpsc::channel();
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = writeln!(io::stderr(), "{message}");
+            let _ = done.send(());
+        })
+        .is_ok()
+    {
+        let _ = finished.recv_timeout(LOSS_DRAIN_LIMIT);
+    }
+}
+
+struct LogWriter(mpsc::SyncSender<Vec<u8>>, Vec<u8>);
+
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.1.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = self.0.try_send(std::mem::take(&mut self.1));
+        Ok(())
+    }
+}
+
+fn log_writer() -> io::Result<LogWriter> {
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
+    drop(std::thread::Builder::new().spawn(move || {
+        for bytes in rx {
+            let mut out = io::stderr().lock();
+            if out.write_all(&bytes).and_then(|()| out.flush()).is_err() {
+                break;
+            }
+        }
+    })?);
+    Ok(LogWriter(tx, Vec::new()))
+}
+
 fn run() -> Result<(), MainError> {
     let path = config_path()?;
     let config = Config::load(&path).map_err(MainError::Config)?;
@@ -72,10 +113,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
             .map_err(ie)?
             .ok_or_else(|| ie(io::Error::other("billing instance lease already held")))?;
         let result = listen_database(&config, db, &lock, shutdown).await;
-        let released = tokio::time::timeout(RELEASE_LIMIT, lock.release()).await;
-        if released.is_err() && result.is_ok() {
-            return Err(MainError::ShutdownTimeout);
-        }
+        let _ = tokio::time::timeout(RELEASE_LIMIT, lock.release()).await;
         result
     } else {
         Bound::bind(config.listen())
@@ -99,6 +137,7 @@ async fn listen_database<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let log = log_writer().map_err(ie)?;
     let init = async {
         let fenced = lock.connect_wallet().await.map_err(ie)?;
         let (active, wl) = (billing::ActiveHolds::default(), fenced.wallet());
@@ -128,7 +167,8 @@ where
             OpenAiChat::new(lim).map_err(ie)?,
             up.channels_client(config.channels()).map_err(ie)?,
         );
-        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, JsonReport::stderr())
+        let report = JsonReport::new(LogWriter(log.0.clone(), Vec::new()));
+        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, report)
             .with_listings(list)
             .with_customer_types(ct)
             .with_active_holds(active.clone());
@@ -148,7 +188,7 @@ where
         fenced,
         active,
         billing::SystemClock,
-        JsonReport::stderr(),
+        JsonReport::new(log),
         billing_postgres::DEFAULT_SCAN_INTERVAL,
         scan_rx,
     );
@@ -172,7 +212,7 @@ where
         .is_err()
     {
         scan.abort();
-        let _ = scan.await;
+        let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut scan).await;
     }
     result
 }
@@ -212,6 +252,27 @@ enum MainError {
     Runtime(io::Error),
     #[error("billing instance lease lost")]
     LeaseLost,
-    #[error("billing lease cleanup timed out")]
-    ShutdownTimeout,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LogWriter;
+    use std::io::Write;
+    use std::sync::mpsc;
+
+    #[test]
+    fn log_queue_drops_complete_records_when_full() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut writer = LogWriter(tx, Vec::new());
+        writer.write_all(b"first").unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+        writer.write_all(b"second\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), b"first\n");
+        assert!(rx.try_recv().is_err());
+        writer.write_all(b"third\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), b"third\n");
+    }
 }
