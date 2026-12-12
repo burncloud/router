@@ -1126,7 +1126,13 @@ async fn check_active_admin_hold(
     let active_request = RequestId("active-request".into());
     let active_key = KeyId("active-key".into());
     let active_id = wallet
-        .hold(&active_account, &active_request, &active_key, None, usd(100))
+        .hold(
+            &active_account,
+            &active_request,
+            &active_key,
+            None,
+            usd(100),
+        )
         .await
         .map_err(|error| format!("{error:?}"))?;
     let active_wire = HoldWire {
