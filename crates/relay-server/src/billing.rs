@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{cell::RefCell, collections::HashMap, future::Future, pin::pin, str::FromStr as _};
 
 use billing::errors::{BillingRejection, WalletError};
+use billing::errors::BillingRejection::{AlreadyReleased as Ar, AlreadySettled as As};
 use billing::model::{HoldId, KeyCap, PendingHold, PricingBasis};
 use billing::ports::Wallet;
 use billing_postgres::{
@@ -177,41 +178,28 @@ fn short_hex(s: &str) -> String {
     }
     out
 }
-const fn ddl_lock_key(k: i64) -> i64 {
-    k.wrapping_add(1)
-}
 const fn lease_ok(held: bool, local: bool) -> bool {
     held && local
 }
 fn renew_timings(ttl: Duration) -> (Duration, Duration) {
     (ttl / 3, (ttl / 5).min(Duration::from_secs(5)))
 }
-fn take_pools(pools: &Mutex<Vec<sqlx::PgPool>>) -> Vec<sqlx::PgPool> {
-    std::mem::take(&mut *lock_m(pools))
-}
 fn alive_ok<T>(a: &AtomicBool, v: T) -> Result<T, sqlx::Error> {
     use sqlx::Error::PoolClosed;
     a.load(Ordering::Acquire).then_some(v).ok_or(PoolClosed)
 }
-const fn conn_err(e: sqlx::Error) -> BillingError {
-    BillingError::Connect(e)
-}
-async fn exec_tx(tx: &mut PgTx<'_>, sql: &'static str) -> Result<(), BillingError> {
-    sqlx::query(sql)
-        .execute(&mut **tx)
-        .await
-        .map_err(conn_err)?;
-    Ok(())
+async fn exec_tx(tx: &mut PgTx<'_>, sql: &'static str) -> Result<(), sqlx::Error> {
+    sqlx::query(sql).execute(&mut **tx).await.map(|_| ())
 }
 async fn lock_schema_tx(pool: &sqlx::PgPool, key: i64) -> Result<PgTx<'_>, BillingError> {
-    let mut tx = pool.begin().await.map_err(conn_err)?;
+    let mut tx = pool.begin().await.map_err(BillingError::Connect)?;
     let q = sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(key);
-    let _ = q.execute(&mut *tx).await.map_err(conn_err)?;
+    let _ = q.execute(&mut *tx).await.map_err(BillingError::Connect)?;
     Ok(tx)
 }
 async fn check_holder(tx: &mut PgTx<'_>, holder: &str) -> Result<bool, BillingError> {
     let q = sqlx::query_scalar::<_, bool>(CHECK_LEASE_SQL).bind(holder);
-    q.fetch_one(&mut **tx).await.map_err(conn_err)
+    q.fetch_one(&mut **tx).await.map_err(BillingError::Connect)
 }
 async fn acquire_in_tx(
     pool: &sqlx::PgPool,
@@ -220,23 +208,23 @@ async fn acquire_in_tx(
     ttl: Duration,
 ) -> Result<bool, BillingError> {
     let mut tx = lock_schema_tx(pool, key).await?;
-    exec_tx(&mut tx, CREATE_LEASE_SQL).await?;
+    exec_tx(&mut tx, CREATE_LEASE_SQL).await.map_err(BillingError::Connect)?;
     let qp = sqlx::query_scalar::<_, bool>(PEEK_LEASE_SQL);
-    if qp.fetch_optional(&mut *tx).await.map_err(conn_err)? == Some(false) {
+    if qp.fetch_optional(&mut *tx).await.map_err(BillingError::Connect)? == Some(false) {
         return Ok(false);
     }
     let qo = sqlx::query(FENCE_OLD_SQL).bind(prefix).bind(app);
-    let _ = qo.fetch_all(&mut *tx).await.map_err(conn_err)?;
-    exec_tx(&mut tx, "SELECT pg_stat_clear_snapshot()").await?;
+    let _ = qo.fetch_all(&mut *tx).await.map_err(BillingError::Connect)?;
+    exec_tx(&mut tx, "SELECT pg_stat_clear_snapshot()").await.map_err(BillingError::Connect)?;
     let qa = sqlx::query_scalar::<_, bool>(OLD_ALIVE_SQL).bind(prefix);
-    if qa.bind(app).fetch_one(&mut *tx).await.map_err(conn_err)? {
-        return Err(conn_err(sqlx::Error::PoolTimedOut));
+    if qa.bind(app).fetch_one(&mut *tx).await.map_err(BillingError::Connect)? {
+        return Err(BillingError::Connect(sqlx::Error::PoolTimedOut));
     }
     let qw = sqlx::query_scalar::<_, String>(ACQUIRE_LEASE_SQL).bind(holder);
     let qw = qw.bind(app).bind(ttl.as_secs_f64());
-    let won = qw.fetch_optional(&mut *tx).await.map_err(conn_err)?;
+    let won = qw.fetch_optional(&mut *tx).await.map_err(BillingError::Connect)?;
     if won.as_deref() == Some(holder) {
-        tx.commit().await.map_err(conn_err)?;
+        tx.commit().await.map_err(BillingError::Connect)?;
         return Ok(true);
     }
     Ok(false)
@@ -311,9 +299,9 @@ impl InstanceLock {
     /// 连接数据库、建表、围栏旧会话或写入租约失败时返回 [`BillingError::Connect`]。
     pub async fn try_acquire(url: &str, ttl: Duration) -> Result<Option<Self>, BillingError> {
         let ttl = ttl.max(Duration::from_millis(300));
-        let pool = sqlx::PgPool::connect(url).await.map_err(conn_err)?;
+        let pool = sqlx::PgPool::connect(url).await.map_err(BillingError::Connect)?;
         let q_sc = sqlx::query_scalar::<_, String>("SELECT current_schema()");
-        let schema = q_sc.fetch_one(&pool).await.map_err(conn_err)?;
+        let schema = q_sc.fetch_one(&pool).await.map_err(BillingError::Connect)?;
         let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -352,23 +340,23 @@ impl InstanceLock {
         let LeaseMeta(lpool, url, holder, app, key) = &self.0;
         let opts = sqlx::postgres::PgConnectOptions::from_str(url)
             .map(|o| o.application_name(app))
-            .map_err(conn_err)?;
+            .map_err(BillingError::Connect)?;
         let (a1, a2) = (Arc::clone(&self.1), Arc::clone(&self.1));
         let pool = sqlx::postgres::PgPoolOptions::new()
             .before_acquire(move |_, _| Box::pin(std::future::ready(alive_ok(&a1, true))))
             .after_connect(move |_, _| Box::pin(std::future::ready(alive_ok(&a2, ()))))
             .connect_with(opts)
             .await
-            .map_err(conn_err)?;
+            .map_err(BillingError::Connect)?;
         PostgresWallet::<C>::migrate(&pool)
             .await
             .map_err(BillingError::Migrate)?;
-        let mut tx = lock_schema_tx(lpool, ddl_lock_key(*key)).await?;
+        let mut tx = lock_schema_tx(lpool, key.wrapping_add(1)).await?;
         let check = |held| lease_ok(held, self.1.load(Ordering::Acquire));
         let mut ok = check(check_holder(&mut tx, holder).await?);
         if ok {
             for ddl in FENCE_DDL {
-                exec_tx(&mut tx, ddl).await?;
+                exec_tx(&mut tx, ddl).await.map_err(BillingError::Connect)?;
             }
             ok = check(check_holder(&mut tx, holder).await?);
         }
@@ -376,9 +364,9 @@ impl InstanceLock {
         if !ok {
             let _ = tx.rollback().await;
             pool.close().await;
-            return Err(conn_err(sqlx::Error::PoolClosed));
+            return Err(BillingError::Connect(sqlx::Error::PoolClosed));
         }
-        tx.commit().await.map_err(conn_err)?;
+        tx.commit().await.map_err(BillingError::Connect)?;
         let w = Arc::new(PostgresWallet::new(pool, clock));
         Ok(FencedWallet(w, Arc::clone(&self.2)))
     }
@@ -408,11 +396,11 @@ fn spawn_renew_loop(
                 let mut tx = lock_schema_tx(&pool, key).await?;
                 let q = sqlx::query(RENEW_LEASE_SQL).bind(&holder);
                 let done = q.bind(ttl.as_secs_f64()).execute(&mut *tx).await;
-                let rows = done.map_err(conn_err)?.rows_affected();
+                let rows = done.map_err(BillingError::Connect)?.rows_affected();
                 if !lease_ok(rows == 1, alive.load(Ordering::Acquire)) {
                     return Ok::<bool, BillingError>(false);
                 }
-                tx.commit().await.map_err(conn_err)?;
+                tx.commit().await.map_err(BillingError::Connect)?;
                 Ok(true)
             };
             if !matches!(tokio::time::timeout(op_limit, work).await, Ok(Ok(true))) {
@@ -422,7 +410,7 @@ fn spawn_renew_loop(
         alive.store(false, Ordering::Release);
         let clean = cleanup_own_lease(&pool, key, &holder, &app);
         let _ = tokio::time::timeout(ttl, clean).await;
-        for p in take_pools(&pools) {
+        for p in std::mem::take(&mut *lock_m(&pools)) {
             let _ = tokio::time::timeout(op_limit, p.close()).await;
         }
         pool.close().await;
@@ -515,10 +503,6 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
 const fn is_overdue_24h(age: u64) -> bool {
     age > EXPIRE_AGE_MILLIS
 }
-const fn is_finalized(e: &WalletError<PostgresError>) -> bool {
-    use BillingRejection::{AlreadyReleased as Ar, AlreadySettled as As};
-    matches!(e, WalletError::Rejected(As | Ar))
-}
 fn emit_fault<R: Report>(r: &R, stage: Stage, p: Option<&PendingHold>, detail: String) {
     r.fault(&Fault {
         stage,
@@ -556,7 +540,7 @@ impl<R: Report> ScanAcc<'_, R> {
         use BillingRejection::OverdraftLimitExceeded as Ode;
         match res {
             Ok(()) => self.0.settled += 1,
-            Err(ref e) if is_finalized(e) => self.0.already_finalized += 1,
+            Err(WalletError::Rejected(Ar | As)) => self.0.already_finalized += 1,
             Err(WalletError::Rejected(Ode)) => self.keep(ScanAlert::SettleOverdraftExceeded {
                 pending,
                 amount,
@@ -567,16 +551,15 @@ impl<R: Report> ScanAcc<'_, R> {
     }
     fn apply_release(&mut self, pending: Ph, exp: Option<UnixMillis>, res: PRes<Riu>) {
         match res {
-            Ok(Riu::Released) if exp.is_none() => self.0.released_zero_usage += 1,
-            Ok(Riu::Released) => {
-                self.0.released_expired += 1;
-                let a = ScanAlert::ExpiredReleased {
-                    pending,
-                    released_at: exp.unwrap_or(UnixMillis(0)),
-                };
-                dispatch_alert(&a, self.1);
-                self.0.alerts.push(a);
-            }
+            Ok(Riu::Released) => match exp {
+                None => self.0.released_zero_usage += 1,
+                Some(released_at) => {
+                    self.0.released_expired += 1;
+                    let a = ScanAlert::ExpiredReleased { pending, released_at };
+                    dispatch_alert(&a, self.1);
+                    self.0.alerts.push(a);
+                }
+            },
             Ok(Riu::AlreadyResolved) => self.0.kept_pending += 1,
             Ok(Riu::AlreadyFinalized) => self.0.already_finalized += 1,
             Err(e) => {
@@ -589,7 +572,7 @@ impl<R: Report> ScanAcc<'_, R> {
         match res {
             Ok((Some(money), bas)) => return Some((ph, money, bas)),
             Ok((None, _)) => self.0.kept_pending += 1,
-            Err(ref err) if is_finalized(err) => self.0.already_finalized += 1,
+            Err(WalletError::Rejected(Ar | As)) => self.0.already_finalized += 1,
             Err(err) => self.st_fail(ph, amt, od, err),
         }
         None
@@ -600,7 +583,7 @@ impl<R: Report> ScanAcc<'_, R> {
 pub fn spawn_hold_scanner<
     C: Clock + Send + Sync + 'static,
     R: Report + Send + Sync + 'static,
-    F: Future<Output = ()> + Send + 'static,
+    F: Future + Send + 'static,
 >(
     wallet: FencedWallet<C>,
     active: ActiveHolds,
@@ -616,14 +599,14 @@ pub fn spawn_hold_scanner<
         loop {
             tokio::select! {
                 biased;
-                () = &mut stop => break,
+                _ = &mut stop => break,
                 _ = tick.tick() => {}
             }
             let scan = scan_holds_once(&wallet, &active, clock.now(), &report);
             let msg = |err| format!("hold_scanner_failed:{err:?}");
             tokio::select! {
                 biased;
-                () = &mut stop => break,
+                _ = &mut stop => break,
                 Err(err) = scan => emit_fault(&report, Stage::Settle, None, msg(err)),
                 else => {}
             }
@@ -632,8 +615,7 @@ pub fn spawn_hold_scanner<
 }
 fn dispatch_alert<R: Report>(alert: &ScanAlert, report: &R) {
     use ScanAlert as Sa;
-    let (st, rl) = (Stage::Settle, Stage::Release);
-    let od_msg = |tag, am: &Money, ov| format!("{tag}:{}:overdue={ov}", am.minor_units);
+
     let (stage, ph, detail) = match alert {
         Sa::ExpiredReleased {
             pending,
@@ -653,15 +635,15 @@ fn dispatch_alert<R: Report>(alert: &ScanAlert, report: &R) {
             pending: ph,
             amount: am,
             overdue_24h: ov,
-        } => (st, ph, od_msg("overdraft", am, *ov)),
+        } => (Stage::Settle, ph, format!("overdraft:{}:overdue={ov}", am.minor_units)),
         Sa::SettleFailed {
             pending: ph,
             amount: am,
             detail: dt,
             overdue_24h: ov,
-        } => (st, ph, format!("{}:{dt}", od_msg("settle", am, *ov))),
-        Sa::LookupFailed { pending, detail } => (st, pending, format!("lookup:{detail}")),
-        Sa::ReleaseFailed { pending, detail } => (rl, pending, format!("release:{detail}")),
+        } => (Stage::Settle, ph, format!("settle:{}:overdue={ov}:{dt}", am.minor_units)),
+        Sa::LookupFailed { pending, detail } => (Stage::Settle, pending, format!("lookup:{detail}")),
+        Sa::ReleaseFailed { pending, detail } => (Stage::Release, pending, format!("release:{detail}")),
     };
     emit_fault(report, stage, Some(ph), detail);
 }
@@ -705,12 +687,12 @@ mod tests {
         let url = "postgres://user:secret@127.0.0.1/u";
         let pool = sqlx::PgPool::connect_lazy(url).unwrap();
         let pools = Arc::new(Mutex::new(vec![pool.clone()]));
-        assert!(take_pools(&pools).len() == 1 && take_pools(&pools).is_empty());
-        assert!(ddl_lock_key(7) != 7 && lease_ok(true, true) && alive_ok(&alive, 1).is_ok());
+        let taken = std::mem::take(&mut *lock_m(&pools));
+        assert!(taken.len() == 1 && lock_m(&pools).is_empty());
+        assert!(lease_ok(true, true) && alive_ok(&alive, 1).is_ok());
         assert!(!lease_ok(true, false) && !lease_ok(false, true));
         let meta = LeaseMeta(pool, String::from(url), String::new(), String::new(), 0);
-        let (al, sl) = (Arc::clone(&alive), Arc::default());
-        let lock = InstanceLock(meta, al, sl, pools, Some(tx), None);
+        let lock = InstanceLock(meta, Arc::clone(&alive), Arc::default(), pools, Some(tx), None);
         assert_eq!(format!("{lock:?}"), "InstanceLock(..)");
         drop(lock);
         assert!(alive_ok(&alive, 1).is_err() && rx.try_recv().is_ok());
@@ -785,9 +767,8 @@ mod tests {
         assert!(rec(&mut sc, Ok((Some(amt), ()))) && !rec(&mut sc, Ok((None, ()))));
         assert!(!rec(&mut sc, Err(rej(Br::AlreadyReleased))) && !rec(&mut sc, Err(se())));
         let (exp, fl) = (sink.0.lock().unwrap(), sink.1.lock().unwrap());
-        let r = &rep;
-        let cnt = (r.released_expired, r.already_finalized, r.kept_pending);
-        assert_eq!((cnt, r.alerts.len(), exp.len()), ((1, 3, 7), 6, 1));
+        let cnt = (rep.released_expired, rep.already_finalized, rep.kept_pending);
+        assert_eq!((cnt, rep.alerts.len(), exp.len()), ((1, 3, 7), 6, 1));
         assert_eq!((exp[0].hold.0.as_str(), exp[0].released_at.0), ("h-1", 99));
         let got: Vec<(Stage, &str)> = fl.iter().map(|f| (f.stage, f.detail.as_str())).collect();
         let want = [
