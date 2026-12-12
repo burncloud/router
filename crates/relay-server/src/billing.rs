@@ -223,9 +223,7 @@ async fn acquire_in_tx(
     }
     let qo = sqlx::query(FENCE_OLD_SQL).bind(prefix).bind(app);
     qo.fetch_all(&mut *tx).await.map_err(BillingError::Connect)?;
-    exec_tx(&mut tx, "SELECT pg_stat_clear_snapshot()")
-        .await
-        .map_err(BillingError::Connect)?;
+    exec_tx(&mut tx, "SELECT pg_stat_clear_snapshot()").await.map_err(BillingError::Connect)?;
     let qa = sqlx::query_scalar::<_, bool>(OLD_ALIVE_SQL).bind(prefix);
     if qa.bind(app).fetch_one(&mut *tx).await.map_err(BillingError::Connect)? {
         return Err(BillingError::Connect(sqlx::Error::PoolTimedOut));
