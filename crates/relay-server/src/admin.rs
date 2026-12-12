@@ -13,6 +13,7 @@ use ::billing::model::{
 use ::billing::ports::{Funding, Wallet};
 use ::identity::errors::KeyLifecycleError;
 use ::identity::ports::KeyLifecycle;
+use billing_postgres::ReleaseIfUnreadable;
 
 use axum::body::Bytes;
 use axum::extract::{Request, State};
@@ -44,6 +45,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use supply_postgres::{CatalogRecord, ListingStatus, PostgresCatalog};
 
+use crate::billing::{ActiveHolds, FencedWallet};
 use crate::price_reviews::{self, PriceReviewEndpoints};
 use crate::ConfigError;
 
@@ -135,7 +137,7 @@ pub(crate) async fn guard(
     }
 }
 trait HoldOps: Send + Sync {
-    fn list_open(&self) -> BoxFuture<'_, Result<Vec<PendingHold>, ErrorCode>>;
+    fn list_open(&self) -> BoxFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>>;
     fn settle<'a>(
         &'a self,
         hold: &'a HoldWire,
@@ -151,12 +153,17 @@ impl<W> HoldOps for WalletHolds<W>
 where
     W: Wallet + Send + Sync + 'static,
 {
-    fn list_open(&self) -> BoxFuture<'_, Result<Vec<PendingHold>, ErrorCode>> {
+    fn list_open(&self) -> BoxFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
         Box::pin(async move {
-            self.0
+            let pending = self
+                .0
                 .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
                 .await
-                .map_err(|error| map_wallet_error(&error))
+                .map_err(|error| map_wallet_error(&error))?;
+            Ok(pending
+                .into_iter()
+                .map(|item| SuspendedWire::UsageUnreadable(map_pending_hold(item)))
+                .collect())
         })
     }
     fn settle<'a>(
@@ -203,6 +210,121 @@ where
                 .release(&account, &target, &id)
                 .await
                 .map_err(|error| map_wallet_error(&error))
+        })
+    }
+}
+struct PostgresWalletHolds<C> {
+    fenced: FencedWallet<C>,
+    active: ActiveHolds,
+}
+impl<C> HoldOps for PostgresWalletHolds<C>
+where
+    C: Clock + Send + Sync + 'static,
+{
+    fn list_open(&self) -> BoxFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
+        let wallet = self.fenced.wallet();
+        let active = self.active.clone();
+        Box::pin(async move {
+            let pending = wallet
+                .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
+                .await
+                .map_err(|error| map_wallet_error(&error))?;
+            let mut holds = Vec::with_capacity(pending.len());
+            for item in pending {
+                if active.contains(&item.account, &item.request) {
+                    continue;
+                }
+                let context = wallet
+                    .hold_settlement_context(&item.account, &item.request)
+                    .await
+                    .map_err(|_| ErrorCode::Storage)?;
+                let hold = map_pending_hold(item);
+                let suspended = match context.and_then(|stored| stored.resolved_amount) {
+                    Some(amount) => SuspendedWire::SettleUnfinished {
+                        hold,
+                        amount: MoneyWire {
+                            currency: map_currency_code(amount.currency),
+                            minor_units: amount.minor_units,
+                        },
+                    },
+                    None => SuspendedWire::UsageUnreadable(hold),
+                };
+                holds.push(suspended);
+            }
+            Ok(holds)
+        })
+    }
+    fn settle<'a>(
+        &'a self,
+        hold: &'a HoldWire,
+        amount: Money,
+    ) -> BoxFuture<'a, Result<(), ErrorCode>> {
+        let wallet = self.fenced.wallet();
+        let active = self.active.clone();
+        Box::pin(async move {
+            let account = AccountId(hold.account.0.clone());
+            let target = RequestId(hold.request_id.clone());
+            let id = HoldId(hold.hold_id.clone());
+            if active.contains(&account, &target) {
+                return Err(ErrorCode::NotSuspended);
+            }
+            let context = wallet
+                .hold_settlement_context(&account, &target)
+                .await
+                .map_err(|_| ErrorCode::Storage)?;
+            if active.contains(&account, &target) {
+                return Err(ErrorCode::NotSuspended);
+            }
+            let saved = if let Some(context) = context {
+                let resolved = match context.resolved_amount {
+                    Some(resolved) if resolved != amount => {
+                        return Err(ErrorCode::AmountChanged);
+                    }
+                    Some(resolved) => resolved,
+                    None => amount,
+                };
+                wallet
+                    .record_hold_settlement(&account, &target, &id, resolved, &context.basis)
+                    .await
+                    .map_err(|error| map_wallet_error(&error))?
+            } else {
+                let basis = admin_settle_basis(hold);
+                wallet
+                    .record_hold_settlement(&account, &target, &id, amount, &basis)
+                    .await
+                    .map_err(|error| map_wallet_error(&error))?
+            };
+            if saved.resolved_amount != Some(amount) {
+                return Err(ErrorCode::AmountChanged);
+            }
+            wallet
+                .settle(&account, &target, &id, amount, &saved.basis)
+                .await
+                .map_err(|error| map_wallet_error(&error))
+        })
+    }
+    fn release<'a>(&'a self, hold: &'a HoldWire) -> BoxFuture<'a, Result<(), ErrorCode>> {
+        let wallet = self.fenced.wallet();
+        let active = self.active.clone();
+        Box::pin(async move {
+            let account = AccountId(hold.account.0.clone());
+            let target = RequestId(hold.request_id.clone());
+            let id = HoldId(hold.hold_id.clone());
+            if active.contains(&account, &target) {
+                return Err(ErrorCode::NotSuspended);
+            }
+            match wallet
+                .release_if_unreadable(&account, &target, &id)
+                .await
+                .map_err(|error| map_wallet_error(&error))?
+            {
+                ReleaseIfUnreadable::Released => Ok(()),
+                ReleaseIfUnreadable::AlreadyResolved => Err(ErrorCode::WrongAction),
+                ReleaseIfUnreadable::AlreadyFinalized => wallet
+                    .release(&account, &target, &id)
+                    .await
+                    .map_err(|error| map_wallet_error(&error)),
+            }
         })
     }
 }
@@ -274,6 +396,18 @@ impl<F, K> AdminServices<F, K> {
         self.holds = Some(AssertUnwindSafe(HoldEndpoints {
             ops: Arc::new(WalletHolds(wallet)),
             log: Arc::new(Mutex::new(Box::new(log))),
+        }));
+        self
+    }
+    /// 装配受实例租约围栏保护的 Postgres 挂起冻结管理接口，并共享网关的活跃冻结集合。
+    #[must_use]
+    pub fn with_postgres_wallet<C>(mut self, fenced: FencedWallet<C>, active: ActiveHolds) -> Self
+    where
+        C: Clock + Send + Sync + 'static,
+    {
+        self.holds = Some(AssertUnwindSafe(HoldEndpoints {
+            ops: Arc::new(PostgresWalletHolds { fenced, active }),
+            log: Arc::new(Mutex::new(Box::new(io::stderr()))),
         }));
         self
     }
@@ -461,15 +595,7 @@ async fn list_holds(State(holds): State<HoldEndpoints>, body: Bytes) -> Response
         return StatusCode::BAD_REQUEST.into_response();
     }
     match holds.ops.list_open().await {
-        Ok(pending) => {
-            let body = ListHoldsResponse {
-                holds: pending
-                    .into_iter()
-                    .map(|item| SuspendedWire::UsageUnreadable(map_pending_hold(item)))
-                    .collect(),
-            };
-            json_response(StatusCode::OK, &body)
-        }
+        Ok(holds) => json_response(StatusCode::OK, &ListHoldsResponse { holds }),
         Err(code) => error_response(code),
     }
 }
