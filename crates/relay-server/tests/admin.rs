@@ -1087,6 +1087,307 @@ async fn list_settle_and_release_holds_over_http_with_ledger_conservation() -> T
     run
 }
 
+async fn seed_admin_hold_accounts(wallet: &PostgresWallet<TestClock>) -> TestResult {
+    let usd = |minor_units| Money {
+        currency: Currency::Usd,
+        minor_units,
+    };
+    for (name, amount) in [
+        ("active", 500),
+        ("context", 500),
+        ("negative", 100),
+        ("overdraft", 100),
+    ] {
+        let account = AccountId(name.to_owned());
+        wallet
+            .open_account(&account, Currency::Usd)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let credit = CreditId(format!("seed-{name}"));
+        wallet
+            .credit(&account, &credit, usd(amount))
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    Ok(())
+}
+
+async fn check_active_admin_hold(
+    wallet: &PostgresWallet<TestClock>,
+    client: &Client,
+    active: &ActiveHolds,
+    now: &AtomicU64,
+) -> TestResult {
+    let usd = |minor_units| Money {
+        currency: Currency::Usd,
+        minor_units,
+    };
+    let active_account = AccountId("active".into());
+    let active_request = RequestId("active-request".into());
+    let active_key = KeyId("active-key".into());
+    let active_id = wallet
+        .hold(&active_account, &active_request, &active_key, None, usd(100))
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let active_wire = HoldWire {
+        hold_id: active_id.0.clone(),
+        account: AccountWire(active_account.0.clone()),
+        request_id: active_request.0.clone(),
+        key_id: KeyIdWire(active_key.0.clone()),
+        amount: usd_wire(100),
+        created_at: now.load(Ordering::SeqCst),
+    };
+    let before_balance = wallet
+        .balance(&active_account, Currency::Usd)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let before_held = wallet
+        .held(&active_account, &active_request)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    active.insert(active_account.clone(), active_request.clone());
+    let body = client.ok(LIST_HOLDS.path, "{}").await?;
+    let hidden: ListHoldsResponse = serde_json::from_str(&body)?;
+    assert_eq!(hidden.holds, Vec::<SuspendedWire>::new());
+    settle_err(
+        client,
+        &active_wire,
+        QuoteWire::Priced(usd_wire(50)),
+        ErrorCode::NotSuspended,
+    )
+    .await?;
+    release_err(client, &active_wire, ErrorCode::NotSuspended).await?;
+    assert_eq!(
+        wallet
+            .balance(&active_account, Currency::Usd)
+            .await
+            .map_err(|error| format!("{error:?}"))?,
+        before_balance
+    );
+    assert_eq!(
+        wallet
+            .held(&active_account, &active_request)
+            .await
+            .map_err(|error| format!("{error:?}"))?,
+        before_held
+    );
+    active.remove(&active_account, &active_request);
+    let body = client.ok(LIST_HOLDS.path, "{}").await?;
+    let visible: ListHoldsResponse = serde_json::from_str(&body)?;
+    assert!(matches!(
+        visible.holds.as_slice(),
+        [SuspendedWire::UsageUnreadable(hold)] if hold.hold_id == active_wire.hold_id
+    ));
+    let body = release_body(active_wire)?;
+    client.ok(RELEASE_HOLD.path, &body).await?;
+    Ok(())
+}
+
+async fn check_confirmed_admin_hold(
+    wallet: &PostgresWallet<TestClock>,
+    client: &Client,
+    pool: &PgPool,
+    now: &AtomicU64,
+) -> TestResult {
+    let usd = |minor_units| Money {
+        currency: Currency::Usd,
+        minor_units,
+    };
+    let context_account = AccountId("context".into());
+    let context_request = RequestId("context-request".into());
+    let context_key = KeyId("context-key".into());
+    let context_id = wallet
+        .hold(
+            &context_account,
+            &context_request,
+            &context_key,
+            None,
+            usd(100),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let prices = TokenPrices {
+        input: usd(11),
+        cached_input: usd(5),
+        output: usd(29),
+    };
+    let basis = PricingBasis {
+        channel: ChannelId("channel-real".into()),
+        model: ModelId("model-real".into()),
+        price: SellingPriceVersionId("price-real".into()),
+        cost: prices,
+        selling: prices,
+        customer: CustomerType::Stable,
+        at: UnixMillis(now.load(Ordering::SeqCst)),
+    };
+    wallet
+        .record_hold_settlement(
+            &context_account,
+            &context_request,
+            &context_id,
+            usd(80),
+            &basis,
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let context_wire = HoldWire {
+        hold_id: context_id.0.clone(),
+        account: AccountWire(context_account.0.clone()),
+        request_id: context_request.0.clone(),
+        key_id: KeyIdWire(context_key.0.clone()),
+        amount: usd_wire(100),
+        created_at: now.load(Ordering::SeqCst),
+    };
+    let body = client.ok(LIST_HOLDS.path, "{}").await?;
+    let pending: ListHoldsResponse = serde_json::from_str(&body)?;
+    assert!(matches!(
+        pending.holds.as_slice(),
+        [SuspendedWire::SettleUnfinished { hold, amount }]
+            if hold.hold_id == context_wire.hold_id && *amount == usd_wire(80)
+    ));
+    release_err(client, &context_wire, ErrorCode::WrongAction).await?;
+    settle_err(
+        client,
+        &context_wire,
+        QuoteWire::Priced(usd_wire(79)),
+        ErrorCode::AmountChanged,
+    )
+    .await?;
+    let body = settle_body(context_wire, QuoteWire::Priced(usd_wire(80)))?;
+    client.ok(SETTLE_HOLD.path, &body).await?;
+    let price_version: String = sqlx::query_scalar(
+        "SELECT DISTINCT b.price_version FROM entries e              JOIN settlement_bases b ON b.id = e.basis_id              WHERE e.reference = $1 AND e.reference_kind = 'request'",
+    )
+    .bind(&context_request.0)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(price_version, "price-real");
+    Ok(())
+}
+
+async fn check_negative_admin_balance(
+    wallet: &PostgresWallet<TestClock>,
+    client: &Client,
+    now: &AtomicU64,
+) -> TestResult {
+    let usd = |minor_units| Money {
+        currency: Currency::Usd,
+        minor_units,
+    };
+    let negative_account = AccountId("negative".into());
+    let negative_request = RequestId("negative-request".into());
+    let negative_key = KeyId("negative-key".into());
+    let negative_id = wallet
+        .hold(
+            &negative_account,
+            &negative_request,
+            &negative_key,
+            None,
+            usd(100),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let negative_wire = HoldWire {
+        hold_id: negative_id.0,
+        account: AccountWire(negative_account.0.clone()),
+        request_id: negative_request.0.clone(),
+        key_id: KeyIdWire(negative_key.0),
+        amount: usd_wire(100),
+        created_at: now.load(Ordering::SeqCst),
+    };
+    let body = settle_body(negative_wire, QuoteWire::Priced(usd_wire(600)))?;
+    client.ok(SETTLE_HOLD.path, &body).await?;
+    let balance_body = r#"{"account":"negative","currency":"USD"}"#;
+    let balance: BalanceResponse =
+        serde_json::from_str(&client.ok(BALANCE.path, balance_body).await?)?;
+    assert_eq!(
+        balance.amount,
+        SignedMoneyWire {
+            currency: CurrencyCode::Usd,
+            minor_units: -500,
+        }
+    );
+    assert!(matches!(
+        wallet
+            .hold(
+                &negative_account,
+                &RequestId("negative-new-hold".into()),
+                &KeyId("negative-new-key".into()),
+                None,
+                usd(1),
+            )
+            .await,
+        Err(WalletError::Rejected(BillingRejection::InsufficientBalance))
+    ));
+    Ok(())
+}
+
+async fn check_admin_overdraft_limit(
+    wallet: &PostgresWallet<TestClock>,
+    client: &Client,
+    now: &AtomicU64,
+) -> TestResult {
+    let usd = |minor_units| Money {
+        currency: Currency::Usd,
+        minor_units,
+    };
+    let overdraft_account = AccountId("overdraft".into());
+    let overdraft_request = RequestId("overdraft-request".into());
+    let overdraft_key = KeyId("overdraft-key".into());
+    let overdraft_id = wallet
+        .hold(
+            &overdraft_account,
+            &overdraft_request,
+            &overdraft_key,
+            None,
+            usd(100),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let overdraft_wire = HoldWire {
+        hold_id: overdraft_id.0,
+        account: AccountWire(overdraft_account.0.clone()),
+        request_id: overdraft_request.0.clone(),
+        key_id: KeyIdWire(overdraft_key.0),
+        amount: usd_wire(100),
+        created_at: now.load(Ordering::SeqCst),
+    };
+    settle_err(
+        client,
+        &overdraft_wire,
+        QuoteWire::Priced(usd_wire(5_000_000_101)),
+        ErrorCode::OverdraftLimitExceeded,
+    )
+    .await?;
+    assert_eq!(
+        wallet
+            .held(&overdraft_account, &overdraft_request)
+            .await
+            .map_err(|error| format!("{error:?}"))?,
+        usd(100)
+    );
+    assert_eq!(
+        wallet
+            .balance(&overdraft_account, Currency::Usd)
+            .await
+            .map_err(|error| format!("{error:?}"))?,
+        SignedMoney {
+            currency: Currency::Usd,
+            minor_units: 0,
+        }
+    );
+    let body = client.ok(LIST_HOLDS.path, "{}").await?;
+    let overdraft_pending: ListHoldsResponse = serde_json::from_str(&body)?;
+    assert!(matches!(
+        overdraft_pending.holds.as_slice(),
+        [SuspendedWire::SettleUnfinished { hold, amount }]
+            if hold.hold_id == overdraft_wire.hold_id
+                && *amount == usd_wire(5_000_000_101)
+    ));
+    release_err(client, &overdraft_wire, ErrorCode::WrongAction).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn admin_postgres_hold_context_guards_and_overdraft_are_consistent() -> TestResult {
     let Some(url) = database_url() else {
@@ -1117,275 +1418,11 @@ async fn admin_postgres_hold_context_guards_and_overdraft_are_consistent() -> Te
         auth: format!("Bearer {token}"),
     };
     let run: TestResult = async {
-        let usd = |minor_units| Money {
-            currency: Currency::Usd,
-            minor_units,
-        };
-        for (name, amount) in [
-            ("active", 500),
-            ("context", 500),
-            ("negative", 100),
-            ("overdraft", 100),
-        ] {
-            let account = AccountId(name.to_owned());
-            wallet
-                .open_account(&account, Currency::Usd)
-                .await
-                .map_err(|error| format!("{error:?}"))?;
-            wallet
-                .credit(
-                    &account,
-                    &CreditId(format!("seed-{name}")),
-                    usd(amount),
-                )
-                .await
-                .map_err(|error| format!("{error:?}"))?;
-        }
-
-        let active_account = AccountId("active".into());
-        let active_request = RequestId("active-request".into());
-        let active_key = KeyId("active-key".into());
-        let active_id = wallet
-            .hold(&active_account, &active_request, &active_key, None, usd(100))
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        let active_wire = HoldWire {
-            hold_id: active_id.0.clone(),
-            account: AccountWire(active_account.0.clone()),
-            request_id: active_request.0.clone(),
-            key_id: KeyIdWire(active_key.0.clone()),
-            amount: usd_wire(100),
-            created_at: now.load(Ordering::SeqCst),
-        };
-        let before_balance = wallet
-            .balance(&active_account, Currency::Usd)
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        let before_held = wallet
-            .held(&active_account, &active_request)
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        active.insert(active_account.clone(), active_request.clone());
-        let hidden: ListHoldsResponse =
-            serde_json::from_str(&client.ok(LIST_HOLDS.path, "{}").await?)?;
-        assert!(hidden.holds.is_empty());
-        settle_err(
-            &client,
-            &active_wire,
-            QuoteWire::Priced(usd_wire(50)),
-            ErrorCode::NotSuspended,
-        )
-        .await?;
-        release_err(&client, &active_wire, ErrorCode::NotSuspended).await?;
-        assert_eq!(
-            wallet
-                .balance(&active_account, Currency::Usd)
-                .await
-                .map_err(|error| format!("{error:?}"))?,
-            before_balance
-        );
-        assert_eq!(
-            wallet
-                .held(&active_account, &active_request)
-                .await
-                .map_err(|error| format!("{error:?}"))?,
-            before_held
-        );
-        active.remove(&active_account, &active_request);
-        let visible: ListHoldsResponse =
-            serde_json::from_str(&client.ok(LIST_HOLDS.path, "{}").await?)?;
-        assert!(matches!(
-            visible.holds.as_slice(),
-            [SuspendedWire::UsageUnreadable(hold)] if hold.hold_id == active_wire.hold_id
-        ));
-        client
-            .ok(RELEASE_HOLD.path, &release_body(active_wire.clone())?)
-            .await?;
-
-        let context_account = AccountId("context".into());
-        let context_request = RequestId("context-request".into());
-        let context_key = KeyId("context-key".into());
-        let context_id = wallet
-            .hold(
-                &context_account,
-                &context_request,
-                &context_key,
-                None,
-                usd(100),
-            )
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        let prices = TokenPrices {
-            input: usd(11),
-            cached_input: usd(5),
-            output: usd(29),
-        };
-        let basis = PricingBasis {
-            channel: ChannelId("channel-real".into()),
-            model: ModelId("model-real".into()),
-            price: SellingPriceVersionId("price-real".into()),
-            cost: prices.clone(),
-            selling: prices,
-            customer: CustomerType::Stable,
-            at: UnixMillis(now.load(Ordering::SeqCst)),
-        };
-        wallet
-            .record_hold_settlement(
-                &context_account,
-                &context_request,
-                &context_id,
-                usd(80),
-                &basis,
-            )
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        let context_wire = HoldWire {
-            hold_id: context_id.0.clone(),
-            account: AccountWire(context_account.0.clone()),
-            request_id: context_request.0.clone(),
-            key_id: KeyIdWire(context_key.0.clone()),
-            amount: usd_wire(100),
-            created_at: now.load(Ordering::SeqCst),
-        };
-        let pending: ListHoldsResponse =
-            serde_json::from_str(&client.ok(LIST_HOLDS.path, "{}").await?)?;
-        assert!(matches!(
-            pending.holds.as_slice(),
-            [SuspendedWire::SettleUnfinished { hold, amount }]
-                if hold.hold_id == context_wire.hold_id && *amount == usd_wire(80)
-        ));
-        release_err(&client, &context_wire, ErrorCode::WrongAction).await?;
-        settle_err(
-            &client,
-            &context_wire,
-            QuoteWire::Priced(usd_wire(79)),
-            ErrorCode::AmountChanged,
-        )
-        .await?;
-        client
-            .ok(
-                SETTLE_HOLD.path,
-                &settle_body(
-                    context_wire.clone(),
-                    QuoteWire::Priced(usd_wire(80)),
-                )?,
-            )
-            .await?;
-        let price_version: String = sqlx::query_scalar(
-            "SELECT DISTINCT b.price_version FROM entries e              JOIN settlement_bases b ON b.id = e.basis_id              WHERE e.reference = $1 AND e.reference_kind = 'request'",
-        )
-        .bind(&context_request.0)
-        .fetch_one(&pool)
-        .await?;
-        assert_eq!(price_version, "price-real");
-
-        let negative_account = AccountId("negative".into());
-        let negative_request = RequestId("negative-request".into());
-        let negative_key = KeyId("negative-key".into());
-        let negative_id = wallet
-            .hold(
-                &negative_account,
-                &negative_request,
-                &negative_key,
-                None,
-                usd(100),
-            )
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        let negative_wire = HoldWire {
-            hold_id: negative_id.0,
-            account: AccountWire(negative_account.0.clone()),
-            request_id: negative_request.0.clone(),
-            key_id: KeyIdWire(negative_key.0),
-            amount: usd_wire(100),
-            created_at: now.load(Ordering::SeqCst),
-        };
-        client
-            .ok(
-                SETTLE_HOLD.path,
-                &settle_body(
-                    negative_wire,
-                    QuoteWire::Priced(usd_wire(600)),
-                )?,
-            )
-            .await?;
-        let balance_body = r#"{"account":"negative","currency":"USD"}"#;
-        let balance: BalanceResponse =
-            serde_json::from_str(&client.ok(BALANCE.path, balance_body).await?)?;
-        assert_eq!(
-            balance.amount,
-            SignedMoneyWire {
-                currency: CurrencyCode::Usd,
-                minor_units: -500,
-            }
-        );
-        assert!(matches!(
-            wallet
-                .hold(
-                    &negative_account,
-                    &RequestId("negative-new-hold".into()),
-                    &KeyId("negative-new-key".into()),
-                    None,
-                    usd(1),
-                )
-                .await,
-            Err(WalletError::Rejected(BillingRejection::InsufficientBalance))
-        ));
-
-        let overdraft_account = AccountId("overdraft".into());
-        let overdraft_request = RequestId("overdraft-request".into());
-        let overdraft_key = KeyId("overdraft-key".into());
-        let overdraft_id = wallet
-            .hold(
-                &overdraft_account,
-                &overdraft_request,
-                &overdraft_key,
-                None,
-                usd(100),
-            )
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        let overdraft_wire = HoldWire {
-            hold_id: overdraft_id.0,
-            account: AccountWire(overdraft_account.0.clone()),
-            request_id: overdraft_request.0.clone(),
-            key_id: KeyIdWire(overdraft_key.0),
-            amount: usd_wire(100),
-            created_at: now.load(Ordering::SeqCst),
-        };
-        settle_err(
-            &client,
-            &overdraft_wire,
-            QuoteWire::Priced(usd_wire(5_000_000_101)),
-            ErrorCode::OverdraftLimitExceeded,
-        )
-        .await?;
-        assert_eq!(
-            wallet
-                .held(&overdraft_account, &overdraft_request)
-                .await
-                .map_err(|error| format!("{error:?}"))?,
-            usd(100)
-        );
-        assert_eq!(
-            wallet
-                .balance(&overdraft_account, Currency::Usd)
-                .await
-                .map_err(|error| format!("{error:?}"))?,
-            SignedMoney {
-                currency: Currency::Usd,
-                minor_units: 0,
-            }
-        );
-        let overdraft_pending: ListHoldsResponse =
-            serde_json::from_str(&client.ok(LIST_HOLDS.path, "{}").await?)?;
-        assert!(matches!(
-            overdraft_pending.holds.as_slice(),
-            [SuspendedWire::SettleUnfinished { hold, amount }]
-                if hold.hold_id == overdraft_wire.hold_id
-                    && *amount == usd_wire(5_000_000_101)
-        ));
-        release_err(&client, &overdraft_wire, ErrorCode::WrongAction).await?;
+        seed_admin_hold_accounts(&wallet).await?;
+        check_active_admin_hold(&wallet, &client, &active, &now).await?;
+        check_confirmed_admin_hold(&wallet, &client, &pool, &now).await?;
+        check_negative_admin_balance(&wallet, &client, &now).await?;
+        check_admin_overdraft_limit(&wallet, &client, &now).await?;
         assert_ledger(&pool).await
     }
     .await;
