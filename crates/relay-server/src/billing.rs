@@ -253,12 +253,8 @@ async fn cleanup_own_lease(pool: &sqlx::PgPool, key: i64, holder: &str, app: &st
     }
 }
 /// 受单实例租约与数据库提交时延迟约束触发器保护的 Postgres 钱包句柄。
+#[derive(Clone)]
 pub struct FencedWallet<C = SystemClock>(Arc<PostgresWallet<C>>, Arc<tokio::sync::Mutex<()>>);
-impl<C> Clone for FencedWallet<C> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0), Arc::clone(&self.1))
-    }
-}
 impl<C> fmt::Debug for FencedWallet<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("FencedWallet(..)")
@@ -670,13 +666,15 @@ fn dispatch_alert<R: Report>(alert: &ScanAlert, report: &R) {
 }
 #[cfg(test)]
 mod tests {
-    use billing::ports::Funding;
     use billing_memory::{ManualClock, MemoryWallet};
     use kernel::model::CreditId;
     use relay_gateway::{ChannelFailed, MeterFailed, Shortfall, UsageUnreadableRatio};
     use runtime::events::{SettlementCapped, UsageUnreadable};
 
-    #[allow(clippy::wildcard_imports, reason = "unit tests exercise private module helpers")]
+    #[allow(
+        clippy::wildcard_imports,
+        reason = "unit tests exercise private module helpers"
+    )]
     use super::*;
     fn usd(minor_units: u64) -> Money {
         Money {
@@ -717,7 +715,8 @@ mod tests {
         assert!(alive_ok(&alive, 1).is_err() && rx.try_recv().is_ok());
         let (t0, ms) = (Instant::now(), Duration::from_millis);
         let (d1, n0, p, op, r0) = renew_shift(t0, ms(600));
-        assert_eq!((p, op, d1, n0, r0), (ms(200), ms(120), t0 + ms(480), t0 + p, t0 + ms(60)));
+        assert_eq!((p, op, r0), (ms(200), ms(120), t0 + ms(60)));
+        assert_eq!((d1, n0), (t0 + ms(480), t0 + p));
         assert_eq!(renew_shift(t0, Duration::from_secs(60)).3.as_secs(), 5);
         assert!(schema_lock_key("s1") != schema_lock_key("s2") && short_hex("a").len() == 16);
         assert_ne!(short_hex("a"), short_hex("b"));
