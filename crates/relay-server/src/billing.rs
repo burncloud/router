@@ -264,7 +264,6 @@ impl<C> fmt::Debug for FencedWallet<C> {
     }
 }
 impl<C> FencedWallet<C> {
-    /// 返回受单实例租约围栏保护的底层 [`PostgresWallet`]。
     #[must_use]
     pub fn wallet(&self) -> Arc<PostgresWallet<C>> {
         Arc::clone(&self.0)
@@ -418,7 +417,9 @@ fn spawn_renew_loop(
                 next = Instant::now() + op_limit.min(ttl / 10);
                 continue;
             };
-            if !renewed { break; }
+            if !renewed {
+                break;
+            }
             (deadline, next) = (Instant::now() + ttl - op_limit, Instant::now() + period);
         }
         alive.store(false, Ordering::Release);
