@@ -184,6 +184,7 @@ impl From<MoneyWire> for Money {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedMoneyWire {
+    /// 金额所属币种。
     pub currency: CurrencyCode,
     /// 带符号金额数量，单位为 `10^-9` 纳单位（1 主单位 = `1_000_000_000`）。
     pub minor_units: i64,
