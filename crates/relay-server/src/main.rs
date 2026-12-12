@@ -3,6 +3,7 @@
 use std::env;
 use std::future::Future;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{mpsc, Arc};
@@ -128,6 +129,14 @@ async fn listen(config: Config) -> Result<(), MainError> {
 const LOSS_DRAIN_LIMIT: Duration = Duration::from_secs(1);
 const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 
+async fn bind_database(listen: SocketAddr) -> Result<Bound, MainError> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(Bound::bind(listen)))
+        .await
+        .map_err(ie)?
+        .map_err(MainError::Serve)
+}
+
 async fn listen_database<F>(
     config: &Config,
     db: &DatabaseConfig,
@@ -173,9 +182,8 @@ where
             .with_customer_types(ct)
             .with_active_holds(active.clone());
         lock.ensure_live().await.map_err(ie)?;
-        let bound = Bound::bind(config.listen())
-            .await
-            .map_err(MainError::Serve)?;
+        let bound = bind_database(config.listen()).await?;
+        lock.ensure_live().await.map_err(ie)?;
         Ok::<_, MainError>((bound, rt, RelayGateway::new(svc), admin_svc, fenced, active))
     };
     let (bound, routes, gateway, admin, fenced, active) = tokio::select! {

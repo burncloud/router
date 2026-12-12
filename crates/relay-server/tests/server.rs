@@ -1713,3 +1713,67 @@ async fn blocked_stderr_does_not_prevent_error_exit() {
     assert_eq!(status.code(), Some(2));
     drop(reader);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn blocked_stdout_does_not_prevent_startup_lease_loss_exit() {
+    use relay_server::billing::InstanceLock;
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    let Some(fixture) = LeaseProcessFixture::create("stdout").await else {
+        return;
+    };
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = reservation.local_addr().unwrap();
+    let cfg = fixture.config(addr);
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let payload = [b'x'; 4096];
+    loop {
+        match writer.write(&payload) {
+            Ok(n) => assert!(n > 0),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => panic!("{err}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+    let fd: OwnedFd = writer.into();
+    let mut cmd = Command::new(EXE);
+    cmd.arg(&cfg.0)
+        .stdout(Stdio::from(fd))
+        .stderr(Stdio::null());
+    drop(reservation);
+    let mut child = Reap(Some(cmd.spawn().unwrap()));
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            if TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("startup did not bind the listener");
+    assert!(child.0.as_mut().unwrap().try_wait().unwrap().is_none());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {}.relay_instance_lease SET expires_at = clock_timestamp() - interval '1 second'",
+        fixture.billing
+    )))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let successor = InstanceLock::try_acquire(&fixture.scoped, InstanceLock::DEFAULT_TTL)
+        .await
+        .unwrap()
+        .expect("successor lease");
+    let status = wait_lease_process_exit(&mut child, Duration::from_secs(20)).await;
+    assert_eq!(status.code(), Some(1));
+    assert!(TcpStream::connect(addr).await.is_err());
+    successor.ensure_live().await.unwrap();
+    successor.release().await;
+    drop(reader);
+    fixture.cleanup().await;
+}
