@@ -649,7 +649,7 @@ fn pending_fault<R: Report>(report: &R, key: &PendingKey, detail: String) {
         account: Some(key.0.clone()),
         request: Some(key.1.clone()),
         attempts: 1,
-        detail: format!("hold={}:{}", key.2 .0, detail),
+        detail: format!("reason={detail} hold={}", key.2 .0),
     });
 }
 
@@ -726,8 +726,8 @@ impl<C: Clock + Send + Sync> PersistingWallet<C> {
     fn complete<R: Report>(&self, key: &PendingKey, result: &PRes<()>, report: &R) {
         match result {
             Ok(()) => self.pending.finish(key),
-            Err(WalletError::Rejected(Ar | As | BillingRejection::HoldMismatch)) => {
-                pending_fault(report, key, format!("pending_permanent:{result:?}"));
+            Err(WalletError::Rejected(rejection @ (Ar | As | BillingRejection::HoldMismatch))) => {
+                pending_fault(report, key, format!("pending_permanent:{rejection:?}"));
                 self.pending.finish(key);
             }
             Err(_) => {}

@@ -658,7 +658,7 @@ async fn pending_settlement_recovers_after_storage_failure() {
         .credit(&account, &CreditId("fund".into()), usd(100))
         .await);
     let hold = ok(wallet.hold(&account, &request, &key, None, usd(40)).await);
-    ok(sqlx::query("CREATE FUNCTION fail_pending() RETURNS trigger LANGUAGE plpgsql AS $ BEGIN RAISE EXCEPTION 'injected storage failure'; END; $").execute(&pool).await);
+    ok(sqlx::query("CREATE FUNCTION fail_pending() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RAISE EXCEPTION 'injected storage failure'; END; $fn$").execute(&pool).await);
     ok(sqlx::query("CREATE TRIGGER fail_pending BEFORE INSERT OR UPDATE ON hold_settlement_contexts FOR EACH ROW EXECUTE FUNCTION fail_pending()").execute(&pool).await);
     let basis = test_basis();
     assert!(matches!(
@@ -672,6 +672,17 @@ async fn pending_settlement_recovers_after_storage_failure() {
     assert_eq!(ok(raw.held(&account, &request).await), usd(40));
     ok(
         sqlx::query("DROP TRIGGER fail_pending ON hold_settlement_contexts")
+            .execute(&pool)
+            .await,
+    );
+    ok(sqlx::query("CREATE TRIGGER fail_charge BEFORE UPDATE ON holds FOR EACH ROW EXECUTE FUNCTION fail_pending()").execute(&pool).await);
+    wallet.retry(&NoLimitReport).await;
+    let context = ok(raw.hold_settlement_context(&account, &request).await)
+        .expect("confirmed settlement context");
+    assert_eq!(context.resolved_amount, Some(usd(20)));
+    assert_eq!(context.basis, basis);
+    ok(
+        sqlx::query("DROP TRIGGER fail_charge ON holds")
             .execute(&pool)
             .await,
     );
