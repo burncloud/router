@@ -37,8 +37,11 @@ impl ActiveHolds {
     /// 递减一笔请求的活跃引用计数；归零后从活跃集合移除。
     pub fn remove(&self, account: &AccountId, request: &RequestId) {
         let (mut g, k) = (lock_m(&self.0), (account.clone(), request.clone()));
-        if g.get_mut(&k).is_some_and(|c| { *c -= 1; *c == 0 }) {
-            g.remove(&k);
+        if let Some(c) = g.get_mut(&k) {
+            *c -= 1;
+            if *c == 0 {
+                g.remove(&k);
+            }
         }
     }
     /// 判断请求是否仍在本进程处理中。
@@ -256,7 +259,10 @@ async fn cleanup_own_lease(pool: &sqlx::PgPool, key: i64, holder: &str, app: &st
     let qa = sqlx::query_scalar::<_, bool>(OWN_ALIVE_SQL).bind(app);
     if matches!(qa.fetch_one(pool).await, Ok(false)) {
         if let Ok(mut tx) = lock_schema_tx(pool, key).await {
-            let _ = sqlx::query(RELEASE_LEASE_SQL).bind(holder).execute(&mut *tx).await;
+            let _ = sqlx::query(RELEASE_LEASE_SQL)
+                .bind(holder)
+                .execute(&mut *tx)
+                .await;
             let _ = tx.commit().await;
         }
     }
@@ -471,18 +477,24 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
         WalletError::Storage(s) => s,
         WalletError::Rejected(_) => PostgresError::UnknownEntry,
     })?;
-    let mut out = ScanReport { scanned: holds.len(), ..ScanReport::default() };
+    let mut out = ScanReport::default();
+    out.scanned = holds.len();
     let (wl, mut sc) = (&fenced.0, ScanAcc(&mut out, report));
     for ph in holds {
         if !active.contains(&ph.account, &ph.request) {
             let od = is_overdue_24h(now.0.saturating_sub(ph.created_at.0));
             let ctx = match wl.hold_settlement_context(&ph.account, &ph.request).await {
                 Ok(ctx) => ctx,
-                Err(err) => { sc.lk_fail(ph, err); continue; }
+                Err(err) => {
+                    sc.lk_fail(ph, err);
+                    continue;
+                }
             };
             if let Some(st) = &ctx {
                 if let Some(amt) = st.resolved_amount {
-                    let res = wl.settle(&ph.account, &ph.request, &ph.hold, amt, &st.basis).await;
+                    let res = wl
+                        .settle(&ph.account, &ph.request, &ph.hold, amt, &st.basis)
+                        .await;
                     sc.apply_settle(ph, amt, od, res);
                     continue;
                 }
@@ -490,7 +502,9 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
             let z = |m: Money| m.minor_units == 0 && m.currency == Currency::Usd;
             match lookup.lookup(&ph, ctx.as_ref().map(|st| &st.basis)).await {
                 Ok(Some(ru)) if z(ru.amount) => {
-                    let res = wl.release_if_unreadable(&ph.account, &ph.request, &ph.hold).await;
+                    let res = wl
+                        .release_if_unreadable(&ph.account, &ph.request, &ph.hold)
+                        .await;
                     sc.apply_release(ph, None, res);
                 }
                 Ok(Some(ru)) => {
@@ -498,12 +512,16 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
                     let rec = wl.record_hold_settlement(ac, rq, hd, ru.amount, &ru.basis);
                     let rec = rec.await.map(|st| (st.resolved_amount, st.basis));
                     if let Some((ph, amt, bas)) = sc.apply_record(ph, ru.amount, od, rec) {
-                        let res = wl.settle(&ph.account, &ph.request, &ph.hold, amt, &bas).await;
+                        let res = wl
+                            .settle(&ph.account, &ph.request, &ph.hold, amt, &bas)
+                            .await;
                         sc.apply_settle(ph, amt, od, res);
                     }
                 }
                 Ok(None) if od => {
-                    let res = wl.release_if_unreadable(&ph.account, &ph.request, &ph.hold).await;
+                    let res = wl
+                        .release_if_unreadable(&ph.account, &ph.request, &ph.hold)
+                        .await;
                     sc.apply_release(ph, Some(now), res);
                 }
                 Ok(None) => sc.0.kept_pending += 1,
@@ -567,7 +585,10 @@ impl<R: Report> ScanAcc<'_, R> {
             (Ok(Riu::Released), None) => self.0.released_zero_usage += 1,
             (Ok(Riu::Released), Some(released_at)) => {
                 self.0.released_expired += 1;
-                let a = ScanAlert::ExpiredReleased { pending, released_at };
+                let a = ScanAlert::ExpiredReleased {
+                    pending,
+                    released_at,
+                };
                 dispatch_alert(&a, self.1);
                 self.0.alerts.push(a);
             }
