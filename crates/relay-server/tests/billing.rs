@@ -470,14 +470,11 @@ async fn drop_cleans_up_schema_when_cleanup_panics() {
     ok(admin.close().await);
 }
 
+type LookupResult = Result<Option<ResolvedHoldUsage>, &'static str>;
 struct TestLookup(PricingBasis, Option<(Arc<Notify>, Arc<Notify>)>);
 impl HoldUsageLookup for TestLookup {
     type Error = &'static str;
-    async fn lookup(
-        &self,
-        p: &PendingHold,
-        _: Option<&PricingBasis>,
-    ) -> Result<Option<ResolvedHoldUsage>, Self::Error> {
+    async fn lookup(&self, p: &PendingHold, _: Option<&PricingBasis>) -> LookupResult {
         let amount = match p.request.0.as_str() {
             "ext" => 40,
             "zero" => 0,
@@ -491,10 +488,7 @@ impl HoldUsageLookup for TestLookup {
             }
             _ => return Ok(None),
         };
-        Ok(Some(ResolvedHoldUsage {
-            amount: usd(amount),
-            basis: self.0.clone(),
-        }))
+        Ok(Some(ResolvedHoldUsage { amount: usd(amount), basis: self.0.clone() }))
     }
 }
 #[tokio::test]
@@ -513,6 +507,13 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let fenced = ok(lock.connect_wallet_with_clock(c0()).await);
     assert_eq!(format!("{:?}", fenced.clone()), "FencedWallet(..)");
     let (wallet, rogue) = (fenced.wallet(), PostgresWallet::new(pool.clone(), c0()));
+    let mut blocked = ok(pool.begin().await);
+    ok(sqlx::query("LOCK TABLE relay_instance_lease IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocked)
+        .await);
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    ok(blocked.rollback().await);
+    tokio::time::sleep(Duration::from_millis(600)).await;
     let (acct, key) = (AccountId("scan".into()), KeyId("ks".into()));
     let (cid, big) = (|s: &str| CreditId(s.into()), usd(6_000_000_000));
     ok(wallet.open_account(&acct, Currency::Usd).await);

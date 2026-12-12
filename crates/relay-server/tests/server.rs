@@ -199,7 +199,7 @@ impl Reap {
 }
 #[cfg(unix)]
 async fn wait_exit(child: &mut Reap) -> std::process::ExitStatus {
-    tokio::time::timeout(LIMIT, async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
                 return status;
@@ -553,8 +553,11 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
         .await?;
     let (ttl, dup, mut swept) = (Duration::from_secs(5), run(&[cfg.0.as_os_str()]), false);
     let busy = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl).await?;
-    let cpid = child.0.as_ref().ok_or("child")?.id().to_string();
-    drop(Command::new("kill").args(["-TERM", &cpid]).status());
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE {sb}.relay_instance_lease SET holder = 'replacement', expires_at = clock_timestamp() - interval '1 second' WHERE id = 1"
+    )))
+    .execute(&mut c)
+    .await?;
     let st = wait_exit(&mut child).await;
     if let Some(lock) = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl).await? {
         use billing::ports::Wallet;
