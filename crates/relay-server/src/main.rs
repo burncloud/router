@@ -75,7 +75,7 @@ async fn listen(config: Config) -> Result<(), MainError> {
             .await
             .map_err(ie)?;
         let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
-            .with_wallet(Arc::clone(&wl))
+            .with_postgres_wallet(fenced.clone(), active.clone())
             .with_billing_queries(wl_pool)
             .with_catalog(supply_postgres::PostgresCatalog::new(cat_pool))
             .with_price_reviews(pr_pool);
