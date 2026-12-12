@@ -1128,14 +1128,18 @@ async fn admin_postgres_hold_context_guards_and_overdraft_are_consistent() -> Te
             ("overdraft", 100),
         ] {
             let account = AccountId(name.to_owned());
-            wallet.open_account(&account, Currency::Usd).await?;
+            wallet
+                .open_account(&account, Currency::Usd)
+                .await
+                .map_err(|error| format!("{error:?}").into())?;
             wallet
                 .credit(
                     &account,
                     &CreditId(format!("seed-{name}")),
                     usd(amount),
                 )
-                .await?;
+                .await
+                .map_err(|error| format!("{error:?}").into())?;
         }
 
         let active_account = AccountId("active".into());
@@ -1143,7 +1147,8 @@ async fn admin_postgres_hold_context_guards_and_overdraft_are_consistent() -> Te
         let active_key = KeyId("active-key".into());
         let active_id = wallet
             .hold(&active_account, &active_request, &active_key, None, usd(100))
-            .await?;
+            .await
+            .map_err(|error| format!("{error:?}").into())?;
         let active_wire = HoldWire {
             hold_id: active_id.0.clone(),
             account: AccountWire(active_account.0.clone()),
@@ -1196,7 +1201,8 @@ async fn admin_postgres_hold_context_guards_and_overdraft_are_consistent() -> Te
                 None,
                 usd(100),
             )
-            .await?;
+            .await
+            .map_err(|error| format!("{error:?}").into())?;
         let prices = TokenPrices {
             input: usd(11),
             cached_input: usd(5),
@@ -1271,7 +1277,8 @@ async fn admin_postgres_hold_context_guards_and_overdraft_are_consistent() -> Te
                 None,
                 usd(100),
             )
-            .await?;
+            .await
+            .map_err(|error| format!("{error:?}").into())?;
         let negative_wire = HoldWire {
             hold_id: negative_id.0,
             account: AccountWire(negative_account.0.clone()),
@@ -1323,7 +1330,8 @@ async fn admin_postgres_hold_context_guards_and_overdraft_are_consistent() -> Te
                 None,
                 usd(100),
             )
-            .await?;
+            .await
+            .map_err(|error| format!("{error:?}").into())?;
         let overdraft_wire = HoldWire {
             hold_id: overdraft_id.0,
             account: AccountWire(overdraft_account.0.clone()),

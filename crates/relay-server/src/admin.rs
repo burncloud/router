@@ -11,9 +11,9 @@ use ::billing::model::{
     Credited, HoldId, Opened, PendingHold, PricingBasis, SellingPriceVersionId, TokenPrices,
 };
 use ::billing::ports::{Funding, Wallet};
-use billing_postgres::ReleaseIfUnreadable;
 use ::identity::errors::KeyLifecycleError;
 use ::identity::ports::KeyLifecycle;
+use billing_postgres::ReleaseIfUnreadable;
 
 use axum::body::Bytes;
 use axum::extract::{Request, State};
@@ -275,42 +275,24 @@ where
             if active.contains(&account, &target) {
                 return Err(ErrorCode::NotSuspended);
             }
-            let saved = match context {
-                Some(context) => match context.resolved_amount {
-                    Some(resolved) => {
-                        let saved = wallet
-                            .record_hold_settlement(
-                                &account,
-                                &target,
-                                &id,
-                                resolved,
-                                &context.basis,
-                            )
-                            .await
-                            .map_err(|error| map_wallet_error(&error))?;
-                        if resolved != amount {
-                            return Err(ErrorCode::AmountChanged);
-                        }
-                        saved
+            let saved = if let Some(context) = context {
+                let resolved = match context.resolved_amount {
+                    Some(resolved) if resolved != amount => {
+                        return Err(ErrorCode::AmountChanged);
                     }
-                    None => wallet
-                        .record_hold_settlement(
-                            &account,
-                            &target,
-                            &id,
-                            amount,
-                            &context.basis,
-                        )
-                        .await
-                        .map_err(|error| map_wallet_error(&error))?,
-                },
-                None => {
-                    let basis = admin_settle_basis(hold);
-                    wallet
-                        .record_hold_settlement(&account, &target, &id, amount, &basis)
-                        .await
-                        .map_err(|error| map_wallet_error(&error))?
-                }
+                    Some(resolved) => resolved,
+                    None => amount,
+                };
+                wallet
+                    .record_hold_settlement(&account, &target, &id, resolved, &context.basis)
+                    .await
+                    .map_err(|error| map_wallet_error(&error))?
+            } else {
+                let basis = admin_settle_basis(hold);
+                wallet
+                    .record_hold_settlement(&account, &target, &id, amount, &basis)
+                    .await
+                    .map_err(|error| map_wallet_error(&error))?
             };
             if saved.resolved_amount != Some(amount) {
                 return Err(ErrorCode::AmountChanged);
