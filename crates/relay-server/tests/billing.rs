@@ -594,3 +594,42 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     assert!(w2.credit(&acct, &cid("drop"), usd(1)).await.is_err());
     schema.cleanup().await;
 }
+
+fn lease_test_url(url: &str, schema: &SchemaGuard) -> String {
+    let sname = &schema.schema.as_ref().expect("schema").0;
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}options=-c%20search_path%3D{sname}")
+}
+
+#[tokio::test]
+async fn renewal_notifies_after_local_deadline_but_not_transient_failure() {
+    let Some(url) = database_url() else { return };
+    let (schema, pool) = schema_pool(&url).await;
+    let scoped = lease_test_url(&url, &schema);
+    let ttl = Duration::from_secs(6);
+    let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock");
+    let mut blocked = ok(pool.begin().await);
+    ok(sqlx::query("LOCK TABLE relay_instance_lease IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocked)
+        .await);
+    assert!(timeout(Duration::from_secs(4), lock.wait_lost())
+        .await
+        .is_err());
+    ok(blocked.rollback().await);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    ok(lock.ensure_live().await);
+    assert!(timeout(Duration::from_secs(2), lock.wait_lost())
+        .await
+        .is_err());
+    let mut blocked = ok(pool.begin().await);
+    ok(sqlx::query("LOCK TABLE relay_instance_lease IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocked)
+        .await);
+    ok(timeout(ttl + Duration::from_secs(2), lock.wait_lost()).await);
+    ok(blocked.rollback().await);
+    assert!(lock.ensure_live().await.is_err());
+    lock.release().await;
+    let successor = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("successor");
+    successor.release().await;
+    schema.cleanup().await;
+}

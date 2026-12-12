@@ -1431,3 +1431,198 @@ async fn binary_database_mode_mounts_admin_models_and_chat_on_same_port(
     assert_eq!(st.code(), Some(0));
     Ok(())
 }
+
+#[cfg(unix)]
+struct LeaseProcessFixture {
+    pool: sqlx::PgPool,
+    url: String,
+    billing: String,
+    identity: String,
+    scoped: String,
+}
+
+#[cfg(unix)]
+impl LeaseProcessFixture {
+    async fn create(label: &str) -> Option<Self> {
+        use sqlx::AssertSqlSafe;
+        let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+            assert!(std::env::var_os("CI").is_none(), "DATABASE_URL is required in CI");
+            return None;
+        };
+        let pid = std::process::id();
+        let billing = format!("lease_b_{label}_{pid}");
+        let identity = format!("lease_i_{label}_{pid}");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        for schema in [&billing, &identity] {
+            sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let scoped = format!("{url}{sep}options=-c%20search_path%3D{billing}");
+        Some(Self {
+            pool,
+            url,
+            billing,
+            identity,
+            scoped,
+        })
+    }
+
+    fn config(&self, addr: SocketAddr) -> TempFile {
+        let sep = if self.url.contains('?') { '&' } else { '?' };
+        let body = format!(
+            "[server]\nlisten = \"{addr}\"\n[database]\nurl = \"{}\"\n\
+             identity_url = \"{}{sep}options=-c%20search_path%3D{}\"\n\
+             [[channels]]\nchannel = \"lease-test\"\nurl = \"http://127.0.0.1:9/v1\"\n\
+             key = \"test-only\"\n[[models]]\nid = \"lease-model\"\nmax_output_tokens = 16\n\
+             input_minor = 1\ncached_minor = 1\noutput_minor = 1\n",
+            self.scoped, self.url, self.identity
+        );
+        TempFile::write("lease-process", &body)
+    }
+
+    async fn cleanup(self) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {}, {} CASCADE",
+            self.billing, self.identity
+        )))
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        self.pool.close().await;
+    }
+
+    async fn block_renewal(&self) -> sqlx::Transaction<'_, sqlx::Postgres> {
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "LOCK TABLE {}.relay_instance_lease IN ACCESS EXCLUSIVE MODE",
+            self.billing
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx
+    }
+
+    async fn expires_in(&self) -> f64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXTRACT(EPOCH FROM (expires_at - clock_timestamp()))::float8 FROM {}.relay_instance_lease WHERE id = 1",
+            self.billing
+        )))
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[cfg(unix)]
+async fn wait_lease_process_exit(child: &mut Reap, limit: Duration) -> std::process::ExitStatus {
+    tokio::time::timeout(limit, async {
+        loop {
+            if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("lease process did not exit within the bound")
+}
+
+#[cfg(unix)]
+fn launch_lease_process(cfg: &TempFile) -> Reap {
+    let mut cmd = Command::new(EXE);
+    cmd.arg(&cfg.0);
+    Reap::pipe(&mut cmd)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lease_takeover_stops_http_and_exits_nonzero() {
+    use relay_server::billing::InstanceLock;
+    let Some(fixture) = LeaseProcessFixture::create("takeover").await else {
+        return;
+    };
+    let cfg = fixture.config(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let mut child = launch_lease_process(&cfg);
+    let addr = child.addr().await;
+    assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {}.relay_instance_lease SET expires_at = clock_timestamp() - interval '1 second'",
+        fixture.billing
+    )))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let successor = InstanceLock::try_acquire(&fixture.scoped, InstanceLock::DEFAULT_TTL)
+        .await
+        .unwrap()
+        .expect("successor lease");
+    let status = wait_lease_process_exit(&mut child, Duration::from_secs(20)).await;
+    assert_eq!(status.code(), Some(1));
+    assert!(TcpStream::connect(addr).await.is_err());
+    successor.ensure_live().await.unwrap();
+    successor.release().await;
+    fixture.cleanup().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transient_renewal_failure_keeps_service_and_local_deadline_stops_it() {
+    let Some(fixture) = LeaseProcessFixture::create("deadline").await else {
+        return;
+    };
+    let cfg = fixture.config(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let mut child = launch_lease_process(&cfg);
+    let addr = child.addr().await;
+    assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
+    let blocked = fixture.block_renewal().await;
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
+    blocked.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(7), async {
+        while fixture.expires_in().await < 24.0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("lease did not recover before its deadline");
+    assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
+    let blocked = fixture.block_renewal().await;
+    let status = wait_lease_process_exit(&mut child, Duration::from_secs(40)).await;
+    assert_eq!(status.code(), Some(1));
+    assert!(TcpStream::connect(addr).await.is_err());
+    blocked.rollback().await.unwrap();
+    fixture.cleanup().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn database_startup_bind_failure_releases_lease() {
+    use relay_server::billing::InstanceLock;
+    let Some(fixture) = LeaseProcessFixture::create("startup").await else {
+        return;
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg = fixture.config(listener.local_addr().unwrap());
+    let mut child = launch_lease_process(&cfg);
+    let status = wait_lease_process_exit(&mut child, Duration::from_secs(15)).await;
+    assert_eq!(status.code(), Some(1));
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {}.relay_instance_lease",
+        fixture.billing
+    )))
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+    let successor = InstanceLock::try_acquire(&fixture.scoped, InstanceLock::DEFAULT_TTL)
+        .await
+        .unwrap()
+        .expect("released lease can be acquired immediately");
+    successor.release().await;
+    drop(listener);
+    fixture.cleanup().await;
+}

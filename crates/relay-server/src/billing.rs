@@ -19,7 +19,11 @@ use kernel::ports::Clock;
 use runtime::events::{Fault, HoldExpiredReleased, Stage};
 use runtime::ports::Report;
 use sha2::{Digest as _, Sha256};
-use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinHandle,
+    time::Instant,
+};
 
 fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -282,6 +286,7 @@ pub struct InstanceLock(
     Arc<Mutex<Vec<sqlx::PgPool>>>,
     Option<oneshot::Sender<()>>,
     Option<JoinHandle<()>>,
+    watch::Receiver<bool>,
 );
 impl fmt::Debug for InstanceLock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -328,9 +333,32 @@ impl InstanceLock {
         let (tx, rx) = oneshot::channel();
         let meta = LeaseMeta(pool, String::from(url), holder, app, key);
         let st = (Arc::clone(&alive), Arc::clone(&wps));
-        let task = spawn_renew_loop(meta.clone(), ttl, st, rx, tokio::time::Instant::now());
-        let lock = Self(meta, alive, Arc::default(), wps, Some(tx), Some(task));
+        let (lost_tx, lost_rx) = watch::channel(false);
+        let task = spawn_renew_loop(meta.clone(), ttl, st, rx, lost_tx, Instant::now());
+        let lock = Self(meta, alive, Arc::default(), wps, Some(tx), Some(task), lost_rx);
         Ok(Some(lock))
+    }
+    /// 等待续约循环确认失锁或到达本地截止时间；通知先于数据库清理。
+    pub async fn wait_lost(&self) {
+        let mut lost = self.6.clone();
+        let _ = lost.wait_for(|lost| *lost).await;
+    }
+    /// 在启动监听之前复查本地状态及数据库中的租约持有者。
+    ///
+    /// # Errors
+    /// 租约已失效或数据库检查失败时返回 [`BillingError::Connect`]。
+    pub async fn ensure_live(&self) -> Result<(), BillingError> {
+        alive_ok(&self.1, ())?;
+        let LeaseMeta(pool, _, holder, _, _) = &self.0;
+        let held = sqlx::query_scalar::<_, bool>(CHECK_LEASE_SQL)
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+        if lease_ok(held, self.1.load(Ordering::Acquire)) {
+            Ok(())
+        } else {
+            Err(BillingError::Connect(sqlx::Error::PoolClosed))
+        }
     }
     /// 使用本租约绑定的数据库连接配置构造受围栏保护的 [`FencedWallet`]。
     /// # Errors
@@ -386,16 +414,17 @@ fn spawn_renew_loop(
     ttl: Duration,
     (alive, pools): (Arc<AtomicBool>, Arc<Mutex<Vec<sqlx::PgPool>>>),
     mut stop: oneshot::Receiver<()>,
+    lost_tx: watch::Sender<bool>,
     acquired_at: tokio::time::Instant,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let (_, mut next, _, op_limit, _) = renew_shift(acquired_at, ttl);
         let mut deadline = acquired_at + ttl;
-        loop {
+        let lost = loop {
             let result = tokio::select! {
                 biased;
-                _ = &mut stop => break,
-                () = tokio::time::sleep_until(deadline) => break,
+                _ = &mut stop => break false,
+                () = tokio::time::sleep_until(deadline) => break true,
                 result = async {
                     tokio::time::sleep_until(next).await;
                     tokio::time::timeout(op_limit, async {
@@ -415,11 +444,14 @@ fn spawn_renew_loop(
                 continue;
             };
             if !renewed {
-                break;
+                break true;
             }
             (deadline, next, _, _, _) = renew_shift(Instant::now(), ttl);
-        }
+        };
         alive.store(false, Ordering::Release);
+        if lost {
+            lost_tx.send_replace(true);
+        }
         let _ = tokio::time::timeout(ttl, cleanup_own_lease(&pool, key, &holder, &app)).await;
         let closing = std::mem::take(&mut *lock_m(&pools));
         for p in closing {
@@ -707,7 +739,8 @@ mod tests {
         assert!(!lease_ok(true, false) && !lease_ok(false, true));
         let meta = LeaseMeta(pool, String::from(url), String::new(), String::new(), 0);
         let (al, sl) = (Arc::clone(&alive), Arc::default());
-        let lock = InstanceLock(meta, al, sl, pools, Some(tx), None);
+        let (_, lost) = watch::channel(false);
+        let lock = InstanceLock(meta, al, sl, pools, Some(tx), None, lost);
         assert_eq!(format!("{lock:?}"), "InstanceLock(..)");
         drop(lock);
         assert!(alive_ok(&alive, 1).is_err() && rx.try_recv().is_ok());

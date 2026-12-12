@@ -1,16 +1,18 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 use std::env;
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
 use relay_server::chat::{ChatServices, JsonReport, NoLimitReport};
 use relay_server::{billing, catalog, identity, migrate, pricing, ModelConfig, UpstreamConfig};
-use relay_server::{AdminServices, Bound, Config, ConfigError, ServeError};
+use relay_server::{AdminServices, Bound, Config, ConfigError, DatabaseConfig, ServeError};
 use tokio::runtime::Builder;
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
@@ -31,7 +33,9 @@ fn run() -> Result<(), MainError> {
         .enable_time()
         .build()
         .map_err(MainError::Runtime)?;
-    runtime.block_on(listen(config))
+    let result = runtime.block_on(listen(config));
+    runtime.shutdown_timeout(LOSS_DRAIN_LIMIT);
+    result
 }
 fn config_path() -> Result<PathBuf, MainError> {
     let mut args = env::args_os().skip(1);
@@ -53,11 +57,49 @@ async fn listen(config: Config) -> Result<(), MainError> {
     let mut interrupt = signal(SignalKind::interrupt()).map_err(MainError::Signal)?;
     #[cfg(windows)]
     let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
-    let chat = if let Some(db) = config.database() {
+    let shutdown = async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        #[cfg(windows)]
+        let _pressed = ctrl_c.recv().await;
+    };
+    if let Some(db) = config.database() {
         let lock = billing::InstanceLock::try_acquire(db.url(), billing::InstanceLock::DEFAULT_TTL)
             .await
             .map_err(ie)?
             .ok_or_else(|| ie(io::Error::other("billing instance lease already held")))?;
+        let result = listen_database(&config, db, &lock, shutdown).await;
+        let released = tokio::time::timeout(RELEASE_LIMIT, lock.release()).await;
+        if released.is_err() && result.is_ok() {
+            return Err(MainError::ShutdownTimeout);
+        }
+        result
+    } else {
+        Bound::bind(config.listen())
+            .await
+            .map_err(MainError::Serve)?
+            .serve(config.admin().cloned(), shutdown)
+            .await
+            .map_err(MainError::Serve)
+    }
+}
+
+const LOSS_DRAIN_LIMIT: Duration = Duration::from_secs(1);
+const RELEASE_LIMIT: Duration = Duration::from_secs(5);
+
+async fn listen_database<F>(
+    config: &Config,
+    db: &DatabaseConfig,
+    lock: &billing::InstanceLock,
+    shutdown: F,
+) -> Result<(), MainError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let init = async {
         let fenced = lock.connect_wallet().await.map_err(ie)?;
         let (active, wl) = (billing::ActiveHolds::default(), fenced.wallet());
         let (_, wl_pool) = billing::connect_with_pool(db.url()).await.map_err(ie)?;
@@ -90,38 +132,67 @@ async fn listen(config: Config) -> Result<(), MainError> {
             .with_listings(list)
             .with_customer_types(ct)
             .with_active_holds(active.clone());
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let clk = billing::SystemClock;
-        let iv = billing_postgres::DEFAULT_SCAN_INTERVAL;
-        let scan = billing::spawn_hold_scanner(fenced, active, clk, JsonReport::stderr(), iv, rx);
-        Some((rt, RelayGateway::new(svc), admin_svc, lock, tx, scan))
-    } else {
-        None
+        lock.ensure_live().await.map_err(ie)?;
+        let bound = Bound::bind(config.listen()).await.map_err(MainError::Serve)?;
+        Ok::<_, MainError>((bound, rt, RelayGateway::new(svc), admin_svc, fenced, active))
     };
-    let bound = Bound::bind(config.listen())
+    let (bound, routes, gateway, admin, fenced, active) = tokio::select! {
+        biased;
+        () = lock.wait_lost() => return Err(MainError::LeaseLost),
+        result = init => result?,
+    };
+    let (stop_scan, scan_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut scan = billing::spawn_hold_scanner(
+        fenced,
+        active,
+        billing::SystemClock,
+        JsonReport::stderr(),
+        billing_postgres::DEFAULT_SCAN_INTERVAL,
+        scan_rx,
+    );
+    let (stop_http, http_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve = bound.serve_chat_with_admin(
+        config.admin().cloned(),
+        routes,
+        gateway,
+        admin,
+        async move {
+            tokio::select! {
+                () = shutdown => {}
+                _ = http_rx => {}
+            }
+        },
+    );
+    let result = supervise(lock, serve, stop_http).await;
+    let _ = stop_scan.send(());
+    if tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut scan)
         .await
-        .map_err(MainError::Serve)?;
-    let admin = config.admin().cloned();
-    let shutdown = async move {
-        #[cfg(unix)]
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-        #[cfg(windows)]
-        let _pressed = ctrl_c.recv().await;
-    };
-    match chat {
-        Some((r, g, a, lock, stop_tx, scan)) => {
-            let res = bound.serve_chat_with_admin(admin, r, g, a, shutdown).await;
-            let _ = stop_tx.send(());
-            let _ = scan.await;
-            lock.release().await;
-            res
-        }
-        None => bound.serve(admin, shutdown).await,
+        .is_err()
+    {
+        scan.abort();
+        let _ = scan.await;
     }
-    .map_err(MainError::Serve)
+    result
+}
+
+async fn supervise<F>(
+    lock: &billing::InstanceLock,
+    serve: F,
+    stop_http: tokio::sync::oneshot::Sender<()>,
+) -> Result<(), MainError>
+where
+    F: Future<Output = Result<(), ServeError>>,
+{
+    let mut serve = std::pin::pin!(serve);
+    tokio::select! {
+        biased;
+        () = lock.wait_lost() => {
+            let _ = stop_http.send(());
+            let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut serve).await;
+            Err(MainError::LeaseLost)
+        }
+        result = &mut serve => result.map_err(MainError::Serve),
+    }
 }
 #[derive(Debug, thiserror::Error)]
 enum MainError {
@@ -137,4 +208,8 @@ enum MainError {
     Signal(io::Error),
     #[error("failed to build runtime: {0}")]
     Runtime(io::Error),
+    #[error("billing instance lease lost")]
+    LeaseLost,
+    #[error("billing lease cleanup timed out")]
+    ShutdownTimeout,
 }
