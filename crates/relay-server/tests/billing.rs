@@ -491,7 +491,10 @@ impl HoldUsageLookup for TestLookup {
             }
             _ => return Ok(None),
         };
-        Ok(Some(ResolvedHoldUsage { amount: usd(amount), basis: self.0.clone() }))
+        Ok(Some(ResolvedHoldUsage {
+            amount: usd(amount),
+            basis: self.0.clone(),
+        }))
     }
 }
 #[tokio::test]
@@ -531,7 +534,14 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let r2 = ok(scan_holds_once(&fenced, &active, UnixMillis(t0 + 2 * hour), &Nr).await);
     assert_eq!((r2.scanned, r2.settled, r2.released_expired), (7, 0, 0));
     assert_eq!(r2.kept_pending, 5);
-    assert_eq!(r2.alerts, [] as [billing_postgres::ScanAlert; 0]);
+    assert!(matches!(
+        r2.alerts.as_slice(),
+        [billing_postgres::ScanAlert::SettleOverdraftExceeded {
+            pending,
+            amount,
+            overdue_24h: false,
+        }] if pending.request == reqs[3] && *amount == big
+    ));
     let (lk, t25) = (TestLookup(basis.clone(), None), UnixMillis(t0 + 25 * hour));
     let r25 = ok(scan_lu(&fenced, &active, &lk, t25, &Nr).await);
     assert_eq!((r25.scanned, r25.settled, r25.kept_pending), (7, 1, 2));
