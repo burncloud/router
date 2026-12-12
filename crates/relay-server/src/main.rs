@@ -54,8 +54,13 @@ async fn listen(config: Config) -> Result<(), MainError> {
     #[cfg(windows)]
     let mut ctrl_c = tokio::signal::windows::ctrl_c().map_err(MainError::Signal)?;
     let chat = if let Some(db) = config.database() {
-        let (wl, wl_pool) = billing::connect_with_pool(db.url()).await.map_err(ie)?;
-        let wl = Arc::new(wl);
+        let lock = billing::InstanceLock::try_acquire(db.url(), billing::InstanceLock::DEFAULT_TTL)
+            .await
+            .map_err(ie)?
+            .ok_or_else(|| ie(io::Error::other("billing instance lease already held")))?;
+        let fenced = lock.connect_wallet().await.map_err(ie)?;
+        let (active, wl) = (billing::ActiveHolds::default(), fenced.wallet());
+        let (_, wl_pool) = billing::connect_with_pool(db.url()).await.map_err(ie)?;
         let w2 = Arc::clone(&wl);
         let (ks, ct) = identity::connect_with_customers(db.identity_url(), w2)
             .await
@@ -83,8 +88,13 @@ async fn listen(config: Config) -> Result<(), MainError> {
         );
         let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, JsonReport::stderr())
             .with_listings(list)
-            .with_customer_types(ct);
-        Some((rt, RelayGateway::new(svc), admin_svc))
+            .with_customer_types(ct)
+            .with_active_holds(active.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let clk = billing::SystemClock;
+        let iv = billing_postgres::DEFAULT_SCAN_INTERVAL;
+        let scan = billing::spawn_hold_scanner(fenced, active, clk, JsonReport::stderr(), iv, rx);
+        Some((rt, RelayGateway::new(svc), admin_svc, lock, tx, scan))
     } else {
         None
     };
@@ -102,7 +112,13 @@ async fn listen(config: Config) -> Result<(), MainError> {
         let _pressed = ctrl_c.recv().await;
     };
     match chat {
-        Some((r, g, a)) => bound.serve_chat_with_admin(admin, r, g, a, shutdown).await,
+        Some((r, g, a, lock, stop_tx, scan)) => {
+            let res = bound.serve_chat_with_admin(admin, r, g, a, shutdown).await;
+            let _ = stop_tx.send(());
+            let _ = scan.await;
+            lock.release().await;
+            res
+        }
         None => bound.serve(admin, shutdown).await,
     }
     .map_err(MainError::Serve)

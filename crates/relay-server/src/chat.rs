@@ -45,8 +45,11 @@ use supply::errors::{CatalogError, CatalogRejection};
 use supply::ports::Listings;
 use supply_postgres::PostgresCatalog;
 
+use crate::billing::{
+    scope_active_hold, take_pending_hold_guard, ActiveHolds, ActiveWallet, SystemClock,
+};
 use crate::catalog::{RouteError, Routes};
-use crate::{admin, billing::SystemClock, identity::KeyService, ModelConfig};
+use crate::{admin, identity::KeyService, ModelConfig};
 
 /// `OpenAI` chat completions 接口路径。
 pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
@@ -261,7 +264,9 @@ pub struct TokioSpawn;
 impl Spawn for TokioSpawn {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
         let model = CURRENT_MODEL.try_with(Clone::clone).ok();
+        let hold = take_pending_hold_guard();
         drop(tokio::spawn(async move {
+            let _hold = hold;
             match model {
                 Some(model) => CURRENT_MODEL.scope(model, task).await,
                 None => task.await,
@@ -329,7 +334,7 @@ pub struct ChatServices<L, P, R> {
     adapter: OpenAiChat,
     upstream: HttpUpstream,
     prices: P,
-    wallet: Arc<PostgresWallet<SystemClock>>,
+    wallet: ActiveWallet<PostgresWallet<SystemClock>>,
     ids: AtomicRequestIds,
     report: R,
     config: GatewayConfig,
@@ -360,6 +365,7 @@ impl<L, P, R> ChatServices<L, P, R> {
             unreadable_threshold: relay_gateway::UnreadableThreshold::DEFAULT,
         };
         let (keys, ids) = (ChatKeys(keys), AtomicRequestIds::new());
+        let wallet = ActiveWallet(wallet, ActiveHolds::default());
         Self {
             keys,
             limiter,
@@ -380,6 +386,12 @@ impl<L, P, R> ChatServices<L, P, R> {
         self.listings = Some(listings);
         self
     }
+    /// 注入共享 [`ActiveHolds`]，在网关冻结/结算/释放期间登记处理中的请求，避免扫描器误释。
+    #[must_use]
+    pub fn with_active_holds(mut self, active: ActiveHolds) -> Self {
+        self.wallet = ActiveWallet(Arc::clone(&self.wallet.0), active);
+        self
+    }
     /// 注入实现 [`CustomerTypes`] 的账户存储，按账户读取客户类型用于选渠排序与计价依据。
     #[must_use]
     pub fn with_customer_types(mut self, customer_types: PostgresKeys) -> Self {
@@ -398,7 +410,7 @@ where
     type Adapter = OpenAiChat;
     type Upstream = HttpUpstream;
     type Prices = P;
-    type Wallet = PostgresWallet<SystemClock>;
+    type Wallet = ActiveWallet<PostgresWallet<SystemClock>>;
     type Clock = SystemClock;
     type Spawn = TokioSpawn;
     type Ids = AtomicRequestIds;
@@ -588,18 +600,14 @@ where
             }
         }
     }
-    let res = match model {
-        Some(m) => {
-            CURRENT_MODEL
-                .scope(
-                    m.0,
-                    runtime::ports::Gateway::handle(gateway, key, idem, &body),
-                )
-                .await
+    let handled = scope_active_hold(async {
+        let handle = runtime::ports::Gateway::handle(gateway, key, idem, &body);
+        match model {
+            Some(m) => CURRENT_MODEL.scope(m.0, handle).await,
+            None => handle.await,
         }
-        None => runtime::ports::Gateway::handle(gateway, key, idem, &body).await,
-    };
-    match res {
+    });
+    match handled.await {
         Ok(reply) => reply_resp(reply),
         Err(error) => {
             let (s, c, p) = error_mapping(&error);
