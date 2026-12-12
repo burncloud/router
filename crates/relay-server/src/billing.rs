@@ -9,7 +9,7 @@ use std::{cell::RefCell, collections::HashMap, future::Future, pin::pin, str::Fr
 use billing::errors::BillingRejection::{AlreadyReleased as Ar, AlreadySettled as As};
 use billing::errors::{BillingRejection, WalletError};
 use billing::model::{HoldId, KeyCap, PendingHold, PricingBasis};
-use billing::ports::{Funding, Wallet};
+use billing::ports::Wallet;
 use billing_postgres::{
     HoldUsageLookup, NoExternalUsageLookup, PostgresError, PostgresWallet, ReleaseIfUnreadable,
     ScanAlert, ScanReport, EXPIRE_AGE_MILLIS, SETTLE_AGE_MILLIS,
@@ -672,6 +672,7 @@ fn dispatch_alert<R: Report>(alert: &ScanAlert, report: &R) {
 }
 #[cfg(test)]
 mod tests {
+    use billing::ports::Funding;
     use billing_memory::{ManualClock, MemoryWallet};
     use kernel::model::CreditId;
     use relay_gateway::{ChannelFailed, MeterFailed, Shortfall, UsageUnreadableRatio};
