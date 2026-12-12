@@ -186,7 +186,15 @@ where
         lock.ensure_live().await.map_err(ie)?;
         let bound = bind_database(config.listen()).await?;
         lock.ensure_live().await.map_err(ie)?;
-        Ok::<_, MainError>((bound, rt, RelayGateway::new(svc), admin_svc, fenced, active, wallet))
+        Ok::<_, MainError>((
+            bound,
+            rt,
+            RelayGateway::new(svc),
+            admin_svc,
+            fenced,
+            active,
+            wallet,
+        ))
     };
     let (bound, routes, gateway, admin, fenced, active, wallet) = tokio::select! {
         biased;

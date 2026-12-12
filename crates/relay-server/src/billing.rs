@@ -265,7 +265,11 @@ pub struct FencedWallet<C = SystemClock>(
 );
 impl<C> Clone for FencedWallet<C> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0), Arc::clone(&self.1), Arc::clone(&self.2))
+        Self(
+            Arc::clone(&self.0),
+            Arc::clone(&self.1),
+            Arc::clone(&self.2),
+        )
     }
 }
 impl<C> fmt::Debug for FencedWallet<C> {
@@ -569,7 +573,6 @@ fn emit_fault<R: Report>(r: &R, stage: Stage, p: Option<&PendingHold>, detail: S
     });
 }
 
-/// 进程内待补结记录；每条记录持有活跃冻结守卫，防止扫描器误释放。
 type PendingKey = (AccountId, RequestId, HoldId);
 struct PendingEntry {
     amount: Money,
@@ -630,7 +633,11 @@ impl PendingSettlements {
     pub fn report_unfinished<R: Report>(&self, report: &R) {
         for key in self.keys() {
             if let Some((amount, _)) = self.get(&key) {
-                pending_fault(report, &key, format!("pending_unfinished:{}", amount.minor_units));
+                pending_fault(
+                    report,
+                    &key,
+                    format!("pending_unfinished:{}", amount.minor_units),
+                );
             }
         }
     }
@@ -642,7 +649,7 @@ fn pending_fault<R: Report>(report: &R, key: &PendingKey, detail: String) {
         account: Some(key.0.clone()),
         request: Some(key.1.clone()),
         attempts: 1,
-        detail: format!("hold={}:{}", key.2.0, detail),
+        detail: format!("hold={}:{}", key.2 .0, detail),
     });
 }
 
@@ -692,7 +699,8 @@ impl<C> PersistingWallet<C> {
 
     fn check(&self) -> PRes<()> {
         if let Some(lease) = &self.lease {
-            alive_ok(lease, ()).map_err(|err| WalletError::Storage(PostgresError::Database(err)))?;
+            alive_ok(lease, ())
+                .map_err(|err| WalletError::Storage(PostgresError::Database(Box::new(err))))?;
         }
         Ok(())
     }
@@ -701,7 +709,9 @@ impl<C: Clock + Send + Sync> PersistingWallet<C> {
     async fn write(&self, key: &PendingKey, amount: Money, basis: &PricingBasis) -> PRes<()> {
         self.check()?;
         let raw = &self.active.0;
-        let ctx = raw.record_hold_settlement(&key.0, &key.1, &key.2, amount, basis).await?;
+        let ctx = raw
+            .record_hold_settlement(&key.0, &key.1, &key.2, amount, basis)
+            .await?;
         self.check()?;
         raw.settle(
             &key.0,
@@ -709,7 +719,8 @@ impl<C: Clock + Send + Sync> PersistingWallet<C> {
             &key.2,
             ctx.resolved_amount.unwrap_or(amount),
             &ctx.basis,
-        ).await
+        )
+        .await
     }
 
     fn complete<R: Report>(&self, key: &PendingKey, result: &PRes<()>, report: &R) {
@@ -739,19 +750,38 @@ impl<C: Clock + Send + Sync> PersistingWallet<C> {
 }
 impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
     type Error = PostgresError;
-    fn balance(&self, a: &AccountId, c: Currency) -> impl Future<Output = PRes<SignedMoney>> + Send {
+    fn balance(
+        &self,
+        a: &AccountId,
+        c: Currency,
+    ) -> impl Future<Output = PRes<SignedMoney>> + Send {
         self.active.balance(a, c)
     }
     fn held(&self, a: &AccountId, r: &RequestId) -> impl Future<Output = PRes<Money>> + Send {
         self.active.held(a, r)
     }
-    fn spent(&self, k: &KeyId, c: Currency, s: UnixMillis) -> impl Future<Output = PRes<Money>> + Send {
+    fn spent(
+        &self,
+        k: &KeyId,
+        c: Currency,
+        s: UnixMillis,
+    ) -> impl Future<Output = PRes<Money>> + Send {
         self.active.spent(k, c, s)
     }
-    fn open_holds_created_before(&self, cutoff: UnixMillis) -> impl Future<Output = PRes<Vec<PendingHold>>> + Send {
+    fn open_holds_created_before(
+        &self,
+        cutoff: UnixMillis,
+    ) -> impl Future<Output = PRes<Vec<PendingHold>>> + Send {
         self.active.open_holds_created_before(cutoff)
     }
-    async fn hold(&self, a: &AccountId, r: &RequestId, k: &KeyId, cap: Option<KeyCap>, amount: Money) -> PRes<HoldId> {
+    async fn hold(
+        &self,
+        a: &AccountId,
+        r: &RequestId,
+        k: &KeyId,
+        cap: Option<KeyCap>,
+        amount: Money,
+    ) -> PRes<HoldId> {
         self.check()?;
         self.active.hold(a, r, k, cap, amount).await
     }
@@ -759,12 +789,21 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
         self.check()?;
         self.active.release(a, r, h).await
     }
-    async fn settle(&self, a: &AccountId, r: &RequestId, h: &HoldId, amount: Money, basis: &PricingBasis) -> PRes<()> {
+    async fn settle(
+        &self,
+        a: &AccountId,
+        r: &RequestId,
+        h: &HoldId,
+        amount: Money,
+        basis: &PricingBasis,
+    ) -> PRes<()> {
         self.check()?;
         let _serial = self.serial.lock().await;
         self.check()?;
         let key = (a.clone(), r.clone(), h.clone());
-        let (amount, basis) = self.pending.record(&self.active.1, key.clone(), amount, basis);
+        let (amount, basis) = self
+            .pending
+            .record(&self.active.1, key.clone(), amount, basis);
         let result = self.write(&key, amount, &basis).await;
         if result.is_ok() {
             self.pending.finish(&key);
