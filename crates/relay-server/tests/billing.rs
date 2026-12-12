@@ -469,7 +469,6 @@ async fn drop_cleans_up_schema_when_cleanup_panics() {
     assert!(!ok(schema_exists(&mut admin, &schema).await));
     ok(admin.close().await);
 }
-
 type LookupResult = Result<Option<ResolvedHoldUsage>, &'static str>;
 struct TestLookup(PricingBasis, Option<(Arc<Notify>, Arc<Notify>)>);
 impl HoldUsageLookup for TestLookup {
