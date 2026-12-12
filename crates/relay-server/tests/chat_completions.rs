@@ -130,7 +130,7 @@ async fn check_err(
 async fn err_eq(addr: SocketAddr, h: &str, b: &str, want: u16, kind: &str, code: &str) -> Res {
     check_err(addr, h, b, (want, kind, code, None)).await
 }
-async fn settled_bal(pool: &PgPool, w: &PostgresWallet<SystemClock>, cnt: i64, bal: u64) -> Res {
+async fn settled_bal(pool: &PgPool, w: &PostgresWallet<SystemClock>, cnt: i64, bal: i64) -> Res {
     let q = "SELECT COUNT(*)::BIGINT FROM holds WHERE account = 'alice' AND state = 'settled'";
     timeout(LIM, async {
         while sqlx::query_scalar::<_, i64>(q).fetch_one(pool).await? != cnt {
@@ -389,7 +389,8 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let (st, head, body) = post(addr, CHAT, &idem, &ns).await?;
         assert!(st == 200 && head.to_ascii_lowercase().contains("content-type: application/json"));
         assert_eq!(serde_json::from_slice::<Value>(&body)?["id"], "chatcmpl-ns");
-        check_settled_replay((addr, &idem, &ns), (&bp, &wallet, &hits), 10_000 - COST).await?;
+        let want = 10_000 - i64::try_from(COST)?;
+        check_settled_replay((addr, &idem, &ns), (&bp, &wallet, &hits), want).await?;
         let mut s1 = timeout(LIM, TcpStream::connect(addr)).await??;
         s1.write_all(wire(CHAT, &auth, &sr).as_bytes()).await?;
         let mut buf = Vec::new();
@@ -401,7 +402,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         assert!(sh.starts_with("http/1.1 200") && sh.contains("text/event-stream") && sh.contains("no-cache"));
         let sse = String::from_utf8(unchunk(&buf[sep + 4..])?)?;
         assert!(sse.contains("\"part1\"") && sse.ends_with("data: [DONE]\n\n"));
-        settled_bal(&bp, &wallet, 2, 10_000 - COST * 2).await?;
+        settled_bal(&bp, &wallet, 2, 10_000 - i64::try_from(COST * 2)?).await?;
         let mut s2 = timeout(LIM, TcpStream::connect(addr)).await??;
         s2.write_all(wire(CHAT, &auth, &sr).as_bytes()).await?;
         let mut db = Vec::new();
@@ -410,7 +411,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         tokio::time::sleep(Duration::from_millis(50)).await;
         g2t.send(()).map_err(|()| "g2")?;
         timeout(LIM, dr).await??;
-        settled_bal(&bp, &wallet, 3, 10_000 - COST * 3).await?;
+        settled_bal(&bp, &wallet, 3, 10_000 - i64::try_from(COST * 3)?).await?;
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         check_listings_race(gw_race, &bp, &auth).await?;
         err_eq(addr, &auth, &ns, 503, "server_error", "catalog_unavailable").await?;
@@ -566,7 +567,7 @@ async fn entries_count(pool: &PgPool) -> Res<i64> {
 async fn check_settled_replay(
     (addr, idem, body): (SocketAddr, &str, &str),
     (pool, wallet, hits): (&PgPool, &PostgresWallet<SystemClock>, &AtomicUsize),
-    want_bal: u64,
+    want_bal: i64,
 ) -> Res {
     settled_bal(pool, wallet, 1, want_bal).await?;
     let before_entries = entries_count(pool).await?;
@@ -647,7 +648,7 @@ async fn concurrent_holds_allow_only_one_within_balance_over_http() -> Res {
         let (win_st, _, win_body) = timeout(LIM, winner_task).await???;
         assert_eq!(win_st, 200);
         assert_eq!(serde_json::from_slice::<Value>(&win_body)?["id"], "chatcmpl-conc");
-        settled_bal(&fx.bp, &fx.wallet, 1, deposit - COST).await?;
+        settled_bal(&fx.bp, &fx.wallet, 1, i64::try_from(deposit - COST)?).await?;
         let (total_cnt, total_held_sum): (i64, i64) = sqlx::query_as(
             "SELECT COUNT(*)::BIGINT, COALESCE(SUM(amount), 0)::BIGINT FROM holds WHERE account = 'alice'",
         )
@@ -707,7 +708,7 @@ async fn assert_release_idempotent(
     ));
     assert_eq!(
         ok(fx.wallet.balance(&alice, Currency::Usd).await)?.minor_units,
-        u64::try_from(deposit)?
+        deposit
     );
     assert_eq!(balance_row(&fx.bp).await?, (deposit, 0, deposit));
     assert_eq!(entries_count(&fx.bp).await?, before_entries);

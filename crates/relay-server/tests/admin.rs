@@ -24,7 +24,8 @@ use identity::errors::KeyLifecycleError;
 use identity::model::{IssuedKey, Principal};
 use identity::ports::{ApiKeys, KeyLifecycle};
 use kernel::model::{
-    AccountId, ChannelId, CreditId, Currency, KeyId, ModelId, Money, RequestId, UnixMillis,
+    AccountId, ChannelId, CreditId, Currency, KeyId, ModelId, Money, RequestId, SignedMoney,
+    UnixMillis,
 };
 use kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
 use kernel::ports::Clock;
@@ -371,7 +372,11 @@ fn w_err<T>() -> std::future::Ready<WOut<T>> {
 
 impl Wallet for FailingBackend {
     type Error = FakeError;
-    fn balance(&self, _: &AccountId, _: Currency) -> impl Future<Output = WOut<Money>> + Send {
+    fn balance(
+        &self,
+        _: &AccountId,
+        _: Currency,
+    ) -> impl Future<Output = WOut<SignedMoney>> + Send {
         w_err()
     }
     fn hold(
@@ -576,7 +581,7 @@ async fn check_open_and_credit(
         .map_err(|err| format!("{err:?}"))?;
     assert_eq!(
         balance,
-        Money {
+        SignedMoney {
             currency: Currency::Usd,
             minor_units: 500_000_000,
         }
@@ -786,7 +791,7 @@ async fn assert_ledger(pool: &PgPool) -> TestResult {
     let row = sqlx::query(funds_sql).fetch_one(pool).await?;
     let funds = vec![CurrencyFunds {
         currency: Currency::Usd,
-        available: unsigned_col(&row, "available")?,
+        available: i128::from(row.get::<i64, _>("available")),
         held: unsigned_col(&row, "held")?,
         revenue: u64::try_from(rev)?,
     }];
@@ -799,7 +804,7 @@ async fn assert_ledger(pool: &PgPool) -> TestResult {
             Ok(AccountFunds {
                 account: AccountId(r.get("account")),
                 currency: parse_currency(&r.get::<String, _>("currency"))?,
-                available: unsigned_col(r, "available")?,
+                available: r.get::<i64, _>("available"),
                 held: unsigned_col(r, "held")?,
             })
         })
@@ -866,8 +871,9 @@ async fn check_hold_rejections(
     settle_err(client, &unknown, p(usd_wire(10)), E::HoldNotFound).await?;
     release_err(client, &unknown, E::HoldNotFound).await?;
     settle_err(client, &wrong_id, p(usd_wire(60)), E::HoldMismatch).await?;
+    settle_err(client, &wrong_id, p(usd_wire(101)), E::HoldMismatch).await?;
     release_err(client, &wrong_id, E::HoldMismatch).await?;
-    settle_err(client, hold_1, p(usd_wire(101)), E::SettlementExceedsHold).await?;
+    settle_err(client, hold_1, p(usd_wire(101)), E::OverdraftLimitExceeded).await?;
     settle_err(client, hold_1, p(cny_wire(10)), E::CurrencyMismatch).await?;
     settle_err(client, hold_1, QuoteWire::Missing, E::MissingPrice).await?;
     settle_err(client, hold_1, QuoteWire::Zero, E::ZeroPrice).await?;
@@ -957,8 +963,9 @@ fn check_audit_records(
         (miss, "req-missing", st, usd(10), rej(E::HoldNotFound)),
         (miss, "req-missing", rl, None, rej(E::HoldNotFound)),
         (bad, "req-1", st, usd(60), rej(E::HoldMismatch)),
+        (bad, "req-1", st, usd(101), rej(E::HoldMismatch)),
         (bad, "req-1", rl, None, rej(E::HoldMismatch)),
-        (id1, "req-1", st, usd(101), rej(E::SettlementExceedsHold)),
+        (id1, "req-1", st, usd(101), rej(E::OverdraftLimitExceeded)),
         (id1, "req-1", st, cny(10), rej(E::CurrencyMismatch)),
         (id1, "req-1", st, None, rej(E::MissingPrice)),
         (id1, "req-1", st, None, rej(E::ZeroPrice)),

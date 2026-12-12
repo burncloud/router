@@ -6,7 +6,7 @@ use billing::errors::{FundingError, FundingRejection};
 use billing::model::{Credited, Opened};
 use identity::errors::{KeyLifecycleError, KeyLifecycleRejection};
 use identity::model::{IssuedKey, KeyPlaintext};
-use kernel::model::{AccountId, CreditId, Currency, KeyId, Money};
+use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, SignedMoney};
 use serde::{Deserialize, Serialize};
 /// 方法与路径模板。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -180,6 +180,23 @@ impl From<MoneyWire> for Money {
         }
     }
 }
+/// 带符号金额，用于账户余额等允许小额负数的查询响应，单位为 `10^-9` 纳单位，展示真实负数不截断为 0。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedMoneyWire {
+    /// 金额所属币种。
+    pub currency: CurrencyCode,
+    /// 带符号金额数量，单位为 `10^-9` 纳单位（1 主单位 = `1_000_000_000`）。
+    pub minor_units: i64,
+}
+impl From<SignedMoneyWire> for SignedMoney {
+    fn from(value: SignedMoneyWire) -> Self {
+        Self {
+            currency: value.currency.into(),
+            minor_units: value.minor_units,
+        }
+    }
+}
 /// 账户标识。是否为空与 `AccountId` 一致，入口不另加规则。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -239,8 +256,8 @@ macro_rules! error_codes {
             #[error("currency mismatch")] CurrencyMismatch,
             /// 未找到对应的冻结记录。
             #[error("hold not found")] HoldNotFound,
-            /// 结算金额超过冻结金额。
-            #[error("settlement exceeds hold")] SettlementExceedsHold,
+            /// 超出透支上限。
+            #[error("overdraft limit exceeded")] OverdraftLimitExceeded,
             /// 该冻结记录已完成结算。
             #[error("already settled")] AlreadySettled,
             /// 该冻结记录已释放。
@@ -273,7 +290,7 @@ macro_rules! error_codes {
                     Self::AlreadyInactive | Self::DuplicateRequest | Self::AlreadySettled | Self::AlreadyReleased
                         | Self::HoldMismatch | Self::WrongAction | Self::AmountChanged => 409,
                     Self::InsufficientBalance | Self::LimitExceeded | Self::CurrencyMismatch
-                        | Self::SettlementExceedsHold | Self::Unbalanced | Self::MissingPrice | Self::ZeroPrice => 422,
+                        | Self::OverdraftLimitExceeded | Self::Unbalanced | Self::MissingPrice | Self::ZeroPrice => 422,
                     Self::Storage => 500,
                     Self::Unauthorized => 401,
                 }

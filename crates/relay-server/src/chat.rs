@@ -37,7 +37,7 @@ use relay_gateway::{
 use relay_gateway::{ReplyBody, Report, RequestIds, Services, Shortfall, Spawn};
 use relay_http::HttpUpstream;
 use relay_openai::{OpenAiChat, PrepareError};
-use runtime::events::{SettlementCapped, UsageUnreadable};
+use runtime::events::{HoldExpiredReleased, SettlementCapped, UsageUnreadable};
 use runtime::{errors::Rejection, model::Reply};
 use serde::Serialize;
 use serde_json::json;
@@ -74,6 +74,7 @@ impl Report for NoLimitReport {
     fn meter_failed(&self, _: &MeterFailed) {}
     fn channel_failed(&self, _: &ChannelFailed) {}
     fn fault(&self, _: &Fault) {}
+    fn hold_expired_released(&self, _: &HoldExpiredReleased) {}
 }
 tokio::task_local! {
     static CURRENT_MODEL: String;
@@ -158,6 +159,9 @@ impl Report for JsonReport {
         let req = f.request.as_ref().map(|r| r.0.as_str());
         let acc = f.account.as_ref().map(|a| a.0.as_str());
         self.emit(&json!({"event":"gateway_fault","stage":stage,"error_kind":kind,"reason":kind,"channel":ch,"model":model,"request":req,"account":acc,"attempts":f.attempts}));
+    }
+    fn hold_expired_released(&self, e: &HoldExpiredReleased) {
+        self.emit(&json!({"event":"gateway_hold_expired_released","hold":e.hold.0,"request":e.request.0,"account":e.account.0,"key":e.key.0,"held_minor":e.held.minor_units,"created_at":e.created_at.0,"released_at":e.released_at.0}));
     }
 }
 /// 基于配置表的 USD 整数最小单位（`10^-9`）内存价格源。

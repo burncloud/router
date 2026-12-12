@@ -1,6 +1,6 @@
 # burncloud/router
 
-BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/next) 0.9.0 的契约实现，计费走 [burncloud/billing](https://github.com/burncloud/billing) 0.5.0、定价走 [burncloud/pricing](https://github.com/burncloud/pricing) 0.2.0、目录走 [burncloud/supply](https://github.com/burncloud/supply) 0.1.0、身份走 [burncloud/identity](https://github.com/burncloud/identity) 0.2.0。
+BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/next) 0.10.0 的契约实现，计费走 [burncloud/billing](https://github.com/burncloud/billing) 0.6.0、定价走 [burncloud/pricing](https://github.com/burncloud/pricing) 0.2.0、目录走 [burncloud/supply](https://github.com/burncloud/supply) 0.1.0、身份走 [burncloud/identity](https://github.com/burncloud/identity) 0.2.0。
 
 ## 结构
 

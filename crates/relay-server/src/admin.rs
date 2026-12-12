@@ -30,8 +30,8 @@ use relay_admin::{
     AccountWire, CreditRequest, CreditResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
     IssueKeyRequest, IssueKeyResponse, KeyIdWire, ListHoldsRequest, ListHoldsResponse, MoneyWire,
     OpenAccountRequest, OpenAccountResponse, QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse,
-    SettleHoldRequest, SettleHoldResponse, SuspendedWire, CREDIT, ISSUE_KEY, LIST_HOLDS,
-    OPEN_ACCOUNT, RELEASE_HOLD, SETTLE_HOLD,
+    SettleHoldRequest, SettleHoldResponse, SignedMoneyWire, SuspendedWire, CREDIT, ISSUE_KEY,
+    LIST_HOLDS, OPEN_ACCOUNT, RELEASE_HOLD, SETTLE_HOLD,
 };
 use relay_admin::{
     BalanceRequest, BalanceResponse, EntryRefWire, LedgerAccountWire, LedgerDirection, LedgerLine,
@@ -143,6 +143,9 @@ trait HoldOps: Send + Sync {
     ) -> BoxFuture<'a, Result<(), ErrorCode>>;
     fn release<'a>(&'a self, hold: &'a HoldWire) -> BoxFuture<'a, Result<(), ErrorCode>>;
 }
+fn exceeds_held(amount: Money, held: Money) -> bool {
+    amount.currency == held.currency && amount.minor_units > held.minor_units
+}
 struct WalletHolds<W>(Arc<W>);
 impl<W> HoldOps for WalletHolds<W>
 where
@@ -165,6 +168,25 @@ where
             let account = AccountId(hold.account.0.clone());
             let target = RequestId(hold.request_id.clone());
             let id = HoldId(hold.hold_id.clone());
+            let over_limit = match self.0.held(&account, &target).await {
+                Ok(limit) => exceeds_held(amount, limit),
+                Err(WalletError::Rejected(BillingRejection::HoldNotFound)) => false,
+                Err(error) => return Err(map_wallet_error(&error)),
+            };
+            if over_limit {
+                let mismatch = self
+                    .0
+                    .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
+                    .await
+                    .map_err(|error| map_wallet_error(&error))?
+                    .into_iter()
+                    .any(|h| h.account == account && h.request == target && h.hold != id);
+                return Err(if mismatch {
+                    ErrorCode::HoldMismatch
+                } else {
+                    ErrorCode::OverdraftLimitExceeded
+                });
+            }
             let basis = admin_settle_basis(hold);
             self.0
                 .settle(&account, &target, &id, amount, &basis)
@@ -545,7 +567,7 @@ const fn map_wallet_error<E>(error: &WalletError<E>) -> ErrorCode {
             BillingRejection::LimitExceeded => ErrorCode::LimitExceeded,
             BillingRejection::CurrencyMismatch => ErrorCode::CurrencyMismatch,
             BillingRejection::HoldNotFound => ErrorCode::HoldNotFound,
-            BillingRejection::SettlementExceedsHold => ErrorCode::SettlementExceedsHold,
+            BillingRejection::OverdraftLimitExceeded => ErrorCode::OverdraftLimitExceeded,
             BillingRejection::AlreadySettled => ErrorCode::AlreadySettled,
             BillingRejection::AlreadyReleased => ErrorCode::AlreadyReleased,
             BillingRejection::Unbalanced => ErrorCode::Unbalanced,
@@ -638,16 +660,16 @@ async fn query_balance(State(pool): State<sqlx::PgPool>, body: Bytes) -> Respons
         .bind(db_currency(req.currency))
         .fetch_optional(&pool)
         .await;
-    match row.map(|opt| opt.map(u64::try_from)) {
-        Ok(Some(Ok(minor_units))) => {
-            let amount = MoneyWire {
+    match row {
+        Ok(Some(minor_units)) => {
+            let amount = SignedMoneyWire {
                 currency: req.currency,
                 minor_units,
             };
             json_response(StatusCode::OK, &BalanceResponse { amount })
         }
         Ok(None) => error_response(ErrorCode::NotOpened),
-        _ => error_response(ErrorCode::Storage),
+        Err(_) => error_response(ErrorCode::Storage),
     }
 }
 async fn query_ledger(State(pool): State<sqlx::PgPool>, body: Bytes) -> Response {
@@ -783,8 +805,8 @@ mod tests {
     use relay_admin::{AccountWire, CurrencyCode, ErrorCode as C, KeyIdWire, MoneyWire, QuoteWire};
 
     use super::{
-        admin_settle_basis, bearer, map_currency_code, map_pending_hold, map_wallet_error,
-        resolve_quote, AdminCredential,
+        admin_settle_basis, bearer, exceeds_held, map_currency_code, map_pending_hold,
+        map_wallet_error, resolve_quote, AdminCredential,
     };
 
     struct TempHash(PathBuf);
@@ -818,7 +840,7 @@ mod tests {
             (R::LimitExceeded, C::LimitExceeded),
             (R::CurrencyMismatch, C::CurrencyMismatch),
             (R::HoldNotFound, C::HoldNotFound),
-            (R::SettlementExceedsHold, C::SettlementExceedsHold),
+            (R::OverdraftLimitExceeded, C::OverdraftLimitExceeded),
             (R::AlreadySettled, C::AlreadySettled),
             (R::AlreadyReleased, C::AlreadyReleased),
             (R::Unbalanced, C::Unbalanced),
@@ -914,6 +936,21 @@ mod tests {
         assert_eq!(bearer(b"Bearer   "), None);
         assert_eq!(bearer(b"Bearer\ttok"), None);
         assert_eq!(bearer(b" Bearer tok"), None);
+    }
+
+    #[test]
+    fn exceeds_held_requires_same_currency_and_strictly_greater_amount() {
+        let usd = |minor_units| Money {
+            currency: Currency::Usd,
+            minor_units,
+        };
+        let cny = |minor_units| Money {
+            currency: Currency::Cny,
+            minor_units,
+        };
+        assert!(!exceeds_held(usd(100), usd(100)));
+        assert!(exceeds_held(usd(101), usd(100)));
+        assert!(!exceeds_held(cny(101), usd(100)));
     }
 
     #[test]

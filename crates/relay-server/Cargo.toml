@@ -9,36 +9,36 @@ description = "可执行的网关服务：加载配置、监听端口、GET /hea
 
 [dependencies]
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
-billing = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
-billing-postgres = { git = "https://github.com/burncloud/billing", rev = "97e12409f3256d0edd3b5e5e983acd4e5c98b492", version = "=0.5.0" }
+billing = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+billing-postgres = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
 futures-util = { version = "=0.3.34", default-features = false }
-identity = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
-identity-postgres = { git = "https://github.com/burncloud/identity", rev = "6193061e3038e3605ab61fde25aeed833e32ae1f", version = "=0.2.0" }
-kernel = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
-pricing-fetch = { git = "https://github.com/burncloud/pricing", rev = "593a900b9333b564b9c8fbb1cdc8c5c24b667fa0", version = "=0.1.0" }
-pricing-guard = { git = "https://github.com/burncloud/pricing", rev = "593a900b9333b564b9c8fbb1cdc8c5c24b667fa0", version = "=0.1.0" }
-pricing-openai = { git = "https://github.com/burncloud/pricing", rev = "593a900b9333b564b9c8fbb1cdc8c5c24b667fa0", version = "=0.1.0" }
-pricing-postgres = { git = "https://github.com/burncloud/pricing", rev = "593a900b9333b564b9c8fbb1cdc8c5c24b667fa0", version = "=0.2.0" }
-relay-admin = { path = "../relay-admin", version = "=0.6.0" }
-relay-gateway = { path = "../relay-gateway", version = "=0.6.0" }
-relay-http = { path = "../relay-http", version = "=0.6.0" }
-relay-openai = { path = "../relay-openai", version = "=0.6.0" }
-router = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
-runtime = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
+identity = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+identity-postgres = { git = "https://github.com/burncloud/identity", rev = "eb883ce547323bf0d987c22b54d975bf69fdd85e", version = "=0.2.0" }
+kernel = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+pricing-fetch = { git = "https://github.com/burncloud/pricing", rev = "e4b1163f7cd0885a57eb36b7feede5394b10b9dd", version = "=0.1.0" }
+pricing-guard = { git = "https://github.com/burncloud/pricing", rev = "e4b1163f7cd0885a57eb36b7feede5394b10b9dd", version = "=0.1.0" }
+pricing-openai = { git = "https://github.com/burncloud/pricing", rev = "e4b1163f7cd0885a57eb36b7feede5394b10b9dd", version = "=0.1.0" }
+pricing-postgres = { git = "https://github.com/burncloud/pricing", rev = "e4b1163f7cd0885a57eb36b7feede5394b10b9dd", version = "=0.3.0" }
+relay-admin = { path = "../relay-admin", version = "=0.7.0" }
+relay-gateway = { path = "../relay-gateway", version = "=0.7.0" }
+relay-http = { path = "../relay-http", version = "=0.7.0" }
+relay-openai = { path = "../relay-openai", version = "=0.7.0" }
+router = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+runtime = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = { version = "=0.11.3", default-features = false }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
 subtle = { version = "=2.6.1", default-features = false }
-supply = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
-supply-postgres = { git = "https://github.com/burncloud/supply", rev = "30d2e00222d80997bd354ad759c2eec15c477282", version = "=0.1.0" }
+supply = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+supply-postgres = { git = "https://github.com/burncloud/supply", rev = "3321676d00276c359e5b15c012282b345d8926a3", version = "=0.1.0" }
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "signal", "time"] }
 toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
-billing-domain = { git = "https://github.com/burncloud/billing", rev = "97e12409f3256d0edd3b5e5e983acd4e5c98b492", version = "=0.5.0" }
-billing-memory = { git = "https://github.com/burncloud/billing", rev = "97e12409f3256d0edd3b5e5e983acd4e5c98b492", version = "=0.5.0" }
+billing-domain = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
+billing-memory = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
 tokio = { version = "=1.54.1", features = ["macros", "io-util", "time"] }
 
 [lints]

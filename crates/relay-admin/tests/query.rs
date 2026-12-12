@@ -4,14 +4,15 @@ mod cases {
     use billing::errors::{BillingRejection, WalletError};
     use billing::model::{HoldId, PendingHold, PricingBasis, SellingPriceVersionId, TokenPrices};
     use kernel::model::{
-        AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
+        AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
+        SignedMoney, UnixMillis,
     };
     use relay_admin::{
         AccountWire, BalanceRequest, BalanceResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
         KeyIdWire, KeyStateRequest, KeyStateResponse, ListHoldsRequest, ListHoldsResponse,
         MoneyWire, QuoteWire, ReleaseHoldRequest, ReleaseHoldResponse, Route, SettleHoldRequest,
-        SettleHoldResponse, SuspendedWire, UsageRequest, UsageResponse, BALANCE, DISABLE_KEY,
-        LIST_HOLDS, RELEASE_HOLD, REVOKE_KEY, SETTLE_HOLD, USAGE,
+        SettleHoldResponse, SignedMoneyWire, SuspendedWire, UsageRequest, UsageResponse, BALANCE,
+        DISABLE_KEY, LIST_HOLDS, RELEASE_HOLD, REVOKE_KEY, SETTLE_HOLD, USAGE,
     };
     use runtime::errors::ReconcileError;
     use runtime::model::{ReconcileQuote, Suspended};
@@ -125,6 +126,16 @@ mod cases {
         );
         common::rejects::<SettleHoldResponse>(
             r#"{"hold_id":"h","amount":{"currency":"USD","minor_units":-1}}"#,
+        );
+    }
+    #[test]
+    fn signed_balance_roundtrip() {
+        common::roundtrip(
+            &BalanceResponse::from(SignedMoney {
+                currency: Currency::Usd,
+                minor_units: -5_000_000_000,
+            }),
+            r#"{"amount":{"currency":"USD","minor_units":-5000000000}}"#,
         );
     }
     #[test]
@@ -281,8 +292,8 @@ mod cases {
         );
     }
     #[test]
-    fn balance_response_distinguishes_zero_not_opened_and_storage_failure() {
-        let zero = Money {
+    fn balance_response_distinguishes_zero_negative_not_opened_and_storage_failure() {
+        let zero = SignedMoney {
             currency: Currency::Usd,
             minor_units: 0,
         };
@@ -290,7 +301,7 @@ mod cases {
         assert_eq!(
             zero_resp,
             BalanceResponse {
-                amount: MoneyWire {
+                amount: SignedMoneyWire {
                     currency: CurrencyCode::Usd,
                     minor_units: 0,
                 },
@@ -300,14 +311,27 @@ mod cases {
             BalanceResponse::from_lookup::<&str>(Ok(Some(zero))),
             Ok(zero_resp)
         );
-        let cny = Money {
+        let negative = SignedMoney {
+            currency: Currency::Usd,
+            minor_units: -1_500_000_000,
+        };
+        assert_eq!(
+            BalanceResponse::from_lookup::<&str>(Ok(Some(negative))),
+            Ok(BalanceResponse {
+                amount: SignedMoneyWire {
+                    currency: CurrencyCode::Usd,
+                    minor_units: -1_500_000_000,
+                },
+            })
+        );
+        let cny = SignedMoney {
             currency: Currency::Cny,
             minor_units: 1_000_000_000,
         };
         assert_eq!(
             BalanceResponse::from_lookup::<&str>(Ok(Some(cny))),
             Ok(BalanceResponse {
-                amount: MoneyWire {
+                amount: SignedMoneyWire {
                     currency: CurrencyCode::Cny,
                     minor_units: 1_000_000_000,
                 },
@@ -363,9 +387,9 @@ mod cases {
             (ErrorCode::CurrencyMismatch, 422, "currency_mismatch"),
             (ErrorCode::HoldNotFound, 404, "hold_not_found"),
             (
-                ErrorCode::SettlementExceedsHold,
+                ErrorCode::OverdraftLimitExceeded,
                 422,
-                "settlement_exceeds_hold",
+                "overdraft_limit_exceeded",
             ),
             (ErrorCode::AlreadySettled, 409, "already_settled"),
             (ErrorCode::AlreadyReleased, 409, "already_released"),
@@ -401,8 +425,8 @@ mod cases {
             ),
             (BillingRejection::HoldNotFound, ErrorCode::HoldNotFound),
             (
-                BillingRejection::SettlementExceedsHold,
-                ErrorCode::SettlementExceedsHold,
+                BillingRejection::OverdraftLimitExceeded,
+                ErrorCode::OverdraftLimitExceeded,
             ),
             (BillingRejection::AlreadySettled, ErrorCode::AlreadySettled),
             (

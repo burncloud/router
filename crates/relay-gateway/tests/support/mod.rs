@@ -23,7 +23,8 @@ use billing::ports::{Pricing, Quoted, Wallet};
 use identity::model::{Admission, KeyLimit, Principal, RequestsPerMinute};
 use identity::ports::{ApiKeys, RateLimiter};
 use kernel::model::{
-    AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
+    AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, SignedMoney,
+    UnixMillis,
 };
 use kernel::ports::Clock;
 use relay_gateway::{
@@ -33,8 +34,8 @@ use relay_gateway::{
 use router::model::{ChannelMetrics, ModelAverages, NoResponse, Prepared, UpstreamReply};
 use router::ports::{Adapter, ByteStream, Upstream, UsageMeter};
 use runtime::events::{
-    ChannelFailed, Fault, MeterFailed, SettlementCapped, Shortfall, UsageUnreadable,
-    UsageUnreadableRatio,
+    ChannelFailed, Fault, HoldExpiredReleased, MeterFailed, SettlementCapped, Shortfall,
+    UsageUnreadable, UsageUnreadableRatio,
 };
 use runtime::ports::{PriceSource, Report, RequestIds, Spawn};
 
@@ -167,6 +168,8 @@ impl Report for Recorder {
     fn fault(&self, fault: &Fault) {
         lock(&self.events).push(Event::Fault(fault.clone()));
     }
+
+    fn hold_expired_released(&self, _: &HoldExpiredReleased) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +312,10 @@ impl UsageMeter for ScriptMeter {
     fn ended(&self) -> bool {
         self.ended_calls.fetch_add(1, Ordering::SeqCst);
         self.done
+    }
+
+    fn generated_usage(&self) -> Option<TokenUsage> {
+        None
     }
 
     fn finish(self) -> Result<TokenUsage, MeterFault> {
@@ -890,9 +897,17 @@ impl Wallet for LedgerWallet {
         &self,
         account: &AccountId,
         _currency: Currency,
-    ) -> impl Future<Output = Result<Money, WalletError<StoreDown>>> + Send {
-        let available = lock(&self.books).available.get(account).copied();
-        ready(available.map(usd).ok_or(WalletError::Storage(StoreDown)))
+    ) -> impl Future<Output = Result<SignedMoney, WalletError<StoreDown>>> + Send {
+        let available = lock(&self.books)
+            .available
+            .get(account)
+            .copied()
+            .and_then(|v| i64::try_from(v).ok())
+            .map(|minor_units| SignedMoney {
+                currency: Currency::Usd,
+                minor_units,
+            });
+        ready(available.ok_or(WalletError::Storage(StoreDown)))
     }
 
     fn hold(
@@ -1030,7 +1045,7 @@ impl Wallet for LedgerWallet {
             }
             if amount.minor_units > hold.amount.minor_units {
                 return Err(WalletError::Rejected(
-                    BillingRejection::SettlementExceedsHold,
+                    BillingRejection::OverdraftLimitExceeded,
                 ));
             }
             let refund = hold.amount.minor_units - amount.minor_units;

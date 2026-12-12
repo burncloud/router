@@ -9,19 +9,19 @@ description = "运营管理最小 CLI：直接调管理接口开户、充值、�
 
 [dependencies]
 httparse = "=1.10.1"
-relay-admin = { path = "../relay-admin", version = "=0.6.0" }
+relay-admin = { path = "../relay-admin", version = "=0.7.0" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 thiserror = "=2.0.21"
 
 [dev-dependencies]
-billing = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
-billing-domain = { git = "https://github.com/burncloud/billing", rev = "97e12409f3256d0edd3b5e5e983acd4e5c98b492", version = "=0.5.0" }
-billing-memory = { git = "https://github.com/burncloud/billing", rev = "97e12409f3256d0edd3b5e5e983acd4e5c98b492", version = "=0.5.0" }
-billing-postgres = { git = "https://github.com/burncloud/billing", rev = "97e12409f3256d0edd3b5e5e983acd4e5c98b492", version = "=0.5.0" }
-identity = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
-kernel = { git = "https://github.com/burncloud/next", rev = "02f0c5e72be3ddc3f0f5e5ace00d5441424f2c41", version = "=0.9.0" }
-relay-server = { path = "../relay-server", version = "=0.6.0" }
+billing = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+billing-domain = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
+billing-memory = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
+billing-postgres = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
+identity = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+kernel = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+relay-server = { path = "../relay-server", version = "=0.7.0" }
 sha2 = { version = "=0.11.3", default-features = false }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
