@@ -346,8 +346,7 @@ impl InstanceLock {
         clock: C,
     ) -> Result<FencedWallet<C>, BillingError> {
         let LeaseMeta(lpool, url, holder, app, key) = &self.0;
-        let opts = sqlx::postgres::PgConnectOptions::from_str(url)?
-            .application_name(app);
+        let opts = sqlx::postgres::PgConnectOptions::from_str(url)?.application_name(app);
         let (a1, a2) = (Arc::clone(&self.1), Arc::clone(&self.1));
         let pool = sqlx::postgres::PgPoolOptions::new()
             .before_acquire(move |_, _| Box::pin(std::future::ready(alive_ok(&a1, true))))
@@ -457,8 +456,10 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
         WalletError::Storage(s) => s,
         WalletError::Rejected(_) => PostgresError::UnknownEntry,
     })?;
-    let mut out = ScanReport::default();
-    out.scanned = holds.len();
+    let mut out = ScanReport {
+        scanned: holds.len(),
+        ..ScanReport::default()
+    };
     let (wl, mut sc) = (&fenced.0, ScanAcc(&mut out, report));
     for ph in holds {
         if !active.contains(&ph.account, &ph.request) {
