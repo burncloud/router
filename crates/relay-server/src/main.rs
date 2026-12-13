@@ -514,8 +514,11 @@ async fn finish_pending(
     let mut drained = tokio::time::timeout(limits.1, tasks.drain()).await.is_ok();
     retry.abort();
     let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, retry).await;
-    if result.is_ok() {
-        (result, drained) = flush_pending(lock, tasks, drained, wallet, &reports.0, limits.2).await;
+    if !matches!(result, Err(MainError::LeaseLost)) {
+        let (flush_res, done) =
+            flush_pending(lock, tasks, drained, wallet, &reports.0, limits.2).await;
+        drained = done;
+        result = result.and(flush_res);
     }
     finalize_unfinished(
         wallet.pending(),
@@ -653,8 +656,8 @@ enum MainError {
 mod tests {
     use super::{
         combine_report, finalize_exit, finalize_unfinished, finish_pending, flush_pending,
-        CriticalReport, LogSink, LogWriter, MainError, ReportError, ShutdownLimits, DRAIN_LIMIT,
-        LOG_QUEUE_CAPACITY, LOSS_DRAIN_LIMIT, REPORT_LIMIT,
+        CriticalReport, LogSink, LogWriter, MainError, ReportError, ServeError, ShutdownLimits,
+        DRAIN_LIMIT, LOG_QUEUE_CAPACITY, LOSS_DRAIN_LIMIT, REPORT_LIMIT,
     };
     use billing::model::{PricingBasis, SellingPriceVersionId, TokenPrices};
     use billing::ports::Wallet;
@@ -965,6 +968,42 @@ mod tests {
         assert!(matches!(r, Err(MainError::LeaseLost)) && db.3.pending().len() == 1);
         assert!(db.logs().contains("pending_unfinished:15"));
         let q = "SELECT state FROM holds WHERE account = 'm-a' AND request = 'm-r2'";
+        let st: String = sqlx::query_scalar(q).fetch_one(&db.1 .1).await.unwrap();
+        assert_eq!(st, "open");
+        db.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_pending_flushes_on_serve_error_while_lease_live() {
+        let Some(db) = TestDb::open("srv", Duration::from_millis(900)).await else {
+            return;
+        };
+        let [r1, r2] = ["srv-r1", "srv-r2"].map(|s| RequestId(s.into()));
+        let empty = ActiveTasks::default();
+        let rm_tr = "DROP TRIGGER fail_pending ON hold_settlement_contexts";
+        let full = (DRAIN_LIMIT, LOSS_DRAIN_LIMIT, DRAIN_LIMIT, REPORT_LIMIT);
+        let serve_err = || {
+            Err(MainError::Serve(ServeError::Serve(io::Error::other(
+                "http serve failed",
+            ))))
+        };
+        db.fail_settle(&r1, 40, 20).await;
+        exec_sql(&db.1 .1, rm_tr).await;
+        let r = db.finish(&empty, serve_err(), full).await;
+        assert!(matches!(r, Err(MainError::Serve(_))));
+        assert!(db.3.pending().is_empty() && db.logs().is_empty());
+        assert_eq!(db.bal().await, 80);
+        db.fail_settle(&r2, 30, 15).await;
+        let t0 = Instant::now();
+        exec_sql(&db.1 .1, "DELETE FROM relay_instance_lease").await;
+        let r = db.finish(&empty, serve_err(), full).await;
+        assert!(matches!(r, Err(MainError::Serve(_))) && t0.elapsed() < Duration::from_secs(3));
+        assert!(db.3.pending().len() == 1 && db.logs().contains("pending_unfinished:15"));
+        exec_sql(&db.1 .1, rm_tr).await;
+        let r = db.finish(&empty, serve_err(), full).await;
+        assert!(matches!(r, Err(MainError::Serve(_))) && db.3.pending().len() == 1);
+        assert!(db.logs().contains("pending_unfinished:15"));
+        let q = "SELECT state FROM holds WHERE account = 'srv-a' AND request = 'srv-r2'";
         let st: String = sqlx::query_scalar(q).fetch_one(&db.1 .1).await.unwrap();
         assert_eq!(st, "open");
         db.close().await;
