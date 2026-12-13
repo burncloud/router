@@ -641,71 +641,48 @@ async fn renewal_notifies_after_local_deadline_but_not_transient_failure() {
 #[tokio::test]
 async fn pending_settlement_recovers_after_storage_failure() {
     use relay_server::billing::PersistingWallet;
-    use relay_server::chat::{JsonReport, NoLimitReport};
-
+    use relay_server::chat::{JsonReport, NoLimitReport as Nr};
     let Some(url) = database_url() else { return };
     let (schema, pool) = schema_pool(&url).await;
     let scoped = lease_test_url(&url, &schema);
     let lock = ok(InstanceLock::try_acquire(&scoped, Duration::from_secs(30)).await).expect("lock");
     let fenced = ok(lock.connect_wallet().await);
-    let raw = fenced.wallet();
-    let active = ActiveHolds::default();
+    let (raw, active, basis) = (fenced.wallet(), ActiveHolds::default(), test_basis());
     let wallet = PersistingWallet::fenced(&fenced, active.clone());
-    let pending = wallet.pending();
-    let (account, key, request) = ids("pending");
+    let (pending, (account, key, request)) = (wallet.pending(), ids("pending"));
     ok(raw.open_account(&account, Currency::Usd).await);
-    ok(raw
-        .credit(&account, &CreditId("fund".into()), usd(100))
-        .await);
+    let fid = CreditId("fund".into());
+    ok(raw.credit(&account, &fid, usd(100)).await);
     let hold = ok(wallet.hold(&account, &request, &key, None, usd(40)).await);
-    ok(sqlx::query("CREATE FUNCTION fail_pending() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RAISE EXCEPTION 'injected storage failure'; END; $fn$").execute(&pool).await);
-    ok(sqlx::query("CREATE TRIGGER fail_pending BEFORE INSERT OR UPDATE ON hold_settlement_contexts FOR EACH ROW EXECUTE FUNCTION fail_pending()").execute(&pool).await);
-    let basis = test_basis();
-    assert!(matches!(
-        wallet
-            .settle(&account, &request, &hold, usd(20), &basis)
-            .await,
-        Err(WalletError::Storage(_))
-    ));
-    assert_eq!(pending.len(), 1);
-    assert!(!pending.is_empty());
-    assert!(active.contains(&account, &request));
+    let ex = |q| sqlx::query(q).execute(&pool);
+    ok(ex("CREATE FUNCTION fail_pending() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RAISE EXCEPTION 'injected storage failure'; END; $fn$").await);
+    ok(ex("CREATE TRIGGER fail_pending BEFORE INSERT OR UPDATE ON hold_settlement_contexts FOR EACH ROW EXECUTE FUNCTION fail_pending()").await);
+    let s1 = wallet.settle(&account, &request, &hold, usd(20), &basis);
+    assert!(matches!(s1.await, Err(WalletError::Storage(_))));
+    assert!(pending.len() == 1 && !pending.is_empty() && active.contains(&account, &request));
     assert_eq!(ok(raw.held(&account, &request).await), usd(40));
-    ok(
-        sqlx::query("DROP TRIGGER fail_pending ON hold_settlement_contexts")
-            .execute(&pool)
-            .await,
-    );
-    ok(sqlx::query("CREATE TRIGGER fail_charge BEFORE UPDATE ON holds FOR EACH ROW EXECUTE FUNCTION fail_pending()").execute(&pool).await);
-    wallet.retry(&NoLimitReport).await;
-    let context = ok(raw.hold_settlement_context(&account, &request).await)
-        .expect("confirmed settlement context");
-    assert_eq!(context.resolved_amount, Some(usd(20)));
-    assert_eq!(context.basis, basis);
-    ok(sqlx::query("DROP TRIGGER fail_charge ON holds")
-        .execute(&pool)
-        .await);
-    wallet.retry(&NoLimitReport).await;
-    assert!(pending.is_empty());
-    assert!(!active.contains(&account, &request));
+    ok(ex("DROP TRIGGER fail_pending ON hold_settlement_contexts").await);
+    ok(ex("CREATE TRIGGER fail_charge BEFORE UPDATE ON holds FOR EACH ROW EXECUTE FUNCTION fail_pending()").await);
+    wallet.retry(&Nr).await;
+    let ctx = ok(raw.hold_settlement_context(&account, &request).await).expect("context");
     assert_eq!(
-        ok(raw.balance(&account, Currency::Usd).await).minor_units,
-        80
+        (ctx.resolved_amount, ctx.basis),
+        (Some(usd(20)), basis.clone())
     );
-    wallet.retry(&NoLimitReport).await;
-    assert_eq!(
-        ok(raw.balance(&account, Currency::Usd).await).minor_units,
-        80
-    );
-    assert!(wallet
-        .settle(&account, &request, &hold, usd(20), &basis)
-        .await
-        .is_err());
+    ok(ex("DROP TRIGGER fail_charge ON holds").await);
+    wallet.retry(&Nr).await;
+    assert!(pending.is_empty() && !active.contains(&account, &request));
+    let bal = || raw.balance(&account, Currency::Usd);
+    assert_eq!(ok(bal().await).minor_units, 80);
+    wallet.retry(&Nr).await;
+    assert_eq!(ok(bal().await).minor_units, 80);
+    let s2 = wallet.settle(&account, &request, &hold, usd(20), &basis);
+    assert!(s2.await.is_err());
     let output = Arc::new(Mutex::new(Vec::new()));
     let report = JsonReport::new(PendingReportWriter(Arc::clone(&output)));
     wallet.retry(&report).await;
     assert!(pending.is_empty());
-    check_pending_rejections(&wallet, &raw, &account, &key, &basis, &report).await;
+    check_pending_rejections(&wallet, &raw, (&account, &key, &basis), &report).await;
     let first = output.lock().unwrap().clone();
     let logs = String::from_utf8(first.clone()).unwrap();
     for rejection in ["AlreadySettled", "AlreadyReleased", "HoldMismatch"] {
@@ -718,24 +695,16 @@ async fn pending_settlement_recovers_after_storage_failure() {
     }
     wallet.retry(&report).await;
     assert_eq!(*output.lock().unwrap(), first);
-    assert_eq!(
-        ok(raw.balance(&account, Currency::Usd).await).minor_units,
-        80
-    );
+    assert_eq!(ok(bal().await).minor_units, 80);
     lock.release().await;
-    assert!(wallet
-        .settle(&account, &request, &hold, usd(20), &basis)
-        .await
-        .is_err());
+    let s3 = wallet.settle(&account, &request, &hold, usd(20), &basis);
+    assert!(s3.await.is_err());
     schema.cleanup().await;
 }
-
 async fn check_pending_rejections(
     wallet: &relay_server::billing::PersistingWallet,
     raw: &PostgresWallet<relay_server::billing::SystemClock>,
-    account: &AccountId,
-    key: &KeyId,
-    basis: &PricingBasis,
+    (account, key, basis): (&AccountId, &KeyId, &PricingBasis),
     report: &relay_server::chat::JsonReport,
 ) {
     let pending = wallet.pending();
@@ -762,14 +731,12 @@ async fn check_pending_rejections(
         }
     }
 }
-
 struct PendingReportWriter(Arc<Mutex<Vec<u8>>>);
 impl std::io::Write for PendingReportWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
-
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -811,9 +778,8 @@ async fn settle_cancelled_waiting_for_lock_stays_pending_and_recovers_on_retry()
     assert!(wallet.pending().len() == 1 && active.contains(&acct, &r_can));
     assert_eq!(hold_state(&pool, &acct, &r_can).await, "open");
     let out = Arc::new(Mutex::new(Vec::new()));
-    wallet
-        .pending()
-        .report_unfinished(&JsonReport::new(PendingReportWriter(Arc::clone(&out))));
+    let rep = JsonReport::new(PendingReportWriter(Arc::clone(&out)));
+    wallet.pending().report_unfinished(&rep);
     let logs = String::from_utf8(out.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("pending_unfinished:25"), "{logs}");
     rl.notify_one();

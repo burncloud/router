@@ -14,6 +14,7 @@ use relay_openai::OpenAiChat;
 use relay_server::chat::{ActiveTasks, ChatServices, JsonReport, NoLimitReport};
 use relay_server::{billing, catalog, identity, migrate, pricing, ModelConfig, UpstreamConfig};
 use relay_server::{AdminServices, Bound, Config, ConfigError, DatabaseConfig, ServeError};
+use runtime::ports::Report as _;
 use tokio::runtime::Builder;
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
@@ -238,7 +239,7 @@ where
         scan.abort();
         let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut scan).await;
     }
-    let (report, lim) = (JsonReport::new(log), (DRAIN_LIMIT, DRAIN_LIMIT));
+    let (report, lim) = (Arc::new(JsonReport::new(log)), (DRAIN_LIMIT, DRAIN_LIMIT));
     finish_pending(lock, &tasks, retry, &wallet, &report, result, lim).await
 }
 
@@ -247,7 +248,7 @@ async fn finish_pending(
     tasks: &ActiveTasks,
     retry: tokio::task::JoinHandle<()>,
     wallet: &billing::PersistingWallet,
-    report: &JsonReport,
+    report: &Arc<JsonReport>,
     mut result: Result<(), MainError>,
     limits: (Duration, Duration),
 ) -> Result<(), MainError> {
@@ -259,35 +260,63 @@ async fn finish_pending(
         }
     }
     tasks.abort_all();
-    let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, tasks.drain()).await;
+    let mut drained = tokio::time::timeout(LOSS_DRAIN_LIMIT, tasks.drain())
+        .await
+        .is_ok();
     retry.abort();
     let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, retry).await;
     if result.is_ok() {
-        result = flush_pending(lock, wallet, report, limits.1).await;
+        (result, drained) = flush_pending(lock, tasks, drained, wallet, report, limits.1).await;
     }
-    wallet.pending().report_unfinished(report);
+    if drained {
+        wallet.pending().report_unfinished(report.as_ref());
+    } else {
+        wallet.pending().seal_unfinished(report);
+        let detail = String::from("reason=aborted_tasks_undrained");
+        report.fault(&runtime::events::Fault {
+            stage: runtime::events::Stage::Settle,
+            request: None,
+            account: None,
+            attempts: 1,
+            detail,
+        });
+    }
     result
 }
-
 async fn flush_pending(
     lock: &billing::InstanceLock,
+    tasks: &ActiveTasks,
+    drained: bool,
     wallet: &billing::PersistingWallet,
     report: &JsonReport,
     limit: Duration,
-) -> Result<(), MainError> {
-    let flush = async {
-        let mut tick = tokio::time::interval(PENDING_FLUSH_DELAY);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        while !wallet.pending().is_empty() {
-            tick.tick().await;
-            wallet.retry(report).await;
+) -> (Result<(), MainError>, bool) {
+    let mut done = drained;
+    let res = {
+        let mut drain = std::pin::pin!(tasks.drain());
+        let flush = async {
+            let mut tick = tokio::time::interval(PENDING_FLUSH_DELAY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            while !done || !wallet.pending().is_empty() {
+                if done {
+                    tick.tick().await;
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = &mut drain => done = true,
+                        _ = tick.tick() => {}
+                    }
+                }
+                wallet.retry(report).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = lock.wait_lost() => Err(MainError::LeaseLost),
+            _ = tokio::time::timeout(limit, flush) => Ok(()),
         }
     };
-    tokio::select! {
-        biased;
-        () = lock.wait_lost() => Err(MainError::LeaseLost),
-        _ = tokio::time::timeout(limit, flush) => Ok(()),
-    }
+    (res, done)
 }
 
 fn spawn_pending_retry(
@@ -317,8 +346,8 @@ where
     tokio::select! {
         biased;
         () = lock.wait_lost() => {
-            tasks.abort_all();
             let _ = stop_http.send(());
+            tasks.abort_all();
             let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut serve).await;
             Err(MainError::LeaseLost)
         }
@@ -407,102 +436,168 @@ mod tests {
         }
     }
 
-    async fn run_finish(
-        lock: &InstanceLock,
-        wallet: &PersistingWallet,
-        report: &JsonReport,
-        res: Result<(), MainError>,
-        flush: Duration,
-    ) -> Result<(), MainError> {
-        let (rt, ts) = (tokio::spawn(std::future::pending()), ActiveTasks::default());
-        finish_pending(lock, &ts, rt, wallet, report, res, (DRAIN_LIMIT, flush)).await
+    struct TestDb(
+        String,
+        (sqlx::PgPool, sqlx::PgPool),
+        InstanceLock,
+        PersistingWallet,
+        (AccountId, KeyId, PricingBasis),
+        (Arc<Mutex<Vec<u8>>>, Arc<JsonReport>),
+    );
+    impl TestDb {
+        async fn open(tag: &str, ttl: Duration) -> Option<Self> {
+            let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+                assert!(std::env::var_os("CI").is_none(), "DATABASE_URL required");
+                return None;
+            };
+            let sc = format!("relay_main_{tag}_{}", std::process::id());
+            let adm = sqlx::PgPool::connect(&url).await.unwrap();
+            exec_sql(&adm, &format!("CREATE SCHEMA {sc}")).await;
+            let sep = if url.contains('?') { '&' } else { '?' };
+            let scoped = format!("{url}{sep}options=-c%20search_path%3D{sc}");
+            let pool = sqlx::PgPool::connect(&scoped).await.unwrap();
+            let lock = InstanceLock::try_acquire(&scoped, ttl).await.unwrap()?;
+            let fenced = lock.connect_wallet().await.unwrap();
+            let raw = fenced.wallet();
+            let w = PersistingWallet::fenced(&fenced, ActiveHolds::default());
+            let (a, k) = (AccountId(format!("{tag}-a")), KeyId(format!("{tag}-k")));
+            raw.open_account(&a, Currency::Usd).await.unwrap();
+            let cid = CreditId(format!("{tag}-c"));
+            raw.credit(&a, &cid, usd(100)).await.unwrap();
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let rep = Arc::new(JsonReport::new(BufWriter(Arc::clone(&out))));
+            let ids = (a, k, test_basis(usd));
+            Some(Self(sc, (adm, pool), lock, w, ids, (out, rep)))
+        }
+        fn logs(&self) -> String {
+            String::from_utf8(std::mem::take(&mut *self.5 .0.lock().unwrap())).unwrap()
+        }
+        async fn bal(&self) -> i64 {
+            let b = self.3.balance(&self.4 .0, Currency::Usd).await;
+            b.unwrap().minor_units
+        }
+        async fn hold(&self, req: &RequestId, n: u64) -> billing::model::HoldId {
+            let h = self.3.hold(&self.4 .0, req, &self.4 .1, None, usd(n));
+            h.await.unwrap()
+        }
+        async fn finish(
+            &self,
+            ts: &ActiveTasks,
+            res: Result<(), MainError>,
+            lim: (Duration, Duration),
+        ) -> Result<(), MainError> {
+            let rt = tokio::spawn(std::future::pending());
+            finish_pending(&self.2, ts, rt, &self.3, &self.5 .1, res, lim).await
+        }
+        async fn late(
+            &self,
+            req: &RequestId,
+            held: u64,
+            settled: u64,
+        ) -> (ActiveTasks, mpsc::Sender<()>) {
+            let (hd, ts) = (self.hold(req, held).await, ActiveTasks::default());
+            let (go, (tx, rx)) = (Arc::new(tokio::sync::Notify::new()), mpsc::channel());
+            let (gn, wl, ac) = (Arc::clone(&go), self.3.clone(), self.4 .0.clone());
+            let (rq, bs) = (req.clone(), self.4 .2.clone());
+            relay_gateway::Spawn::spawn(&ts, async move {
+                gn.notify_one();
+                let _ = rx.recv();
+                drop(wl.settle(&ac, &rq, &hd, usd(settled), &bs));
+                tokio::task::yield_now().await;
+            });
+            go.notified().await;
+            (ts, tx)
+        }
+        async fn close(self) {
+            self.2.release().await;
+            self.1 .1.close().await;
+            let drop_sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", self.0);
+            exec_sql(&self.1 .0, &drop_sql).await;
+            self.1 .0.close().await;
+        }
     }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn finish_pending_handles_timeout_flush_and_lease_loss() {
-        let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
-            assert!(std::env::var_os("CI").is_none(), "DATABASE_URL required");
-            return;
-        };
-        let schema = format!("relay_main_pending_{}", std::process::id());
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        exec_sql(&admin, &format!("CREATE SCHEMA {schema}")).await;
-        let sep = if url.contains('?') { '&' } else { '?' };
-        let scoped = format!("{url}{sep}options=-c%20search_path%3D{schema}");
-        let pool = sqlx::PgPool::connect(&scoped).await.unwrap();
-        let lq = InstanceLock::try_acquire(&scoped, Duration::from_secs(3));
-        let lock = lq.await.unwrap().expect("lock");
-        let fenced = lock.connect_wallet().await.unwrap();
-        let raw = fenced.wallet();
-        let wallet = PersistingWallet::fenced(&fenced, ActiveHolds::default());
-        let usd = |minor_units| Money {
+    fn usd(minor_units: u64) -> Money {
+        Money {
             currency: Currency::Usd,
             minor_units,
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_pending_handles_timeout_flush_and_lease_loss() {
+        let Some(db) = TestDb::open("m", Duration::from_secs(3)).await else {
+            return;
         };
-        let basis = test_basis(usd);
-        let (acct, key) = (AccountId("m-a".into()), KeyId("m-k".into()));
         let [r1, r2, r3] = ["m-r1", "m-r2", "m-r3"].map(|s| RequestId(s.into()));
-        raw.open_account(&acct, Currency::Usd).await.unwrap();
-        let cid = CreditId("m-c".into());
-        raw.credit(&acct, &cid, usd(100)).await.unwrap();
-        let h1 = wallet.hold(&acct, &r1, &key, None, usd(40)).await.unwrap();
+        let (h1, empty) = (db.hold(&r1, 40).await, ActiveTasks::default());
         let mk_tr = "CREATE TRIGGER fail_pending BEFORE INSERT OR UPDATE ON hold_settlement_contexts FOR EACH ROW EXECUTE FUNCTION fail_pending()";
         let rm_tr = "DROP TRIGGER fail_pending ON hold_settlement_contexts";
-        exec_sql(&pool, "CREATE FUNCTION fail_pending() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RAISE EXCEPTION 'injected'; END; $fn$").await;
-        exec_sql(&pool, mk_tr).await;
-        let s1 = wallet.settle(&acct, &r1, &h1, usd(20), &basis);
+        exec_sql(&db.1 .1, "CREATE FUNCTION fail_pending() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RAISE EXCEPTION 'injected'; END; $fn$").await;
+        exec_sql(&db.1 .1, mk_tr).await;
+        let s1 = db.3.settle(&db.4 .0, &r1, &h1, usd(20), &db.4 .2);
         assert!(s1.await.is_err());
-        let out = Arc::new(Mutex::new(Vec::new()));
-        let report = JsonReport::new(BufWriter(Arc::clone(&out)));
-        let logs = || String::from_utf8(std::mem::take(&mut *out.lock().unwrap())).unwrap();
         let (t0, d_short) = (Instant::now(), Duration::from_millis(150));
-        let r = run_finish(&lock, &wallet, &report, Ok(()), d_short).await;
-        assert!(r.is_ok() && t0.elapsed() < Duration::from_secs(2) && wallet.pending().len() == 1);
-        assert!(logs().contains("pending_unfinished:20"));
-        exec_sql(&pool, rm_tr).await;
+        let r = db.finish(&empty, Ok(()), (DRAIN_LIMIT, d_short)).await;
+        assert!(r.is_ok() && t0.elapsed() < Duration::from_secs(2) && db.3.pending().len() == 1);
+        assert!(db.logs().contains("pending_unfinished:20"));
+        exec_sql(&db.1 .1, rm_tr).await;
         let lost = Err(MainError::LeaseLost);
-        let r = run_finish(&lock, &wallet, &report, lost, DRAIN_LIMIT).await;
-        assert!(matches!(r, Err(MainError::LeaseLost)) && wallet.pending().len() == 1);
-        assert!(logs().contains("pending_unfinished:20"));
-        let r = run_finish(&lock, &wallet, &report, Ok(()), DRAIN_LIMIT).await;
-        assert!(r.is_ok() && wallet.pending().is_empty() && logs().is_empty());
-        let bal = wallet.balance(&acct, Currency::Usd).await.unwrap();
-        assert_eq!(bal.minor_units, 80);
-        let (ts, go) = (ActiveTasks::default(), Arc::new(tokio::sync::Notify::new()));
-        let h3 = wallet.hold(&acct, &r3, &key, None, usd(20)).await.unwrap();
-        let (g1, w1, a1, b1) = (Arc::clone(&go), wallet.clone(), acct.clone(), basis.clone());
-        relay_gateway::Spawn::spawn(&ts, async move {
-            g1.notify_one();
-            std::thread::sleep(Duration::from_millis(120));
-            drop(w1.settle(&a1, &r3, &h3, usd(10), &b1));
-            tokio::task::yield_now().await;
+        let r = db.finish(&empty, lost, (DRAIN_LIMIT, DRAIN_LIMIT)).await;
+        assert!(matches!(r, Err(MainError::LeaseLost)) && db.3.pending().len() == 1);
+        assert!(db.logs().contains("pending_unfinished:20"));
+        let r = db.finish(&empty, Ok(()), (DRAIN_LIMIT, DRAIN_LIMIT)).await;
+        assert!(r.is_ok() && db.3.pending().is_empty() && db.logs().is_empty());
+        assert_eq!(db.bal().await, 80);
+        let (ts, tx) = db.late(&r3, 20, 10).await;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = tx.send(());
         });
-        go.notified().await;
-        let rt = tokio::spawn(std::future::pending());
         let lim = (Duration::from_millis(20), DRAIN_LIMIT);
-        let r = finish_pending(&lock, &ts, rt, &wallet, &report, Ok(()), lim).await;
-        assert!(r.is_ok() && wallet.pending().is_empty() && logs().is_empty());
-        let bal = wallet.balance(&acct, Currency::Usd).await.unwrap();
-        assert_eq!(bal.minor_units, 70);
-        let h2 = wallet.hold(&acct, &r2, &key, None, usd(30)).await.unwrap();
-        exec_sql(&pool, mk_tr).await;
-        let s2 = wallet.settle(&acct, &r2, &h2, usd(15), &basis);
+        let r = db.finish(&ts, Ok(()), lim).await;
+        assert!(r.is_ok() && db.3.pending().is_empty() && db.logs().is_empty());
+        assert_eq!(db.bal().await, 70);
+        let h2 = db.hold(&r2, 30).await;
+        exec_sql(&db.1 .1, mk_tr).await;
+        let s2 = db.3.settle(&db.4 .0, &r2, &h2, usd(15), &db.4 .2);
         assert!(s2.await.is_err());
-        exec_sql(&pool, rm_tr).await;
-        exec_sql(&pool, "DELETE FROM relay_instance_lease").await;
-        let w = tokio::time::timeout(Duration::from_secs(5), lock.wait_lost());
+        exec_sql(&db.1 .1, rm_tr).await;
+        exec_sql(&db.1 .1, "DELETE FROM relay_instance_lease").await;
+        let w = tokio::time::timeout(Duration::from_secs(5), db.2.wait_lost());
         assert!(w.await.is_ok());
-        let fl = flush_pending(&lock, &wallet, &report, DRAIN_LIMIT).await;
-        assert!(matches!(fl, Err(MainError::LeaseLost)));
-        let r = run_finish(&lock, &wallet, &report, Ok(()), DRAIN_LIMIT).await;
-        assert!(matches!(r, Err(MainError::LeaseLost)) && wallet.pending().len() == 1);
-        assert!(logs().contains("pending_unfinished:15"));
+        let fl = flush_pending(&db.2, &empty, true, &db.3, &db.5 .1, DRAIN_LIMIT);
+        assert!(matches!(fl.await.0, Err(MainError::LeaseLost)));
+        let r = db.finish(&empty, Ok(()), (DRAIN_LIMIT, DRAIN_LIMIT)).await;
+        assert!(matches!(r, Err(MainError::LeaseLost)) && db.3.pending().len() == 1);
+        assert!(db.logs().contains("pending_unfinished:15"));
         let q = "SELECT state FROM holds WHERE account = 'm-a' AND request = 'm-r2'";
-        let st: String = sqlx::query_scalar(q).fetch_one(&pool).await.unwrap();
+        let st: String = sqlx::query_scalar(q).fetch_one(&db.1 .1).await.unwrap();
         assert_eq!(st, "open");
-        lock.release().await;
-        pool.close().await;
-        exec_sql(&admin, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE")).await;
-        admin.close().await;
+        db.close().await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_pending_drains_and_reports_after_abort_timeout() {
+        let Some(db) = TestDb::open("to", Duration::from_secs(10)).await else {
+            return;
+        };
+        let (r1, r2) = (RequestId("to-r1".into()), RequestId("to-r2".into()));
+        let (ts1, tx1) = db.late(&r1, 20, 10).await;
+        let rel = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let _ = tx1.send(());
+        });
+        let lim1 = (Duration::from_millis(20), DRAIN_LIMIT);
+        let res1 = db.finish(&ts1, Ok(()), lim1).await;
+        rel.await.unwrap();
+        ts1.drain().await;
+        assert!(res1.is_ok() && db.3.pending().is_empty() && db.logs().is_empty());
+        assert_eq!(db.bal().await, 90);
+        let (ts2, tx2) = db.late(&r2, 20, 12).await;
+        let lim2 = (Duration::from_millis(20), Duration::from_millis(50));
+        let res2 = db.finish(&ts2, Ok(()), lim2).await;
+        assert!(res2.is_ok() && db.logs().contains("aborted_tasks_undrained"));
+        tx2.send(()).unwrap();
+        ts2.drain().await;
+        assert!(db.logs().contains("pending_unfinished:12"));
+        db.close().await;
     }
 }
