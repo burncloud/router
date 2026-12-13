@@ -223,17 +223,31 @@ where
             }
         },
     );
-    let retry_wallet = wallet.clone();
-    let retry_report = JsonReport::new(LogWriter(log.0.clone(), Vec::new()));
-    let retry = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            retry_wallet.retry(&retry_report).await;
-        }
-    });
+    let retry = spawn_pending_retry(
+        wallet.clone(),
+        JsonReport::new(LogWriter(log.0.clone(), Vec::new())),
+    );
     let mut result = supervise(lock, serve, stop_http, &tasks).await;
+    result = finish_pending(lock, &tasks, retry, &wallet, log, result).await;
+    let _ = stop_scan.send(());
+    if tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut scan)
+        .await
+        .is_err()
+    {
+        scan.abort();
+        let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut scan).await;
+    }
+    result
+}
+
+async fn finish_pending(
+    lock: &billing::InstanceLock,
+    tasks: &ActiveTasks,
+    retry: tokio::task::JoinHandle<()>,
+    wallet: &billing::PersistingWallet,
+    log: LogWriter,
+    mut result: Result<(), MainError>,
+) -> Result<(), MainError> {
     if result.is_ok() {
         tokio::select! {
             biased;
@@ -245,15 +259,21 @@ where
     retry.abort();
     let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, retry).await;
     wallet.pending().report_unfinished(&JsonReport::new(log));
-    let _ = stop_scan.send(());
-    if tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut scan)
-        .await
-        .is_err()
-    {
-        scan.abort();
-        let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut scan).await;
-    }
     result
+}
+
+fn spawn_pending_retry(
+    wallet: billing::PersistingWallet,
+    report: JsonReport,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            wallet.retry(&report).await;
+        }
+    })
 }
 
 async fn supervise<F>(
