@@ -774,3 +774,54 @@ impl std::io::Write for PendingReportWriter {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn settle_cancelled_waiting_for_lock_stays_pending_and_recovers_on_retry() {
+    use relay_server::billing::PersistingWallet;
+    use relay_server::chat::{JsonReport, NoLimitReport as Nr};
+    let Some(url) = database_url() else { return };
+    let (schema, pool) = schema_pool(&url).await;
+    let scoped = lease_test_url(&url, &schema);
+    let (d5, t0) = (Duration::from_secs(5), 1_000_u64);
+    let lock = ok(InstanceLock::try_acquire(&scoped, Duration::from_secs(30)).await).expect("lock");
+    let fenced = ok(lock
+        .connect_wallet_with_clock(ManualClock::new(UnixMillis(t0)))
+        .await);
+    let (raw, active, basis) = (fenced.wallet(), ActiveHolds::default(), test_basis());
+    let wallet = PersistingWallet::fenced(&fenced, active.clone());
+    let (acct, key) = (AccountId("lk-a".into()), KeyId("lk-k".into()));
+    let (r_blk, r_can) = (RequestId("ov".into()), RequestId("lk-can".into()));
+    ok(raw.open_account(&acct, Currency::Usd).await);
+    ok(raw.credit(&acct, &CreditId("lk-c".into()), usd(200)).await);
+    let _ = ok(raw.hold(&acct, &r_blk, &key, None, usd(50)).await);
+    let hold = ok(wallet.hold(&acct, &r_can, &key, None, usd(40)).await);
+    let (en, rl) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let gt = TestLookup(basis.clone(), Some((Arc::clone(&en), Arc::clone(&rl))));
+    let (f1, a1, t25) = (
+        fenced.clone(),
+        active.clone(),
+        UnixMillis(t0 + 25 * 3_600_000),
+    );
+    let scan = tokio::spawn(async move { scan_lu(&f1, &a1, &gt, t25, &Nr).await });
+    ok(timeout(d5, en.notified()).await);
+    let settle = wallet.settle(&acct, &r_can, &hold, usd(25), &basis);
+    assert!(timeout(Duration::from_millis(50), settle).await.is_err());
+    assert!(wallet.pending().len() == 1 && active.contains(&acct, &r_can));
+    assert_eq!(hold_state(&pool, &acct, &r_can).await, "open");
+    let out = Arc::new(Mutex::new(Vec::new()));
+    wallet
+        .pending()
+        .report_unfinished(&JsonReport::new(PendingReportWriter(Arc::clone(&out))));
+    let logs = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("pending_unfinished:25"), "{logs}");
+    rl.notify_one();
+    let _ = ok(ok(ok(timeout(d5, scan).await)));
+    assert_eq!(hold_state(&pool, &acct, &r_can).await, "open");
+    wallet.retry(&Nr).await;
+    assert!(wallet.pending().is_empty() && !active.contains(&acct, &r_can));
+    assert_eq!(hold_state(&pool, &acct, &r_can).await, "settled");
+    assert_eq!(ok(raw.balance(&acct, Currency::Usd).await).minor_units, 135);
+    assert_ledger(&pool).await;
+    lock.release().await;
+    schema.cleanup().await;
+}

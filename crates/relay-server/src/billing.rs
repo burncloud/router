@@ -789,26 +789,27 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
         self.check()?;
         self.active.release(a, r, h).await
     }
-    async fn settle(
+    fn settle(
         &self,
         a: &AccountId,
         r: &RequestId,
         h: &HoldId,
         amount: Money,
         basis: &PricingBasis,
-    ) -> PRes<()> {
-        self.check()?;
-        let _serial = self.serial.lock().await;
-        self.check()?;
+    ) -> impl Future<Output = PRes<()>> + Send {
         let key = (a.clone(), r.clone(), h.clone());
         let (amount, basis) = self
             .pending
             .record(&self.active.1, key.clone(), amount, basis);
-        let result = self.write(&key, amount, &basis).await;
-        if result.is_ok() {
-            self.pending.finish(&key);
+        async move {
+            self.check()?;
+            let _serial = self.serial.lock().await;
+            let result = self.write(&key, amount, &basis).await;
+            if result.is_ok() {
+                self.pending.finish(&key);
+            }
+            result
         }
-        result
     }
 }
 
@@ -1086,5 +1087,53 @@ mod tests {
             (st, "settle:5:overdue=false:Storage(UnknownEntry)"),
         ];
         assert_eq!(got, want);
+    }
+
+    #[tokio::test]
+    async fn settle_cancelled_while_waiting_for_lock_keeps_pending_record() {
+        use billing::model::{SellingPriceVersionId, TokenPrices};
+        use kernel::model::{ChannelId, CustomerType, ModelId};
+        let pool = sqlx::PgPool::connect_lazy("postgres://user:secret@127.0.0.1/u").unwrap();
+        let active = ActiveHolds::default();
+        let wallet = PersistingWallet::new(
+            Arc::new(PostgresWallet::new(pool, SystemClock)),
+            active.clone(),
+        );
+        let (acc, req, hold) = (
+            AccountId("a-lock".into()),
+            RequestId("r-lock".into()),
+            HoldId("h-lock".into()),
+        );
+        let p = TokenPrices {
+            input: usd(2),
+            cached_input: usd(1),
+            output: usd(10),
+        };
+        let basis = PricingBasis {
+            channel: ChannelId("ch-1".into()),
+            model: ModelId("gpt".into()),
+            price: SellingPriceVersionId("sv-1".into()),
+            cost: p,
+            selling: p,
+            customer: CustomerType::Stable,
+            at: UnixMillis(10),
+        };
+        let guard = wallet.serial.lock().await;
+        let t = Duration::from_millis(20);
+        let c1 = tokio::time::timeout(t, wallet.settle(&acc, &req, &hold, usd(42), &basis)).await;
+        let c2 = tokio::time::timeout(t, wallet.settle(&acc, &req, &hold, usd(99), &basis)).await;
+        assert!(c1.is_err() && c2.is_err());
+        assert!(wallet.pending().len() == 1 && active.contains(&acc, &req));
+        let sink = Sink::default();
+        wallet.pending().report_unfinished(&sink);
+        drop(guard);
+        let faults = sink.1.lock().unwrap();
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0].stage, Stage::Settle);
+        assert_eq!(
+            (faults[0].account.as_ref(), faults[0].request.as_ref()),
+            (Some(&acc), Some(&req))
+        );
+        assert_eq!(faults[0].detail, "reason=pending_unfinished:42 hold=h-lock");
     }
 }
