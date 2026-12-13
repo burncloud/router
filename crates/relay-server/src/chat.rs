@@ -277,6 +277,66 @@ impl Spawn for TokioSpawn {
         tokio::time::sleep(duration)
     }
 }
+
+/// 跟踪网关后台任务，在停机时关闭准入并排空或中止。
+#[derive(Debug, Clone, Default)]
+pub struct ActiveTasks(Arc<Mutex<TaskState>>);
+#[derive(Debug, Default)]
+struct TaskState {
+    closed: bool,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+impl ActiveTasks {
+    /// 关闭准入，并中止所有尚未完成的任务。
+    pub fn abort_all(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        for task in &state.tasks {
+            task.abort();
+        }
+    }
+
+    /// 关闭准入，等待全部任务结束；调用方负责限定等待时间。
+    pub async fn drain(&self) {
+        {
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+        }
+        loop {
+            {
+                let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                state.tasks.retain(|task| !task.is_finished());
+                if state.tasks.is_empty() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+impl Spawn for ActiveTasks {
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
+        let model = CURRENT_MODEL.try_with(Clone::clone).ok();
+        let hold = take_pending_hold_guard();
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return;
+        }
+        state.tasks.retain(|task| !task.is_finished());
+        state.tasks.push(tokio::spawn(async move {
+            let _hold = hold;
+            match model {
+                Some(model) => CURRENT_MODEL.scope(model, task).await,
+                None => task.await,
+            }
+        }));
+    }
+
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(duration)
+    }
+}
+
 /// 进程内递增请求标识生成器，附带启动时间戳与进程号以避免重启后冲突。
 #[derive(Debug)]
 pub struct AtomicRequestIds(String, AtomicU64);
@@ -1208,5 +1268,112 @@ mod tests {
         assert_eq!(super::bearer_key(&h), None);
         h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-demo-1"));
         assert_eq!(super::bearer_key(&h), Some("sk-demo-1"));
+    }
+}
+
+#[cfg(test)]
+mod tracked_task_tests {
+    use super::{ActiveTasks, Spawn};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn tracked_tasks_drain_and_close_admission() {
+        let tasks = ActiveTasks::default();
+        let completed = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&completed);
+        tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            done.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(tasks.0.lock().unwrap().tasks.len(), 1);
+        tokio::time::timeout(Duration::from_secs(1), tasks.drain())
+            .await
+            .unwrap();
+        assert!(completed.load(Ordering::SeqCst));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _ = tx.send(());
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .unwrap()
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn tracked_tasks_abort_and_close_admission() {
+        let tasks = ActiveTasks::default();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tasks.spawn(async move {
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+            let _ = tx.send(());
+        });
+        tokio::time::timeout(Duration::from_secs(1), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        tasks.abort_all();
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .unwrap()
+            .is_err());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _ = tx.send(());
+        });
+        assert!(rx.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tracked_tasks_prunes_finished_and_retains_running_on_spawn() {
+        let tasks = ActiveTasks::default();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _ = done_tx.send(());
+        });
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if tasks.0.lock().unwrap().tasks[0].is_finished() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
+        tasks.spawn(async move {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+            let _ = abort_tx.send(());
+        });
+        tokio::time::timeout(Duration::from_secs(1), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tasks.0.lock().unwrap().tasks.len(), 1);
+        let (third_tx, third_rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _ = third_tx.send(());
+        });
+        tokio::time::timeout(Duration::from_secs(1), third_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tasks.0.lock().unwrap().tasks.len(), 2);
+        tasks.abort_all();
+        assert!(tokio::time::timeout(Duration::from_secs(1), abort_rx)
+            .await
+            .unwrap()
+            .is_err());
     }
 }

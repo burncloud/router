@@ -1777,3 +1777,22 @@ async fn blocked_stdout_does_not_prevent_startup_lease_loss_exit() {
     drop(reader);
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn tracked_spawn_admits_only_before_shutdown() {
+    use relay_gateway::Spawn;
+    use relay_server::chat::ActiveTasks;
+
+    let tasks = ActiveTasks::default();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tasks.spawn(async move {
+        let _ = tx.send(());
+    });
+    tokio::time::timeout(LIMIT, rx).await.unwrap().unwrap();
+    tokio::time::timeout(LIMIT, tasks.drain()).await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tasks.spawn(async move {
+        let _ = tx.send(());
+    });
+    assert!(tokio::time::timeout(LIMIT, rx).await.unwrap().is_err());
+}
