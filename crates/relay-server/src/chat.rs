@@ -46,7 +46,8 @@ use supply::ports::Listings;
 use supply_postgres::PostgresCatalog;
 
 use crate::billing::{
-    scope_active_hold, take_pending_hold_guard, ActiveHolds, ActiveWallet, SystemClock,
+    scope_active_hold, take_pending_hold_guard, ActiveGuard, ActiveHolds, ActiveWallet,
+    PersistingWallet, SystemClock,
 };
 use crate::catalog::{RouteError, Routes};
 use crate::{admin, identity::KeyService, ModelConfig};
@@ -313,14 +314,18 @@ impl ActiveTasks {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-}
-impl Spawn for ActiveTasks {
-    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).closed
+    }
+    pub(crate) fn try_spawn<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        task: F,
+    ) -> Result<(), Option<ActiveGuard>> {
         let model = CURRENT_MODEL.try_with(Clone::clone).ok();
         let hold = take_pending_hold_guard();
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
-            return;
+            return Err(hold);
         }
         state.tasks.retain(|task| !task.is_finished());
         state.tasks.push(tokio::spawn(async move {
@@ -330,8 +335,17 @@ impl Spawn for ActiveTasks {
                 None => task.await,
             }
         }));
+        Ok(())
     }
-
+    pub(crate) fn track_compensation(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.tasks.push(handle);
+    }
+}
+impl Spawn for ActiveTasks {
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
+        let _ = self.try_spawn(task);
+    }
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(duration)
     }
@@ -452,6 +466,17 @@ impl<L, P, R> ChatServices<L, P, R> {
         self.wallet = ActiveWallet(Arc::clone(&self.wallet.0), active);
         self
     }
+    /// 注入与租约、扫描器共享的钱包和后台任务追踪。
+    #[must_use]
+    pub fn with_persisting(
+        self,
+        wallet: PersistingWallet,
+        tasks: ActiveTasks,
+    ) -> TrackedChatServices<L, P, R> {
+        let gated = wallet.with_tasks(tasks.clone());
+        TrackedChatServices(self, gated.clone(), TrackedSpawn(tasks, gated))
+    }
+
     /// 注入实现 [`CustomerTypes`] 的账户存储，按账户读取客户类型用于选渠排序与计价依据。
     #[must_use]
     pub fn with_customer_types(mut self, customer_types: PostgresKeys) -> Self {
@@ -459,6 +484,84 @@ impl<L, P, R> ChatServices<L, P, R> {
         self
     }
 }
+/// 拒绝已关闭准入的新后台任务，并对已冻结资金触发显式释放补偿的执行器。
+#[derive(Clone)]
+pub struct TrackedSpawn(ActiveTasks, PersistingWallet);
+impl fmt::Debug for TrackedSpawn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TrackedSpawn(..)")
+    }
+}
+impl Spawn for TrackedSpawn {
+    fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
+        if let Err(Some(guard)) = self.0.try_spawn(task) {
+            if let Some((a, r, h)) = guard.parts() {
+                let (w, a, r, h) = (self.1.clone(), a.clone(), r.clone(), h.clone());
+                self.0.track_compensation(tokio::spawn(async move {
+                    let _guard = guard;
+                    let _ = ::billing::ports::Wallet::release(&w, &a, &r, &h).await;
+                }));
+            }
+        }
+    }
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        self.0.sleep(duration)
+    }
+}
+
+/// 生产聊天服务，在保持原有路由行为的同时跟踪后台任务与待补结记录。
+pub struct TrackedChatServices<L, P, R>(ChatServices<L, P, R>, PersistingWallet, TrackedSpawn);
+impl<L, P, R> fmt::Debug for TrackedChatServices<L, P, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TrackedChatServices(..)")
+    }
+}
+impl<L, P, R> Services for TrackedChatServices<L, P, R>
+where
+    L: RateLimiter<Error: fmt::Debug + Send> + Send + Sync + 'static,
+    P: PriceSource + Send + Sync + 'static,
+    R: Report + Send + Sync + 'static,
+{
+    type Keys = ChatKeys;
+    type Limiter = L;
+    type Adapter = OpenAiChat;
+    type Upstream = HttpUpstream;
+    type Prices = P;
+    type Wallet = PersistingWallet;
+    type Clock = SystemClock;
+    type Spawn = TrackedSpawn;
+    type Ids = AtomicRequestIds;
+    type Report = R;
+    crate::chat::svc_ref!(self;
+        keys -> Self::Keys : &self.0.keys;
+        limiter -> Self::Limiter : &self.0.limiter;
+        adapter -> Self::Adapter : &self.0.adapter;
+        upstream -> Self::Upstream : &self.0.upstream;
+        prices -> Self::Prices : &self.0.prices;
+        wallet -> Self::Wallet : &self.1;
+        clock -> Self::Clock : &SystemClock;
+        spawner -> Self::Spawn : &self.2;
+        ids -> Self::Ids : &self.0.ids;
+        report -> Self::Report : &self.0.report;
+        config -> GatewayConfig : &self.0.config;
+    );
+    fn channel_registered(&self, channel: &ChannelId) -> bool {
+        self.0.channel_registered(channel)
+    }
+    async fn list_routes(&self, model: &ModelId) -> Result<Vec<CandidateRoute>, String> {
+        self.0.list_routes(model).await
+    }
+    async fn resolve_routes(&self, model: &ModelId) -> Result<Option<Vec<CandidateRoute>>, String> {
+        self.0.resolve_routes(model).await
+    }
+    fn model_not_found_error(&self) -> Option<PrepareError> {
+        self.0.model_not_found_error()
+    }
+    async fn customer_type(&self, account: &AccountId) -> Result<CustomerType, String> {
+        self.0.customer_type(account).await
+    }
+}
+
 impl<L, P, R> Services for ChatServices<L, P, R>
 where
     L: RateLimiter<Error: fmt::Debug + Send> + Send + Sync + 'static,
@@ -1375,5 +1478,74 @@ mod tracked_task_tests {
             .await
             .unwrap()
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod tracked_compensation_tests {
+    use super::{ActiveTasks, TrackedSpawn};
+    use crate::billing::{connect_with_pool, scope_active_hold, ActiveHolds, PersistingWallet};
+    use ::billing::ports::Wallet;
+    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId};
+    use relay_gateway::Spawn;
+    use std::{sync::atomic::AtomicBool, sync::atomic::Ordering, sync::Arc, time::Duration};
+    #[tokio::test]
+    async fn tracked_admission_gate_and_release_compensation() {
+        let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+            assert!(std::env::var_os("CI").is_none(), "DATABASE_URL required");
+            return;
+        };
+        let sc = format!("relay_chat_comp_{}", std::process::id());
+        let adm = sqlx::PgPool::connect(&url).await.unwrap();
+        let ex = |s: String| sqlx::query(sqlx::AssertSqlSafe(s)).execute(&adm);
+        ex(format!("CREATE SCHEMA {sc}")).await.unwrap();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let scoped = format!("{url}{sep}options=-c%20search_path%3D{sc}");
+        let (raw, pool) = connect_with_pool(&scoped).await.unwrap();
+        let (raw, act) = (Arc::new(raw), ActiveHolds::default());
+        let ts = ActiveTasks::default();
+        let gated = PersistingWallet::new(Arc::clone(&raw), act.clone()).with_tasks(ts.clone());
+        let (sp, t0) = (
+            TrackedSpawn(ts.clone(), gated.clone()),
+            std::time::Instant::now(),
+        );
+        sp.sleep(Duration::from_millis(20)).await;
+        assert_eq!(format!("{sp:?}"), "TrackedSpawn(..)");
+        assert!(t0.elapsed() >= Duration::from_millis(15));
+        let usd = |minor_units| Money {
+            currency: Currency::Usd,
+            minor_units,
+        };
+        let (a, k) = (AccountId("c-a".into()), KeyId("c-k".into()));
+        let (r1, r2) = (RequestId("c-r1".into()), RequestId("c-r2".into()));
+        raw.open_account(&a, Currency::Usd).await.unwrap();
+        let cid = CreditId("c-c".into());
+        raw.credit(&a, &cid, usd(100)).await.unwrap();
+        let bal = || async { raw.balance(&a, Currency::Usd).await.unwrap().minor_units };
+        let ran = Arc::new(AtomicBool::new(false));
+        let bg = Arc::clone(&ran);
+        scope_active_hold(async {
+            let _ = gated.hold(&a, &r1, &k, None, usd(40)).await.unwrap();
+            assert_eq!(bal().await, 60);
+            ts.abort_all();
+            sp.spawn(async move {
+                bg.store(true, Ordering::SeqCst);
+            });
+            assert!(!ts.0.lock().unwrap().tasks.is_empty());
+        })
+        .await;
+        ts.drain().await;
+        assert!(!ran.load(Ordering::SeqCst) && !act.contains(&a, &r1) && bal().await == 100);
+        let q1 = "SELECT state FROM holds WHERE account = 'c-a' AND request = 'c-r1'";
+        let st: String = sqlx::query_scalar(q1).fetch_one(&pool).await.unwrap();
+        assert_eq!(st, "released");
+        assert!(gated.hold(&a, &r2, &k, None, usd(10)).await.is_err());
+        let q2 = "SELECT COUNT(*) FROM holds WHERE account = 'c-a' AND request = 'c-r2'";
+        let cnt: i64 = sqlx::query_scalar(q2).fetch_one(&pool).await.unwrap();
+        assert_eq!(cnt, 0);
+        pool.close().await;
+        let drop_sql = format!("DROP SCHEMA IF EXISTS {sc} CASCADE");
+        ex(drop_sql).await.unwrap();
+        adm.close().await;
     }
 }

@@ -54,7 +54,12 @@ impl ActiveHolds {
         lock_m(&self.0).contains_key(&(account.clone(), request.clone()))
     }
 }
-pub(crate) struct ActiveGuard(ActiveHolds, AccountId, RequestId);
+pub(crate) struct ActiveGuard(ActiveHolds, AccountId, RequestId, Option<HoldId>);
+impl ActiveGuard {
+    pub(crate) fn parts(&self) -> Option<(&AccountId, &RequestId, &HoldId)> {
+        self.3.as_ref().map(|hold| (&self.1, &self.2, hold))
+    }
+}
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.0.remove(&self.1, &self.2);
@@ -94,8 +99,9 @@ impl<W: Wallet<Error: Send> + Send + Sync> Wallet for ActiveWallet<W> {
         amt: Money,
     ) -> WRes<HoldId, Self::Error> {
         self.1.insert(a.clone(), r.clone());
-        let g = ActiveGuard(self.1.clone(), a.clone(), r.clone());
+        let mut g = ActiveGuard(self.1.clone(), a.clone(), r.clone(), None);
         let id = self.0.hold(a, r, k, cap, amt).await?;
+        g.3 = Some(id.clone());
         let _ = PENDING_HOLD.try_with(|s| *s.borrow_mut() = Some(g));
         Ok(id)
     }
@@ -603,7 +609,7 @@ impl PendingSettlements {
             let e = g.0.entry(key.clone()).or_insert_with(|| {
                 added = true;
                 active.insert(key.0.clone(), key.1.clone());
-                let guard = ActiveGuard(active.clone(), key.0.clone(), key.1.clone());
+                let guard = ActiveGuard(active.clone(), key.0.clone(), key.1.clone(), None);
                 (amount, basis.clone(), guard)
             });
             ((e.0, e.1.clone()), added.then(|| g.1.clone()).flatten())
@@ -663,6 +669,7 @@ pub struct PersistingWallet<C = SystemClock> {
     pending: PendingSettlements,
     lease: Option<Arc<AtomicBool>>,
     serial: Arc<tokio::sync::Mutex<()>>,
+    tasks: Option<crate::chat::ActiveTasks>,
 }
 impl<C> Clone for PersistingWallet<C> {
     fn clone(&self) -> Self {
@@ -671,6 +678,7 @@ impl<C> Clone for PersistingWallet<C> {
             pending: self.pending.clone(),
             lease: self.lease.clone(),
             serial: Arc::clone(&self.serial),
+            tasks: self.tasks.clone(),
         }
     }
 }
@@ -683,7 +691,12 @@ impl<C> PersistingWallet<C> {
             pending: PendingSettlements::default(),
             lease: None,
             serial: Arc::default(),
+            tasks: None,
         }
+    }
+    pub(crate) fn with_tasks(mut self, tasks: crate::chat::ActiveTasks) -> Self {
+        self.tasks = Some(tasks);
+        self
     }
     /// 装配与现有租约及扫描器共享围栏的钱包。
     #[must_use]
@@ -762,6 +775,11 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
         amount: Money,
     ) -> PRes<HoldId> {
         self.check()?;
+        let open = !self
+            .tasks
+            .as_ref()
+            .is_some_and(crate::chat::ActiveTasks::is_closed);
+        Self::check_open(open)?;
         self.active.hold(a, r, k, cap, amount).await
     }
     async fn release(&self, a: &AccountId, r: &RequestId, h: &HoldId) -> PRes<()> {
