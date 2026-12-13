@@ -637,3 +637,286 @@ async fn renewal_notifies_after_local_deadline_but_not_transient_failure() {
     successor.release().await;
     schema.cleanup().await;
 }
+
+#[tokio::test]
+async fn pending_settlement_recovers_after_storage_failure() {
+    use relay_server::billing::PersistingWallet;
+    use relay_server::chat::{JsonReport, NoLimitReport as Nr};
+    let Some(url) = database_url() else { return };
+    let (schema, pool) = schema_pool(&url).await;
+    let scoped = lease_test_url(&url, &schema);
+    let lock = ok(InstanceLock::try_acquire(&scoped, Duration::from_secs(30)).await).expect("lock");
+    let fenced = ok(lock.connect_wallet().await);
+    let (raw, active, basis) = (fenced.wallet(), ActiveHolds::default(), test_basis());
+    let wallet = PersistingWallet::fenced(&fenced, active.clone());
+    let (pending, (account, key, request)) = (wallet.pending(), ids("pending"));
+    ok(raw.open_account(&account, Currency::Usd).await);
+    let fid = CreditId("fund".into());
+    ok(raw.credit(&account, &fid, usd(100)).await);
+    let hold = ok(wallet.hold(&account, &request, &key, None, usd(40)).await);
+    let ex = |q| sqlx::query(q).execute(&pool);
+    ok(ex("CREATE FUNCTION fail_pending() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RAISE EXCEPTION 'injected storage failure'; END; $fn$").await);
+    ok(ex("CREATE TRIGGER fail_pending BEFORE INSERT OR UPDATE ON hold_settlement_contexts FOR EACH ROW EXECUTE FUNCTION fail_pending()").await);
+    let s1 = wallet.settle(&account, &request, &hold, usd(20), &basis);
+    assert!(matches!(s1.await, Err(WalletError::Storage(_))));
+    assert!(pending.len() == 1 && !pending.is_empty() && active.contains(&account, &request));
+    assert_eq!(ok(raw.held(&account, &request).await), usd(40));
+    ok(ex("DROP TRIGGER fail_pending ON hold_settlement_contexts").await);
+    ok(ex("CREATE TRIGGER fail_charge BEFORE UPDATE ON holds FOR EACH ROW EXECUTE FUNCTION fail_pending()").await);
+    wallet.retry(&Nr).await;
+    let ctx = ok(raw.hold_settlement_context(&account, &request).await).expect("context");
+    assert_eq!(
+        (ctx.resolved_amount, ctx.basis),
+        (Some(usd(20)), basis.clone())
+    );
+    ok(ex("DROP TRIGGER fail_charge ON holds").await);
+    wallet.retry(&Nr).await;
+    assert!(pending.is_empty() && !active.contains(&account, &request));
+    let bal = || raw.balance(&account, Currency::Usd);
+    assert_eq!(ok(bal().await).minor_units, 80);
+    wallet.retry(&Nr).await;
+    assert_eq!(ok(bal().await).minor_units, 80);
+    let s2 = wallet.settle(&account, &request, &hold, usd(20), &basis);
+    assert!(s2.await.is_err());
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let report = JsonReport::new(PendingReportWriter(Arc::clone(&output)));
+    wallet.retry(&report).await;
+    assert!(pending.is_empty());
+    check_pending_rejections(&wallet, &raw, (&account, &key, &basis), &report).await;
+    let first = output.lock().unwrap().clone();
+    let logs = String::from_utf8(first.clone()).unwrap();
+    for rejection in ["AlreadySettled", "AlreadyReleased", "HoldMismatch"] {
+        assert!(logs.contains(rejection), "{logs}");
+    }
+    for line in logs.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["account"], account.0);
+        assert!(line.contains("pending_permanent"));
+    }
+    wallet.retry(&report).await;
+    assert_eq!(*output.lock().unwrap(), first);
+    assert_eq!(ok(bal().await).minor_units, 80);
+    lock.release().await;
+    let s3 = wallet.settle(&account, &request, &hold, usd(20), &basis);
+    assert!(s3.await.is_err());
+    schema.cleanup().await;
+}
+async fn check_pending_rejections(
+    wallet: &relay_server::billing::PersistingWallet,
+    raw: &PostgresWallet<relay_server::billing::SystemClock>,
+    (account, key, basis): (&AccountId, &KeyId, &PricingBasis),
+    report: &relay_server::chat::JsonReport,
+) {
+    let pending = wallet.pending();
+    for (label, released) in [("released", true), ("mismatch", false)] {
+        let req = RequestId(label.into());
+        let id = ok(wallet.hold(account, &req, key, None, usd(10)).await);
+        let bad = if released {
+            ok(raw.release(account, &req, &id).await);
+            id.clone()
+        } else {
+            billing::model::HoldId("invalid".into())
+        };
+        let err = wallet.settle(account, &req, &bad, usd(5), basis).await;
+        assert!(matches!(
+            err,
+            Err(WalletError::Rejected(
+                BillingRejection::AlreadyReleased | BillingRejection::HoldMismatch
+            ))
+        ));
+        wallet.retry(report).await;
+        assert!(pending.is_empty());
+        if !released {
+            ok(raw.release(account, &req, &id).await);
+        }
+    }
+}
+struct PendingReportWriter(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for PendingReportWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn settle_cancelled_waiting_for_lock_stays_pending_and_recovers_on_retry() {
+    use relay_server::billing::PersistingWallet;
+    use relay_server::chat::{JsonReport, NoLimitReport as Nr};
+    let Some(url) = database_url() else { return };
+    let (schema, pool) = schema_pool(&url).await;
+    let scoped = lease_test_url(&url, &schema);
+    let (d5, t0) = (Duration::from_secs(5), 1_000_u64);
+    let lock = ok(InstanceLock::try_acquire(&scoped, Duration::from_secs(30)).await).expect("lock");
+    let fenced = ok(lock
+        .connect_wallet_with_clock(ManualClock::new(UnixMillis(t0)))
+        .await);
+    let (raw, active, basis) = (fenced.wallet(), ActiveHolds::default(), test_basis());
+    let wallet = PersistingWallet::fenced(&fenced, active.clone());
+    let (acct, key) = (AccountId("lk-a".into()), KeyId("lk-k".into()));
+    let (r_blk, r_can) = (RequestId("ov".into()), RequestId("zz-can".into()));
+    ok(raw.open_account(&acct, Currency::Usd).await);
+    ok(raw.credit(&acct, &CreditId("lk-c".into()), usd(200)).await);
+    let _ = ok(raw.hold(&acct, &r_blk, &key, None, usd(50)).await);
+    let hold = ok(wallet.hold(&acct, &r_can, &key, None, usd(40)).await);
+    active.insert(acct.clone(), r_can.clone());
+    let (en, rl) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let gt = TestLookup(basis.clone(), Some((Arc::clone(&en), Arc::clone(&rl))));
+    let (f1, a1, t25) = (
+        fenced.clone(),
+        active.clone(),
+        UnixMillis(t0 + 25 * 3_600_000),
+    );
+    let scan = tokio::spawn(async move { scan_lu(&f1, &a1, &gt, t25, &Nr).await });
+    ok(timeout(d5, en.notified()).await);
+    let settle = wallet.settle(&acct, &r_can, &hold, usd(25), &basis);
+    assert!(timeout(Duration::from_millis(50), settle).await.is_err());
+    active.remove(&acct, &r_can);
+    assert!(wallet.pending().len() == 1 && active.contains(&acct, &r_can));
+    assert_eq!(hold_state(&pool, &acct, &r_can).await, "open");
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let rep = JsonReport::new(PendingReportWriter(Arc::clone(&out)));
+    wallet.pending().report_unfinished(&rep);
+    let logs = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("pending_unfinished:25"), "{logs}");
+    rl.notify_one();
+    let _ = ok(ok(ok(timeout(d5, scan).await)));
+    assert_eq!(hold_state(&pool, &acct, &r_can).await, "open");
+    wallet.retry(&Nr).await;
+    assert!(wallet.pending().is_empty() && !active.contains(&acct, &r_can));
+    assert_eq!(hold_state(&pool, &acct, &r_can).await, "settled");
+    assert_eq!(ok(raw.balance(&acct, Currency::Usd).await).minor_units, 135);
+    assert_ledger(&pool).await;
+    lock.release().await;
+    schema.cleanup().await;
+}
+
+async fn check_invalid_permanent_rejections(
+    wallet: &relay_server::billing::PersistingWallet,
+    active: &ActiveHolds,
+    (account, key, basis): (&AccountId, &KeyId, &PricingBasis),
+    report: &relay_server::chat::JsonReport,
+    pool: &sqlx::PgPool,
+) {
+    let pending = wallet.pending();
+    let cny = Money {
+        currency: Currency::Cny,
+        minor_units: 10,
+    };
+    let req_cur = RequestId("perm-cur".into());
+    let hold_cur = ok(wallet.hold(account, &req_cur, key, None, usd(20)).await);
+    let err = wallet
+        .settle(account, &req_cur, &hold_cur, cny, basis)
+        .await;
+    assert!(matches!(
+        err,
+        Err(WalletError::Rejected(BillingRejection::CurrencyMismatch))
+    ));
+    wallet.retry(report).await;
+    assert!(pending.is_empty() && !active.contains(account, &req_cur));
+    ok(wallet
+        .settle(account, &req_cur, &hold_cur, usd(15), basis)
+        .await);
+    assert_eq!(hold_state(pool, account, &req_cur).await, "settled");
+    assert!(pending.is_empty() && !active.contains(account, &req_cur));
+    let req_ovf = RequestId("perm-ovf".into());
+    let hold_ovf = ok(wallet.hold(account, &req_ovf, key, None, usd(20)).await);
+    let err = wallet
+        .settle(account, &req_ovf, &hold_ovf, usd(u64::MAX), basis)
+        .await;
+    assert!(matches!(
+        err,
+        Err(WalletError::Rejected(BillingRejection::Overflow))
+    ));
+    wallet.retry(report).await;
+    assert!(pending.is_empty() && !active.contains(account, &req_ovf));
+    ok(wallet.release(account, &req_ovf, &hold_ovf).await);
+    let req_unsup = RequestId("perm-unsup".into());
+    let hold_unsup = ok(wallet.hold(account, &req_unsup, key, None, usd(20)).await);
+    let mut bad_basis = basis.clone();
+    bad_basis.selling.input = cny;
+    let err = wallet
+        .settle(account, &req_unsup, &hold_unsup, usd(10), &bad_basis)
+        .await;
+    assert!(matches!(
+        err,
+        Err(WalletError::Rejected(BillingRejection::UnsupportedCurrency))
+    ));
+    wallet.retry(report).await;
+    assert!(pending.is_empty() && !active.contains(account, &req_unsup));
+    ok(wallet.release(account, &req_unsup, &hold_unsup).await);
+    let req_missing = RequestId("perm-missing".into());
+    let missing_hold = billing::model::HoldId("no-such-hold".into());
+    let err = wallet
+        .settle(account, &req_missing, &missing_hold, usd(5), basis)
+        .await;
+    assert!(matches!(
+        err,
+        Err(WalletError::Rejected(BillingRejection::HoldNotFound))
+    ));
+    wallet.retry(report).await;
+    assert!(pending.is_empty() && !active.contains(account, &req_missing));
+}
+
+#[tokio::test]
+async fn permanent_rejections_clear_pending_and_active_while_overdraft_remains() {
+    use relay_server::billing::PersistingWallet;
+    use relay_server::chat::JsonReport;
+    let Some(url) = database_url() else { return };
+    let (schema, pool) = schema_pool(&url).await;
+    let scoped = lease_test_url(&url, &schema);
+    let lock = ok(InstanceLock::try_acquire(&scoped, Duration::from_secs(30)).await).expect("lock");
+    let fenced = ok(lock.connect_wallet().await);
+    let (raw, active, basis) = (fenced.wallet(), ActiveHolds::default(), test_basis());
+    let wallet = PersistingWallet::fenced(&fenced, active.clone());
+    let (pending, (account, key, _)) = (wallet.pending(), ids("perm"));
+    ok(raw.open_account(&account, Currency::Usd).await);
+    ok(raw
+        .credit(&account, &CreditId("perm-fund".into()), usd(100))
+        .await);
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let report = JsonReport::new(PendingReportWriter(Arc::clone(&output)));
+    check_invalid_permanent_rejections(&wallet, &active, (&account, &key, &basis), &report, &pool)
+        .await;
+    let logs = String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap();
+    for variant in [
+        "pending_permanent:CurrencyMismatch",
+        "pending_permanent:Overflow",
+        "pending_permanent:UnsupportedCurrency",
+        "pending_permanent:HoldNotFound",
+    ] {
+        assert!(logs.contains(variant), "{logs}");
+    }
+    let req_od = RequestId("perm-od".into());
+    let hold_od = ok(wallet.hold(&account, &req_od, &key, None, usd(20)).await);
+    let big = usd(6_000_000_000);
+    let err = wallet
+        .settle(&account, &req_od, &hold_od, big, &basis)
+        .await;
+    assert!(matches!(
+        err,
+        Err(WalletError::Rejected(
+            BillingRejection::OverdraftLimitExceeded
+        ))
+    ));
+    wallet.retry(&report).await;
+    assert!(pending.len() == 1 && !pending.is_empty() && active.contains(&account, &req_od));
+    assert!(output.lock().unwrap().is_empty());
+    assert_eq!(hold_state(&pool, &account, &req_od).await, "open");
+    ok(raw
+        .credit(&account, &CreditId("perm-topup".into()), big)
+        .await);
+    wallet.retry(&report).await;
+    assert!(pending.is_empty() && !active.contains(&account, &req_od));
+    assert_eq!(hold_state(&pool, &account, &req_od).await, "settled");
+    assert_eq!(
+        ok(raw.balance(&account, Currency::Usd).await).minor_units,
+        85
+    );
+    assert_ledger(&pool).await;
+    lock.release().await;
+    schema.cleanup().await;
+}
