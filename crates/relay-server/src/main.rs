@@ -259,6 +259,7 @@ async fn finish_pending(
         }
     }
     tasks.abort_all();
+    let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, tasks.drain()).await;
     retry.abort();
     let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, retry).await;
     if result.is_ok() {
@@ -417,7 +418,7 @@ mod tests {
         finish_pending(lock, &ts, rt, wallet, report, res, (DRAIN_LIMIT, flush)).await
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn finish_pending_handles_timeout_flush_and_lease_loss() {
         let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
             assert!(std::env::var_os("CI").is_none(), "DATABASE_URL required");
@@ -440,7 +441,7 @@ mod tests {
         };
         let basis = test_basis(usd);
         let (acct, key) = (AccountId("m-a".into()), KeyId("m-k".into()));
-        let (r1, r2) = (RequestId("m-r1".into()), RequestId("m-r2".into()));
+        let [r1, r2, r3] = ["m-r1", "m-r2", "m-r3"].map(|s| RequestId(s.into()));
         raw.open_account(&acct, Currency::Usd).await.unwrap();
         let cid = CreditId("m-c".into());
         raw.credit(&acct, &cid, usd(100)).await.unwrap();
@@ -467,6 +468,22 @@ mod tests {
         assert!(r.is_ok() && wallet.pending().is_empty() && logs().is_empty());
         let bal = wallet.balance(&acct, Currency::Usd).await.unwrap();
         assert_eq!(bal.minor_units, 80);
+        let (ts, go) = (ActiveTasks::default(), Arc::new(tokio::sync::Notify::new()));
+        let h3 = wallet.hold(&acct, &r3, &key, None, usd(20)).await.unwrap();
+        let (g1, w1, a1, b1) = (Arc::clone(&go), wallet.clone(), acct.clone(), basis.clone());
+        relay_gateway::Spawn::spawn(&ts, async move {
+            g1.notify_one();
+            std::thread::sleep(Duration::from_millis(120));
+            drop(w1.settle(&a1, &r3, &h3, usd(10), &b1));
+            tokio::task::yield_now().await;
+        });
+        go.notified().await;
+        let rt = tokio::spawn(std::future::pending());
+        let lim = (Duration::from_millis(20), DRAIN_LIMIT);
+        let r = finish_pending(&lock, &ts, rt, &wallet, &report, Ok(()), lim).await;
+        assert!(r.is_ok() && wallet.pending().is_empty() && logs().is_empty());
+        let bal = wallet.balance(&acct, Currency::Usd).await.unwrap();
+        assert_eq!(bal.minor_units, 70);
         let h2 = wallet.hold(&acct, &r2, &key, None, usd(30)).await.unwrap();
         exec_sql(&pool, mk_tr).await;
         let s2 = wallet.settle(&acct, &r2, &h2, usd(15), &basis);
@@ -480,13 +497,8 @@ mod tests {
         let r = run_finish(&lock, &wallet, &report, Ok(()), DRAIN_LIMIT).await;
         assert!(matches!(r, Err(MainError::LeaseLost)) && wallet.pending().len() == 1);
         assert!(logs().contains("pending_unfinished:15"));
-        let q = "SELECT state FROM holds WHERE account = $1 AND request = $2";
-        let st: String = sqlx::query_scalar(q)
-            .bind(&acct.0)
-            .bind(&r2.0)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let q = "SELECT state FROM holds WHERE account = 'm-a' AND request = 'm-r2'";
+        let st: String = sqlx::query_scalar(q).fetch_one(&pool).await.unwrap();
         assert_eq!(st, "open");
         lock.release().await;
         pool.close().await;
