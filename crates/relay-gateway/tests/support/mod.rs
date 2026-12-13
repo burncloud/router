@@ -392,9 +392,37 @@ impl Adapter for ScriptAdapter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default)]
+pub struct Gate {
+    open: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl Gate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn open(&self) {
+        *lock(&self.open) = true;
+        self.ready.notify_all();
+    }
+
+    pub fn wait(&self) {
+        let mut open = lock(&self.open);
+        while !*open {
+            open = match self.ready.wait(open) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Step {
     Chunk(Vec<u8>),
+    Wait(Arc<Gate>),
     Break,
 }
 
@@ -402,7 +430,7 @@ pub fn chunk(text: &str) -> Step {
     Step::Chunk(text.as_bytes().to_vec())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Script {
     Fail,
     Timeout,
@@ -429,18 +457,21 @@ impl ByteStream for ScriptBody {
     type Error = Reset;
 
     fn next_chunk(&mut self) -> impl Future<Output = Option<Result<Vec<u8>, Reset>>> + Send {
-        let next = match self.steps.pop_front() {
-            Some(Step::Chunk(bytes)) => {
-                self.read.fetch_add(1, Ordering::SeqCst);
-                Some(Ok(bytes))
-            }
-            Some(Step::Break) => {
-                self.exhausted.store(true, Ordering::SeqCst);
-                Some(Err(Reset))
-            }
-            None => {
-                self.exhausted.store(true, Ordering::SeqCst);
-                None
+        let next = loop {
+            match self.steps.pop_front() {
+                Some(Step::Wait(gate)) => gate.wait(),
+                Some(Step::Chunk(bytes)) => {
+                    self.read.fetch_add(1, Ordering::SeqCst);
+                    break Some(Ok(bytes));
+                }
+                Some(Step::Break) => {
+                    self.exhausted.store(true, Ordering::SeqCst);
+                    break Some(Err(Reset));
+                }
+                None => {
+                    self.exhausted.store(true, Ordering::SeqCst);
+                    break None;
+                }
             }
         };
         ready(next)

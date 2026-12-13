@@ -23,7 +23,7 @@ use runtime::events::{ActualCost, SettlementCapped, UsageUnreadable};
 use runtime::model::Reply;
 use runtime::ports::Gateway;
 use support::{
-    block_on, chunk, config, gpt_price, lock, stack, stack_with, Event, Hold, HoldState,
+    block_on, chunk, config, gpt_price, lock, stack, stack_with, Event, Gate, Hold, HoldState,
     PriceError, Rate, Script, Stack, Step, Unsupported, ACCOUNT, BALANCE, KEY, KEY_ID, MAX_OUTPUT,
     NOW,
 };
@@ -1981,19 +1981,41 @@ fn every_request_has_exactly_one_outcome() {
 
 #[test]
 fn client_disconnect_without_usage_settles_generated_usage_and_drains_upstream() {
-    for (is_streaming, steps) in [
+    let cases = [
         (
             true,
-            vec![chunk("c0"), chunk("generated:4,9"), chunk("done")],
+            true,
+            vec![chunk("c0")],
+            vec![chunk("generated:4,9"), chunk("done")],
         ),
-        (true, vec![chunk("c0"), chunk("generated:4,9"), Step::Break]),
-        (true, vec![chunk("c0"), chunk("generated:4,9")]),
-        (false, vec![chunk("generated:4,9"), chunk("done")]),
-    ] {
+        (
+            true,
+            true,
+            vec![chunk("c0")],
+            vec![chunk("generated:4,9"), Step::Break],
+        ),
+        (true, true, vec![chunk("c0")], vec![chunk("generated:4,9")]),
+        (true, true, vec![chunk("generated:4,9")], Vec::new()),
+        (
+            false,
+            false,
+            Vec::new(),
+            vec![chunk("generated:4,9"), chunk("done")],
+        ),
+    ];
+    for (is_streaming, read_first, before, after) in cases {
         let gateway = stack();
         if is_streaming {
             streaming(&gateway);
         }
+        let gate = Gate::new();
+        let mut steps = before;
+        let expected_first = steps.first().and_then(|step| match step {
+            Step::Chunk(bytes) => Some(bytes.clone()),
+            Step::Wait(_) | Step::Break => None,
+        });
+        steps.push(Step::Wait(Arc::clone(&gate)));
+        steps.extend(after);
         let expected_reads = steps
             .iter()
             .filter(|step| matches!(step, Step::Chunk(_)))
@@ -2002,10 +2024,11 @@ fn client_disconnect_without_usage_settles_generated_usage_and_drains_upstream()
         let Ok(mut reply) = call(&gateway, None, "gpt") else {
             panic!("request failed");
         };
-        if is_streaming {
-            assert_eq!(block_on(reply.body.next_chunk()), Some(Ok(b"c0".to_vec())));
+        if read_first {
+            assert_eq!(block_on(reply.body.next_chunk()), expected_first.map(Ok));
         }
         drop(reply);
+        gate.open();
         gateway.services().threads.join();
         assert_eq!(
             gateway.services().upstream.read.load(Ordering::SeqCst),
@@ -2021,10 +2044,12 @@ fn client_disconnect_without_usage_settles_generated_usage_and_drains_upstream()
 fn client_disconnect_with_meter_error_after_output_settles_without_meter_failed() {
     let gateway = stack();
     streaming(&gateway);
+    let gate = Gate::new();
     gateway.services().upstream.push(Script::Reply(
         200,
         vec![
             chunk("c0"),
+            Step::Wait(Arc::clone(&gate)),
             chunk("generated:4,9"),
             chunk("garbled"),
             Step::Break,
@@ -2035,6 +2060,7 @@ fn client_disconnect_with_meter_error_after_output_settles_without_meter_failed(
     };
     assert_eq!(block_on(reply.body.next_chunk()), Some(Ok(b"c0".to_vec())));
     drop(reply);
+    gate.open();
     gateway.services().threads.join();
     settled(&gateway, gpt_price(4, 0, 9));
     assert_eq!(gateway.services().report.events(), []);
@@ -2047,14 +2073,21 @@ fn client_disconnect_with_valid_usage_settles_actual_not_generated() {
         if is_streaming {
             streaming(&gateway);
         }
+        let gate = Gate::new();
         gateway.services().upstream.push(Script::Reply(
             200,
-            vec![chunk("generated:4,9"), chunk("usage:5,1,20"), chunk("done")],
+            vec![
+                Step::Wait(Arc::clone(&gate)),
+                chunk("generated:4,9"),
+                chunk("usage:5,1,20"),
+                chunk("done"),
+            ],
         ));
         let Ok(reply) = call(&gateway, None, "gpt") else {
             panic!("request failed");
         };
         drop(reply);
+        gate.open();
         gateway.services().threads.join();
         settled(&gateway, gpt_price(5, 1, 20));
         assert_eq!(gateway.services().report.events(), []);
@@ -2065,30 +2098,34 @@ fn client_disconnect_with_valid_usage_settles_actual_not_generated() {
 fn client_disconnect_without_valid_output_falls_back_to_unreadable_or_release() {
     let gateway = stack();
     streaming(&gateway);
-    gateway
-        .services()
-        .upstream
-        .push(Script::Reply(200, vec![chunk("c0"), Step::Break]));
+    let gate = Gate::new();
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("c0"), Step::Wait(Arc::clone(&gate)), Step::Break],
+    ));
     let Ok(mut reply) = call(&gateway, None, "gpt") else {
         panic!("request failed");
     };
     assert_eq!(block_on(reply.body.next_chunk()), Some(Ok(b"c0".to_vec())));
     drop(reply);
+    gate.open();
     gateway.services().threads.join();
     released_without_charge(&gateway);
     assert_eq!(gateway.services().report.events(), []);
 
     let gateway = stack();
     streaming(&gateway);
-    gateway
-        .services()
-        .upstream
-        .push(Script::Reply(200, vec![chunk("c0"), chunk("done")]));
+    let gate = Gate::new();
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("c0"), Step::Wait(Arc::clone(&gate)), chunk("done")],
+    ));
     let Ok(mut reply) = call(&gateway, None, "gpt") else {
         panic!("request failed");
     };
     assert_eq!(block_on(reply.body.next_chunk()), Some(Ok(b"c0".to_vec())));
     drop(reply);
+    gate.open();
     gateway.services().threads.join();
     unreadable(&gateway);
 }
