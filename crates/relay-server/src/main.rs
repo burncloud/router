@@ -91,8 +91,11 @@ impl LogSink {
             cap,
             ..LogQueue::default()
         };
-        let hub = LogHub(Mutex::new(q), Condvar::new(), AtomicUsize::new(1));
-        Self(Arc::new(hub))
+        Self(Arc::new(LogHub(
+            Mutex::new(q),
+            Condvar::new(),
+            AtomicUsize::new(1),
+        )))
     }
     fn spawn<W: Write + Send + 'static>(writer: W, cap: usize) -> io::Result<Self> {
         let sink = Self::new(cap);
@@ -117,12 +120,7 @@ impl Drop for WorkerGuard {
     fn drop(&mut self) {
         let mut q = self.0.lock();
         q.dead = true;
-        let failed = q.failed;
-        while let Some((_, ack)) = q.critical.pop_front() {
-            if let Some(kind) = failed {
-                let _ = ack.send(Err(kind));
-            }
-        }
+        q.critical.clear();
         self.0 .1.notify_all();
     }
 }
@@ -167,12 +165,10 @@ impl Write for LogWriter {
     }
     fn flush(&mut self) -> io::Result<()> {
         let bytes = std::mem::take(&mut self.1);
-        if !bytes.is_empty() {
-            let mut q = self.0 .0.lock();
-            if !q.closed && !q.dead && q.failed.is_none() && q.normal.len() < q.cap {
-                q.normal.push_back(bytes);
-                self.0 .0 .1.notify_one();
-            }
+        let mut q = self.0 .0.lock();
+        if !q.dead && q.normal.len() < q.cap {
+            q.normal.push_back(bytes);
+            self.0 .0 .1.notify_one();
         }
         Ok(())
     }
@@ -216,16 +212,13 @@ impl Write for CriticalWriter {
     }
     fn flush(&mut self) -> io::Result<()> {
         let bytes = std::mem::take(&mut self.1);
-        if bytes.is_empty() {
-            return Ok(());
-        }
         let rem = self.remaining().map_err(|e| self.fail(e))?;
         let (ack, rx) = mpsc::sync_channel(1);
         let enq = {
             let mut q = self.0 .0.lock();
             if let Some(kind) = q.failed {
                 Err(ReportError::Write(kind))
-            } else if q.dead || q.closed {
+            } else if q.dead {
                 Err(ReportError::Disconnected)
             } else {
                 q.critical.push_back((bytes, ack));
@@ -237,7 +230,10 @@ impl Write for CriticalWriter {
         match rx.recv_timeout(rem) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(kind)) => Err(self.fail(ReportError::Write(kind))),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.fail(ReportError::Disconnected)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let f = self.0 .0.lock().failed;
+                Err(self.fail(f.map_or(ReportError::Disconnected, ReportError::Write)))
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => Err(self.fail(ReportError::TimedOut)),
         }
     }
@@ -439,7 +435,22 @@ async fn finish_pending(
     if result.is_ok() {
         (result, drained) = flush_pending(lock, tasks, drained, wallet, &reports.0, limits.2).await;
     }
-    let (pending, critical, limit) = (wallet.pending(), reports.1.clone(), limits.3);
+    finalize_unfinished(
+        wallet.pending(),
+        reports.1.clone(),
+        drained,
+        limits.3,
+        result,
+    )
+    .await
+}
+async fn finalize_unfinished(
+    pending: billing::PendingSettlements,
+    critical: CriticalReport,
+    drained: bool,
+    limit: Duration,
+    result: Result<(), MainError>,
+) -> Result<(), MainError> {
     let report_res = tokio::task::spawn_blocking(move || {
         critical.begin(limit);
         if drained {
@@ -566,8 +577,9 @@ enum MainError {
 #[cfg(test)]
 mod tests {
     use super::{
-        finish_pending, flush_pending, CriticalReport, LogSink, LogWriter, MainError, ReportError,
-        ShutdownLimits, DRAIN_LIMIT, LOG_QUEUE_CAPACITY, LOSS_DRAIN_LIMIT, REPORT_LIMIT,
+        finalize_unfinished, finish_pending, flush_pending, CriticalReport, LogSink, LogWriter,
+        MainError, ReportError, ShutdownLimits, DRAIN_LIMIT, LOG_QUEUE_CAPACITY, LOSS_DRAIN_LIMIT,
+        REPORT_LIMIT,
     };
     use billing::model::{PricingBasis, SellingPriceVersionId, TokenPrices};
     use billing::ports::Wallet;
@@ -620,11 +632,11 @@ mod tests {
             fail.map_or(Ok(()), |k| Err(io::Error::from(k)))
         }
     }
-    impl LogSink {
+    impl super::LogHub {
         fn wait(&self, pred: impl Fn(&super::LogQueue) -> bool) {
-            let mut q = self.0.lock();
+            let mut q = self.lock();
             while !pred(&q) {
-                q = self.0 .1.wait(q).unwrap();
+                q = self.1.wait(q).unwrap();
             }
         }
     }
@@ -673,7 +685,7 @@ mod tests {
         InstanceLock,
         PersistingWallet,
         (AccountId, KeyId, PricingBasis),
-        (TestSink, LogSink, (JsonReport, CriticalReport)),
+        (TestSink, (JsonReport, CriticalReport)),
     );
     impl TestDb {
         async fn open(tag: &str, ttl: Duration) -> Option<Self> {
@@ -698,7 +710,7 @@ mod tests {
             let out = TestSink::default();
             let sink = LogSink::spawn(out.clone(), LOG_QUEUE_CAPACITY).unwrap();
             let (reps, ids) = (sink.reports(REPORT_LIMIT), (a, k, test_basis(usd)));
-            Some(Self(sc, (adm, pool), lock, w, ids, (out, sink, reps)))
+            Some(Self(sc, (adm, pool), lock, w, ids, (out, reps)))
         }
         fn logs(&self) -> String {
             self.5 .0.take()
@@ -713,10 +725,11 @@ mod tests {
         }
         async fn fail_settle(&self, req: &RequestId, held: u64, settled: u64) {
             let h = self.hold(req, held).await;
-            let fn_sql = "CREATE OR REPLACE FUNCTION fail_pending() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RAISE EXCEPTION 'injected'; END; $fn$";
-            let drop_tr = "DROP TRIGGER IF EXISTS fail_pending ON hold_settlement_contexts";
-            let mk_tr = "CREATE TRIGGER fail_pending BEFORE INSERT OR UPDATE ON hold_settlement_contexts FOR EACH ROW EXECUTE FUNCTION fail_pending()";
-            for sql in [fn_sql, drop_tr, mk_tr] {
+            for sql in [
+                "CREATE OR REPLACE FUNCTION fail_pending() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RAISE EXCEPTION 'injected'; END; $fn$",
+                "DROP TRIGGER IF EXISTS fail_pending ON hold_settlement_contexts",
+                "CREATE TRIGGER fail_pending BEFORE INSERT OR UPDATE ON hold_settlement_contexts FOR EACH ROW EXECUTE FUNCTION fail_pending()",
+            ] {
                 exec_sql(&self.1 .1, sql).await;
             }
             let s = self.3.settle(&self.4 .0, req, &h, usd(settled), &self.4 .2);
@@ -728,28 +741,8 @@ mod tests {
             res: Result<(), MainError>,
             lim: ShutdownLimits,
         ) -> Result<(), MainError> {
-            self.finish_on(ts, &self.5 .2, res, lim).await
-        }
-        async fn finish_on(
-            &self,
-            ts: &ActiveTasks,
-            reporters: &(JsonReport, CriticalReport),
-            res: Result<(), MainError>,
-            lim: ShutdownLimits,
-        ) -> Result<(), MainError> {
             let rt = tokio::spawn(std::future::pending());
-            finish_pending(&self.2, ts, rt, &self.3, reporters, res, lim).await
-        }
-        fn pause_normal(&self, msg: &[u8]) -> LogWriter {
-            let mut normal = self.5 .1.normal_writer();
-            self.5 .0 .0 .0.lock().unwrap().pause_next = true;
-            normal.write_all(msg).unwrap();
-            normal.flush().unwrap();
-            let mut g = self.5 .0 .0 .0.lock().unwrap();
-            while !g.paused {
-                g = self.5 .0 .0 .1.wait(g).unwrap();
-            }
-            normal
+            finish_pending(&self.2, ts, rt, &self.3, &self.5 .1, res, lim).await
         }
         async fn late(
             &self,
@@ -793,7 +786,7 @@ mod tests {
         let empty = ActiveTasks::default();
         let rm_tr = "DROP TRIGGER fail_pending ON hold_settlement_contexts";
         db.fail_settle(&r1, 40, 20).await;
-        let (t0, d_short) = (Instant::now(), Duration::from_millis(60));
+        let (t0, d_short) = (Instant::now(), Duration::from_millis(20));
         let full = (DRAIN_LIMIT, LOSS_DRAIN_LIMIT, DRAIN_LIMIT, REPORT_LIMIT);
         let short = (DRAIN_LIMIT, LOSS_DRAIN_LIMIT, d_short, REPORT_LIMIT);
         let r = db.finish(&empty, Ok(()), short).await;
@@ -809,11 +802,11 @@ mod tests {
         assert_eq!(db.bal().await, 80);
         let (ts, tx) = db.late(&r3, 20, 10).await;
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
             let _ = tx.send(());
         });
         let lim = (
-            Duration::from_millis(15),
+            Duration::from_millis(10),
             LOSS_DRAIN_LIMIT,
             DRAIN_LIMIT,
             REPORT_LIMIT,
@@ -826,7 +819,7 @@ mod tests {
         exec_sql(&db.1 .1, "DELETE FROM relay_instance_lease").await;
         let w = tokio::time::timeout(Duration::from_secs(5), db.2.wait_lost());
         assert!(w.await.is_ok());
-        let fl = flush_pending(&db.2, &empty, true, &db.3, &db.5 .2 .0, DRAIN_LIMIT);
+        let fl = flush_pending(&db.2, &empty, true, &db.3, &db.5 .1 .0, DRAIN_LIMIT);
         assert!(matches!(fl.await.0, Err(MainError::LeaseLost)));
         let r = db.finish(&empty, Ok(()), full).await;
         assert!(matches!(r, Err(MainError::LeaseLost)) && db.3.pending().len() == 1);
@@ -844,146 +837,162 @@ mod tests {
         let (r1, r2) = (RequestId("to-r1".into()), RequestId("to-r2".into()));
         let (ts1, tx1) = db.late(&r1, 20, 10).await;
         let rel = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(90)).await;
+            tokio::time::sleep(Duration::from_millis(45)).await;
             let _ = tx1.send(());
         });
         let ms = Duration::from_millis;
-        let res1 = db
-            .finish(&ts1, Ok(()), (ms(15), ms(30), DRAIN_LIMIT, REPORT_LIMIT))
-            .await;
+        let l1 = (ms(10), ms(20), DRAIN_LIMIT, REPORT_LIMIT);
+        let res1 = db.finish(&ts1, Ok(()), l1).await;
         rel.await.unwrap();
         ts1.drain().await;
         assert!(res1.is_ok() && db.3.pending().is_empty() && db.logs().is_empty());
         assert_eq!(db.bal().await, 90);
         let (ts2, tx2) = db.late(&r2, 20, 12).await;
-        let res2 = db
-            .finish(&ts2, Ok(()), (ms(15), ms(30), ms(40), REPORT_LIMIT))
-            .await;
+        let l2 = (ms(10), ms(20), ms(25), REPORT_LIMIT);
+        let res2 = db.finish(&ts2, Ok(()), l2).await;
         assert!(res2.is_ok() && db.logs().contains("aborted_tasks_undrained"));
         tx2.send(()).unwrap();
         ts2.drain().await;
         assert!(db.logs().contains("pending_unfinished:12"));
         db.close().await;
     }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unfinished_report_survives_full_normal_log_queue() {
-        let Some(db) = TestDb::open("fullq", Duration::from_secs(10)).await else {
-            return;
-        };
-        let (r1, r2) = (RequestId("fq-r1".into()), RequestId("fq-r2".into()));
-        db.fail_settle(&r1, 30, 25).await;
-        let (ts, tx) = db.late(&r2, 20, 14).await;
-        let mut normal = db.pause_normal(b"block\n");
-        for idx in 0..LOG_QUEUE_CAPACITY {
-            writeln!(normal, "fill-{idx}").unwrap();
-            normal.flush().unwrap();
-        }
-        normal.write_all(b"overflow\n").unwrap();
-        normal.flush().unwrap();
-        let (out, sink_ref) = (db.5 .0.clone(), db.5 .1.clone());
-        let resume = std::thread::spawn(move || {
-            sink_ref.wait(|q| !q.critical.is_empty());
-            out.resume();
-        });
-        let ms = Duration::from_millis;
-        let lim = (ms(10), ms(15), ms(25), REPORT_LIMIT);
-        let res = db.finish(&ts, Ok(()), lim).await;
-        resume.join().unwrap();
-        let logs = db.logs();
-        assert!(res.is_ok() && !logs.contains("overflow"), "{logs}");
-        assert!(
-            logs.contains("\"reason\":\"pending_unfinished:25\"")
-                && logs.contains("\"reason\":\"aborted_tasks_undrained\""),
-            "{logs}"
-        );
-        let _ = tx.send(());
-        ts.drain().await;
-        db.close().await;
+    fn record_pending(wallet: &PersistingWallet, req: &str, amount: u64) {
+        let (a, r) = (AccountId("acc".into()), RequestId(req.into()));
+        let h = billing::model::HoldId(format!("h-{req}"));
+        drop(wallet.settle(&a, &r, &h, usd(amount), &test_basis(usd)));
     }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    fn lazy_wallet(req: &str, amount: u64) -> PersistingWallet {
+        let opts = sqlx::postgres::PgPoolOptions::new();
+        let pool = opts
+            .connect_lazy("postgres://postgres@127.0.0.1:1/unused")
+            .unwrap();
+        let raw = billing_postgres::PostgresWallet::new(pool, relay_server::billing::SystemClock);
+        let wallet = PersistingWallet::new(Arc::new(raw), ActiveHolds::default());
+        record_pending(&wallet, req, amount);
+        wallet
+    }
+    fn emit(w: &mut LogWriter, bytes: &[u8]) {
+        w.write_all(bytes).unwrap();
+        w.flush().unwrap();
+    }
+    fn pause_normal(out: &TestSink, sink: &LogSink, msg: &[u8]) -> LogWriter {
+        let mut normal = sink.normal_writer();
+        out.0 .0.lock().unwrap().pause_next = true;
+        emit(&mut normal, msg);
+        let mut g = out.0 .0.lock().unwrap();
+        while !g.paused {
+            g = out.0 .1.wait(g).unwrap();
+        }
+        normal
+    }
+    #[tokio::test]
+    async fn unfinished_report_survives_full_normal_log_queue() {
+        let (out, wallet) = (TestSink::default(), lazy_wallet("fq-r1", 25));
+        let sink = LogSink::spawn(out.clone(), LOG_QUEUE_CAPACITY).unwrap();
+        let (_, critical) = sink.reports(REPORT_LIMIT);
+        let mut normal = pause_normal(&out, &sink, b"block\n");
+        for idx in 0..LOG_QUEUE_CAPACITY {
+            emit(&mut normal, format!("fill-{idx}\n").as_bytes());
+        }
+        emit(&mut normal, b"overflow\n");
+        let (out_r, hub) = (out.clone(), Arc::clone(&sink.0));
+        let resume = std::thread::spawn(move || {
+            hub.wait(|q| !q.critical.is_empty());
+            out_r.resume();
+        });
+        let p = wallet.pending();
+        let res = finalize_unfinished(p, critical, false, REPORT_LIMIT, Ok(())).await;
+        resume.join().unwrap();
+        let logs = out.take();
+        assert!(res.is_ok() && !logs.contains("overflow"), "{logs}");
+        let ok_both = logs.contains("\"reason\":\"pending_unfinished:25\"")
+            && logs.contains("\"reason\":\"aborted_tasks_undrained\"");
+        assert!(ok_both, "{logs}");
+        record_pending(&wallet, "fq-r2", 14);
+        assert!(out.take().contains("\"reason\":\"pending_unfinished:14\""));
+    }
+    #[tokio::test]
     async fn unfinished_report_exposes_output_failure() {
         use io::ErrorKind::{BrokenPipe, PermissionDenied, WriteZero};
         use MainError::{LeaseLost, ShutdownReport, UnfinishedReport};
-        use ReportError::Write as WriteErr;
-        let Some(db) = TestDb::open("fail", Duration::from_secs(10)).await else {
-            return;
-        };
-        let (r1, r2) = (RequestId("fl-r1".into()), RequestId("fl-r2".into()));
-        db.fail_settle(&r1, 40, 30).await;
-        let (empty, ms) = (ActiveTasks::default(), Duration::from_millis);
-        let lim = (ms(10), ms(15), ms(25), REPORT_LIMIT);
-        db.5 .0 .0 .0.lock().unwrap().fail = Some(BrokenPipe);
-        let res = db.finish(&empty, Ok(()), lim).await;
-        assert!(matches!(res, Err(UnfinishedReport(WriteErr(BrokenPipe)))));
+        use ReportError::{Disconnected, Write as WriteErr};
+        let wallet = lazy_wallet("fl-r1", 30);
         let fail_sink = |kind| {
             let out = TestSink::default();
             out.0 .0.lock().unwrap().fail = Some(kind);
             LogSink::spawn(out, LOG_QUEUE_CAPACITY).unwrap()
         };
-        let sink2 = fail_sink(PermissionDenied);
-        let mut n2 = sink2.normal_writer();
-        n2.write_all(b"norm\n").unwrap();
-        n2.flush().unwrap();
-        sink2.wait(|q| q.dead);
-        let r2_res = db
-            .finish_on(&empty, &sink2.reports(REPORT_LIMIT), Err(LeaseLost), lim)
-            .await;
+        let run = |s: &LogSink, d, r| {
+            let c = s.reports(REPORT_LIMIT).1;
+            finalize_unfinished(wallet.pending(), c, d, REPORT_LIMIT, r)
+        };
+        let (s1, s2) = (fail_sink(BrokenPipe), fail_sink(PermissionDenied));
+        let r1 = run(&s1, true, Ok(())).await;
+        assert!(matches!(r1, Err(UnfinishedReport(WriteErr(BrokenPipe)))));
+        let mut n2 = s2.normal_writer();
+        emit(&mut n2, b"norm\n");
+        s2.0.wait(|q| q.dead);
+        emit(&mut n2, b"after\n");
+        assert!(s2.0.lock().normal.is_empty());
+        let r2 = run(&s2, true, Err(LeaseLost)).await;
+        assert!(
+            matches!(r2, Err(ShutdownReport { shutdown, report: WriteErr(PermissionDenied) }) if matches!(*shutdown, LeaseLost))
+        );
+        let (s3, dead) = (fail_sink(WriteZero), LogSink::new(1));
+        dead.0.lock().dead = true;
         assert!(matches!(
-            r2_res,
-            Err(ShutdownReport { shutdown, report: WriteErr(PermissionDenied) })
-                if matches!(*shutdown, LeaseLost)
+            run(&s3, false, Ok(())).await,
+            Err(UnfinishedReport(WriteErr(WriteZero)))
         ));
-        let (ts, tx) = db.late(&r2, 20, 9).await;
-        let sink3 = fail_sink(WriteZero);
-        let r3_res = db
-            .finish_on(&ts, &sink3.reports(REPORT_LIMIT), Ok(()), lim)
-            .await;
-        assert!(matches!(r3_res, Err(UnfinishedReport(WriteErr(WriteZero)))));
-        let _ = tx.send(());
-        ts.drain().await;
-        db.close().await;
+        assert!(matches!(
+            run(&dead, true, Ok(())).await,
+            Err(UnfinishedReport(Disconnected))
+        ));
+        let drop_sink = LogSink::spawn(TestSink::default(), 1).unwrap();
+        let hub = Arc::clone(&drop_sink.0);
+        drop(drop_sink);
+        hub.wait(|q| q.dead);
+        assert!(hub.lock().closed);
     }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn unfinished_report_waits_for_drain_and_bounds_stalled_shutdown() {
         use MainError::UnfinishedReport;
-        let Some(db) = TestDb::open("drain", Duration::from_secs(10)).await else {
-            return;
-        };
-        db.fail_settle(&RequestId("dr-r1".into()), 30, 18).await;
-        let (empty, ms) = (ActiveTasks::default(), Duration::from_millis);
-        let _normal = db.pause_normal(b"busy\n");
-        let (out, sink_ref) = (db.5 .0.clone(), db.5 .1.clone());
+        let (out, wallet) = (TestSink::default(), lazy_wallet("dr-r1", 18));
+        let sink = LogSink::spawn(out.clone(), LOG_QUEUE_CAPACITY).unwrap();
+        let (_, critical) = sink.reports(REPORT_LIMIT);
+        let ms = Duration::from_millis;
+        let _normal = pause_normal(&out, &sink, b"busy\n");
+        let (out_r, hub) = (out.clone(), Arc::clone(&sink.0));
         let (waited_tx, waited_rx) = tokio::sync::oneshot::channel();
         let (go_tx, go_rx) = mpsc::channel();
         let gate = std::thread::spawn(move || {
-            sink_ref.wait(|q| !q.critical.is_empty());
+            hub.wait(|q| !q.critical.is_empty());
             let _ = waited_tx.send(());
             let _ = go_rx.recv();
-            out.resume();
+            out_r.resume();
         });
-        let l500 = (ms(10), ms(10), ms(25), ms(500));
-        let l40 = (ms(10), ms(10), ms(25), ms(40));
         let res = {
-            let mut fut = std::pin::pin!(db.finish(&empty, Ok(()), l500));
+            let f = finalize_unfinished(wallet.pending(), critical.clone(), true, ms(500), Ok(()));
+            let mut fut = std::pin::pin!(f);
             let ready = tokio::select! {
                 biased;
                 res = &mut fut => Some(res),
                 waited = waited_rx => { waited.unwrap(); None }
             };
-            assert!(ready.is_none() && db.logs().is_empty());
+            assert!(ready.is_none() && out.take().is_empty());
             go_tx.send(()).unwrap();
             fut.await
         };
         gate.join().unwrap();
-        assert!(res.is_ok() && db.logs().contains("\"reason\":\"pending_unfinished:18\""));
-        let _normal2 = db.pause_normal(b"stall\n");
+        assert!(res.is_ok() && out.take().contains("\"reason\":\"pending_unfinished:18\""));
+        let _normal2 = pause_normal(&out, &sink, b"stall\n");
         let t0 = Instant::now();
-        let stalled = db.finish(&empty, Ok(()), l40).await;
-        assert!(
-            t0.elapsed() < ms(500)
-                && matches!(stalled, Err(UnfinishedReport(ReportError::TimedOut)))
-        );
-        db.5 .0.resume();
-        db.close().await;
+        let stalled = finalize_unfinished(wallet.pending(), critical, true, ms(15), Ok(())).await;
+        assert!(t0.elapsed() < ms(300));
+        assert!(matches!(
+            stalled,
+            Err(UnfinishedReport(ReportError::TimedOut))
+        ));
+        out.resume();
     }
 }
