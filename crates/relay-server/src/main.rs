@@ -239,7 +239,8 @@ where
         scan.abort();
         let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut scan).await;
     }
-    let (report, lim) = (Arc::new(JsonReport::new(log)), (DRAIN_LIMIT, DRAIN_LIMIT));
+    let lim = (DRAIN_LIMIT, LOSS_DRAIN_LIMIT, DRAIN_LIMIT);
+    let report = Arc::new(JsonReport::new(log));
     finish_pending(lock, &tasks, retry, &wallet, &report, result, lim).await
 }
 
@@ -250,7 +251,7 @@ async fn finish_pending(
     wallet: &billing::PersistingWallet,
     report: &Arc<JsonReport>,
     mut result: Result<(), MainError>,
-    limits: (Duration, Duration),
+    limits: (Duration, Duration, Duration),
 ) -> Result<(), MainError> {
     if result.is_ok() {
         tokio::select! {
@@ -260,13 +261,11 @@ async fn finish_pending(
         }
     }
     tasks.abort_all();
-    let mut drained = tokio::time::timeout(LOSS_DRAIN_LIMIT, tasks.drain())
-        .await
-        .is_ok();
+    let mut drained = tokio::time::timeout(limits.1, tasks.drain()).await.is_ok();
     retry.abort();
     let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, retry).await;
     if result.is_ok() {
-        (result, drained) = flush_pending(lock, tasks, drained, wallet, report, limits.1).await;
+        (result, drained) = flush_pending(lock, tasks, drained, wallet, report, limits.2).await;
     }
     if drained {
         wallet.pending().report_unfinished(report.as_ref());
@@ -374,7 +373,9 @@ enum MainError {
 
 #[cfg(test)]
 mod tests {
-    use super::{finish_pending, flush_pending, LogWriter, MainError, DRAIN_LIMIT};
+    use super::{
+        finish_pending, flush_pending, LogWriter, MainError, DRAIN_LIMIT, LOSS_DRAIN_LIMIT,
+    };
     use billing::model::{PricingBasis, SellingPriceVersionId, TokenPrices};
     use billing::ports::Wallet;
     use kernel::model::{
@@ -484,7 +485,7 @@ mod tests {
             &self,
             ts: &ActiveTasks,
             res: Result<(), MainError>,
-            lim: (Duration, Duration),
+            lim: (Duration, Duration, Duration),
         ) -> Result<(), MainError> {
             let rt = tokio::spawn(std::future::pending());
             finish_pending(&self.2, ts, rt, &self.3, &self.5 .1, res, lim).await
@@ -524,7 +525,7 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn finish_pending_handles_timeout_flush_and_lease_loss() {
-        let Some(db) = TestDb::open("m", Duration::from_secs(3)).await else {
+        let Some(db) = TestDb::open("m", Duration::from_millis(900)).await else {
             return;
         };
         let [r1, r2, r3] = ["m-r1", "m-r2", "m-r3"].map(|s| RequestId(s.into()));
@@ -535,24 +536,27 @@ mod tests {
         exec_sql(&db.1 .1, mk_tr).await;
         let s1 = db.3.settle(&db.4 .0, &r1, &h1, usd(20), &db.4 .2);
         assert!(s1.await.is_err());
-        let (t0, d_short) = (Instant::now(), Duration::from_millis(150));
-        let r = db.finish(&empty, Ok(()), (DRAIN_LIMIT, d_short)).await;
+        let (t0, d_short) = (Instant::now(), Duration::from_millis(60));
+        let full = (DRAIN_LIMIT, LOSS_DRAIN_LIMIT, DRAIN_LIMIT);
+        let r = db
+            .finish(&empty, Ok(()), (DRAIN_LIMIT, LOSS_DRAIN_LIMIT, d_short))
+            .await;
         assert!(r.is_ok() && t0.elapsed() < Duration::from_secs(2) && db.3.pending().len() == 1);
         assert!(db.logs().contains("pending_unfinished:20"));
         exec_sql(&db.1 .1, rm_tr).await;
         let lost = Err(MainError::LeaseLost);
-        let r = db.finish(&empty, lost, (DRAIN_LIMIT, DRAIN_LIMIT)).await;
+        let r = db.finish(&empty, lost, full).await;
         assert!(matches!(r, Err(MainError::LeaseLost)) && db.3.pending().len() == 1);
         assert!(db.logs().contains("pending_unfinished:20"));
-        let r = db.finish(&empty, Ok(()), (DRAIN_LIMIT, DRAIN_LIMIT)).await;
+        let r = db.finish(&empty, Ok(()), full).await;
         assert!(r.is_ok() && db.3.pending().is_empty() && db.logs().is_empty());
         assert_eq!(db.bal().await, 80);
         let (ts, tx) = db.late(&r3, 20, 10).await;
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
             let _ = tx.send(());
         });
-        let lim = (Duration::from_millis(20), DRAIN_LIMIT);
+        let lim = (Duration::from_millis(15), LOSS_DRAIN_LIMIT, DRAIN_LIMIT);
         let r = db.finish(&ts, Ok(()), lim).await;
         assert!(r.is_ok() && db.3.pending().is_empty() && db.logs().is_empty());
         assert_eq!(db.bal().await, 70);
@@ -566,7 +570,7 @@ mod tests {
         assert!(w.await.is_ok());
         let fl = flush_pending(&db.2, &empty, true, &db.3, &db.5 .1, DRAIN_LIMIT);
         assert!(matches!(fl.await.0, Err(MainError::LeaseLost)));
-        let r = db.finish(&empty, Ok(()), (DRAIN_LIMIT, DRAIN_LIMIT)).await;
+        let r = db.finish(&empty, Ok(()), full).await;
         assert!(matches!(r, Err(MainError::LeaseLost)) && db.3.pending().len() == 1);
         assert!(db.logs().contains("pending_unfinished:15"));
         let q = "SELECT state FROM holds WHERE account = 'm-a' AND request = 'm-r2'";
@@ -582,18 +586,17 @@ mod tests {
         let (r1, r2) = (RequestId("to-r1".into()), RequestId("to-r2".into()));
         let (ts1, tx1) = db.late(&r1, 20, 10).await;
         let rel = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1200)).await;
+            tokio::time::sleep(Duration::from_millis(90)).await;
             let _ = tx1.send(());
         });
-        let lim1 = (Duration::from_millis(20), DRAIN_LIMIT);
-        let res1 = db.finish(&ts1, Ok(()), lim1).await;
+        let ms = Duration::from_millis;
+        let res1 = db.finish(&ts1, Ok(()), (ms(15), ms(30), DRAIN_LIMIT)).await;
         rel.await.unwrap();
         ts1.drain().await;
         assert!(res1.is_ok() && db.3.pending().is_empty() && db.logs().is_empty());
         assert_eq!(db.bal().await, 90);
         let (ts2, tx2) = db.late(&r2, 20, 12).await;
-        let lim2 = (Duration::from_millis(20), Duration::from_millis(50));
-        let res2 = db.finish(&ts2, Ok(()), lim2).await;
+        let res2 = db.finish(&ts2, Ok(()), (ms(15), ms(30), ms(40))).await;
         assert!(res2.is_ok() && db.logs().contains("aborted_tasks_undrained"));
         tx2.send(()).unwrap();
         ts2.drain().await;
