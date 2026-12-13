@@ -54,10 +54,19 @@ impl ActiveHolds {
         lock_m(&self.0).contains_key(&(account.clone(), request.clone()))
     }
 }
-pub(crate) struct ActiveGuard(ActiveHolds, AccountId, RequestId, Option<HoldId>);
+pub(crate) struct ActiveGuard(
+    ActiveHolds,
+    AccountId,
+    RequestId,
+    Option<HoldId>,
+    Option<crate::chat::HoldPermit>,
+);
 impl ActiveGuard {
     pub(crate) fn parts(&self) -> Option<(&AccountId, &RequestId, &HoldId)> {
         self.3.as_ref().map(|hold| (&self.1, &self.2, hold))
+    }
+    pub(crate) fn take_permit(&mut self) -> Option<crate::chat::HoldPermit> {
+        self.4.take()
     }
 }
 impl Drop for ActiveGuard {
@@ -80,6 +89,24 @@ macro_rules! fwd_w {
         $(fn $m(&$s, $($a: $t),*) -> impl Future<Output = WRes<$r, Self::Error>> + Send { $s.$f.$m($($a),*) })*
     };
 }
+impl<W: Wallet<Error: Send> + Send + Sync> ActiveWallet<W> {
+    async fn hold_with_permit(
+        &self,
+        a: &AccountId,
+        r: &RequestId,
+        k: &KeyId,
+        cap: Option<KeyCap>,
+        amt: Money,
+        permit: Option<crate::chat::HoldPermit>,
+    ) -> WRes<HoldId, W::Error> {
+        self.1.insert(a.clone(), r.clone());
+        let mut g = ActiveGuard(self.1.clone(), a.clone(), r.clone(), None, permit);
+        let id = self.0.hold(a, r, k, cap, amt).await?;
+        g.3 = Some(id.clone());
+        let _ = PENDING_HOLD.try_with(|s| *s.borrow_mut() = Some(g));
+        Ok(id)
+    }
+}
 impl<W: Wallet<Error: Send> + Send + Sync> Wallet for ActiveWallet<W> {
     type Error = W::Error;
     fwd_w!(self.0;
@@ -98,12 +125,7 @@ impl<W: Wallet<Error: Send> + Send + Sync> Wallet for ActiveWallet<W> {
         cap: Option<KeyCap>,
         amt: Money,
     ) -> WRes<HoldId, Self::Error> {
-        self.1.insert(a.clone(), r.clone());
-        let mut g = ActiveGuard(self.1.clone(), a.clone(), r.clone(), None);
-        let id = self.0.hold(a, r, k, cap, amt).await?;
-        g.3 = Some(id.clone());
-        let _ = PENDING_HOLD.try_with(|s| *s.borrow_mut() = Some(g));
-        Ok(id)
+        self.hold_with_permit(a, r, k, cap, amt, None).await
     }
 }
 /// 钱包用的系统时钟。早于 Unix 纪元时取 0，超出 `u64` 时取 `u64::MAX`。
@@ -609,7 +631,7 @@ impl PendingSettlements {
             let e = g.0.entry(key.clone()).or_insert_with(|| {
                 added = true;
                 active.insert(key.0.clone(), key.1.clone());
-                let guard = ActiveGuard(active.clone(), key.0.clone(), key.1.clone(), None);
+                let guard = ActiveGuard(active.clone(), key.0.clone(), key.1.clone(), None, None);
                 (amount, basis.clone(), guard)
             });
             ((e.0, e.1.clone()), added.then(|| g.1.clone()).flatten())
@@ -775,12 +797,17 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
         amount: Money,
     ) -> PRes<HoldId> {
         self.check()?;
-        let open = !self
-            .tasks
-            .as_ref()
-            .is_some_and(crate::chat::ActiveTasks::is_closed);
-        Self::check_open(open)?;
-        self.active.hold(a, r, k, cap, amount).await
+        let permit = match &self.tasks {
+            Some(tasks) => {
+                let permit = tasks.begin_hold();
+                Self::check_open(permit.is_some())?;
+                permit
+            }
+            None => None,
+        };
+        self.active
+            .hold_with_permit(a, r, k, cap, amount, permit)
+            .await
     }
     async fn release(&self, a: &AccountId, r: &RequestId, h: &HoldId) -> PRes<()> {
         self.check()?;
