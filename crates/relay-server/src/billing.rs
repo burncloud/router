@@ -636,14 +636,14 @@ impl PendingSettlements {
                 pending_fault(
                     report,
                     &key,
-                    format!("pending_unfinished:{}", amount.minor_units),
+                    &format!("pending_unfinished:{}", amount.minor_units),
                 );
             }
         }
     }
 }
 
-fn pending_fault<R: Report>(report: &R, key: &PendingKey, detail: String) {
+fn pending_fault<R: Report>(report: &R, key: &PendingKey, detail: &str) {
     report.fault(&Fault {
         stage: Stage::Settle,
         account: Some(key.0.clone()),
@@ -727,7 +727,7 @@ impl<C: Clock + Send + Sync> PersistingWallet<C> {
         match result {
             Ok(()) => self.pending.finish(key),
             Err(WalletError::Rejected(rejection @ (Ar | As | BillingRejection::HoldMismatch))) => {
-                pending_fault(report, key, format!("pending_permanent:{rejection:?}"));
+                pending_fault(report, key, &format!("pending_permanent:{rejection:?}"));
                 self.pending.finish(key);
             }
             Err(_) => {}

@@ -668,6 +668,7 @@ async fn pending_settlement_recovers_after_storage_failure() {
         Err(WalletError::Storage(_))
     ));
     assert_eq!(pending.len(), 1);
+    assert!(!pending.is_empty());
     assert!(active.contains(&account, &request));
     assert_eq!(ok(raw.held(&account, &request).await), usd(40));
     ok(
@@ -681,11 +682,9 @@ async fn pending_settlement_recovers_after_storage_failure() {
         .expect("confirmed settlement context");
     assert_eq!(context.resolved_amount, Some(usd(20)));
     assert_eq!(context.basis, basis);
-    ok(
-        sqlx::query("DROP TRIGGER fail_charge ON holds")
-            .execute(&pool)
-            .await,
-    );
+    ok(sqlx::query("DROP TRIGGER fail_charge ON holds")
+        .execute(&pool)
+        .await);
     wallet.retry(&NoLimitReport).await;
     assert!(pending.is_empty());
     assert!(!active.contains(&account, &request));

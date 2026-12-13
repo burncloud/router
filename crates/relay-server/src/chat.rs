@@ -1352,6 +1352,7 @@ mod tracked_task_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             done.store(true, Ordering::SeqCst);
         });
+        assert_eq!(tasks.0.lock().unwrap().tasks.len(), 1);
         tokio::time::timeout(Duration::from_secs(1), tasks.drain())
             .await
             .unwrap();
@@ -1360,7 +1361,10 @@ mod tracked_task_tests {
         tasks.spawn(async move {
             let _ = tx.send(());
         });
-        assert!(rx.await.is_err());
+        assert!(tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .unwrap()
+            .is_err());
     }
 
     #[tokio::test]
@@ -1373,7 +1377,10 @@ mod tracked_task_tests {
             std::future::pending::<()>().await;
             let _ = tx.send(());
         });
-        ready.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), ready)
+            .await
+            .unwrap()
+            .unwrap();
         tasks.abort_all();
         assert!(tokio::time::timeout(Duration::from_secs(1), rx)
             .await
