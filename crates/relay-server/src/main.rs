@@ -254,15 +254,12 @@ impl CriticalWriter {
         b.failed = b.failed.or(Some(err));
         io::Error::other(err)
     }
-    fn budget_window(&self) -> Result<(Option<Instant>, Duration), ReportError> {
+    fn budget_window(&self) -> (Option<Instant>, Duration) {
         let b = self.2.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(err) = b.failed {
-            return Err(err);
-        }
-        Ok((b.deadline, b.limit))
+        (b.deadline, b.limit)
     }
     fn remaining(&self) -> Result<Duration, ReportError> {
-        let (dl, limit) = self.budget_window()?;
+        let (dl, limit) = self.budget_window();
         remaining_from(dl, limit)
     }
 }
@@ -273,7 +270,7 @@ impl Write for CriticalWriter {
     }
     fn flush(&mut self) -> io::Result<()> {
         let bytes = std::mem::take(&mut self.1);
-        let (dl, limit) = self.budget_window().map_err(|e| self.fail(e))?;
+        let (dl, limit) = self.budget_window();
         let dl = dl.or_else(|| Instant::now().checked_add(limit));
         let _ = remaining_from(dl, limit).map_err(|e| self.fail(e))?;
         let (ack, rx) = mpsc::sync_channel(1);
@@ -978,5 +975,70 @@ mod tests {
         );
         fin.join().unwrap();
         assert_eq!(critical.check(), Err(ReportError::Write(BrokenPipe)));
+    }
+    #[tokio::test]
+    async fn timeout_does_not_block_subsequent_critical_reports() {
+        use io::ErrorKind::BrokenPipe;
+        use MainError::UnfinishedReport;
+        use ReportError::{TimedOut, Write as WriteErr};
+        let ms = Duration::from_millis;
+        let (out, wallet) = (TestSink::default(), lazy_wallet("rec-r1", 50));
+        let _resume = ResumeGuard(out.clone());
+        let sink = LogSink::spawn(out.clone(), LOG_QUEUE_CAPACITY).unwrap();
+        let (_, critical) = sink.reports(ms(50));
+        assert!(
+            finalize_unfinished(wallet.pending(), critical.clone(), false, ms(50), Ok(()))
+                .await
+                .is_ok()
+        );
+        let _ = out.take();
+        let _norm = pause_normal(&out, &sink, b"rec-stall\n");
+        record_pending(&wallet, "rec-timeout", 51);
+        assert_eq!(critical.check(), Err(TimedOut));
+        out.resume();
+        out.wait_contains(b"\"reason\":\"pending_unfinished:51\"");
+        let _ = out.take();
+        record_pending(&wallet, "rec-after", 52);
+        let logs = out.take();
+        assert!(
+            logs.contains("\"reason\":\"pending_unfinished:52\""),
+            "{logs}"
+        );
+        assert_eq!(critical.check(), Err(TimedOut));
+        assert_eq!(critical.finish(), Err(TimedOut));
+        let mut writer =
+            super::CriticalWriter(sink.clone(), Vec::new(), Arc::clone(&critical.0.budget));
+        writer.write_all(b"direct-ok\n").unwrap();
+        assert!(writer.flush().is_ok());
+        assert!(out.take().contains("direct-ok\n"));
+        out.0 .0.lock().unwrap().fail = Some(BrokenPipe);
+        writer.write_all(b"direct-fail\n").unwrap();
+        let err = writer.flush().unwrap_err();
+        assert_eq!(
+            err.get_ref().and_then(|e| e.downcast_ref::<ReportError>()),
+            Some(&WriteErr(BrokenPipe))
+        );
+        assert_eq!(sink.0.lock().failed, Some(BrokenPipe));
+        assert_eq!(critical.check(), Err(TimedOut));
+        let (out2, wallet2) = (TestSink::default(), lazy_wallet("rec-r2", 60));
+        let _resume2 = ResumeGuard(out2.clone());
+        let sink2 = LogSink::spawn(out2.clone(), LOG_QUEUE_CAPACITY).unwrap();
+        let (_, critical2) = sink2.reports(ms(50));
+        let _norm2 = pause_normal(&out2, &sink2, b"rec-stall-2\n");
+        let stalled =
+            finalize_unfinished(wallet2.pending(), critical2.clone(), false, ms(50), Ok(())).await;
+        assert!(matches!(stalled, Err(UnfinishedReport(TimedOut))));
+        assert_eq!(critical2.check(), Err(TimedOut));
+        out2.resume();
+        out2.wait_contains(b"\"reason\":\"pending_unfinished:60\"");
+        let _ = out2.take();
+        record_pending(&wallet2, "rec-post-fin", 61);
+        let logs2 = out2.take();
+        assert!(
+            logs2.contains("\"reason\":\"pending_unfinished:61\""),
+            "{logs2}"
+        );
+        assert_eq!(critical2.check(), Err(TimedOut));
+        assert_eq!(critical2.finish(), Err(TimedOut));
     }
 }
