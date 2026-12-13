@@ -736,7 +736,7 @@ impl<C: Clock + Send + Sync> PersistingWallet<C> {
     fn complete<R: Report>(&self, key: &PendingKey, result: &PRes<()>, report: &R) {
         match result {
             Ok(()) => self.pending.finish(key),
-            Err(WalletError::Rejected(rej @ (Ar | As | BillingRejection::HoldMismatch))) => {
+            Err(WalletError::Rejected(rej)) if is_permanent_rejection(*rej) => {
                 let d = format!("pending_permanent:{rej:?}");
                 report.fault(&pending_fault_event(key, &d));
                 self.pending.finish(key);
@@ -807,7 +807,22 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
         }
     }
 }
-
+const fn is_permanent_rejection(rejection: BillingRejection) -> bool {
+    match rejection {
+        Ar
+        | As
+        | BillingRejection::HoldMismatch
+        | BillingRejection::HoldNotFound
+        | BillingRejection::CurrencyMismatch
+        | BillingRejection::UnsupportedCurrency
+        | BillingRejection::Overflow
+        | BillingRejection::Unbalanced => true,
+        BillingRejection::OverdraftLimitExceeded
+        | BillingRejection::InsufficientBalance
+        | BillingRejection::LimitExceeded
+        | BillingRejection::DuplicateRequest => false,
+    }
+}
 type PRes<T> = WRes<T, PostgresError>;
 type Ph = PendingHold;
 type Riu = ReleaseIfUnreadable;
@@ -1120,6 +1135,12 @@ mod tests {
         );
         let sink = Sink::default();
         wallet.pending().report_unfinished(&sink);
+        let sealed = Arc::new(Sink::default());
+        wallet.pending().seal_unfinished(&sealed);
+        let (r2, h2) = (RequestId("r-late".into()), HoldId("h-late".into()));
+        let c3 = tokio::time::timeout(t, wallet.settle(&acc, &r2, &h2, usd(17), &basis)).await;
+        let c4 = tokio::time::timeout(t, wallet.settle(&acc, &r2, &h2, usd(88), &basis)).await;
+        assert!(c3.is_err() && c4.is_err() && wallet.pending().len() == 2);
         drop(guard);
         let fl = sink.1.lock().unwrap();
         assert_eq!(fl.len(), 1);
@@ -1128,5 +1149,33 @@ mod tests {
             (Stage::Settle, Some(&acc), Some(&req))
         );
         assert_eq!(fl[0].detail, "reason=pending_unfinished:42 hold=h-lock");
+        let sfl = sealed.1.lock().unwrap();
+        assert_eq!(sfl.len(), 2);
+        assert_eq!(sfl[0].detail, "reason=pending_unfinished:42 hold=h-lock");
+        assert_eq!(sfl[1].detail, "reason=pending_unfinished:17 hold=h-late");
+    }
+
+    #[test]
+    fn permanent_rejection_classification_matches_retryability() {
+        for rej in [
+            BillingRejection::AlreadySettled,
+            BillingRejection::AlreadyReleased,
+            BillingRejection::HoldMismatch,
+            BillingRejection::HoldNotFound,
+            BillingRejection::CurrencyMismatch,
+            BillingRejection::UnsupportedCurrency,
+            BillingRejection::Overflow,
+            BillingRejection::Unbalanced,
+        ] {
+            assert!(is_permanent_rejection(rej), "{rej:?} should be permanent");
+        }
+        for rej in [
+            BillingRejection::OverdraftLimitExceeded,
+            BillingRejection::InsufficientBalance,
+            BillingRejection::LimitExceeded,
+            BillingRejection::DuplicateRequest,
+        ] {
+            assert!(!is_permanent_rejection(rej), "{rej:?} should be retryable");
+        }
     }
 }
