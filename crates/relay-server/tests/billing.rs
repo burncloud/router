@@ -790,11 +790,12 @@ async fn settle_cancelled_waiting_for_lock_stays_pending_and_recovers_on_retry()
     let (raw, active, basis) = (fenced.wallet(), ActiveHolds::default(), test_basis());
     let wallet = PersistingWallet::fenced(&fenced, active.clone());
     let (acct, key) = (AccountId("lk-a".into()), KeyId("lk-k".into()));
-    let (r_blk, r_can) = (RequestId("ov".into()), RequestId("lk-can".into()));
+    let (r_blk, r_can) = (RequestId("ov".into()), RequestId("zz-can".into()));
     ok(raw.open_account(&acct, Currency::Usd).await);
     ok(raw.credit(&acct, &CreditId("lk-c".into()), usd(200)).await);
     let _ = ok(raw.hold(&acct, &r_blk, &key, None, usd(50)).await);
     let hold = ok(wallet.hold(&acct, &r_can, &key, None, usd(40)).await);
+    active.insert(acct.clone(), r_can.clone());
     let (en, rl) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let gt = TestLookup(basis.clone(), Some((Arc::clone(&en), Arc::clone(&rl))));
     let (f1, a1, t25) = (
@@ -806,6 +807,7 @@ async fn settle_cancelled_waiting_for_lock_stays_pending_and_recovers_on_retry()
     ok(timeout(d5, en.notified()).await);
     let settle = wallet.settle(&acct, &r_can, &hold, usd(25), &basis);
     assert!(timeout(Duration::from_millis(50), settle).await.is_err());
+    active.remove(&acct, &r_can);
     assert!(wallet.pending().len() == 1 && active.contains(&acct, &r_can));
     assert_eq!(hold_state(&pool, &acct, &r_can).await, "open");
     let out = Arc::new(Mutex::new(Vec::new()));
