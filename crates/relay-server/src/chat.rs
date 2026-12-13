@@ -1393,4 +1393,53 @@ mod tracked_task_tests {
         });
         assert!(rx.await.is_err());
     }
+
+    #[tokio::test]
+    async fn tracked_tasks_prunes_finished_and_retains_running_on_spawn() {
+        let tasks = ActiveTasks::default();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _ = done_tx.send(());
+        });
+        tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if tasks.0.lock().unwrap().tasks[0].is_finished() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
+        tasks.spawn(async move {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+            let _ = abort_tx.send(());
+        });
+        tokio::time::timeout(Duration::from_secs(1), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tasks.0.lock().unwrap().tasks.len(), 1);
+        let (third_tx, third_rx) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _ = third_tx.send(());
+        });
+        tokio::time::timeout(Duration::from_secs(1), third_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tasks.0.lock().unwrap().tasks.len(), 2);
+        tasks.abort_all();
+        assert!(tokio::time::timeout(Duration::from_secs(1), abort_rx)
+            .await
+            .unwrap()
+            .is_err());
+    }
 }
