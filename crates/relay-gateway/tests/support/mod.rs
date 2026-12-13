@@ -267,6 +267,7 @@ pub enum MeterFault {
 #[derive(Debug, Default)]
 pub struct ScriptMeter {
     usage: Option<TokenUsage>,
+    generated: Option<TokenUsage>,
     done: bool,
     failure: Option<MeterFault>,
     ended_calls: Arc<AtomicUsize>,
@@ -295,6 +296,17 @@ impl UsageMeter for ScriptMeter {
             self.done = true;
         } else if text == "garbled" {
             self.failure.get_or_insert(MeterFault::Garbled);
+        } else if let Some(generated) = text.strip_prefix("generated:") {
+            let mut parts = generated.split(',').map(str::parse::<u64>);
+            if let (Some(Ok(input)), Some(Ok(output)), None) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                self.generated = Some(TokenUsage {
+                    input_tokens: input,
+                    cached_input_tokens: 0,
+                    output_tokens: output,
+                });
+            }
         } else if let Some(usage) = text.strip_prefix("usage:") {
             match (self.usage, parse_usage(usage)) {
                 (None, Some(parsed)) => self.usage = Some(parsed),
@@ -315,7 +327,7 @@ impl UsageMeter for ScriptMeter {
     }
 
     fn generated_usage(&self) -> Option<TokenUsage> {
-        None
+        self.generated
     }
 
     fn finish(self) -> Result<TokenUsage, MeterFault> {

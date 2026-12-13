@@ -14,6 +14,7 @@ router = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order", "arbitrary_precision"] }
 thiserror = "=2.0.21"
+tiktoken-rs = "=0.12.1"
 
 [dev-dependencies]
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }

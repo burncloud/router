@@ -1978,3 +1978,137 @@ fn every_request_has_exactly_one_outcome() {
         gateway.services().wallet.check_books();
     }
 }
+
+#[test]
+fn client_disconnect_without_usage_settles_generated_usage_and_drains_upstream() {
+    for (is_streaming, steps) in [
+        (
+            true,
+            vec![chunk("c0"), chunk("generated:4,9"), chunk("done")],
+        ),
+        (true, vec![chunk("c0"), chunk("generated:4,9"), Step::Break]),
+        (true, vec![chunk("c0"), chunk("generated:4,9")]),
+        (false, vec![chunk("generated:4,9"), chunk("done")]),
+    ] {
+        let gateway = stack();
+        if is_streaming {
+            streaming(&gateway);
+        }
+        let expected_reads = steps
+            .iter()
+            .filter(|step| matches!(step, Step::Chunk(_)))
+            .count();
+        gateway.services().upstream.push(Script::Reply(200, steps));
+        let Ok(mut reply) = call(&gateway, None, "gpt") else {
+            panic!("request failed");
+        };
+        if is_streaming {
+            assert_eq!(block_on(reply.body.next_chunk()), Some(Ok(b"c0".to_vec())));
+        }
+        drop(reply);
+        gateway.services().threads.join();
+        assert_eq!(
+            gateway.services().upstream.read.load(Ordering::SeqCst),
+            expected_reads
+        );
+        assert!(gateway.services().upstream.exhausted.load(Ordering::SeqCst));
+        settled(&gateway, gpt_price(4, 0, 9));
+        assert_eq!(gateway.services().report.events(), []);
+    }
+}
+
+#[test]
+fn client_disconnect_with_meter_error_after_output_settles_without_meter_failed() {
+    let gateway = stack();
+    streaming(&gateway);
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![
+            chunk("c0"),
+            chunk("generated:4,9"),
+            chunk("garbled"),
+            Step::Break,
+        ],
+    ));
+    let Ok(mut reply) = call(&gateway, None, "gpt") else {
+        panic!("request failed");
+    };
+    assert_eq!(block_on(reply.body.next_chunk()), Some(Ok(b"c0".to_vec())));
+    drop(reply);
+    gateway.services().threads.join();
+    settled(&gateway, gpt_price(4, 0, 9));
+    assert_eq!(gateway.services().report.events(), []);
+}
+
+#[test]
+fn client_disconnect_with_valid_usage_settles_actual_not_generated() {
+    for is_streaming in [true, false] {
+        let gateway = stack();
+        if is_streaming {
+            streaming(&gateway);
+        }
+        gateway.services().upstream.push(Script::Reply(
+            200,
+            vec![chunk("generated:4,9"), chunk("usage:5,1,20"), chunk("done")],
+        ));
+        let Ok(reply) = call(&gateway, None, "gpt") else {
+            panic!("request failed");
+        };
+        drop(reply);
+        gateway.services().threads.join();
+        settled(&gateway, gpt_price(5, 1, 20));
+        assert_eq!(gateway.services().report.events(), []);
+    }
+}
+
+#[test]
+fn client_disconnect_without_valid_output_falls_back_to_unreadable_or_release() {
+    let gateway = stack();
+    streaming(&gateway);
+    gateway
+        .services()
+        .upstream
+        .push(Script::Reply(200, vec![chunk("c0"), Step::Break]));
+    let Ok(mut reply) = call(&gateway, None, "gpt") else {
+        panic!("request failed");
+    };
+    assert_eq!(block_on(reply.body.next_chunk()), Some(Ok(b"c0".to_vec())));
+    drop(reply);
+    gateway.services().threads.join();
+    released_without_charge(&gateway);
+    assert_eq!(gateway.services().report.events(), []);
+
+    let gateway = stack();
+    streaming(&gateway);
+    gateway
+        .services()
+        .upstream
+        .push(Script::Reply(200, vec![chunk("c0"), chunk("done")]));
+    let Ok(mut reply) = call(&gateway, None, "gpt") else {
+        panic!("request failed");
+    };
+    assert_eq!(block_on(reply.body.next_chunk()), Some(Ok(b"c0".to_vec())));
+    drop(reply);
+    gateway.services().threads.join();
+    unreadable(&gateway);
+}
+
+#[test]
+fn connected_client_without_usage_does_not_use_generated_usage() {
+    let gateway = stack();
+    streaming(&gateway);
+    run(
+        &gateway,
+        Script::Reply(200, vec![chunk("generated:4,9"), chunk("done")]),
+    );
+    unreadable(&gateway);
+
+    let gateway = stack();
+    streaming(&gateway);
+    run(
+        &gateway,
+        Script::Reply(200, vec![chunk("generated:4,9"), Step::Break]),
+    );
+    released_without_charge(&gateway);
+    assert_eq!(gateway.services().report.events(), []);
+}

@@ -2,6 +2,7 @@ use billing::model::TokenUsage;
 use router::ports::UsageMeter;
 use serde_json::Value;
 
+use crate::bpe::{BpeEncoding, OutputBuffer};
 use crate::error::MeterError;
 use crate::sse::EventSplitter;
 use crate::usage::{check_error, check_service_tier, token_usage};
@@ -12,6 +13,8 @@ pub struct OpenAiMeter {
     mode: Mode,
     failure: Option<MeterError>,
     limit: usize,
+    encoding: BpeEncoding,
+    input_segments: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,10 +28,11 @@ struct StreamState {
     splitter: EventSplitter,
     done: bool,
     usage: Option<TokenUsage>,
+    output: OutputBuffer,
 }
 
 impl OpenAiMeter {
-    pub(crate) fn new(streaming: bool) -> Self {
+    pub(crate) fn new(streaming: bool, model: &str, input_segments: Vec<String>) -> Self {
         let mode = if streaming {
             Mode::Stream(StreamState::default())
         } else {
@@ -38,17 +42,25 @@ impl OpenAiMeter {
             mode,
             failure: None,
             limit: crate::MAX_BUFFER_BYTES,
+            encoding: BpeEncoding::for_model(model),
+            input_segments,
         }
     }
 }
 
 impl StreamState {
-    fn feed(&mut self, bytes: &[u8], failure: &mut Option<MeterError>) {
+    fn feed(
+        &mut self,
+        bytes: &[u8],
+        limit: usize,
+        encoding: BpeEncoding,
+        failure: &mut Option<MeterError>,
+    ) {
         if matches!(*failure, Some(MeterError::BufferLimitExceeded)) {
             return;
         }
         for event in self.splitter.push(bytes) {
-            let outcome = self.event(&event, failure.is_some());
+            let outcome = self.event(&event, limit, encoding, failure.is_some());
             if let (Err(error), None) = (outcome, *failure) {
                 *failure = Some(error);
             }
@@ -58,7 +70,13 @@ impl StreamState {
         }
     }
 
-    fn event(&mut self, data: &[u8], failed: bool) -> Result<(), MeterError> {
+    fn event(
+        &mut self,
+        data: &[u8],
+        limit: usize,
+        encoding: BpeEncoding,
+        failed: bool,
+    ) -> Result<(), MeterError> {
         if self.done {
             return Err(MeterError::DataAfterDone);
         }
@@ -74,6 +92,14 @@ impl StreamState {
         };
         check_error(&chunk)?;
         check_service_tier(&chunk)?;
+        if let Some(Value::Array(choices)) = chunk.get("choices") {
+            for choice in choices {
+                if let Some(Value::Object(delta)) = choice.get("delta") {
+                    self.output.record_payload(delta);
+                }
+            }
+            self.output.maybe_flush(limit, encoding);
+        }
         match chunk.get("usage") {
             None | Some(Value::Null) => Ok(()),
             Some(_) if self.usage.is_some() => Err(MeterError::DuplicateUsage),
@@ -83,6 +109,24 @@ impl StreamState {
             }
         }
     }
+}
+
+fn whole_output(body: &[u8], encoding: BpeEncoding) -> Option<u64> {
+    let Value::Object(object) = serde_json::from_slice::<Value>(body).ok()? else {
+        return None;
+    };
+    check_error(&object).ok()?;
+    check_service_tier(&object).ok()?;
+    let Value::Array(choices) = object.get("choices")? else {
+        return None;
+    };
+    let mut output = OutputBuffer::default();
+    for choice in choices {
+        if let Some(Value::Object(message)) = choice.get("message") {
+            output.record_payload(message);
+        }
+    }
+    output.count_output(encoding)
 }
 
 fn whole_usage(body: &[u8]) -> Result<TokenUsage, MeterError> {
@@ -117,7 +161,7 @@ impl UsageMeter for OpenAiMeter {
 
     fn feed(&mut self, bytes: &[u8]) -> Result<(), MeterError> {
         match &mut self.mode {
-            Mode::Stream(state) => state.feed(bytes, &mut self.failure),
+            Mode::Stream(state) => state.feed(bytes, self.limit, self.encoding, &mut self.failure),
             Mode::Whole(body) => feed_whole(body, bytes, self.limit, &mut self.failure),
         }
         self.failure.map_or(Ok(()), Err)
@@ -135,7 +179,18 @@ impl UsageMeter for OpenAiMeter {
     }
 
     fn generated_usage(&self) -> Option<TokenUsage> {
-        None
+        let output_tokens = match &self.mode {
+            Mode::Stream(state) => state.output.count_output(self.encoding)?,
+            Mode::Whole(body) => whole_output(body, self.encoding)?,
+        };
+        let input_tokens = self.input_segments.iter().fold(0_u64, |total, segment| {
+            total.saturating_add(self.encoding.count(segment))
+        });
+        Some(TokenUsage {
+            input_tokens,
+            cached_input_tokens: 0,
+            output_tokens,
+        })
     }
 
     fn finish(self) -> Result<TokenUsage, MeterError> {
@@ -164,6 +219,8 @@ impl OpenAiMeter {
             mode,
             failure: None,
             limit,
+            encoding: BpeEncoding::O200kBase,
+            input_segments: Vec::new(),
         }
     }
 }
@@ -212,8 +269,8 @@ mod buffer_limit {
 
     #[test]
     fn production_limit_is_the_published_constant() {
-        let whole = OpenAiMeter::new(false);
-        let stream = OpenAiMeter::new(true);
+        let whole = OpenAiMeter::new(false, "gpt-4o-mini", Vec::new());
+        let stream = OpenAiMeter::new(true, "gpt-4o-mini", Vec::new());
         assert_eq!(whole.limit, MAX_BUFFER_BYTES);
         assert_eq!(stream.limit, MAX_BUFFER_BYTES);
         match &stream.mode {
@@ -336,5 +393,50 @@ mod buffer_limit {
         assert_eq!(meter.feed(&bytes), Err(MeterError::InvalidEvent));
         assert!(meter.ended());
         assert_eq!(meter.finish(), Err(MeterError::InvalidEvent));
+    }
+
+    #[test]
+    fn stream_output_flushes_when_exceeding_limit() {
+        let chunk = r#"{"choices":[{"delta":{"content":"hello world "}}]}"#;
+        let event = format!("data: {chunk}\n\n");
+        let mut five = Vec::new();
+        for _ in 0..5 {
+            five.extend_from_slice(event.as_bytes());
+        }
+        let mut flush_meter = OpenAiMeter::with_limit(true, 60);
+        assert_eq!(flush_meter.feed(&five), Ok(()));
+        match &flush_meter.mode {
+            super::Mode::Stream(state) => assert_eq!(state.output.buffered_bytes(), 60),
+            super::Mode::Whole(_) => panic!("expected stream mode"),
+        }
+        assert_eq!(flush_meter.feed(event.as_bytes()), Ok(()));
+        let expected_six = u64::try_from(
+            tiktoken_rs::o200k_base_singleton().count_ordinary(&"hello world ".repeat(6)),
+        )
+        .unwrap();
+        assert_eq!(
+            flush_meter.generated_usage(),
+            Some(TokenUsage {
+                input_tokens: 0,
+                cached_input_tokens: 0,
+                output_tokens: expected_six,
+            })
+        );
+        match &flush_meter.mode {
+            super::Mode::Stream(state) => assert_eq!(state.output.buffered_bytes(), 0),
+            super::Mode::Whole(_) => panic!("expected stream mode"),
+        }
+        assert_eq!(flush_meter.feed(event.as_bytes()), Ok(()));
+        let expected_one =
+            u64::try_from(tiktoken_rs::o200k_base_singleton().count_ordinary("hello world "))
+                .unwrap();
+        assert_eq!(
+            flush_meter.generated_usage(),
+            Some(TokenUsage {
+                input_tokens: 0,
+                cached_input_tokens: 0,
+                output_tokens: expected_six + expected_one,
+            })
+        );
     }
 }

@@ -777,3 +777,189 @@ async fn upstream_failure_release_and_replay_do_not_double_credit_over_http() ->
     run?;
     clean
 }
+
+async fn wait_hold_state(pool: &PgPool, req_id: &str, want: &str) -> Res {
+    let q = "SELECT state FROM holds WHERE account = 'alice' AND request = $1";
+    timeout(LIM, async {
+        loop {
+            if sqlx::query_scalar::<_, String>(q)
+                .bind(req_id)
+                .fetch_optional(pool)
+                .await?
+                .as_deref()
+                == Some(want)
+            {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+async fn run_disconnect_fallback_upstream(
+    ln: TcpListener,
+    gates: (Rx, Rx, Rx, Rx),
+    signals: (Tx, Tx),
+) -> Res {
+    let sh =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let (g1, g2, g3, g4) = gates;
+    let (s1_done, ns_arrived) = signals;
+    let c1 = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n";
+    let c2 = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"}}]}\n\n";
+
+    let (mut s1, _) = timeout(LIM, ln.accept()).await??;
+    let _ = read_req(&mut s1).await?;
+    s1.write_all(sh.as_bytes()).await?;
+    s1.write_all(&frame(c1)).await?;
+    s1.flush().await?;
+    drop(g1.await);
+    s1.write_all(&[frame(c2), frame(b"data: [DONE]\n\n"), b"0\r\n\r\n".to_vec()].concat())
+        .await?;
+    s1.flush().await?;
+    let _ = s1_done.send(());
+
+    let (mut s2, _) = timeout(LIM, ln.accept()).await??;
+    let _ = read_req(&mut s2).await?;
+    s2.write_all(sh.as_bytes()).await?;
+    s2.write_all(&frame(c1)).await?;
+    s2.flush().await?;
+    drop(g2.await);
+    let cu = format!("data: {{\"choices\":[],\"usage\":{USAGE}}}\n\n");
+    s2.write_all(
+        &[
+            frame(c2),
+            frame(cu.as_bytes()),
+            frame(b"data: [DONE]\n\n"),
+            b"0\r\n\r\n".to_vec(),
+        ]
+        .concat(),
+    )
+    .await?;
+    s2.flush().await?;
+
+    let (mut s3, _) = timeout(LIM, ln.accept()).await??;
+    let _ = read_req(&mut s3).await?;
+    s3.write_all(sh.as_bytes()).await?;
+    let role_only =
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n";
+    s3.write_all(&frame(role_only)).await?;
+    s3.flush().await?;
+    drop(g3.await);
+    drop(s3);
+
+    let (mut s4, _) = timeout(LIM, ln.accept()).await??;
+    let _ = read_req(&mut s4).await?;
+    let _ = ns_arrived.send(());
+    drop(g4.await);
+    let ns_body = r#"{"id":"chatcmpl-fb","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hello world"},"finish_reason":"stop"}]}"#;
+    let ns_resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ns_body}",
+        ns_body.len()
+    );
+    s4.write_all(ns_resp.as_bytes()).await?;
+    s4.flush().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_disconnect_fallback_settles_generated_usage_with_real_postgres() -> Res {
+    let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "DATABASE_URL is required in CI"
+        );
+        return Ok(());
+    };
+    let ln = TcpListener::bind("127.0.0.1:0").await?;
+    let up_addr = ln.local_addr()?;
+    let deposit: u64 = 10_000;
+    let mut adm = PgConnection::connect(&url).await?;
+    let fx = start_gateway(&mut adm, &url, ("fb_b", "fb_i"), deposit, up_addr).await?;
+    let ((g1t, g1r), (g2t, g2r), (g3t, g3r), (g4t, g4r)) = (
+        oneshot::channel(),
+        oneshot::channel(),
+        oneshot::channel(),
+        oneshot::channel(),
+    );
+    let ((s1_done_tx, s1_done_rx), (ns_arrived_tx, ns_arrived_rx)) =
+        (oneshot::channel(), oneshot::channel());
+    let up_t = tokio::spawn(run_disconnect_fallback_upstream(
+        ln,
+        (g1r, g2r, g3r, g4r),
+        (s1_done_tx, ns_arrived_tx),
+    ));
+    let stream_req = format!(
+        r#"{{"model":"{MODEL}","stream":true,"max_tokens":100,"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
+    let ns_req = format!(
+        r#"{{"model":"{MODEL}","max_tokens":100,"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
+    let fallback_cost: i64 = 2 * 2 + 2 * 10;
+    let actual_cost = i64::try_from(COST)?;
+    let dep_i64 = i64::try_from(deposit)?;
+    let run: Res = async {
+        let mut s1 = timeout(LIM, TcpStream::connect(fx.addr)).await??;
+        let h1 = format!("{}Idempotency-Key: fb-stream-est\r\n", fx.auth);
+        s1.write_all(wire(CHAT, &h1, &stream_req).as_bytes())
+            .await?;
+        let mut buf1 = Vec::new();
+        read_until(&mut s1, &mut buf1, b"\"hello\"").await?;
+        drop(s1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        g1t.send(()).map_err(|()| "g1")?;
+        timeout(LIM, s1_done_rx).await??;
+        settled_bal(&fx.bp, &fx.wallet, 1, dep_i64 - fallback_cost).await?;
+
+        let mut s2 = timeout(LIM, TcpStream::connect(fx.addr)).await??;
+        let h2 = format!("{}Idempotency-Key: fb-stream-actual\r\n", fx.auth);
+        s2.write_all(wire(CHAT, &h2, &stream_req).as_bytes())
+            .await?;
+        let mut buf2 = Vec::new();
+        read_until(&mut s2, &mut buf2, b"\"hello\"").await?;
+        drop(s2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        g2t.send(()).map_err(|()| "g2")?;
+        settled_bal(&fx.bp, &fx.wallet, 2, dep_i64 - fallback_cost - actual_cost).await?;
+
+        let mut s3 = timeout(LIM, TcpStream::connect(fx.addr)).await??;
+        let h3 = format!("{}Idempotency-Key: fb-stream-empty\r\n", fx.auth);
+        s3.write_all(wire(CHAT, &h3, &stream_req).as_bytes())
+            .await?;
+        let mut buf3 = Vec::new();
+        read_until(&mut s3, &mut buf3, b"\"assistant\"").await?;
+        drop(s3);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        g3t.send(()).map_err(|()| "g3")?;
+        wait_hold_state(&fx.bp, "fb-stream-empty", "released").await?;
+        assert_eq!(
+            balance_row(&fx.bp).await?,
+            (dep_i64 - fallback_cost - actual_cost, 0, dep_i64)
+        );
+
+        let mut s4 = timeout(LIM, TcpStream::connect(fx.addr)).await??;
+        let h4 = format!("{}Idempotency-Key: fb-ns-est\r\n", fx.auth);
+        s4.write_all(wire(CHAT, &h4, &ns_req).as_bytes()).await?;
+        timeout(LIM, ns_arrived_rx).await??;
+        drop(s4);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        g4t.send(()).map_err(|()| "g4")?;
+        settled_bal(
+            &fx.bp,
+            &fx.wallet,
+            3,
+            dep_i64 - fallback_cost * 2 - actual_cost,
+        )
+        .await?;
+
+        timeout(LIM, up_t).await???;
+        Ok(())
+    }
+    .await;
+    let clean = teardown_gateway(fx, &mut adm).await;
+    adm.close().await?;
+    run?;
+    clean
+}

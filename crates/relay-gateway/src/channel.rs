@@ -68,6 +68,10 @@ pub(crate) fn channel(capacity: NonZeroUsize) -> (Sender, Receiver) {
 }
 
 impl Sender {
+    pub(crate) fn is_closed(&self) -> bool {
+        !lock(&self.shared).receiver_alive
+    }
+
     pub(crate) async fn send(&mut self, message: Message) -> Result<(), Closed> {
         let mut slot = Some(message);
         poll_fn(|context| {
@@ -210,7 +214,9 @@ mod tests {
     #[test]
     fn dropped_receiver_closes_the_sender() {
         let (mut sender, receiver) = channel(NonZeroUsize::MIN);
+        assert!(!sender.is_closed());
         drop(receiver);
+        assert!(sender.is_closed());
         assert_eq!(poll_once(sender.send(bytes(1))), Poll::Ready(Err(Closed)));
     }
 
