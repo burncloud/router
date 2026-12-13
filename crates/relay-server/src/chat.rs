@@ -320,16 +320,17 @@ impl Spawn for ActiveTasks {
         let model = CURRENT_MODEL.try_with(Clone::clone).ok();
         let hold = take_pending_hold_guard();
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.closed {
-            state.tasks.retain(|task| !task.is_finished());
-            state.tasks.push(tokio::spawn(async move {
-                let _hold = hold;
-                match model {
-                    Some(model) => CURRENT_MODEL.scope(model, task).await,
-                    None => task.await,
-                }
-            }));
+        if state.closed {
+            return;
         }
+        state.tasks.retain(|task| !task.is_finished());
+        state.tasks.push(tokio::spawn(async move {
+            let _hold = hold;
+            match model {
+                Some(model) => CURRENT_MODEL.scope(model, task).await,
+                None => task.await,
+            }
+        }));
     }
 
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {

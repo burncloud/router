@@ -705,28 +705,7 @@ async fn pending_settlement_recovers_after_storage_failure() {
     let report = JsonReport::new(PendingReportWriter(Arc::clone(&output)));
     wallet.retry(&report).await;
     assert!(pending.is_empty());
-    for (label, released) in [("released", true), ("mismatch", false)] {
-        let req = RequestId(label.into());
-        let id = ok(wallet.hold(&account, &req, &key, None, usd(10)).await);
-        let bad = if released {
-            ok(raw.release(&account, &req, &id).await);
-            id.clone()
-        } else {
-            billing::model::HoldId("invalid".into())
-        };
-        let err = wallet.settle(&account, &req, &bad, usd(5), &basis).await;
-        assert!(matches!(
-            err,
-            Err(WalletError::Rejected(
-                BillingRejection::AlreadyReleased | BillingRejection::HoldMismatch
-            ))
-        ));
-        wallet.retry(&report).await;
-        assert!(pending.is_empty());
-        if !released {
-            ok(raw.release(&account, &req, &id).await);
-        }
-    }
+    check_pending_rejections(&wallet, &raw, &account, &key, &basis, &report).await;
     let first = output.lock().unwrap().clone();
     let logs = String::from_utf8(first.clone()).unwrap();
     for rejection in ["AlreadySettled", "AlreadyReleased", "HoldMismatch"] {
@@ -749,6 +728,39 @@ async fn pending_settlement_recovers_after_storage_failure() {
         .await
         .is_err());
     schema.cleanup().await;
+}
+
+async fn check_pending_rejections(
+    wallet: &relay_server::billing::PersistingWallet,
+    raw: &PostgresWallet<relay_server::billing::SystemClock>,
+    account: &AccountId,
+    key: &KeyId,
+    basis: &PricingBasis,
+    report: &relay_server::chat::JsonReport,
+) {
+    let pending = wallet.pending();
+    for (label, released) in [("released", true), ("mismatch", false)] {
+        let req = RequestId(label.into());
+        let id = ok(wallet.hold(account, &req, key, None, usd(10)).await);
+        let bad = if released {
+            ok(raw.release(account, &req, &id).await);
+            id.clone()
+        } else {
+            billing::model::HoldId("invalid".into())
+        };
+        let err = wallet.settle(account, &req, &bad, usd(5), basis).await;
+        assert!(matches!(
+            err,
+            Err(WalletError::Rejected(
+                BillingRejection::AlreadyReleased | BillingRejection::HoldMismatch
+            ))
+        ));
+        wallet.retry(report).await;
+        assert!(pending.is_empty());
+        if !released {
+            ok(raw.release(account, &req, &id).await);
+        }
+    }
 }
 
 struct PendingReportWriter(Arc<Mutex<Vec<u8>>>);
