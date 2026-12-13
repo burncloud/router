@@ -723,7 +723,7 @@ impl<C: Clock + Send + Sync> PersistingWallet<C> {
     fn complete<R: Report>(&self, key: &PendingKey, result: &PRes<()>, report: &R) {
         match result {
             Ok(()) => self.pending.finish(key),
-            Err(WalletError::Rejected(rej @ (Ar | As | BillingRejection::HoldMismatch))) => {
+            Err(WalletError::Rejected(rej)) if is_permanent_rejection(*rej) => {
                 let d = format!("pending_permanent:{rej:?}");
                 report.fault(&pending_fault_event(key, &d));
                 self.pending.finish(key);
@@ -787,6 +787,22 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
             }
             result
         }
+    }
+}
+const fn is_permanent_rejection(rejection: BillingRejection) -> bool {
+    match rejection {
+        Ar
+        | As
+        | BillingRejection::HoldMismatch
+        | BillingRejection::HoldNotFound
+        | BillingRejection::CurrencyMismatch
+        | BillingRejection::UnsupportedCurrency
+        | BillingRejection::Overflow
+        | BillingRejection::Unbalanced => true,
+        BillingRejection::OverdraftLimitExceeded
+        | BillingRejection::InsufficientBalance
+        | BillingRejection::LimitExceeded
+        | BillingRejection::DuplicateRequest => false,
     }
 }
 type PRes<T> = WRes<T, PostgresError>;
@@ -1119,5 +1135,29 @@ mod tests {
         assert_eq!(sfl.len(), 2);
         assert_eq!(sfl[0].detail, "reason=pending_unfinished:42 hold=h-lock");
         assert_eq!(sfl[1].detail, "reason=pending_unfinished:17 hold=h-late");
+    }
+
+    #[test]
+    fn permanent_rejection_classification_matches_retryability() {
+        for rej in [
+            BillingRejection::AlreadySettled,
+            BillingRejection::AlreadyReleased,
+            BillingRejection::HoldMismatch,
+            BillingRejection::HoldNotFound,
+            BillingRejection::CurrencyMismatch,
+            BillingRejection::UnsupportedCurrency,
+            BillingRejection::Overflow,
+            BillingRejection::Unbalanced,
+        ] {
+            assert!(is_permanent_rejection(rej), "{rej:?} should be permanent");
+        }
+        for rej in [
+            BillingRejection::OverdraftLimitExceeded,
+            BillingRejection::InsufficientBalance,
+            BillingRejection::LimitExceeded,
+            BillingRejection::DuplicateRequest,
+        ] {
+            assert!(!is_permanent_rejection(rej), "{rej:?} should be retryable");
+        }
     }
 }
