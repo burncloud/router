@@ -246,7 +246,7 @@ async fn check_channel_wiring(
     assert!(bare_customer.is_err());
     let ch_svc = ChatServices::new(
         keys,
-        wallet,
+        Arc::clone(&wallet),
         ad,
         upstream,
         StaticPrices::new(mc),
@@ -277,6 +277,17 @@ async fn check_channel_wiring(
         Some(relay_openai::PrepareError::ModelNotFound)
     );
     assert_eq!(ch_svc.customer_type(alice).await?, CustomerType::Stable);
+    let tracked = ch_svc.with_persisting(
+        relay_server::billing::PersistingWallet::new(
+            wallet,
+            relay_server::billing::ActiveHolds::default(),
+        ),
+        relay_server::chat::ActiveTasks::default(),
+    );
+    assert_eq!(
+        tracked.model_not_found_error(),
+        Some(relay_openai::PrepareError::ModelNotFound)
+    );
     Ok(())
 }
 
