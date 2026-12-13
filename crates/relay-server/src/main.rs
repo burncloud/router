@@ -502,6 +502,8 @@ mod tests {
     use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
+    const TEST_WAIT_LIMIT: Duration = Duration::from_secs(2);
+
     #[derive(Default)]
     struct Gate {
         pause_next: bool,
@@ -511,6 +513,12 @@ mod tests {
     }
     #[derive(Clone, Default)]
     struct TestSink(Arc<(Mutex<Gate>, Condvar)>);
+    struct ResumeGuard(TestSink);
+    impl Drop for ResumeGuard {
+        fn drop(&mut self) {
+            self.0.resume();
+        }
+    }
     impl TestSink {
         fn resume(&self) {
             self.0 .0.lock().unwrap().paused = false;
@@ -542,12 +550,43 @@ mod tests {
         }
     }
     impl super::LogHub {
-        fn wait(&self, pred: impl Fn(&super::LogQueue) -> bool) {
+        fn wait_for(&self, limit: Duration, pred: impl Fn(&super::LogQueue) -> bool) -> bool {
+            let deadline = Instant::now() + limit;
             let mut q = self.lock();
             while !pred(&q) {
-                q = self.1.wait(q).unwrap();
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return false;
+                }
+                let (guard, status) = self.1.wait_timeout(q, rem).unwrap();
+                q = guard;
+                if status.timed_out() {
+                    return pred(&q);
+                }
             }
+            true
         }
+        fn wait(&self, pred: impl Fn(&super::LogQueue) -> bool) {
+            assert!(
+                self.wait_for(TEST_WAIT_LIMIT, pred),
+                "timed out waiting for log hub condition"
+            );
+        }
+    }
+
+    #[test]
+    fn critical_budget_tracks_remaining_deadline() {
+        let sink = LogSink::new(1);
+        let (_, critical) = sink.reports(REPORT_LIMIT);
+        let writer = super::CriticalWriter(sink, Vec::new(), Arc::clone(&critical.1));
+        assert_eq!(writer.remaining(), Ok(REPORT_LIMIT));
+        critical.begin(Duration::from_millis(50));
+        let rem = writer.remaining().unwrap();
+        assert!(!rem.is_zero() && rem <= Duration::from_millis(50));
+        assert_eq!(critical.finish(), Ok(()));
+        assert_eq!(writer.remaining(), Ok(Duration::from_millis(50)));
+        critical.begin(Duration::ZERO);
+        assert_eq!(writer.remaining(), Err(ReportError::TimedOut));
     }
 
     #[test]
@@ -611,15 +650,23 @@ mod tests {
         let mut normal = sink.normal_writer();
         out.0 .0.lock().unwrap().pause_next = true;
         emit(&mut normal, msg);
+        let deadline = Instant::now() + TEST_WAIT_LIMIT;
         let mut g = out.0 .0.lock().unwrap();
         while !g.paused {
-            g = out.0 .1.wait(g).unwrap();
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for test sink pause");
+            let (guard, status) = out.0 .1.wait_timeout(g, rem).unwrap();
+            g = guard;
+            if status.timed_out() {
+                assert!(g.paused, "timed out waiting for test sink pause");
+            }
         }
         normal
     }
     #[tokio::test]
     async fn unfinished_report_survives_full_normal_log_queue() {
         let (out, wallet) = (TestSink::default(), lazy_wallet("fq-r1", 25));
+        let _resume = ResumeGuard(out.clone());
         let sink = LogSink::spawn(out.clone(), LOG_QUEUE_CAPACITY).unwrap();
         let (_, critical) = sink.reports(REPORT_LIMIT);
         let mut normal = pause_normal(&out, &sink, b"block\n");
@@ -629,14 +676,16 @@ mod tests {
         emit(&mut normal, b"overflow\n");
         let (out_r, hub) = (out.clone(), Arc::clone(&sink.0));
         let resume = std::thread::spawn(move || {
-            hub.wait(|q| !q.critical.is_empty());
+            let queued = hub.wait_for(TEST_WAIT_LIMIT, |q| !q.critical.is_empty());
             out_r.resume();
+            queued
         });
         let p = wallet.pending();
         let res = finalize_unfinished(p, critical, false, REPORT_LIMIT, Ok(())).await;
-        resume.join().unwrap();
+        assert!(res.is_ok(), "{res:?}");
+        assert!(resume.join().unwrap(), "critical log record was not queued");
         let logs = out.take();
-        assert!(res.is_ok() && !logs.contains("overflow"), "{logs}");
+        assert!(!logs.contains("overflow"), "{logs}");
         let ok_both = logs.contains("\"reason\":\"pending_unfinished:25\"")
             && logs.contains("\"reason\":\"aborted_tasks_undrained\"");
         assert!(ok_both, "{logs}");
@@ -682,14 +731,18 @@ mod tests {
         ));
         let drop_sink = LogSink::spawn(TestSink::default(), 1).unwrap();
         let hub = Arc::clone(&drop_sink.0);
+        let extra = drop_sink.clone();
+        drop(extra);
+        assert!(!hub.lock().closed);
         drop(drop_sink);
-        hub.wait(|q| q.dead);
         assert!(hub.lock().closed);
+        hub.wait(|q| q.dead);
     }
     #[tokio::test]
     async fn unfinished_report_waits_for_drain_and_bounds_stalled_shutdown() {
         use MainError::UnfinishedReport;
         let (out, wallet) = (TestSink::default(), lazy_wallet("dr-r1", 18));
+        let _resume = ResumeGuard(out.clone());
         let sink = LogSink::spawn(out.clone(), LOG_QUEUE_CAPACITY).unwrap();
         let (_, critical) = sink.reports(REPORT_LIMIT);
         let ms = Duration::from_millis;
@@ -698,10 +751,13 @@ mod tests {
         let (waited_tx, waited_rx) = tokio::sync::oneshot::channel();
         let (go_tx, go_rx) = mpsc::channel();
         let gate = std::thread::spawn(move || {
-            hub.wait(|q| !q.critical.is_empty());
-            let _ = waited_tx.send(());
-            let _ = go_rx.recv();
+            let queued = hub.wait_for(TEST_WAIT_LIMIT, |q| !q.critical.is_empty());
+            let _ = waited_tx.send(queued);
+            if queued {
+                let _ = go_rx.recv_timeout(TEST_WAIT_LIMIT);
+            }
             out_r.resume();
+            queued
         });
         let res = {
             let f = finalize_unfinished(wallet.pending(), critical.clone(), true, ms(500), Ok(()));
@@ -709,13 +765,16 @@ mod tests {
             let ready = tokio::select! {
                 biased;
                 res = &mut fut => Some(res),
-                waited = waited_rx => { waited.unwrap(); None }
+                waited = waited_rx => {
+                    assert!(waited.unwrap(), "critical log record was not queued");
+                    None
+                }
             };
             assert!(ready.is_none() && out.take().is_empty());
             go_tx.send(()).unwrap();
             fut.await
         };
-        gate.join().unwrap();
+        assert!(gate.join().unwrap());
         assert!(res.is_ok() && out.take().contains("\"reason\":\"pending_unfinished:18\""));
         let _normal2 = pause_normal(&out, &sink, b"stall\n");
         let t0 = Instant::now();
