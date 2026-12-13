@@ -108,12 +108,18 @@ impl LogSink {
     }
     #[cfg_attr(not(test), allow(dead_code, reason = "T-0066 前置切片，#132 接入"))]
     fn reports(&self, limit: Duration) -> (JsonReport, CriticalReport) {
-        let b = Arc::new(Mutex::new(CriticalBudget(None, limit, None)));
-        let w = CriticalWriter(self.clone(), Vec::new(), Arc::clone(&b));
-        (
-            JsonReport::new(self.normal_writer()),
-            CriticalReport(Arc::new(JsonReport::new(w)), b),
-        )
+        let budget = Arc::new(Mutex::new(CriticalBudget {
+            deadline: None,
+            limit,
+            failed: None,
+        }));
+        let w = CriticalWriter(self.clone(), Vec::new(), Arc::clone(&budget));
+        let inner = Arc::new(CriticalInner {
+            report: JsonReport::new(w),
+            serial: Mutex::new(()),
+            budget,
+        });
+        (JsonReport::new(self.normal_writer()), CriticalReport(inner))
     }
 }
 struct WorkerGuard(Arc<LogHub>);
@@ -175,21 +181,69 @@ impl Write for LogWriter {
     }
 }
 #[cfg_attr(not(test), allow(dead_code, reason = "T-0066 前置切片，#132 接入"))]
-struct CriticalBudget(Option<Instant>, Duration, Option<ReportError>);
+struct CriticalBudget {
+    deadline: Option<Instant>,
+    limit: Duration,
+    failed: Option<ReportError>,
+}
+#[cfg_attr(not(test), allow(dead_code, reason = "T-0066 前置切片，#132 接入"))]
+struct CriticalInner {
+    report: JsonReport,
+    serial: Mutex<()>,
+    budget: Arc<Mutex<CriticalBudget>>,
+}
+#[cfg_attr(not(test), allow(dead_code, reason = "T-0066 前置切片，#132 接入"))]
+impl CriticalInner {
+    fn lock_serial(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.serial.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn lock_budget(&self) -> std::sync::MutexGuard<'_, CriticalBudget> {
+        self.budget.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+impl runtime::ports::Report for CriticalInner {
+    fn usage_unreadable(&self, _: &runtime::events::UsageUnreadable) {}
+    fn usage_unreadable_ratio(&self, _: &relay_gateway::UsageUnreadableRatio) {}
+    fn settlement_capped(
+        &self,
+        _: &runtime::events::SettlementCapped,
+        _: relay_gateway::Shortfall,
+    ) {
+    }
+    fn meter_failed(&self, _: &relay_gateway::MeterFailed) {}
+    fn channel_failed(&self, _: &relay_gateway::ChannelFailed) {}
+    fn fault(&self, event: &runtime::events::Fault) {
+        let _serial = self.lock_serial();
+        self.report.fault(event);
+    }
+    fn hold_expired_released(&self, _: &runtime::events::HoldExpiredReleased) {}
+}
 #[cfg_attr(not(test), allow(dead_code, reason = "T-0066 前置切片，#132 接入"))]
 #[derive(Clone)]
-struct CriticalReport(Arc<JsonReport>, Arc<Mutex<CriticalBudget>>);
+struct CriticalReport(Arc<CriticalInner>);
 #[cfg_attr(not(test), allow(dead_code, reason = "T-0066 前置切片，#132 接入"))]
 impl CriticalReport {
     fn begin(&self, limit: Duration) {
-        let mut b = self.1.lock().unwrap_or_else(PoisonError::into_inner);
-        *b = CriticalBudget(Some(Instant::now() + limit), limit, None);
+        let mut b = self.0.lock_budget();
+        b.deadline = Instant::now().checked_add(limit);
+        b.limit = limit;
     }
     fn finish(&self) -> Result<(), ReportError> {
-        let mut b = self.1.lock().unwrap_or_else(PoisonError::into_inner);
-        b.0 = None;
-        b.2.take().map_or(Ok(()), Err)
+        let _serial = self.0.lock_serial();
+        let mut b = self.0.lock_budget();
+        b.deadline = None;
+        b.failed.map_or(Ok(()), Err)
     }
+    fn check(&self) -> Result<(), ReportError> {
+        let _serial = self.0.lock_serial();
+        let b = self.0.lock_budget();
+        b.failed.map_or(Ok(()), Err)
+    }
+}
+#[cfg_attr(not(test), allow(dead_code, reason = "T-0066 前置切片，#132 接入"))]
+fn remaining_from(deadline: Option<Instant>, fallback: Duration) -> Result<Duration, ReportError> {
+    let rem = deadline.map_or(fallback, |dl| dl.saturating_duration_since(Instant::now()));
+    (!rem.is_zero()).then_some(rem).ok_or(ReportError::TimedOut)
 }
 #[cfg_attr(not(test), allow(dead_code, reason = "T-0066 前置切片，#132 接入"))]
 struct CriticalWriter(LogSink, Vec<u8>, Arc<Mutex<CriticalBudget>>);
@@ -197,18 +251,19 @@ struct CriticalWriter(LogSink, Vec<u8>, Arc<Mutex<CriticalBudget>>);
 impl CriticalWriter {
     fn fail(&self, err: ReportError) -> io::Error {
         let mut b = self.2.lock().unwrap_or_else(PoisonError::into_inner);
-        b.2 = b.2.or(Some(err));
+        b.failed = b.failed.or(Some(err));
         io::Error::other(err)
     }
-    fn remaining(&self) -> Result<Duration, ReportError> {
+    fn budget_window(&self) -> Result<(Option<Instant>, Duration), ReportError> {
         let b = self.2.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(err) = b.2 {
+        if let Some(err) = b.failed {
             return Err(err);
         }
-        b.0.map_or(Ok(b.1), |dl| {
-            let rem = dl.saturating_duration_since(Instant::now());
-            (!rem.is_zero()).then_some(rem).ok_or(ReportError::TimedOut)
-        })
+        Ok((b.deadline, b.limit))
+    }
+    fn remaining(&self) -> Result<Duration, ReportError> {
+        let (dl, limit) = self.budget_window()?;
+        remaining_from(dl, limit)
     }
 }
 impl Write for CriticalWriter {
@@ -218,7 +273,9 @@ impl Write for CriticalWriter {
     }
     fn flush(&mut self) -> io::Result<()> {
         let bytes = std::mem::take(&mut self.1);
-        let rem = self.remaining().map_err(|e| self.fail(e))?;
+        let (dl, limit) = self.budget_window().map_err(|e| self.fail(e))?;
+        let dl = dl.or_else(|| Instant::now().checked_add(limit));
+        let _ = remaining_from(dl, limit).map_err(|e| self.fail(e))?;
         let (ack, rx) = mpsc::sync_channel(1);
         let enq = {
             let mut q = self.0 .0.lock();
@@ -233,6 +290,7 @@ impl Write for CriticalWriter {
             }
         };
         enq.map_err(|e| self.fail(e))?;
+        let rem = remaining_from(dl, limit).map_err(|e| self.fail(e))?;
         match rx.recv_timeout(rem) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(kind)) => Err(self.fail(ReportError::Write(kind))),
@@ -405,6 +463,20 @@ where
     result
 }
 #[cfg_attr(not(test), allow(dead_code, reason = "T-0066 前置切片，#132 接入"))]
+fn combine_report(
+    result: Result<(), MainError>,
+    report: Result<(), ReportError>,
+) -> Result<(), MainError> {
+    match (result, report) {
+        (res, Ok(())) => res,
+        (Ok(()), Err(report)) => Err(MainError::UnfinishedReport(report)),
+        (Err(shutdown), Err(report)) => Err(MainError::ShutdownReport {
+            shutdown: Box::new(shutdown),
+            report,
+        }),
+    }
+}
+#[cfg_attr(not(test), allow(dead_code, reason = "T-0066 前置切片，#132 接入"))]
 async fn finalize_unfinished(
     pending: billing::PendingSettlements,
     critical: CriticalReport,
@@ -412,8 +484,8 @@ async fn finalize_unfinished(
     limit: Duration,
     result: Result<(), MainError>,
 ) -> Result<(), MainError> {
+    critical.begin(limit);
     let report_res = tokio::task::spawn_blocking(move || {
-        critical.begin(limit);
         if drained {
             pending.report_unfinished(critical.0.as_ref());
         } else {
@@ -430,14 +502,7 @@ async fn finalize_unfinished(
     })
     .await
     .unwrap_or(Err(ReportError::Disconnected));
-    match (result, report_res) {
-        (res, Ok(())) => res,
-        (Ok(()), Err(report)) => Err(MainError::UnfinishedReport(report)),
-        (Err(shutdown), Err(report)) => Err(MainError::ShutdownReport {
-            shutdown: Box::new(shutdown),
-            report,
-        }),
-    }
+    combine_report(result, report_res)
 }
 
 async fn supervise<F>(
@@ -489,8 +554,8 @@ enum MainError {
 #[cfg(test)]
 mod tests {
     use super::{
-        finalize_unfinished, LogSink, LogWriter, MainError, ReportError, LOG_QUEUE_CAPACITY,
-        REPORT_LIMIT,
+        combine_report, finalize_unfinished, LogSink, LogWriter, MainError, ReportError,
+        LOG_QUEUE_CAPACITY, REPORT_LIMIT,
     };
     use billing::model::{PricingBasis, SellingPriceVersionId, TokenPrices};
     use billing::ports::Wallet;
@@ -509,6 +574,7 @@ mod tests {
         pause_next: bool,
         paused: bool,
         fail: Option<io::ErrorKind>,
+        flush_fail: Option<io::ErrorKind>,
         out: Vec<u8>,
     }
     #[derive(Clone, Default)]
@@ -523,6 +589,22 @@ mod tests {
         fn resume(&self) {
             self.0 .0.lock().unwrap().paused = false;
             self.0 .1.notify_all();
+        }
+        fn wait_contains(&self, needle: &[u8]) {
+            let deadline = Instant::now() + TEST_WAIT_LIMIT;
+            let mut g = self.0 .0.lock().unwrap();
+            while !g.out.windows(needle.len()).any(|w| w == needle) {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for test sink output");
+                let (guard, status) = self.0 .1.wait_timeout(g, rem).unwrap();
+                g = guard;
+                if status.timed_out() {
+                    assert!(
+                        g.out.windows(needle.len()).any(|w| w == needle),
+                        "timed out waiting for test sink output"
+                    );
+                }
+            }
         }
         fn take(&self) -> String {
             String::from_utf8(std::mem::take(&mut self.0 .0.lock().unwrap().out)).unwrap()
@@ -542,11 +624,14 @@ mod tests {
                 return Err(io::Error::from(kind));
             }
             g.out.extend_from_slice(buf);
+            self.0 .1.notify_all();
             Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
-            let fail = self.0 .0.lock().unwrap().fail;
-            fail.map_or(Ok(()), |k| Err(io::Error::from(k)))
+            let g = self.0 .0.lock().unwrap();
+            g.flush_fail
+                .or(g.fail)
+                .map_or(Ok(()), |k| Err(io::Error::from(k)))
         }
     }
     impl super::LogHub {
@@ -578,15 +663,20 @@ mod tests {
     fn critical_budget_tracks_remaining_deadline() {
         let sink = LogSink::new(1);
         let (_, critical) = sink.reports(REPORT_LIMIT);
-        let writer = super::CriticalWriter(sink, Vec::new(), Arc::clone(&critical.1));
+        let writer = super::CriticalWriter(sink, Vec::new(), Arc::clone(&critical.0.budget));
         assert_eq!(writer.remaining(), Ok(REPORT_LIMIT));
-        critical.begin(Duration::from_millis(50));
-        let rem = writer.remaining().unwrap();
-        assert!(!rem.is_zero() && rem <= Duration::from_millis(50));
+        critical.begin(Duration::from_millis(80));
+        let rem1 = writer.remaining().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let rem2 = writer.remaining().unwrap();
+        assert!(!rem2.is_zero() && rem2 < rem1 && rem1 <= Duration::from_millis(80));
         assert_eq!(critical.finish(), Ok(()));
-        assert_eq!(writer.remaining(), Ok(Duration::from_millis(50)));
+        assert_eq!(writer.remaining(), Ok(Duration::from_millis(80)));
         critical.begin(Duration::ZERO);
         assert_eq!(writer.remaining(), Err(ReportError::TimedOut));
+        critical.begin(Duration::MAX);
+        assert_eq!(writer.remaining(), Ok(Duration::MAX));
+        assert_eq!(critical.finish(), Ok(()));
     }
 
     #[test]
@@ -681,16 +771,22 @@ mod tests {
             queued
         });
         let p = wallet.pending();
-        let res = finalize_unfinished(p, critical, false, REPORT_LIMIT, Ok(())).await;
+        let res = finalize_unfinished(p, critical.clone(), false, REPORT_LIMIT, Ok(())).await;
         assert!(res.is_ok(), "{res:?}");
+        assert_eq!(critical.check(), Ok(()));
         assert!(resume.join().unwrap(), "critical log record was not queued");
+        out.wait_contains(b"fill-0\n");
         let logs = out.take();
         assert!(!logs.contains("overflow"), "{logs}");
-        let ok_both = logs.contains("\"reason\":\"pending_unfinished:25\"")
-            && logs.contains("\"reason\":\"aborted_tasks_undrained\"");
-        assert!(ok_both, "{logs}");
+        let crit_pos = logs.find("\"reason\":\"pending_unfinished:25\"").unwrap();
+        let fill_pos = logs.find("fill-0\n").unwrap();
+        assert!(
+            crit_pos < fill_pos && logs.contains("\"reason\":\"aborted_tasks_undrained\""),
+            "{logs}"
+        );
         record_pending(&wallet, "fq-r2", 14);
         assert!(out.take().contains("\"reason\":\"pending_unfinished:14\""));
+        assert_eq!(critical.check(), Ok(()));
     }
     #[tokio::test]
     async fn unfinished_report_exposes_output_failure() {
@@ -719,7 +815,12 @@ mod tests {
         assert!(
             matches!(r2, Err(ShutdownReport { shutdown, report: WriteErr(PermissionDenied) }) if matches!(*shutdown, LeaseLost))
         );
-        let (s3, dead) = (fail_sink(WriteZero), LogSink::new(1));
+        let flush_out = TestSink::default();
+        flush_out.0 .0.lock().unwrap().flush_fail = Some(WriteZero);
+        let (s3, dead) = (
+            LogSink::spawn(flush_out, LOG_QUEUE_CAPACITY).unwrap(),
+            LogSink::new(1),
+        );
         dead.0.lock().dead = true;
         assert!(matches!(
             run(&s3, false, Ok(())).await,
@@ -785,5 +886,97 @@ mod tests {
             Err(UnfinishedReport(ReportError::TimedOut))
         ));
         out.resume();
+    }
+    #[tokio::test]
+    async fn sealed_late_report_exposes_post_finish_failures() {
+        use io::ErrorKind::WriteZero;
+        use MainError::{LeaseLost, ShutdownReport, UnfinishedReport};
+        use ReportError::{Disconnected, TimedOut, Write as WriteErr};
+        let (out1, w1) = (TestSink::default(), lazy_wallet("lt-r1", 10));
+        let s1 = LogSink::spawn(out1.clone(), LOG_QUEUE_CAPACITY).unwrap();
+        let (_, c1) = s1.reports(REPORT_LIMIT);
+        assert!(
+            finalize_unfinished(w1.pending(), c1.clone(), false, REPORT_LIMIT, Ok(()))
+                .await
+                .is_ok()
+        );
+        record_pending(&w1, "lt-ok", 11);
+        assert!(out1.take().contains("\"reason\":\"pending_unfinished:11\""));
+        assert_eq!(c1.check(), Ok(()));
+        out1.0 .0.lock().unwrap().flush_fail = Some(WriteZero);
+        record_pending(&w1, "lt-flush-fail", 12);
+        assert_eq!(c1.check(), Err(WriteErr(WriteZero)));
+        assert_eq!(c1.check(), Err(WriteErr(WriteZero)));
+        assert!(matches!(
+            combine_report(Ok(()), c1.check()),
+            Err(UnfinishedReport(WriteErr(WriteZero)))
+        ));
+        assert!(
+            matches!(combine_report(Err(LeaseLost), c1.check()), Err(ShutdownReport { shutdown, report: WriteErr(WriteZero) }) if matches!(*shutdown, LeaseLost))
+        );
+        let (out2, w2) = (TestSink::default(), lazy_wallet("lt-r2", 20));
+        let s2 = LogSink::spawn(out2, LOG_QUEUE_CAPACITY).unwrap();
+        let (_, c2) = s2.reports(REPORT_LIMIT);
+        assert!(
+            finalize_unfinished(w2.pending(), c2.clone(), false, REPORT_LIMIT, Ok(()))
+                .await
+                .is_ok()
+        );
+        s2.0.lock().dead = true;
+        record_pending(&w2, "lt-disc", 21);
+        assert_eq!(c2.check(), Err(Disconnected));
+        let (out3, w3) = (TestSink::default(), lazy_wallet("lt-r3", 30));
+        let _resume3 = ResumeGuard(out3.clone());
+        let s3 = LogSink::spawn(out3.clone(), LOG_QUEUE_CAPACITY).unwrap();
+        let ms = Duration::from_millis;
+        let (_, c3) = s3.reports(ms(20));
+        assert!(
+            finalize_unfinished(w3.pending(), c3.clone(), false, ms(20), Ok(()))
+                .await
+                .is_ok()
+        );
+        let _norm3 = pause_normal(&out3, &s3, b"lt-stall\n");
+        record_pending(&w3, "lt-timeout", 31);
+        assert_eq!(c3.check(), Err(TimedOut));
+        out3.resume();
+    }
+    #[tokio::test]
+    async fn finish_waits_for_in_flight_late_report() {
+        use io::ErrorKind::BrokenPipe;
+        let (out, wallet) = (TestSink::default(), lazy_wallet("rc-r1", 40));
+        let _resume = ResumeGuard(out.clone());
+        let sink = LogSink::spawn(out.clone(), LOG_QUEUE_CAPACITY).unwrap();
+        let (_, critical) = sink.reports(REPORT_LIMIT);
+        assert!(finalize_unfinished(
+            wallet.pending(),
+            critical.clone(),
+            false,
+            REPORT_LIMIT,
+            Ok(())
+        )
+        .await
+        .is_ok());
+        let _normal = pause_normal(&out, &sink, b"rc-block\n");
+        let w_late = wallet.clone();
+        let late = std::thread::spawn(move || record_pending(&w_late, "rc-late", 41));
+        sink.0.wait(|q| !q.critical.is_empty());
+        let (fin_tx, fin_rx) = mpsc::channel();
+        let c_fin = critical.clone();
+        let fin = std::thread::spawn(move || {
+            let _ = fin_tx.send(c_fin.finish());
+        });
+        assert!(matches!(
+            fin_rx.recv_timeout(Duration::from_millis(30)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        out.0 .0.lock().unwrap().fail = Some(BrokenPipe);
+        out.resume();
+        late.join().unwrap();
+        assert_eq!(
+            fin_rx.recv_timeout(TEST_WAIT_LIMIT).unwrap(),
+            Err(ReportError::Write(BrokenPipe))
+        );
+        fin.join().unwrap();
+        assert_eq!(critical.check(), Err(ReportError::Write(BrokenPipe)));
     }
 }
