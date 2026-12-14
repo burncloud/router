@@ -134,7 +134,7 @@ impl StreamState {
                     };
                     match choice.get("delta") {
                         None | Some(Value::Null) => {}
-                        Some(Value::Object(delta)) => self.output.record_payload(delta)?,
+                        Some(Value::Object(delta)) => self.output.record_payload(delta, true)?,
                         Some(_) => return Err(MeterError::InvalidEvent),
                     }
                 }
@@ -168,7 +168,7 @@ fn whole_output(body: &[u8], encoding: BpeEncoding) -> Option<u64> {
         };
         match choice.get("message") {
             None | Some(Value::Null) => {}
-            Some(Value::Object(message)) => output.record_payload(message).ok()?,
+            Some(Value::Object(message)) => output.record_payload(message, false).ok()?,
             Some(_) => return None,
         }
     }
@@ -520,49 +520,41 @@ mod buffer_limit {
 
     #[test]
     fn estimator_overflow_disables_fallback_without_dropping_upstream_usage() {
+        let feed_ok = |m: &mut OpenAiMeter, evs: &[&[u8]]| {
+            for e in evs {
+                assert_eq!(m.feed(e), Ok(()));
+            }
+        };
         let uev = format!("data: {{\"choices\":[],\"usage\":{USAGE}}}\n\n");
         let (a250, a201) = (delta_event(&"a".repeat(250)), delta_event(&"a".repeat(201)));
-        let ok = (None, Ok(EXPECTED));
+        let (ok, done) = ((None, Ok(EXPECTED)), b"data: [DONE]\n\n".as_slice());
         let mut after = OpenAiMeter::with_limit(true, 450);
-        let pre = [
+        let (h, a220, a229) = (
             delta_event("hello "),
             delta_event(&"a".repeat(220)),
             delta_event(&"a".repeat(229)),
-        ];
-        for ev in pre {
-            assert_eq!(after.feed(&ev), Ok(()));
-        }
+        );
+        feed_ok(&mut after, &[&h, &a220, &a229]);
         assert!(after.generated_usage().is_some());
-        for ev in [delta_event("a"), delta_event("more")] {
-            assert_eq!(after.feed(&ev), Ok(()));
-        }
+        let (a1, more, ud) = (delta_event("a"), delta_event("more"), usage_and_done());
+        feed_ok(&mut after, &[&a1, &more]);
         assert_eq!(stream_output(&after).buffered_bytes(), 0);
-        assert_eq!(after.feed(&usage_and_done()), Ok(()));
+        feed_ok(&mut after, &[&ud]);
         assert!(after.ended());
         assert_eq!((after.generated_usage(), after.finish()), ok);
 
         let mut before = OpenAiMeter::with_limit(true, 450);
-        for ev in [uev.as_bytes(), &a250, &a201, b"data: [DONE]\n\n"] {
-            assert_eq!(before.feed(ev), Ok(()));
-        }
+        feed_ok(&mut before, &[uev.as_bytes(), &a250, &a201, done]);
         assert_eq!((before.generated_usage(), before.finish()), ok);
 
         let mut same = OpenAiMeter::with_limit(true, 450);
         let comb = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"aaaaaa\"}}}}],\"usage\":{USAGE}}}\n\ndata: [DONE]\n\n");
-        let seq = [
-            delta_event(&"a".repeat(300)),
-            delta_event(&"a".repeat(145)),
-            comb.into_bytes(),
-        ];
-        for ev in seq {
-            assert_eq!(same.feed(&ev), Ok(()));
-        }
+        let (a300, a145) = (delta_event(&"a".repeat(300)), delta_event(&"a".repeat(145)));
+        feed_ok(&mut same, &[&a300, &a145, comb.as_bytes()]);
         assert_eq!((same.generated_usage(), same.finish()), ok);
 
         let mut dup = OpenAiMeter::with_limit(true, 450);
-        for ev in [a250.as_slice(), &a201, uev.as_bytes()] {
-            assert_eq!(dup.feed(ev), Ok(()));
-        }
+        feed_ok(&mut dup, &[&a250, &a201, uev.as_bytes()]);
         assert_eq!(dup.feed(uev.as_bytes()), Err(MeterError::DuplicateUsage));
         assert_eq!(dup.finish(), Err(MeterError::DuplicateUsage));
     }

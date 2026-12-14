@@ -53,6 +53,7 @@ pub(crate) fn extract_input(request: &Map<String, Value>) -> (Vec<String>, u64) 
             }
             push_content(&mut segments, message.get("content"));
             push_string(&mut segments, message.get("refusal"));
+            push_string(&mut segments, message.get("reasoning_content"));
             if let Some(Value::Object(func)) = message.get("function_call") {
                 push_func(&mut segments, func);
             }
@@ -180,12 +181,14 @@ impl OutputBuffer {
         Ok(())
     }
 
-    fn record_tool_call(&mut self, pos: usize, call: &Value) -> Result<(), MeterError> {
+    fn record_tool_call(&mut self, pos: Option<usize>, call: &Value) -> Result<(), MeterError> {
         let Value::Object(call) = call else {
             return Err(MeterError::InvalidEvent);
         };
         let index = match call.get("index") {
-            None | Some(Value::Null) => u64::try_from(pos).unwrap_or(u64::MAX),
+            None | Some(Value::Null) => {
+                u64::try_from(pos.ok_or(MeterError::InvalidEvent)?).unwrap_or(u64::MAX)
+            }
             Some(v) => v.as_u64().ok_or(MeterError::InvalidEvent)?,
         };
         let Some(func) = call.get("function").filter(|v| !v.is_null()) else {
@@ -206,6 +209,7 @@ impl OutputBuffer {
     pub(crate) fn record_payload(
         &mut self,
         payload: &Map<String, Value>,
+        streaming: bool,
     ) -> Result<(), MeterError> {
         match payload.get("content") {
             Some(Value::String(text)) => self.push_field(0, text),
@@ -239,7 +243,7 @@ impl OutputBuffer {
             Some(Value::Array(calls)) => calls
                 .iter()
                 .enumerate()
-                .try_for_each(|(p, c)| self.record_tool_call(p, c)),
+                .try_for_each(|(p, c)| self.record_tool_call((!streaming).then_some(p), c)),
             Some(_) => Err(MeterError::InvalidEvent),
         }
     }

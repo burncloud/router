@@ -599,31 +599,22 @@ fn sum_bpe(bpe: &tiktoken_rs::CoreBPE, items: &[&str]) -> u64 {
         .fold(0, |a, s| a + bpe.count_ordinary(s) as u64)
 }
 
-fn est(input_tokens: u64, output_tokens: u64) -> TokenUsage {
+fn est(i: u64, o: u64) -> TokenUsage {
     TokenUsage {
-        input_tokens,
+        input_tokens: i,
         cached_input_tokens: 0,
-        output_tokens,
+        output_tokens: o,
     }
 }
 
 #[test]
 fn stream_generated_usage_counts_o200k_and_cl100k_and_zero_cached() {
     let cjk = "你好世界，今天天气真不错";
-    let (o200k, cl100k) = (
-        tiktoken_rs::o200k_base_singleton(),
-        tiktoken_rs::cl100k_base_singleton(),
-    );
+    let o200k = tiktoken_rs::o200k_base_singleton();
+    let cl100k = tiktoken_rs::cl100k_base_singleton();
     assert_ne!(o200k.count_ordinary(cjk), cl100k.count_ordinary(cjk));
     let tools = json!([{"type":"function","function":{"name":"lookup"}}]);
-    let request = json!({
-        "messages": [
-            {"role": "system", "name": "sys", "content": [{"type": "text", "text": cjk}, {"type": "refusal", "refusal": "no"}]},
-            {"role": "assistant", "content": null, "refusal": "nope", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{\"q\":1}"}}]},
-            {"role": "user", "content": "Hello, world!"}
-        ],
-        "tools": tools,
-    });
+    let request = json!({"messages":[{"role":"system","name":"sys","content":[{"type":"text","text":cjk},{"type":"refusal","refusal":"no"}]},{"role":"assistant","content":null,"refusal":"nope","tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup","arguments":"{\"q\":1}"}}]},{"role":"user","content":"Hello, world!"}],"tools":tools});
     let tj = tools.to_string();
     let in1 = ["system", "sys", cjk, "no", "assistant", "nope"];
     let in2 = ["lookup", "{\"q\":1}", "user", "Hello, world!", &tj];
@@ -656,18 +647,26 @@ fn stream_generated_usage_counts_o200k_and_cl100k_and_zero_cached() {
 }
 
 #[test]
+fn input_estimation_counts_message_reasoning_content_and_ignores_null() {
+    let bpe = tiktoken_rs::o200k_base_singleton();
+    let rc = "step by step reasoning before tool call";
+    let mk = |v: Value| json!({"messages":[{"role":"assistant","content":null,"reasoning_content":v},{"role":"user","content":"next"}]});
+    let mut with_rc = meter_for("deepseek", true, &mk(json!(rc)));
+    let mut null_rc = meter_for("deepseek", true, &mk(Value::Null));
+    let ev = sse(&[CONTENT_CHUNK], "\n\n");
+    assert_eq!((with_rc.feed(&ev), null_rc.feed(&ev)), (Ok(()), Ok(())));
+    let base = null_rc.generated_usage().unwrap().input_tokens;
+    let got = with_rc.generated_usage().unwrap().input_tokens;
+    assert_eq!(base, sum_bpe(bpe, &["assistant", "user", "next"]) + 9);
+    assert_eq!(got, base + bpe.count_ordinary(rc) as u64);
+}
+
+#[test]
 fn legacy_functions_response_format_and_message_overhead_are_counted() {
     let bpe = tiktoken_rs::o200k_base_singleton();
     let fns = json!([{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]);
     let rf = json!({"type":"json_schema","json_schema":{"name":"reply","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}});
-    let req = json!({
-        "messages": [
-            {"role": "assistant", "content": null, "function_call": {"name": "prev_fn", "arguments": "{\"x\":1}"}},
-            {"role": "user", "name": "alice", "content": "weather?"}
-        ],
-        "functions": fns,
-        "response_format": rf,
-    });
+    let req = json!({"messages":[{"role":"assistant","content":null,"function_call":{"name":"prev_fn","arguments":"{\"x\":1}"}},{"role":"user","name":"alice","content":"weather?"}],"functions":fns,"response_format":rf});
     let (fj, rj) = (fns.to_string(), rf.to_string());
     let in1 = ["assistant", "prev_fn", "{\"x\":1}", "user", "alice"];
     let in_tok = sum_bpe(bpe, &in1) + sum_bpe(bpe, &["weather?", &fj, &rj]) + 10;
@@ -795,28 +794,32 @@ fn malformed_output_fields_reject_generated_usage_in_stream_and_whole() {
         r#"{"choices":123}"#,
         r#"{"choices":[123]}"#,
         r#"{"choices":[{"delta":123}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"f"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":null,"function":{"name":"f"}}]}}]}"#,
     ];
     for bad in bad_top {
         let mut sm = meter(true);
         let ev = sse(&[CONTENT_CHUNK, bad, "[DONE]"], "\n\n");
-        assert_eq!(sm.feed(&ev), Err(ie));
-        assert_eq!(sm.generated_usage(), None);
+        assert_eq!(sm.feed(&ev), Err(ie), "{bad}");
+        assert_eq!((sm.generated_usage(), sm.finish()), (None, Err(ie)));
     }
-    let ok_ev = [
+    let evs = [
         CONTENT_CHUNK,
         r#"{"choices":null}"#,
         r#"{"choices":[{"delta":null}]}"#,
-        r#"{"choices":[{"delta":{"content":null,"refusal":null,"reasoning_content":null,"function_call":null,"tool_calls":[{"index":null,"function":{"name":null,"arguments":null}}]}}]}"#,
+        r#"{"choices":[{"delta":{"content":null,"refusal":null,"reasoning_content":null,"function_call":null,"tool_calls":[{"index":0,"function":{"name":null,"arguments":null}}]}}]}"#,
         r#"{"choices":[{"delta":{"function_call":{"name":null,"arguments":null}}}]}"#,
         r#"{"choices":[{"delta":{"content":[{"text":"hi"},{"refusal":"no"}]}}]}"#,
     ];
     let mut sm = meter(true);
-    assert_eq!(sm.feed(&sse(&ok_ev, "\n\n")), Ok(()));
+    assert_eq!(sm.feed(&sse(&evs, "\n\n")), Ok(()));
     assert!(sm.generated_usage().is_some());
-    let nw = json!({"choices": [{"message": null}, {"message": {"content": [{"text": "ok"}, {"refusal": "no"}], "refusal": null, "reasoning_content": null, "function_call": null, "tool_calls": null}}]});
+    let nw = json!({"choices":[{"message":null},{"message":{"content":[{"text":"ok"},{"refusal":"no"}],"refusal":null,"reasoning_content":null,"function_call":null,"tool_calls":null}},{"message":{"tool_calls":[{"index":null,"function":{"name":"a","arguments":"1"}},{"function":{"name":"b","arguments":"2"}}]}}]}).to_string();
     let mut wm = meter(false);
-    assert_eq!(wm.feed(nw.to_string().as_bytes()), Ok(()));
-    assert!(wm.generated_usage().is_some());
+    assert_eq!(wm.feed(nw.as_bytes()), Ok(()));
+    let bpe = tiktoken_rs::o200k_base_singleton();
+    let want = sum_bpe(bpe, &["ok", "no", "a", "1", "b", "2"]);
+    assert_eq!(wm.generated_usage().unwrap().output_tokens, want);
 }
 
 #[test]
