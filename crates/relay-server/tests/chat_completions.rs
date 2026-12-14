@@ -163,7 +163,9 @@ async fn run_upstream(ln: TcpListener, hits: Arc<AtomicUsize>, g: (Rx, Rx), done
         assert!(h.to_ascii_lowercase().contains("accept: text/event-stream"));
         assert_eq!(v["stream_options"]["include_usage"], true);
         s.write_all(sh.as_bytes()).await?;
-        let c1 = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{tag}\"}}}}]}}\n\n");
+        let c1 = format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{tag}\"}}}}]}}\n\n"
+        );
         s.write_all(&frame(c1.as_bytes())).await?;
         s.flush().await?;
         drop(gate.await);

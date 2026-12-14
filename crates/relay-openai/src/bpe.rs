@@ -54,14 +54,12 @@ pub(crate) fn extract_input(request: &Map<String, Value>) -> (Vec<String>, u64) 
             push_content(&mut segments, message.get("content"));
             push_string(&mut segments, message.get("refusal"));
             push_string(&mut segments, message.get("reasoning_content"));
-            if let Some(Value::Object(func)) = message.get("function_call") {
+            if let Some(func) = message.get("function_call").and_then(Value::as_object) {
                 push_func(&mut segments, func);
             }
-            if let Some(Value::Array(calls)) = message.get("tool_calls") {
-                for call in calls {
-                    if let Some(Value::Object(func)) = call.get("function") {
-                        push_func(&mut segments, func);
-                    }
+            if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                for func in calls.iter().filter_map(|c| c.get("function")?.as_object()) {
+                    push_func(&mut segments, func);
                 }
             }
         }
@@ -84,11 +82,9 @@ fn push_content(segments: &mut Vec<String>, content: Option<&Value>) {
     match content {
         Some(Value::String(text)) => segments.push(text.clone()),
         Some(Value::Array(parts)) => {
-            for part in parts {
-                if let Value::Object(part) = part {
-                    push_string(segments, part.get("text"));
-                    push_string(segments, part.get("refusal"));
-                }
+            for part in parts.iter().filter_map(Value::as_object) {
+                push_string(segments, part.get("text"));
+                push_string(segments, part.get("refusal"));
             }
         }
         None | Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_)) => {}
@@ -224,11 +220,9 @@ impl OutputBuffer {
             }
             Some(_) => return Err(MeterError::InvalidEvent),
         }
-        self.push_field(1, optional_string(payload.get("refusal"))?.unwrap_or(""));
-        self.push_field(
-            2,
-            optional_string(payload.get("reasoning_content"))?.unwrap_or(""),
-        );
+        for (i, k) in [(1, "refusal"), (2, "reasoning_content")] {
+            self.push_field(i, optional_string(payload.get(k))?.unwrap_or(""));
+        }
         match payload.get("function_call") {
             None | Some(Value::Null) => {}
             Some(Value::Object(func)) => {
@@ -261,18 +255,9 @@ impl OutputBuffer {
     }
 
     #[cfg(test)]
-    pub(crate) fn tool_call_entries(&self) -> usize {
-        self.tool_calls.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn total_capacity(&self) -> usize {
-        self.all_buffers().map(String::capacity).sum()
-    }
-
-    fn count_buffered(&self, encoding: BpeEncoding) -> u64 {
-        self.all_buffers()
-            .fold(0_u64, |a, s| a.saturating_add(encoding.count(s)))
+    pub(crate) fn stats(&self) -> (usize, usize) {
+        let cap = self.all_buffers().map(String::capacity).sum();
+        (self.tool_calls.len(), cap)
     }
 
     pub(crate) fn maybe_flush(&mut self, limit: usize, encoding: BpeEncoding) {
@@ -294,25 +279,21 @@ impl OutputBuffer {
 
     pub(crate) fn count_output(&self, encoding: BpeEncoding) -> Option<u64> {
         (!self.overflowed && self.has_output).then(|| {
-            self.flushed_tokens
-                .saturating_add(self.count_buffered(encoding))
+            self.all_buffers().fold(self.flushed_tokens, |a, s| {
+                a.saturating_add(encoding.count(s))
+            })
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::is_safe_boundary;
-
-    #[test]
-    fn safe_boundary_rules_preserve_multi_char_tokens() {
-        let pair = |s: &str| {
-            let mut it = s.chars();
-            is_safe_boundary(it.next().unwrap(), it.next().unwrap())
-        };
-        let ok = ["\na", "1,", "a,", "好，", "α ", "д ", "م ", "あ ", "한 "];
-        let no = ["  ", "\n\n", "\n/", "12", "a'", "你好"];
-        assert!(ok.into_iter().all(pair));
-        assert!(no.into_iter().all(|s| !pair(s)));
-    }
+#[test]
+fn safe_boundary_rules_preserve_multi_char_tokens() {
+    let pair = |s: &str| {
+        let mut it = s.chars();
+        is_safe_boundary(it.next().unwrap(), it.next().unwrap())
+    };
+    let ok = ["\na", "1,", "a,", "好，", "α ", "д ", "م ", "あ ", "한 "];
+    let no = ["  ", "\n\n", "\n/", "12", "a'", "你好"];
+    assert!(ok.into_iter().all(pair) && no.into_iter().all(|s| !pair(s)));
 }
