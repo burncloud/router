@@ -151,21 +151,128 @@ fn second_usage_is_an_error() {
 }
 
 #[test]
-fn data_after_done_is_an_error() {
+fn data_after_done_keeps_prior_usage_and_errors_without_usage() {
     let usage = usage_chunk(USAGE);
-    let bytes = sse(&[&usage, "[DONE]", CONTENT_CHUNK], "\n\n");
-    assert_eq!(stream(&bytes), (true, Err(MeterError::DataAfterDone)));
+    let with_usage = sse(&[&usage, "[DONE]", CONTENT_CHUNK], "\n\n");
+    let mut meter_with_usage = meter(true);
+    assert_eq!(
+        meter_with_usage.feed(&with_usage),
+        Err(MeterError::DataAfterDone)
+    );
+    assert!(meter_with_usage.ended());
+    assert_eq!(meter_with_usage.generated_usage(), None);
+    assert_eq!(meter_with_usage.finish(), Ok(EXPECTED));
+
+    let without_usage = sse(&[CONTENT_CHUNK, "[DONE]", CONTENT_CHUNK], "\n\n");
+    let mut meter_without_usage = meter(true);
+    assert_eq!(
+        meter_without_usage.feed(&without_usage),
+        Err(MeterError::DataAfterDone)
+    );
+    assert!(meter_without_usage.ended());
+    assert_eq!(meter_without_usage.generated_usage(), None);
+    assert_eq!(meter_without_usage.finish(), Err(MeterError::DataAfterDone));
 }
 
 #[test]
-fn bad_event_errors_but_done_is_still_tracked() {
+fn bad_event_before_usage_errors_but_done_is_still_tracked() {
     let usage = usage_chunk(USAGE);
     let bytes = sse(&["{not json", &usage, "[DONE]"], "\n\n");
     let mut meter = meter(true);
     assert_eq!(meter.feed(&bytes), Err(MeterError::InvalidEvent));
     assert_eq!(meter.feed(b""), Err(MeterError::InvalidEvent));
     assert!(meter.ended());
+    assert_eq!(meter.generated_usage(), None);
     assert_eq!(meter.finish(), Err(MeterError::InvalidEvent));
+}
+
+#[test]
+fn valid_usage_survives_later_invalid_event_but_not_untrusted_errors() {
+    let usage = usage_chunk(USAGE);
+    let invalid_after = sse(&[CONTENT_CHUNK, &usage, "{not json", "[DONE]"], "\n\n");
+    let mut meter_invalid = meter(true);
+    assert_eq!(
+        meter_invalid.feed(&invalid_after),
+        Err(MeterError::InvalidEvent)
+    );
+    assert!(meter_invalid.ended());
+    assert_eq!(meter_invalid.generated_usage(), None);
+    assert_eq!(meter_invalid.finish(), Ok(EXPECTED));
+
+    let tier_after = sse(
+        &[
+            CONTENT_CHUNK,
+            &usage,
+            r#"{"service_tier":"priority","choices":[]}"#,
+            "[DONE]",
+        ],
+        "\n\n",
+    );
+    let mut meter_tier = meter(true);
+    assert_eq!(
+        meter_tier.feed(&tier_after),
+        Err(MeterError::UnsupportedServiceTier)
+    );
+    assert_eq!(meter_tier.generated_usage(), None);
+    assert_eq!(meter_tier.finish(), Err(MeterError::UnsupportedServiceTier));
+
+    let error_after = sse(
+        &[
+            CONTENT_CHUNK,
+            &usage,
+            r#"{"error":{"message":"overloaded"}}"#,
+        ],
+        "\n\n",
+    );
+    let mut meter_error = meter(true);
+    assert_eq!(
+        meter_error.feed(&error_after),
+        Err(MeterError::UpstreamError)
+    );
+    assert_eq!(meter_error.generated_usage(), None);
+    assert_eq!(meter_error.finish(), Err(MeterError::UpstreamError));
+}
+
+#[test]
+fn stream_generated_usage_is_none_after_mid_output_parse_error() {
+    let cases = [
+        (
+            sse(
+                &[CONTENT_CHUNK, "{not json", CONTENT_CHUNK, "[DONE]"],
+                "\n\n",
+            ),
+            true,
+            MeterError::InvalidEvent,
+        ),
+        (
+            sse(&[CONTENT_CHUNK, "{not json"], "\n\n"),
+            false,
+            MeterError::InvalidEvent,
+        ),
+        (
+            sse(
+                &[CONTENT_CHUNK, r#"{"error":{"message":"overloaded"}}"#],
+                "\n\n",
+            ),
+            false,
+            MeterError::UpstreamError,
+        ),
+        (
+            sse(
+                &[CONTENT_CHUNK, r#"{"service_tier":"priority","choices":[]}"#],
+                "\n\n",
+            ),
+            false,
+            MeterError::UnsupportedServiceTier,
+        ),
+    ];
+    for (bytes, expected_ended, expected_error) in cases {
+        let mut m = meter(true);
+        assert_eq!(m.feed(&bytes), Err(expected_error));
+        assert_eq!(m.ended(), expected_ended);
+        assert_eq!(m.generated_usage(), None);
+        assert_eq!(m.finish(), Err(expected_error));
+    }
 }
 
 #[test]
@@ -523,4 +630,191 @@ fn usage_integers_beyond_u64_are_invalid() {
         whole(&completion(&usage)),
         (true, Err(MeterError::InvalidUsage))
     );
+}
+
+fn meter_for(model: &str, streaming: bool, body: &Value) -> OpenAiMeter {
+    let chat = OpenAiChat::new([ModelLimit {
+        model: ModelId(model.into()),
+        max_output_tokens: 100,
+    }])
+    .unwrap();
+    let mut payload = body.clone();
+    payload["model"] = json!(model);
+    payload["stream"] = json!(streaming);
+    chat.prepare(payload.to_string().as_bytes()).unwrap().meter
+}
+
+#[test]
+fn stream_generated_usage_counts_o200k_and_cl100k_and_zero_cached() {
+    let sample_cjk = "你好世界，今天天气真不错";
+    let o200k_sample = tiktoken_rs::o200k_base_singleton().count_ordinary(sample_cjk);
+    let cl100k_sample = tiktoken_rs::cl100k_base_singleton().count_ordinary(sample_cjk);
+    assert_ne!(o200k_sample, cl100k_sample);
+
+    let tools = json!([{"type":"function","function":{"name":"lookup"}}]);
+    let request = json!({
+        "messages": [
+            {"role": "system", "name": "sys", "content": [{"type": "text", "text": sample_cjk}, {"type": "refusal", "refusal": "no"}]},
+            {"role": "assistant", "content": null, "refusal": "nope", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{\"q\":1}"}}]},
+            {"role": "user", "content": "Hello, world!"}
+        ],
+        "tools": tools,
+    });
+    let tools_json = tools.to_string();
+    let input_segments = [
+        "system",
+        "sys",
+        sample_cjk,
+        "no",
+        "assistant",
+        "nope",
+        "lookup",
+        "{\"q\":1}",
+        "user",
+        "Hello, world!",
+        tools_json.as_str(),
+    ];
+
+    let chunks = [
+        r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"你好"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"content":"世界，今天天气真不错"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"refusal":"sorry"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"reasoning_content":"step one"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"get_"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"{\"c\":"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"BJ\"}"}}]}}]}"#,
+    ];
+    let wire = sse(&chunks, "\n\n");
+
+    for (model, bpe) in [
+        ("gpt-4o-mini", tiktoken_rs::o200k_base_singleton()),
+        ("gpt-4", tiktoken_rs::cl100k_base_singleton()),
+        ("deepseek-chat", tiktoken_rs::o200k_base_singleton()),
+    ] {
+        let mut m = meter_for(model, true, &request);
+        assert_eq!(m.feed(&wire), Ok(()));
+        let expected_input: u64 = input_segments
+            .iter()
+            .map(|s| u64::try_from(bpe.count_ordinary(s)).unwrap())
+            .sum();
+        let expected_output: u64 = [
+            sample_cjk,
+            "sorry",
+            "step one",
+            "get_weather",
+            "{\"c\":\"BJ\"}",
+        ]
+        .iter()
+        .map(|s| u64::try_from(bpe.count_ordinary(s)).unwrap())
+        .sum();
+        assert_eq!(
+            m.generated_usage(),
+            Some(TokenUsage {
+                input_tokens: expected_input,
+                cached_input_tokens: 0,
+                output_tokens: expected_output,
+            }),
+            "model={model}"
+        );
+    }
+}
+
+#[test]
+fn stream_generated_usage_is_none_before_valid_output_increment() {
+    let empty_cases = [
+        Vec::new(),
+        sse(
+            &[r#"{"choices":[{"index":0,"delta":{"role":"assistant"}}]}"#],
+            "\n\n",
+        ),
+        sse(
+            &[r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#],
+            "\n\n",
+        ),
+        sse(
+            &[r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#],
+            "\n\n",
+        ),
+        sse(&[r#"{"choices":[],"usage":null}"#, "[DONE]"], "\n\n"),
+        sse(&[r#"{"error":{"message":"overloaded"}}"#], "\n\n"),
+        sse(
+            &[r#"{"service_tier":"priority","choices":[{"index":0,"delta":{"content":"hi"}}]}"#],
+            "\n\n",
+        ),
+    ];
+    for bytes in empty_cases {
+        let mut m = meter(true);
+        let _ = m.feed(&bytes);
+        assert_eq!(m.generated_usage(), None);
+    }
+}
+
+#[test]
+fn stream_with_valid_usage_still_finishes_with_actual_usage() {
+    let mut m = meter(true);
+    let bytes = full_stream("\n\n");
+    assert_eq!(m.feed(&bytes), Ok(()));
+    assert!(m.generated_usage().is_some());
+    assert_eq!(m.finish(), Ok(EXPECTED));
+}
+
+#[test]
+fn whole_generated_usage_counts_message_output_and_rejects_empty_or_invalid() {
+    let request = json!({"messages": [{"role": "user", "content": "你好世界"}]});
+    let bpe = tiktoken_rs::cl100k_base_singleton();
+    let expected_input =
+        u64::try_from(bpe.count_ordinary("user") + bpe.count_ordinary("你好世界")).unwrap();
+
+    let with_message = json!({
+        "id": "c1",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "答案是"}, {"type": "refusal", "refusal": "none"}],
+                "reasoning_content": "think",
+                "tool_calls": [{"type": "function", "function": {"name": "fn_a", "arguments": "{}"}}]
+            },
+            "finish_reason": "stop"
+        }]
+    });
+    let mut m = meter_for("gpt-4", false, &request);
+    assert_eq!(m.feed(with_message.to_string().as_bytes()), Ok(()));
+    let expected_output: u64 = ["答案是", "none", "think", "fn_a", "{}"]
+        .iter()
+        .map(|s| u64::try_from(bpe.count_ordinary(s)).unwrap())
+        .sum();
+    assert_eq!(
+        m.generated_usage(),
+        Some(TokenUsage {
+            input_tokens: expected_input,
+            cached_input_tokens: 0,
+            output_tokens: expected_output,
+        })
+    );
+    assert_eq!(m.finish(), Err(MeterError::MissingUsage));
+
+    let with_usage = completion(USAGE);
+    let mut m_actual = meter(false);
+    assert_eq!(m_actual.feed(with_usage.to_string().as_bytes()), Ok(()));
+    assert!(m_actual.generated_usage().is_some());
+    assert_eq!(m_actual.finish(), Ok(EXPECTED));
+
+    let none_cases = [
+        b"".as_slice(),
+        br#"{"choices":[{"message":{"content":"unterminated"#.as_slice(),
+        b"[]".as_slice(),
+        br#"{"error":{"message":"fail"}}"#.as_slice(),
+        br#"{"service_tier":"flex","choices":[{"message":{"content":"hi"}}]}"#.as_slice(),
+        br#"{"choices":[]}"#.as_slice(),
+        br#"{"choices":[{"message":{"role":"assistant","content":""}}]}"#.as_slice(),
+        br#"{"choices":[{"message":{"role":"assistant","content":null}}]}"#.as_slice(),
+    ];
+    for bytes in none_cases {
+        let mut m = meter(false);
+        let _ = m.feed(bytes);
+        assert_eq!(m.generated_usage(), None);
+    }
 }
