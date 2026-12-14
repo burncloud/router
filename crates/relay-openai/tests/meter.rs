@@ -189,86 +189,82 @@ fn bad_event_before_usage_errors_but_done_is_still_tracked() {
 #[test]
 fn valid_usage_survives_later_invalid_event_but_not_untrusted_errors() {
     let usage = usage_chunk(USAGE);
-    let invalid_after = sse(&[CONTENT_CHUNK, &usage, "{not json", "[DONE]"], "\n\n");
-    let mut meter_invalid = meter(true);
-    assert_eq!(
-        meter_invalid.feed(&invalid_after),
-        Err(MeterError::InvalidEvent)
-    );
-    assert!(meter_invalid.ended());
-    assert_eq!(meter_invalid.generated_usage(), None);
-    assert_eq!(meter_invalid.finish(), Ok(EXPECTED));
-
-    let tier_after = sse(
-        &[
-            CONTENT_CHUNK,
-            &usage,
-            r#"{"service_tier":"priority","choices":[]}"#,
-            "[DONE]",
-        ],
-        "\n\n",
-    );
-    let mut meter_tier = meter(true);
-    assert_eq!(
-        meter_tier.feed(&tier_after),
-        Err(MeterError::UnsupportedServiceTier)
-    );
-    assert_eq!(meter_tier.generated_usage(), None);
-    assert_eq!(meter_tier.finish(), Err(MeterError::UnsupportedServiceTier));
-
-    let error_after = sse(
-        &[
-            CONTENT_CHUNK,
-            &usage,
-            r#"{"error":{"message":"overloaded"}}"#,
-        ],
-        "\n\n",
-    );
-    let mut meter_error = meter(true);
-    assert_eq!(
-        meter_error.feed(&error_after),
-        Err(MeterError::UpstreamError)
-    );
-    assert_eq!(meter_error.generated_usage(), None);
-    assert_eq!(meter_error.finish(), Err(MeterError::UpstreamError));
+    let tier = r#"{"service_tier":"priority","choices":[]}"#;
+    let err = r#"{"error":{"message":"overloaded"}}"#;
+    for (seq, feed_err) in [
+        (
+            vec![CONTENT_CHUNK, &usage, "{not json", CONTENT_CHUNK, "[DONE]"],
+            MeterError::InvalidEvent,
+        ),
+        (vec![&usage, "[DONE]", &usage], MeterError::DataAfterDone),
+    ] {
+        let mut m = meter(true);
+        assert_eq!(m.feed(&sse(&seq, "\n\n")), Err(feed_err));
+        assert!(m.ended());
+        assert_eq!(m.generated_usage(), None);
+        assert_eq!(m.finish(), Ok(EXPECTED));
+    }
+    for (seq, feed_err, finish_err) in [
+        (
+            vec![CONTENT_CHUNK, &usage, tier, "[DONE]"],
+            MeterError::UnsupportedServiceTier,
+            MeterError::UnsupportedServiceTier,
+        ),
+        (
+            vec![CONTENT_CHUNK, &usage, err],
+            MeterError::UpstreamError,
+            MeterError::UpstreamError,
+        ),
+        (
+            vec![CONTENT_CHUNK, &usage, "{not json", &usage, "[DONE]"],
+            MeterError::InvalidEvent,
+            MeterError::DuplicateUsage,
+        ),
+        (
+            vec![CONTENT_CHUNK, &usage, "{not json", err, "[DONE]"],
+            MeterError::InvalidEvent,
+            MeterError::UpstreamError,
+        ),
+        (
+            vec![CONTENT_CHUNK, &usage, "{not json", tier, "[DONE]"],
+            MeterError::InvalidEvent,
+            MeterError::UnsupportedServiceTier,
+        ),
+    ] {
+        let mut m = meter(true);
+        assert_eq!(m.feed(&sse(&seq, "\n\n")), Err(feed_err));
+        assert_eq!(m.generated_usage(), None);
+        assert_eq!(m.finish(), Err(finish_err));
+    }
 }
 
 #[test]
 fn stream_generated_usage_is_none_after_mid_output_parse_error() {
-    let cases = [
+    let cases: [(&[&str], bool, MeterError); 4] = [
         (
-            sse(
-                &[CONTENT_CHUNK, "{not json", CONTENT_CHUNK, "[DONE]"],
-                "\n\n",
-            ),
+            &[CONTENT_CHUNK, "{not json", CONTENT_CHUNK, "[DONE]"],
             true,
             MeterError::InvalidEvent,
         ),
         (
-            sse(&[CONTENT_CHUNK, "{not json"], "\n\n"),
+            &[CONTENT_CHUNK, "{not json"],
             false,
             MeterError::InvalidEvent,
         ),
         (
-            sse(
-                &[CONTENT_CHUNK, r#"{"error":{"message":"overloaded"}}"#],
-                "\n\n",
-            ),
+            &[CONTENT_CHUNK, r#"{"error":{"message":"overloaded"}}"#],
             false,
             MeterError::UpstreamError,
         ),
         (
-            sse(
-                &[CONTENT_CHUNK, r#"{"service_tier":"priority","choices":[]}"#],
-                "\n\n",
-            ),
+            &[CONTENT_CHUNK, r#"{"service_tier":"priority","choices":[]}"#],
             false,
             MeterError::UnsupportedServiceTier,
         ),
     ];
-    for (bytes, expected_ended, expected_error) in cases {
+    for (events, expected_ended, expected_error) in cases {
         let mut m = meter(true);
-        assert_eq!(m.feed(&bytes), Err(expected_error));
+        assert_eq!(m.feed(&sse(events, "\n\n")), Err(expected_error));
         assert_eq!(m.ended(), expected_ended);
         assert_eq!(m.generated_usage(), None);
         assert_eq!(m.finish(), Err(expected_error));
@@ -817,4 +813,101 @@ fn whole_generated_usage_counts_message_output_and_rejects_empty_or_invalid() {
         let _ = m.feed(bytes);
         assert_eq!(m.generated_usage(), None);
     }
+}
+
+#[test]
+fn malformed_output_fields_reject_generated_usage_in_stream_and_whole() {
+    let bad_payloads = [
+        json!({"content": 12345}),
+        json!({"content": [123]}),
+        json!({"content": [{"text": 123}]}),
+        json!({"content": [{"refusal": 123}]}),
+        json!({"refusal": 123}),
+        json!({"reasoning_content": 123}),
+        json!({"tool_calls": {}}),
+        json!({"tool_calls": [123]}),
+        json!({"tool_calls": [{"index": "0", "function": {"name": "f"}}]}),
+        json!({"tool_calls": [{"index": 0, "function": "bad"}]}),
+        json!({"tool_calls": [{"index": 0, "function": {"name": 123}}]}),
+        json!({"tool_calls": [{"index": 0, "function": {"arguments": {}}}]}),
+    ];
+    for payload in &bad_payloads {
+        let bad_chunk = json!({"choices": [{"delta": payload}]}).to_string();
+        let bytes = sse(&[CONTENT_CHUNK, &bad_chunk, "[DONE]"], "\n\n");
+        let mut sm = meter(true);
+        assert_eq!(sm.feed(&bytes), Err(MeterError::InvalidEvent), "{payload}");
+        assert_eq!(sm.generated_usage(), None, "{payload}");
+        assert_eq!(sm.finish(), Err(MeterError::InvalidEvent), "{payload}");
+
+        let whole_body =
+            json!({"choices": [{"message": {"content": "ok"}}, {"message": payload}]}).to_string();
+        let mut wm = meter(false);
+        assert_eq!(wm.feed(whole_body.as_bytes()), Ok(()));
+        assert_eq!(wm.generated_usage(), None, "{payload}");
+    }
+    for bad_stream in [
+        r#"{"choices":123}"#,
+        r#"{"choices":[123]}"#,
+        r#"{"choices":[{"delta":123}]}"#,
+    ] {
+        let bytes = sse(&[CONTENT_CHUNK, bad_stream, "[DONE]"], "\n\n");
+        let mut sm = meter(true);
+        assert_eq!(sm.feed(&bytes), Err(MeterError::InvalidEvent));
+        assert_eq!(sm.generated_usage(), None);
+    }
+    let null_delta = r#"{"choices":[{"delta":{"content":null,"refusal":null,"reasoning_content":null,"tool_calls":[{"index":null,"function":{"name":null,"arguments":null}}]}}]}"#;
+    let mut sm = meter(true);
+    assert_eq!(
+        sm.feed(&sse(
+            &[
+                CONTENT_CHUNK,
+                r#"{"choices":null}"#,
+                r#"{"choices":[{"delta":null}]}"#,
+                null_delta
+            ],
+            "\n\n"
+        )),
+        Ok(())
+    );
+    assert!(sm.generated_usage().is_some());
+    let null_whole = json!({"choices": [{"message": null}, {"message": {"content": "ok", "refusal": null, "reasoning_content": null, "tool_calls": null}}]});
+    let mut wm = meter(false);
+    assert_eq!(wm.feed(null_whole.to_string().as_bytes()), Ok(()));
+    assert!(wm.generated_usage().is_some());
+}
+
+#[test]
+fn whole_generated_usage_is_none_when_usage_is_present_but_invalid() {
+    let cases: [(&[&str], Value, MeterError); 5] = [
+        (&["prompt_tokens"], json!(-1), MeterError::InvalidUsage),
+        (&["total_tokens"], json!(21), MeterError::InconsistentTotal),
+        (
+            &["prompt_tokens_details", "cached_tokens"],
+            json!(14),
+            MeterError::CachedExceedsPrompt,
+        ),
+        (
+            &["completion_tokens_details", "reasoning_tokens"],
+            json!(8),
+            MeterError::ReasoningExceedsCompletion,
+        ),
+        (
+            &["prompt_tokens_details", "audio_tokens"],
+            json!(1),
+            MeterError::UnsupportedBillingItem("audio_tokens"),
+        ),
+    ];
+    for (path, val, expected_error) in cases {
+        let usage = usage_with(path, &val);
+        let mut m = meter(false);
+        assert_eq!(m.feed(completion(&usage).to_string().as_bytes()), Ok(()));
+        assert_eq!(m.generated_usage(), None, "{usage}");
+        assert_eq!(m.finish(), Err(expected_error), "{usage}");
+    }
+    let mut null_usage = completion(USAGE);
+    null_usage["usage"] = Value::Null;
+    let mut m_null = meter(false);
+    assert_eq!(m_null.feed(null_usage.to_string().as_bytes()), Ok(()));
+    assert!(m_null.generated_usage().is_some());
+    assert_eq!(m_null.finish(), Err(MeterError::MissingUsage));
 }
