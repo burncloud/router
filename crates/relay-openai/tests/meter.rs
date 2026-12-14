@@ -150,125 +150,74 @@ fn second_usage_is_an_error() {
     assert_eq!(stream(&bytes), (true, Err(MeterError::DuplicateUsage)));
 }
 
+fn assert_stream_err(
+    events: &[&str],
+    feed_err: MeterError,
+    ended: bool,
+    finish: Result<TokenUsage, MeterError>,
+) {
+    let mut m = meter(true);
+    assert_eq!(m.feed(&sse(events, "\n\n")), Err(feed_err));
+    assert_eq!(m.ended(), ended);
+    assert_eq!(m.generated_usage(), None);
+    assert_eq!(m.finish(), finish);
+}
+
 #[test]
 fn data_after_done_keeps_prior_usage_and_errors_without_usage() {
-    let usage = usage_chunk(USAGE);
-    let with_usage = sse(&[&usage, "[DONE]", CONTENT_CHUNK], "\n\n");
-    let mut meter_with_usage = meter(true);
-    assert_eq!(
-        meter_with_usage.feed(&with_usage),
-        Err(MeterError::DataAfterDone)
-    );
-    assert!(meter_with_usage.ended());
-    assert_eq!(meter_with_usage.generated_usage(), None);
-    assert_eq!(meter_with_usage.finish(), Ok(EXPECTED));
-
-    let without_usage = sse(&[CONTENT_CHUNK, "[DONE]", CONTENT_CHUNK], "\n\n");
-    let mut meter_without_usage = meter(true);
-    assert_eq!(
-        meter_without_usage.feed(&without_usage),
-        Err(MeterError::DataAfterDone)
-    );
-    assert!(meter_without_usage.ended());
-    assert_eq!(meter_without_usage.generated_usage(), None);
-    assert_eq!(meter_without_usage.finish(), Err(MeterError::DataAfterDone));
+    let u = usage_chunk(USAGE);
+    let da = MeterError::DataAfterDone;
+    assert_stream_err(&[&u, "[DONE]", CONTENT_CHUNK], da, true, Ok(EXPECTED));
+    assert_stream_err(&[CONTENT_CHUNK, "[DONE]", CONTENT_CHUNK], da, true, Err(da));
 }
 
 #[test]
 fn bad_event_before_usage_errors_but_done_is_still_tracked() {
-    let usage = usage_chunk(USAGE);
-    let bytes = sse(&["{not json", &usage, "[DONE]"], "\n\n");
-    let mut meter = meter(true);
-    assert_eq!(meter.feed(&bytes), Err(MeterError::InvalidEvent));
-    assert_eq!(meter.feed(b""), Err(MeterError::InvalidEvent));
-    assert!(meter.ended());
-    assert_eq!(meter.generated_usage(), None);
-    assert_eq!(meter.finish(), Err(MeterError::InvalidEvent));
+    let u = usage_chunk(USAGE);
+    let mut m = meter(true);
+    let ie = MeterError::InvalidEvent;
+    assert_eq!(m.feed(&sse(&["{not json", &u, "[DONE]"], "\n\n")), Err(ie));
+    assert_eq!(m.feed(b""), Err(ie));
+    assert!(m.ended());
+    assert_eq!(m.generated_usage(), None);
+    assert_eq!(m.finish(), Err(ie));
 }
 
 #[test]
 fn valid_usage_survives_later_invalid_event_but_not_untrusted_errors() {
-    let usage = usage_chunk(USAGE);
+    let (u, c, bad, done) = (usage_chunk(USAGE), CONTENT_CHUNK, "{not json", "[DONE]");
     let tier = r#"{"service_tier":"priority","choices":[]}"#;
     let err = r#"{"error":{"message":"overloaded"}}"#;
-    for (seq, feed_err) in [
-        (
-            vec![CONTENT_CHUNK, &usage, "{not json", CONTENT_CHUNK, "[DONE]"],
-            MeterError::InvalidEvent,
-        ),
-        (vec![&usage, "[DONE]", &usage], MeterError::DataAfterDone),
-    ] {
-        let mut m = meter(true);
-        assert_eq!(m.feed(&sse(&seq, "\n\n")), Err(feed_err));
-        assert!(m.ended());
-        assert_eq!(m.generated_usage(), None);
-        assert_eq!(m.finish(), Ok(EXPECTED));
-    }
-    for (seq, feed_err, finish_err) in [
-        (
-            vec![CONTENT_CHUNK, &usage, tier, "[DONE]"],
-            MeterError::UnsupportedServiceTier,
-            MeterError::UnsupportedServiceTier,
-        ),
-        (
-            vec![CONTENT_CHUNK, &usage, err],
-            MeterError::UpstreamError,
-            MeterError::UpstreamError,
-        ),
-        (
-            vec![CONTENT_CHUNK, &usage, "{not json", &usage, "[DONE]"],
-            MeterError::InvalidEvent,
-            MeterError::DuplicateUsage,
-        ),
-        (
-            vec![CONTENT_CHUNK, &usage, "{not json", err, "[DONE]"],
-            MeterError::InvalidEvent,
-            MeterError::UpstreamError,
-        ),
-        (
-            vec![CONTENT_CHUNK, &usage, "{not json", tier, "[DONE]"],
-            MeterError::InvalidEvent,
-            MeterError::UnsupportedServiceTier,
-        ),
-    ] {
-        let mut m = meter(true);
-        assert_eq!(m.feed(&sse(&seq, "\n\n")), Err(feed_err));
-        assert_eq!(m.generated_usage(), None);
-        assert_eq!(m.finish(), Err(finish_err));
-    }
+    let (ie, da, du, ue, us) = (
+        MeterError::InvalidEvent,
+        MeterError::DataAfterDone,
+        MeterError::DuplicateUsage,
+        MeterError::UpstreamError,
+        MeterError::UnsupportedServiceTier,
+    );
+    assert_stream_err(&[c, &u, bad, c, done], ie, true, Ok(EXPECTED));
+    assert_stream_err(&[&u, done, &u], da, true, Ok(EXPECTED));
+    assert_stream_err(&[c, &u, tier, done], us, true, Err(us));
+    assert_stream_err(&[c, &u, err], ue, false, Err(ue));
+    assert_stream_err(&[c, &u, bad, &u, done], ie, true, Err(du));
+    assert_stream_err(&[c, &u, bad, err, done], ie, true, Err(ue));
+    assert_stream_err(&[c, &u, bad, tier, done], ie, true, Err(us));
 }
 
 #[test]
 fn stream_generated_usage_is_none_after_mid_output_parse_error() {
-    let cases: [(&[&str], bool, MeterError); 4] = [
-        (
-            &[CONTENT_CHUNK, "{not json", CONTENT_CHUNK, "[DONE]"],
-            true,
-            MeterError::InvalidEvent,
-        ),
-        (
-            &[CONTENT_CHUNK, "{not json"],
-            false,
-            MeterError::InvalidEvent,
-        ),
-        (
-            &[CONTENT_CHUNK, r#"{"error":{"message":"overloaded"}}"#],
-            false,
-            MeterError::UpstreamError,
-        ),
-        (
-            &[CONTENT_CHUNK, r#"{"service_tier":"priority","choices":[]}"#],
-            false,
-            MeterError::UnsupportedServiceTier,
-        ),
-    ];
-    for (events, expected_ended, expected_error) in cases {
-        let mut m = meter(true);
-        assert_eq!(m.feed(&sse(events, "\n\n")), Err(expected_error));
-        assert_eq!(m.ended(), expected_ended);
-        assert_eq!(m.generated_usage(), None);
-        assert_eq!(m.finish(), Err(expected_error));
-    }
+    let (c, bad, done) = (CONTENT_CHUNK, "{not json", "[DONE]");
+    let err = r#"{"error":{"message":"overloaded"}}"#;
+    let tier = r#"{"service_tier":"priority","choices":[]}"#;
+    let (ie, ue, us) = (
+        MeterError::InvalidEvent,
+        MeterError::UpstreamError,
+        MeterError::UnsupportedServiceTier,
+    );
+    assert_stream_err(&[c, bad, c, done], ie, true, Err(ie));
+    assert_stream_err(&[c, bad], ie, false, Err(ie));
+    assert_stream_err(&[c, err], ue, false, Err(ue));
+    assert_stream_err(&[c, tier], us, false, Err(us));
 }
 
 #[test]
@@ -640,12 +589,22 @@ fn meter_for(model: &str, streaming: bool, body: &Value) -> OpenAiMeter {
     chat.prepare(payload.to_string().as_bytes()).unwrap().meter
 }
 
+fn sum_bpe(bpe: &tiktoken_rs::CoreBPE, items: &[&str]) -> u64 {
+    items
+        .iter()
+        .map(|s| u64::try_from(bpe.count_ordinary(s)).unwrap())
+        .sum()
+}
+
 #[test]
 fn stream_generated_usage_counts_o200k_and_cl100k_and_zero_cached() {
     let sample_cjk = "你好世界，今天天气真不错";
-    let o200k_sample = tiktoken_rs::o200k_base_singleton().count_ordinary(sample_cjk);
-    let cl100k_sample = tiktoken_rs::cl100k_base_singleton().count_ordinary(sample_cjk);
-    assert_ne!(o200k_sample, cl100k_sample);
+    let o200k = tiktoken_rs::o200k_base_singleton();
+    let cl100k = tiktoken_rs::cl100k_base_singleton();
+    assert_ne!(
+        o200k.count_ordinary(sample_cjk),
+        cl100k.count_ordinary(sample_cjk)
+    );
 
     let tools = json!([{"type":"function","function":{"name":"lookup"}}]);
     let request = json!({
@@ -670,7 +629,6 @@ fn stream_generated_usage_counts_o200k_and_cl100k_and_zero_cached() {
         "Hello, world!",
         tools_json.as_str(),
     ];
-
     let chunks = [
         r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#,
         r#"{"choices":[{"index":0,"delta":{"content":"你好"}}]}"#,
@@ -682,34 +640,28 @@ fn stream_generated_usage_counts_o200k_and_cl100k_and_zero_cached() {
         r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"BJ\"}"}}]}}]}"#,
     ];
     let wire = sse(&chunks, "\n\n");
-
     for (model, bpe) in [
-        ("gpt-4o-mini", tiktoken_rs::o200k_base_singleton()),
-        ("gpt-4", tiktoken_rs::cl100k_base_singleton()),
-        ("deepseek-chat", tiktoken_rs::o200k_base_singleton()),
+        ("gpt-4o-mini", o200k),
+        ("gpt-4", cl100k),
+        ("deepseek-chat", o200k),
     ] {
         let mut m = meter_for(model, true, &request);
         assert_eq!(m.feed(&wire), Ok(()));
-        let expected_input: u64 = input_segments
-            .iter()
-            .map(|s| u64::try_from(bpe.count_ordinary(s)).unwrap())
-            .sum();
-        let expected_output: u64 = [
-            sample_cjk,
-            "sorry",
-            "step one",
-            "get_weather",
-            "{\"c\":\"BJ\"}",
-        ]
-        .iter()
-        .map(|s| u64::try_from(bpe.count_ordinary(s)).unwrap())
-        .sum();
         assert_eq!(
             m.generated_usage(),
             Some(TokenUsage {
-                input_tokens: expected_input,
+                input_tokens: sum_bpe(bpe, &input_segments),
                 cached_input_tokens: 0,
-                output_tokens: expected_output,
+                output_tokens: sum_bpe(
+                    bpe,
+                    &[
+                        sample_cjk,
+                        "sorry",
+                        "step one",
+                        "get_weather",
+                        "{\"c\":\"BJ\"}"
+                    ]
+                ),
             }),
             "model={model}"
         );
@@ -718,30 +670,18 @@ fn stream_generated_usage_counts_o200k_and_cl100k_and_zero_cached() {
 
 #[test]
 fn stream_generated_usage_is_none_before_valid_output_increment() {
-    let empty_cases = [
-        Vec::new(),
-        sse(
-            &[r#"{"choices":[{"index":0,"delta":{"role":"assistant"}}]}"#],
-            "\n\n",
-        ),
-        sse(
-            &[r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#],
-            "\n\n",
-        ),
-        sse(
-            &[r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#],
-            "\n\n",
-        ),
-        sse(&[r#"{"choices":[],"usage":null}"#, "[DONE]"], "\n\n"),
-        sse(&[r#"{"error":{"message":"overloaded"}}"#], "\n\n"),
-        sse(
-            &[r#"{"service_tier":"priority","choices":[{"index":0,"delta":{"content":"hi"}}]}"#],
-            "\n\n",
-        ),
+    let empty_cases: [&[&str]; 7] = [
+        &[],
+        &[r#"{"choices":[{"index":0,"delta":{"role":"assistant"}}]}"#],
+        &[r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#],
+        &[r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#],
+        &[r#"{"choices":[],"usage":null}"#, "[DONE]"],
+        &[r#"{"error":{"message":"overloaded"}}"#],
+        &[r#"{"service_tier":"priority","choices":[{"index":0,"delta":{"content":"hi"}}]}"#],
     ];
-    for bytes in empty_cases {
+    for events in empty_cases {
         let mut m = meter(true);
-        let _ = m.feed(&bytes);
+        let _ = m.feed(&sse(events, "\n\n"));
         assert_eq!(m.generated_usage(), None);
     }
 }
@@ -749,8 +689,7 @@ fn stream_generated_usage_is_none_before_valid_output_increment() {
 #[test]
 fn stream_with_valid_usage_still_finishes_with_actual_usage() {
     let mut m = meter(true);
-    let bytes = full_stream("\n\n");
-    assert_eq!(m.feed(&bytes), Ok(()));
+    assert_eq!(m.feed(&full_stream("\n\n")), Ok(()));
     assert!(m.generated_usage().is_some());
     assert_eq!(m.finish(), Ok(EXPECTED));
 }
@@ -759,46 +698,28 @@ fn stream_with_valid_usage_still_finishes_with_actual_usage() {
 fn whole_generated_usage_counts_message_output_and_rejects_empty_or_invalid() {
     let request = json!({"messages": [{"role": "user", "content": "你好世界"}]});
     let bpe = tiktoken_rs::cl100k_base_singleton();
-    let expected_input =
-        u64::try_from(bpe.count_ordinary("user") + bpe.count_ordinary("你好世界")).unwrap();
-
-    let with_message = json!({
-        "id": "c1",
-        "object": "chat.completion",
-        "choices": [{
-            "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "答案是"}, {"type": "refusal", "refusal": "none"}],
-                "reasoning_content": "think",
-                "tool_calls": [{"type": "function", "function": {"name": "fn_a", "arguments": "{}"}}]
-            },
-            "finish_reason": "stop"
-        }]
-    });
+    let with_message = json!({"id":"c1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":[{"type":"text","text":"答案是"},{"type":"refusal","refusal":"none"}],"reasoning_content":"think","tool_calls":[{"type":"function","function":{"name":"fn_a","arguments":"{}"}}]}}]});
     let mut m = meter_for("gpt-4", false, &request);
     assert_eq!(m.feed(with_message.to_string().as_bytes()), Ok(()));
-    let expected_output: u64 = ["答案是", "none", "think", "fn_a", "{}"]
-        .iter()
-        .map(|s| u64::try_from(bpe.count_ordinary(s)).unwrap())
-        .sum();
     assert_eq!(
         m.generated_usage(),
         Some(TokenUsage {
-            input_tokens: expected_input,
+            input_tokens: sum_bpe(bpe, &["user", "你好世界"]),
             cached_input_tokens: 0,
-            output_tokens: expected_output,
+            output_tokens: sum_bpe(bpe, &["答案是", "none", "think", "fn_a", "{}"]),
         })
     );
     assert_eq!(m.finish(), Err(MeterError::MissingUsage));
 
-    let with_usage = completion(USAGE);
     let mut m_actual = meter(false);
-    assert_eq!(m_actual.feed(with_usage.to_string().as_bytes()), Ok(()));
+    assert_eq!(
+        m_actual.feed(completion(USAGE).to_string().as_bytes()),
+        Ok(())
+    );
     assert!(m_actual.generated_usage().is_some());
     assert_eq!(m_actual.finish(), Ok(EXPECTED));
 
-    let none_cases = [
+    for bytes in [
         b"".as_slice(),
         br#"{"choices":[{"message":{"content":"unterminated"#.as_slice(),
         b"[]".as_slice(),
@@ -807,8 +728,7 @@ fn whole_generated_usage_counts_message_output_and_rejects_empty_or_invalid() {
         br#"{"choices":[]}"#.as_slice(),
         br#"{"choices":[{"message":{"role":"assistant","content":""}}]}"#.as_slice(),
         br#"{"choices":[{"message":{"role":"assistant","content":null}}]}"#.as_slice(),
-    ];
-    for bytes in none_cases {
+    ] {
         let mut m = meter(false);
         let _ = m.feed(bytes);
         assert_eq!(m.generated_usage(), None);
@@ -822,6 +742,12 @@ fn malformed_output_fields_reject_generated_usage_in_stream_and_whole() {
         json!({"content": [123]}),
         json!({"content": [{"text": 123}]}),
         json!({"content": [{"refusal": 123}]}),
+        json!({"content": [{"type": "image", "image_url": "https://example.com/a.png"}]}),
+        json!({"content": [{"type": "image", "text": "sneaky"}]}),
+        json!({"content": [{"type": 123, "text": "x"}]}),
+        json!({"content": [{"type": "text"}]}),
+        json!({"content": [{"type": "refusal"}]}),
+        json!({"content": [{}]}),
         json!({"refusal": 123}),
         json!({"reasoning_content": 123}),
         json!({"tool_calls": {}}),
@@ -833,9 +759,12 @@ fn malformed_output_fields_reject_generated_usage_in_stream_and_whole() {
     ];
     for payload in &bad_payloads {
         let bad_chunk = json!({"choices": [{"delta": payload}]}).to_string();
-        let bytes = sse(&[CONTENT_CHUNK, &bad_chunk, "[DONE]"], "\n\n");
         let mut sm = meter(true);
-        assert_eq!(sm.feed(&bytes), Err(MeterError::InvalidEvent), "{payload}");
+        assert_eq!(
+            sm.feed(&sse(&[CONTENT_CHUNK, &bad_chunk, "[DONE]"], "\n\n")),
+            Err(MeterError::InvalidEvent),
+            "{payload}"
+        );
         assert_eq!(sm.generated_usage(), None, "{payload}");
         assert_eq!(sm.finish(), Err(MeterError::InvalidEvent), "{payload}");
 
@@ -850,27 +779,24 @@ fn malformed_output_fields_reject_generated_usage_in_stream_and_whole() {
         r#"{"choices":[123]}"#,
         r#"{"choices":[{"delta":123}]}"#,
     ] {
-        let bytes = sse(&[CONTENT_CHUNK, bad_stream, "[DONE]"], "\n\n");
         let mut sm = meter(true);
-        assert_eq!(sm.feed(&bytes), Err(MeterError::InvalidEvent));
+        assert_eq!(
+            sm.feed(&sse(&[CONTENT_CHUNK, bad_stream, "[DONE]"], "\n\n")),
+            Err(MeterError::InvalidEvent)
+        );
         assert_eq!(sm.generated_usage(), None);
     }
-    let null_delta = r#"{"choices":[{"delta":{"content":null,"refusal":null,"reasoning_content":null,"tool_calls":[{"index":null,"function":{"name":null,"arguments":null}}]}}]}"#;
+    let ok_ev = [
+        CONTENT_CHUNK,
+        r#"{"choices":null}"#,
+        r#"{"choices":[{"delta":null}]}"#,
+        r#"{"choices":[{"delta":{"content":null,"refusal":null,"reasoning_content":null,"tool_calls":[{"index":null,"function":{"name":null,"arguments":null}}]}}]}"#,
+        r#"{"choices":[{"delta":{"content":[{"text":"hi"},{"refusal":"no"}]}}]}"#,
+    ];
     let mut sm = meter(true);
-    assert_eq!(
-        sm.feed(&sse(
-            &[
-                CONTENT_CHUNK,
-                r#"{"choices":null}"#,
-                r#"{"choices":[{"delta":null}]}"#,
-                null_delta
-            ],
-            "\n\n"
-        )),
-        Ok(())
-    );
+    assert_eq!(sm.feed(&sse(&ok_ev, "\n\n")), Ok(()));
     assert!(sm.generated_usage().is_some());
-    let null_whole = json!({"choices": [{"message": null}, {"message": {"content": "ok", "refusal": null, "reasoning_content": null, "tool_calls": null}}]});
+    let null_whole = json!({"choices": [{"message": null}, {"message": {"content": [{"text": "ok"}, {"refusal": "no"}], "refusal": null, "reasoning_content": null, "tool_calls": null}}]});
     let mut wm = meter(false);
     assert_eq!(wm.feed(null_whole.to_string().as_bytes()), Ok(()));
     assert!(wm.generated_usage().is_some());
@@ -878,21 +804,22 @@ fn malformed_output_fields_reject_generated_usage_in_stream_and_whole() {
 
 #[test]
 fn whole_generated_usage_is_none_when_usage_is_present_but_invalid() {
+    let (pt, ct) = ("prompt_tokens_details", "completion_tokens_details");
     let cases: [(&[&str], Value, MeterError); 5] = [
         (&["prompt_tokens"], json!(-1), MeterError::InvalidUsage),
         (&["total_tokens"], json!(21), MeterError::InconsistentTotal),
         (
-            &["prompt_tokens_details", "cached_tokens"],
+            &[pt, "cached_tokens"],
             json!(14),
             MeterError::CachedExceedsPrompt,
         ),
         (
-            &["completion_tokens_details", "reasoning_tokens"],
+            &[ct, "reasoning_tokens"],
             json!(8),
             MeterError::ReasoningExceedsCompletion,
         ),
         (
-            &["prompt_tokens_details", "audio_tokens"],
+            &[pt, "audio_tokens"],
             json!(1),
             MeterError::UnsupportedBillingItem("audio_tokens"),
         ),
