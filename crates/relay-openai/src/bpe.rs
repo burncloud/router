@@ -15,17 +15,10 @@ pub(crate) enum BpeEncoding {
 
 impl BpeEncoding {
     pub(crate) fn for_model(model: &str) -> Self {
-        match get_tokenizer(model) {
-            Some(Tokenizer::Cl100kBase) => Self::Cl100kBase,
-            Some(
-                Tokenizer::O200kBase
-                | Tokenizer::O200kHarmony
-                | Tokenizer::P50kBase
-                | Tokenizer::R50kBase
-                | Tokenizer::P50kEdit
-                | Tokenizer::Gpt2,
-            )
-            | None => Self::O200kBase,
+        if get_tokenizer(model) == Some(Tokenizer::Cl100kBase) {
+            Self::Cl100kBase
+        } else {
+            Self::O200kBase
         }
     }
 
@@ -38,33 +31,46 @@ impl BpeEncoding {
     }
 }
 
-pub(crate) fn extract_input_segments(request: &Map<String, Value>) -> Vec<String> {
+fn push_func(segments: &mut Vec<String>, func: &Map<String, Value>) {
+    push_string(segments, func.get("name"));
+    push_string(segments, func.get("arguments"));
+}
+
+pub(crate) fn extract_input(request: &Map<String, Value>) -> (Vec<String>, u64) {
     let mut segments = Vec::new();
+    let mut overhead = 0_u64;
     if let Some(Value::Array(messages)) = request.get("messages") {
+        overhead = overhead.saturating_add(3);
         for message in messages {
             let Value::Object(message) = message else {
                 continue;
             };
+            overhead = overhead.saturating_add(3);
             push_string(&mut segments, message.get("role"));
-            push_string(&mut segments, message.get("name"));
-            if let Some(content) = message.get("content") {
-                push_content(&mut segments, content);
+            if let Some(Value::String(name)) = message.get("name") {
+                segments.push(name.clone());
+                overhead = overhead.saturating_add(1);
             }
+            push_content(&mut segments, message.get("content"));
             push_string(&mut segments, message.get("refusal"));
+            if let Some(Value::Object(func)) = message.get("function_call") {
+                push_func(&mut segments, func);
+            }
             if let Some(Value::Array(calls)) = message.get("tool_calls") {
                 for call in calls {
-                    if let Some(Value::Object(function)) = call.get("function") {
-                        push_string(&mut segments, function.get("name"));
-                        push_string(&mut segments, function.get("arguments"));
+                    if let Some(Value::Object(func)) = call.get("function") {
+                        push_func(&mut segments, func);
                     }
                 }
             }
         }
     }
-    if let Some(tools) = request.get("tools").filter(|value| !value.is_null()) {
-        segments.push(tools.to_string());
+    for key in ["tools", "functions", "response_format"] {
+        if let Some(value) = request.get(key).filter(|value| !value.is_null()) {
+            segments.push(value.to_string());
+        }
     }
-    segments
+    (segments, overhead)
 }
 
 fn push_string(segments: &mut Vec<String>, value: Option<&Value>) {
@@ -73,19 +79,18 @@ fn push_string(segments: &mut Vec<String>, value: Option<&Value>) {
     }
 }
 
-fn push_content(segments: &mut Vec<String>, content: &Value) {
+fn push_content(segments: &mut Vec<String>, content: Option<&Value>) {
     match content {
-        Value::String(text) => segments.push(text.clone()),
-        Value::Array(parts) => {
+        Some(Value::String(text)) => segments.push(text.clone()),
+        Some(Value::Array(parts)) => {
             for part in parts {
-                let Value::Object(part) = part else {
-                    continue;
-                };
-                push_string(segments, part.get("text"));
-                push_string(segments, part.get("refusal"));
+                if let Value::Object(part) = part {
+                    push_string(segments, part.get("text"));
+                    push_string(segments, part.get("refusal"));
+                }
             }
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => {}
+        None | Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_)) => {}
     }
 }
 
@@ -129,11 +134,16 @@ fn flush_prefix(buf: &mut String, encoding: BpeEncoding) -> u64 {
     0
 }
 
+fn parse_function(func: &Map<String, Value>) -> Result<(&str, &str), MeterError> {
+    Ok((
+        optional_string(func.get("name"))?.unwrap_or(""),
+        optional_string(func.get("arguments"))?.unwrap_or(""),
+    ))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OutputBuffer {
-    content: String,
-    refusal: String,
-    reasoning: String,
+    fields: [String; 5],
     tool_calls: BTreeMap<u64, (String, String)>,
     flushed_tokens: u64,
     has_output: bool,
@@ -148,6 +158,12 @@ impl OutputBuffer {
         }
     }
 
+    fn push_field(&mut self, idx: usize, text: &str) {
+        if !self.overflowed {
+            Self::push(&mut self.fields[idx], text, &mut self.has_output);
+        }
+    }
+
     fn record_part(&mut self, part: &Map<String, Value>) -> Result<(), MeterError> {
         let kind = optional_string(part.get("type"))?;
         let text = optional_string(part.get("text"))?;
@@ -159,10 +175,8 @@ impl OutputBuffer {
             None if text.is_none() && refusal.is_none() => return Err(MeterError::InvalidEvent),
             None => (text, refusal),
         };
-        if !self.overflowed {
-            Self::push(&mut self.content, t.unwrap_or(""), &mut self.has_output);
-            Self::push(&mut self.refusal, r.unwrap_or(""), &mut self.has_output);
-        }
+        self.push_field(0, t.unwrap_or(""));
+        self.push_field(1, r.unwrap_or(""));
         Ok(())
     }
 
@@ -180,8 +194,7 @@ impl OutputBuffer {
         let Value::Object(func) = func else {
             return Err(MeterError::InvalidEvent);
         };
-        let name = optional_string(func.get("name"))?.unwrap_or("");
-        let args = optional_string(func.get("arguments"))?.unwrap_or("");
+        let (name, args) = parse_function(func)?;
         if !self.overflowed && (!name.is_empty() || !args.is_empty()) {
             let entry = self.tool_calls.entry(index).or_default();
             Self::push(&mut entry.0, name, &mut self.has_output);
@@ -195,10 +208,8 @@ impl OutputBuffer {
         payload: &Map<String, Value>,
     ) -> Result<(), MeterError> {
         match payload.get("content") {
-            Some(Value::String(text)) if !self.overflowed => {
-                Self::push(&mut self.content, text, &mut self.has_output);
-            }
-            None | Some(Value::Null | Value::String(_)) => {}
+            Some(Value::String(text)) => self.push_field(0, text),
+            None | Some(Value::Null) => {}
             Some(Value::Array(parts)) => {
                 for part in parts {
                     let Value::Object(part) = part else {
@@ -209,11 +220,19 @@ impl OutputBuffer {
             }
             Some(_) => return Err(MeterError::InvalidEvent),
         }
-        let refusal = optional_string(payload.get("refusal"))?.unwrap_or("");
-        let reasoning = optional_string(payload.get("reasoning_content"))?.unwrap_or("");
-        if !self.overflowed {
-            Self::push(&mut self.refusal, refusal, &mut self.has_output);
-            Self::push(&mut self.reasoning, reasoning, &mut self.has_output);
+        self.push_field(1, optional_string(payload.get("refusal"))?.unwrap_or(""));
+        self.push_field(
+            2,
+            optional_string(payload.get("reasoning_content"))?.unwrap_or(""),
+        );
+        match payload.get("function_call") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(func)) => {
+                let (name, args) = parse_function(func)?;
+                self.push_field(3, name);
+                self.push_field(4, args);
+            }
+            Some(_) => return Err(MeterError::InvalidEvent),
         }
         match payload.get("tool_calls") {
             None | Some(Value::Null) => Ok(()),
@@ -225,15 +244,16 @@ impl OutputBuffer {
         }
     }
 
+    fn all_buffers(&self) -> impl Iterator<Item = &String> {
+        self.fields
+            .iter()
+            .chain(self.tool_calls.values().flat_map(|(n, a)| [n, a]))
+    }
+
     pub(crate) fn buffered_bytes(&self) -> usize {
-        let tools = self.tool_calls.values().fold(0_usize, |a, (n, g)| {
-            a.saturating_add(TOOL_CALL_ENTRY_BYTES)
-                .saturating_add(n.len())
-                .saturating_add(g.len())
-        });
-        [&self.content, &self.refusal, &self.reasoning]
-            .into_iter()
-            .fold(tools, |a, s| a.saturating_add(s.len()))
+        let overhead = self.tool_calls.len().saturating_mul(TOOL_CALL_ENTRY_BYTES);
+        self.all_buffers()
+            .fold(overhead, |a, s| a.saturating_add(s.len()))
     }
 
     #[cfg(test)]
@@ -243,44 +263,27 @@ impl OutputBuffer {
 
     #[cfg(test)]
     pub(crate) fn total_capacity(&self) -> usize {
-        self.tool_calls
-            .values()
-            .map(|(n, a)| n.capacity() + a.capacity())
-            .sum::<usize>()
-            + self.content.capacity()
-            + self.refusal.capacity()
-            + self.reasoning.capacity()
+        self.all_buffers().map(String::capacity).sum()
     }
 
     fn count_buffered(&self, encoding: BpeEncoding) -> u64 {
-        let base = [&self.content, &self.refusal, &self.reasoning]
-            .into_iter()
-            .fold(0_u64, |a, s| a.saturating_add(encoding.count(s)));
-        self.tool_calls.values().fold(base, |a, (n, g)| {
-            a.saturating_add(encoding.count(n))
-                .saturating_add(encoding.count(g))
-        })
+        self.all_buffers()
+            .fold(0_u64, |a, s| a.saturating_add(encoding.count(s)))
     }
 
     pub(crate) fn maybe_flush(&mut self, limit: usize, encoding: BpeEncoding) {
         if self.overflowed || self.buffered_bytes() <= limit {
             return;
         }
-        for buf in [&mut self.content, &mut self.refusal, &mut self.reasoning] {
-            self.flushed_tokens = self
-                .flushed_tokens
-                .saturating_add(flush_prefix(buf, encoding));
-        }
-        for (name, args) in self.tool_calls.values_mut() {
-            self.flushed_tokens = self
-                .flushed_tokens
-                .saturating_add(flush_prefix(name, encoding))
-                .saturating_add(flush_prefix(args, encoding));
-        }
+        let flushed: u64 = self
+            .fields
+            .iter_mut()
+            .chain(self.tool_calls.values_mut().flat_map(|(n, a)| [n, a]))
+            .fold(0_u64, |a, b| a.saturating_add(flush_prefix(b, encoding)));
+        self.flushed_tokens = self.flushed_tokens.saturating_add(flushed);
         if self.buffered_bytes() > limit {
             self.overflowed = true;
-            (self.content, self.refusal, self.reasoning) =
-                (String::new(), String::new(), String::new());
+            self.fields = Default::default();
             self.tool_calls.clear();
         }
     }
@@ -299,26 +302,13 @@ mod tests {
 
     #[test]
     fn safe_boundary_rules_preserve_multi_char_tokens() {
-        let ok = [
-            ('\n', 'a'),
-            ('1', ','),
-            ('a', ','),
-            ('好', '，'),
-            ('α', ' '),
-            ('д', ' '),
-            ('م', ' '),
-            ('あ', ' '),
-            ('한', ' '),
-        ];
-        let no = [
-            (' ', ' '),
-            ('\n', '\n'),
-            ('\n', '/'),
-            ('1', '2'),
-            ('a', '\''),
-            ('你', '好'),
-        ];
-        assert!(ok.into_iter().all(|(p, n)| is_safe_boundary(p, n)));
-        assert!(no.into_iter().all(|(p, n)| !is_safe_boundary(p, n)));
+        let pair = |s: &str| {
+            let mut it = s.chars();
+            is_safe_boundary(it.next().unwrap(), it.next().unwrap())
+        };
+        let ok = ["\na", "1,", "a,", "好，", "α ", "д ", "م ", "あ ", "한 "];
+        let no = ["  ", "\n\n", "\n/", "12", "a'", "你好"];
+        assert!(ok.into_iter().all(pair));
+        assert!(no.into_iter().all(|s| !pair(s)));
     }
 }

@@ -195,8 +195,13 @@ fn valid_usage_survives_later_invalid_event_but_not_untrusted_errors() {
         MeterError::UpstreamError,
         MeterError::UnsupportedServiceTier,
     );
+    let bad_dup = format!(r#"{{"choices":[{{"delta":{{"content":123}}}}],"usage":{USAGE}}}"#);
+    let bad_null = r#"{"choices":[{"delta":{"content":123}}],"usage":null}"#;
     assert_stream_err(&[c, &u, bad, c, done], ie, true, Ok(EXPECTED));
+    assert_stream_err(&[c, &u, bad_null, done], ie, true, Ok(EXPECTED));
     assert_stream_err(&[&u, done, &u], da, true, Ok(EXPECTED));
+    assert_stream_err(&[c, &u, &bad_dup, done], du, true, Err(du));
+    assert_stream_err(&[c, &u, bad, &bad_dup, done], ie, true, Err(du));
     assert_stream_err(&[c, &u, tier, done], us, true, Err(us));
     assert_stream_err(&[c, &u, err], ue, false, Err(ue));
     assert_stream_err(&[c, &u, bad, &u, done], ie, true, Err(du));
@@ -578,94 +583,115 @@ fn usage_integers_beyond_u64_are_invalid() {
 }
 
 fn meter_for(model: &str, streaming: bool, body: &Value) -> OpenAiMeter {
-    let chat = OpenAiChat::new([ModelLimit {
+    let lim = ModelLimit {
         model: ModelId(model.into()),
         max_output_tokens: 100,
-    }])
-    .unwrap();
+    };
     let mut payload = body.clone();
-    payload["model"] = json!(model);
-    payload["stream"] = json!(streaming);
+    (payload["model"], payload["stream"]) = (json!(model), json!(streaming));
+    let chat = OpenAiChat::new([lim]).unwrap();
     chat.prepare(payload.to_string().as_bytes()).unwrap().meter
 }
 
 fn sum_bpe(bpe: &tiktoken_rs::CoreBPE, items: &[&str]) -> u64 {
     items
         .iter()
-        .map(|s| u64::try_from(bpe.count_ordinary(s)).unwrap())
-        .sum()
+        .fold(0, |a, s| a + bpe.count_ordinary(s) as u64)
+}
+
+fn est(input_tokens: u64, output_tokens: u64) -> TokenUsage {
+    TokenUsage {
+        input_tokens,
+        cached_input_tokens: 0,
+        output_tokens,
+    }
 }
 
 #[test]
 fn stream_generated_usage_counts_o200k_and_cl100k_and_zero_cached() {
-    let sample_cjk = "你好世界，今天天气真不错";
-    let o200k = tiktoken_rs::o200k_base_singleton();
-    let cl100k = tiktoken_rs::cl100k_base_singleton();
-    assert_ne!(
-        o200k.count_ordinary(sample_cjk),
-        cl100k.count_ordinary(sample_cjk)
+    let cjk = "你好世界，今天天气真不错";
+    let (o200k, cl100k) = (
+        tiktoken_rs::o200k_base_singleton(),
+        tiktoken_rs::cl100k_base_singleton(),
     );
-
+    assert_ne!(o200k.count_ordinary(cjk), cl100k.count_ordinary(cjk));
     let tools = json!([{"type":"function","function":{"name":"lookup"}}]);
     let request = json!({
         "messages": [
-            {"role": "system", "name": "sys", "content": [{"type": "text", "text": sample_cjk}, {"type": "refusal", "refusal": "no"}]},
+            {"role": "system", "name": "sys", "content": [{"type": "text", "text": cjk}, {"type": "refusal", "refusal": "no"}]},
             {"role": "assistant", "content": null, "refusal": "nope", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{\"q\":1}"}}]},
             {"role": "user", "content": "Hello, world!"}
         ],
         "tools": tools,
     });
-    let tools_json = tools.to_string();
-    let input_segments = [
-        "system",
-        "sys",
-        sample_cjk,
-        "no",
-        "assistant",
-        "nope",
-        "lookup",
-        "{\"q\":1}",
-        "user",
-        "Hello, world!",
-        tools_json.as_str(),
-    ];
-    let chunks = [
-        r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#,
-        r#"{"choices":[{"index":0,"delta":{"content":"你好"}}]}"#,
-        r#"{"choices":[{"index":0,"delta":{"content":"世界，今天天气真不错"}}]}"#,
-        r#"{"choices":[{"index":0,"delta":{"refusal":"sorry"}}]}"#,
-        r#"{"choices":[{"index":0,"delta":{"reasoning_content":"step one"}}]}"#,
-        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"get_"}}]}}]}"#,
-        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"{\"c\":"}}]}}]}"#,
-        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"BJ\"}"}}]}}]}"#,
-    ];
-    let wire = sse(&chunks, "\n\n");
-    for (model, bpe) in [
+    let tj = tools.to_string();
+    let in1 = ["system", "sys", cjk, "no", "assistant", "nope"];
+    let in2 = ["lookup", "{\"q\":1}", "user", "Hello, world!", &tj];
+    let outs = [cjk, "sorry", "step one", "get_weather", "{\"c\":\"BJ\"}"];
+    let wire = sse(
+        &[
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"你好"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"世界，今天天气真不错"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"refusal":"sorry"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"reasoning_content":"step one"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"get_"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"{\"c\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"BJ\"}"}}]}}]}"#,
+        ],
+        "\n\n",
+    );
+    let models = [
         ("gpt-4o-mini", o200k),
         ("gpt-4", cl100k),
-        ("deepseek-chat", o200k),
-    ] {
+        ("deepseek", o200k),
+    ];
+    for (model, bpe) in models {
         let mut m = meter_for(model, true, &request);
         assert_eq!(m.feed(&wire), Ok(()));
-        assert_eq!(
-            m.generated_usage(),
-            Some(TokenUsage {
-                input_tokens: sum_bpe(bpe, &input_segments),
-                cached_input_tokens: 0,
-                output_tokens: sum_bpe(
-                    bpe,
-                    &[
-                        sample_cjk,
-                        "sorry",
-                        "step one",
-                        "get_weather",
-                        "{\"c\":\"BJ\"}"
-                    ]
-                ),
-            }),
-            "model={model}"
-        );
+        let in_tok = sum_bpe(bpe, &in1) + sum_bpe(bpe, &in2) + 13;
+        let got = m.generated_usage();
+        assert_eq!(got, Some(est(in_tok, sum_bpe(bpe, &outs))), "{model}");
     }
+}
+
+#[test]
+fn legacy_functions_response_format_and_message_overhead_are_counted() {
+    let bpe = tiktoken_rs::o200k_base_singleton();
+    let fns = json!([{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]);
+    let rf = json!({"type":"json_schema","json_schema":{"name":"reply","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}});
+    let req = json!({
+        "messages": [
+            {"role": "assistant", "content": null, "function_call": {"name": "prev_fn", "arguments": "{\"x\":1}"}},
+            {"role": "user", "name": "alice", "content": "weather?"}
+        ],
+        "functions": fns,
+        "response_format": rf,
+    });
+    let (fj, rj) = (fns.to_string(), rf.to_string());
+    let in1 = ["assistant", "prev_fn", "{\"x\":1}", "user", "alice"];
+    let in_tok = sum_bpe(bpe, &in1) + sum_bpe(bpe, &["weather?", &fj, &rj]) + 10;
+    let out_tok = sum_bpe(bpe, &["get_weather", "{\"city\":\"BJ\"}"]);
+    let expected = Some(est(in_tok, out_tok));
+    let mut sm = meter_for("gpt-4o-mini", true, &req);
+    let chunks = [
+        r#"{"choices":[{"delta":{"function_call":{"name":"get_"}}}]}"#,
+        r#"{"choices":[{"delta":{"function_call":{"name":"weather","arguments":"{\"city\":"}}}]}"#,
+        r#"{"choices":[{"delta":{"function_call":{"arguments":"\"BJ\"}"}}}]}"#,
+    ];
+    assert_eq!(sm.feed(&sse(&chunks, "\n\n")), Ok(()));
+    assert_eq!(sm.generated_usage(), expected);
+
+    let mut wm = meter_for("gpt-4o-mini", false, &req);
+    let whole_fc = json!({"choices":[{"message":{"role":"assistant","content":null,"function_call":{"name":"get_weather","arguments":"{\"city\":\"BJ\"}"}}}]});
+    assert_eq!(wm.feed(whole_fc.to_string().as_bytes()), Ok(()));
+    assert_eq!(wm.generated_usage(), expected);
+
+    let no_name = json!({"messages":[{"role":"user","content":"hi"}],"response_format":null,"functions":null});
+    let mut base = meter_for("gpt-4o-mini", true, &no_name);
+    assert_eq!(base.feed(&sse(&[CONTENT_CHUNK], "\n\n")), Ok(()));
+    let got_in = base.generated_usage().unwrap().input_tokens;
+    assert_eq!(got_in, sum_bpe(bpe, &["user", "hi"]) + 6);
 }
 
 #[test]
@@ -698,36 +724,29 @@ fn stream_with_valid_usage_still_finishes_with_actual_usage() {
 fn whole_generated_usage_counts_message_output_and_rejects_empty_or_invalid() {
     let request = json!({"messages": [{"role": "user", "content": "你好世界"}]});
     let bpe = tiktoken_rs::cl100k_base_singleton();
-    let with_message = json!({"id":"c1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":[{"type":"text","text":"答案是"},{"type":"refusal","refusal":"none"}],"reasoning_content":"think","tool_calls":[{"type":"function","function":{"name":"fn_a","arguments":"{}"}}]}}]});
+    let msg = json!({"id":"c1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":[{"type":"text","text":"答案是"},{"type":"refusal","refusal":"none"}],"reasoning_content":"think","tool_calls":[{"type":"function","function":{"name":"fn_a","arguments":"{}"}}]}}]});
     let mut m = meter_for("gpt-4", false, &request);
-    assert_eq!(m.feed(with_message.to_string().as_bytes()), Ok(()));
-    assert_eq!(
-        m.generated_usage(),
-        Some(TokenUsage {
-            input_tokens: sum_bpe(bpe, &["user", "你好世界"]),
-            cached_input_tokens: 0,
-            output_tokens: sum_bpe(bpe, &["答案是", "none", "think", "fn_a", "{}"]),
-        })
-    );
+    assert_eq!(m.feed(msg.to_string().as_bytes()), Ok(()));
+    let in_tok = sum_bpe(bpe, &["user", "你好世界"]) + 6;
+    let out_tok = sum_bpe(bpe, &["答案是", "none", "think", "fn_a", "{}"]);
+    assert_eq!(m.generated_usage(), Some(est(in_tok, out_tok)));
     assert_eq!(m.finish(), Err(MeterError::MissingUsage));
 
-    let mut m_actual = meter(false);
-    assert_eq!(
-        m_actual.feed(completion(USAGE).to_string().as_bytes()),
-        Ok(())
-    );
-    assert!(m_actual.generated_usage().is_some());
-    assert_eq!(m_actual.finish(), Ok(EXPECTED));
+    let mut actual = meter(false);
+    let ok_body = completion(USAGE).to_string();
+    assert_eq!(actual.feed(ok_body.as_bytes()), Ok(()));
+    assert!(actual.generated_usage().is_some());
+    assert_eq!(actual.finish(), Ok(EXPECTED));
 
     for bytes in [
         b"".as_slice(),
-        br#"{"choices":[{"message":{"content":"unterminated"#.as_slice(),
-        b"[]".as_slice(),
-        br#"{"error":{"message":"fail"}}"#.as_slice(),
-        br#"{"service_tier":"flex","choices":[{"message":{"content":"hi"}}]}"#.as_slice(),
-        br#"{"choices":[]}"#.as_slice(),
-        br#"{"choices":[{"message":{"role":"assistant","content":""}}]}"#.as_slice(),
-        br#"{"choices":[{"message":{"role":"assistant","content":null}}]}"#.as_slice(),
+        br#"{"choices":[{"message":{"content":"unterminated"#,
+        b"[]",
+        br#"{"error":{"message":"fail"}}"#,
+        br#"{"service_tier":"flex","choices":[{"message":{"content":"hi"}}]}"#,
+        br#"{"choices":[]}"#,
+        br#"{"choices":[{"message":{"role":"assistant","content":""}}]}"#,
+        br#"{"choices":[{"message":{"role":"assistant","content":null}}]}"#,
     ] {
         let mut m = meter(false);
         let _ = m.feed(bytes);
@@ -737,6 +756,7 @@ fn whole_generated_usage_counts_message_output_and_rejects_empty_or_invalid() {
 
 #[test]
 fn malformed_output_fields_reject_generated_usage_in_stream_and_whole() {
+    let ie = MeterError::InvalidEvent;
     let bad_payloads = [
         json!({"content": 12345}),
         json!({"content": [123]}),
@@ -756,85 +776,75 @@ fn malformed_output_fields_reject_generated_usage_in_stream_and_whole() {
         json!({"tool_calls": [{"index": 0, "function": "bad"}]}),
         json!({"tool_calls": [{"index": 0, "function": {"name": 123}}]}),
         json!({"tool_calls": [{"index": 0, "function": {"arguments": {}}}]}),
+        json!({"function_call": "bad"}),
+        json!({"function_call": {"name": 123}}),
+        json!({"function_call": {"arguments": {}}}),
     ];
-    for payload in &bad_payloads {
-        let bad_chunk = json!({"choices": [{"delta": payload}]}).to_string();
+    for p in &bad_payloads {
+        let bad = json!({"choices": [{"delta": p}]}).to_string();
         let mut sm = meter(true);
-        assert_eq!(
-            sm.feed(&sse(&[CONTENT_CHUNK, &bad_chunk, "[DONE]"], "\n\n")),
-            Err(MeterError::InvalidEvent),
-            "{payload}"
-        );
-        assert_eq!(sm.generated_usage(), None, "{payload}");
-        assert_eq!(sm.finish(), Err(MeterError::InvalidEvent), "{payload}");
-
-        let whole_body =
-            json!({"choices": [{"message": {"content": "ok"}}, {"message": payload}]}).to_string();
+        let ev = sse(&[CONTENT_CHUNK, &bad, "[DONE]"], "\n\n");
+        assert_eq!(sm.feed(&ev), Err(ie), "{p}");
+        assert_eq!((sm.generated_usage(), sm.finish()), (None, Err(ie)), "{p}");
+        let wb = json!({"choices": [{"message": {"content": "ok"}}, {"message": p}]}).to_string();
         let mut wm = meter(false);
-        assert_eq!(wm.feed(whole_body.as_bytes()), Ok(()));
-        assert_eq!(wm.generated_usage(), None, "{payload}");
+        assert_eq!(wm.feed(wb.as_bytes()), Ok(()));
+        assert_eq!(wm.generated_usage(), None, "{p}");
     }
-    for bad_stream in [
+    let bad_top = [
         r#"{"choices":123}"#,
         r#"{"choices":[123]}"#,
         r#"{"choices":[{"delta":123}]}"#,
-    ] {
+    ];
+    for bad in bad_top {
         let mut sm = meter(true);
-        assert_eq!(
-            sm.feed(&sse(&[CONTENT_CHUNK, bad_stream, "[DONE]"], "\n\n")),
-            Err(MeterError::InvalidEvent)
-        );
+        let ev = sse(&[CONTENT_CHUNK, bad, "[DONE]"], "\n\n");
+        assert_eq!(sm.feed(&ev), Err(ie));
         assert_eq!(sm.generated_usage(), None);
     }
     let ok_ev = [
         CONTENT_CHUNK,
         r#"{"choices":null}"#,
         r#"{"choices":[{"delta":null}]}"#,
-        r#"{"choices":[{"delta":{"content":null,"refusal":null,"reasoning_content":null,"tool_calls":[{"index":null,"function":{"name":null,"arguments":null}}]}}]}"#,
+        r#"{"choices":[{"delta":{"content":null,"refusal":null,"reasoning_content":null,"function_call":null,"tool_calls":[{"index":null,"function":{"name":null,"arguments":null}}]}}]}"#,
+        r#"{"choices":[{"delta":{"function_call":{"name":null,"arguments":null}}}]}"#,
         r#"{"choices":[{"delta":{"content":[{"text":"hi"},{"refusal":"no"}]}}]}"#,
     ];
     let mut sm = meter(true);
     assert_eq!(sm.feed(&sse(&ok_ev, "\n\n")), Ok(()));
     assert!(sm.generated_usage().is_some());
-    let null_whole = json!({"choices": [{"message": null}, {"message": {"content": [{"text": "ok"}, {"refusal": "no"}], "refusal": null, "reasoning_content": null, "tool_calls": null}}]});
+    let nw = json!({"choices": [{"message": null}, {"message": {"content": [{"text": "ok"}, {"refusal": "no"}], "refusal": null, "reasoning_content": null, "function_call": null, "tool_calls": null}}]});
     let mut wm = meter(false);
-    assert_eq!(wm.feed(null_whole.to_string().as_bytes()), Ok(()));
+    assert_eq!(wm.feed(nw.to_string().as_bytes()), Ok(()));
     assert!(wm.generated_usage().is_some());
 }
 
 #[test]
 fn whole_generated_usage_is_none_when_usage_is_present_but_invalid() {
+    use MeterError as E;
     let (pt, ct) = ("prompt_tokens_details", "completion_tokens_details");
+    let (re, ub) = (
+        E::ReasoningExceedsCompletion,
+        E::UnsupportedBillingItem("audio_tokens"),
+    );
     let cases: [(&[&str], Value, MeterError); 5] = [
-        (&["prompt_tokens"], json!(-1), MeterError::InvalidUsage),
-        (&["total_tokens"], json!(21), MeterError::InconsistentTotal),
-        (
-            &[pt, "cached_tokens"],
-            json!(14),
-            MeterError::CachedExceedsPrompt,
-        ),
-        (
-            &[ct, "reasoning_tokens"],
-            json!(8),
-            MeterError::ReasoningExceedsCompletion,
-        ),
-        (
-            &[pt, "audio_tokens"],
-            json!(1),
-            MeterError::UnsupportedBillingItem("audio_tokens"),
-        ),
+        (&["prompt_tokens"], json!(-1), E::InvalidUsage),
+        (&["total_tokens"], json!(21), E::InconsistentTotal),
+        (&[pt, "cached_tokens"], json!(14), E::CachedExceedsPrompt),
+        (&[ct, "reasoning_tokens"], json!(8), re),
+        (&[pt, "audio_tokens"], json!(1), ub),
     ];
-    for (path, val, expected_error) in cases {
+    for (path, val, err) in cases {
         let usage = usage_with(path, &val);
         let mut m = meter(false);
         assert_eq!(m.feed(completion(&usage).to_string().as_bytes()), Ok(()));
-        assert_eq!(m.generated_usage(), None, "{usage}");
-        assert_eq!(m.finish(), Err(expected_error), "{usage}");
+        let got = (m.generated_usage(), m.finish());
+        assert_eq!(got, (None, Err(err)), "{usage}");
     }
     let mut null_usage = completion(USAGE);
     null_usage["usage"] = Value::Null;
     let mut m_null = meter(false);
     assert_eq!(m_null.feed(null_usage.to_string().as_bytes()), Ok(()));
     assert!(m_null.generated_usage().is_some());
-    assert_eq!(m_null.finish(), Err(MeterError::MissingUsage));
+    assert_eq!(m_null.finish(), Err(E::MissingUsage));
 }

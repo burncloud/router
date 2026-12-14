@@ -6,7 +6,7 @@ use router::model::Prepared;
 use router::ports::Adapter;
 use serde_json::{Map, Value};
 
-use crate::bpe::extract_input_segments;
+use crate::bpe::extract_input;
 use crate::error::{ConfigError, PrepareError};
 use crate::meter::OpenAiMeter;
 
@@ -91,8 +91,8 @@ impl Adapter for OpenAiChat {
             include_usage(&mut request)?;
         }
         request.insert("service_tier".into(), Value::from("default"));
-        let input_segments = extract_input_segments(&request);
-        let meter = OpenAiMeter::new(streaming, &model, input_segments);
+        let (input_segments, input_overhead) = extract_input(&request);
+        let meter = OpenAiMeter::new(streaming, &model, input_segments, input_overhead);
         Ok(Prepared {
             limit: ModelUsage {
                 model: ModelId(model),

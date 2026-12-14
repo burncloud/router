@@ -9,16 +9,17 @@ use crate::usage::{check_error, check_service_tier, token_usage};
 
 /// `OpenAI` 聊天补全响应的 token 用量计量器，支持流式 SSE 与完整 JSON 两种模式。
 ///
-/// 分词器在 `OpenAiChat::prepare` 阶段按请求中的模型名一次性选定（`cl100k_base` 或
-/// `o200k_base`，未知模型回退到 `o200k_base`），后续 `rewrite_model` 不会更改该选择。
+/// 分词器在 `OpenAiChat::prepare` 按请求模型名选定（`cl100k_base` 或 `o200k_base`，未知模型
+/// 回退 `o200k_base`），`rewrite_model` 不更改该选择。`generated_usage` 为 BPE 近似估算：
+/// 输入计入消息、`tools`、`functions`、`response_format` 及 `OpenAI` 固定消息开销（每条 +3、
+/// 含 `name` +1、回复引导 +3），仅作上游缺失用量时的回退估算。
 ///
-/// 流式模式下，若已成功解析出合法上游 `usage`，后续出现 [`MeterError::InvalidEvent`] 或
-/// [`MeterError::DataAfterDone`] 时，`finish` 仍返回该合法 `usage`；但 `[DONE]` 之前若再
-/// 出现 [`MeterError::DuplicateUsage`]、[`MeterError::UnsupportedServiceTier`]、
-/// [`MeterError::UpstreamError`] 或 SSE 分帧器 [`MeterError::BufferLimitExceeded`] 等令
-/// 用量不可信的错误，或先出错后才出现 `usage`，`finish` 返回对应错误。本地估算缓冲超限仅
-/// 停用估算（`generated_usage` 返回 `None`），不影响后续事件与合法 `usage` 解析。计量器
-/// 一旦记录任何协议错误，或非流式响应携带不合法 `usage`，`generated_usage` 一律返回 `None`。
+/// 流式下已获合法 `usage` 后若再遇 [`MeterError::InvalidEvent`] 或 [`MeterError::DataAfterDone`]，
+/// `finish` 仍返回该 `usage`；若 `[DONE]` 前遇 [`MeterError::DuplicateUsage`]、
+/// [`MeterError::UnsupportedServiceTier`]、[`MeterError::UpstreamError`] 或 SSE 分帧器
+/// [`MeterError::BufferLimitExceeded`]，或先出错再有 `usage`，则返回错误。估算缓冲超限仅停用
+/// 估算（`generated_usage` 返回 `None`），不影响后续事件与 `usage` 解析；计量器记过任何错误或
+/// 非流式 `usage` 非法时，`generated_usage` 返回 `None`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiMeter {
     mode: Mode,
@@ -26,6 +27,7 @@ pub struct OpenAiMeter {
     limit: usize,
     encoding: BpeEncoding,
     input_segments: Vec<String>,
+    input_overhead: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +46,12 @@ struct StreamState {
 }
 
 impl OpenAiMeter {
-    pub(crate) fn new(streaming: bool, model: &str, input_segments: Vec<String>) -> Self {
+    pub(crate) fn new(
+        streaming: bool,
+        model: &str,
+        input_segments: Vec<String>,
+        input_overhead: u64,
+    ) -> Self {
         let mode = if streaming {
             Mode::Stream(Box::default())
         } else {
@@ -56,6 +63,7 @@ impl OpenAiMeter {
             limit: crate::MAX_BUFFER_BYTES,
             encoding: BpeEncoding::for_model(model),
             input_segments,
+            input_overhead,
         }
     }
 }
@@ -73,28 +81,21 @@ impl StreamState {
         }
         for event in self.splitter.push(bytes) {
             if let Err(error) = self.event(&event, limit, encoding, failure.is_some()) {
-                if failure.is_none() {
-                    *failure = Some(error);
-                }
-                if self.usage_poison.is_none()
-                    && matches!(
-                        error,
-                        MeterError::DuplicateUsage
-                            | MeterError::UnsupportedServiceTier
-                            | MeterError::UpstreamError
-                    )
-                {
-                    self.usage_poison = Some(error);
+                failure.get_or_insert(error);
+                if matches!(
+                    error,
+                    MeterError::DuplicateUsage
+                        | MeterError::UnsupportedServiceTier
+                        | MeterError::UpstreamError
+                ) {
+                    self.usage_poison.get_or_insert(error);
                 }
             }
         }
         if self.splitter.overflowed() {
-            if failure.is_none() {
-                *failure = Some(MeterError::BufferLimitExceeded);
-            }
-            if self.usage_poison.is_none() {
-                self.usage_poison = Some(MeterError::BufferLimitExceeded);
-            }
+            failure.get_or_insert(MeterError::BufferLimitExceeded);
+            self.usage_poison
+                .get_or_insert(MeterError::BufferLimitExceeded);
         }
     }
 
@@ -117,13 +118,12 @@ impl StreamState {
         };
         check_error(&chunk)?;
         check_service_tier(&chunk)?;
+        let usage = chunk.get("usage").filter(|v| !v.is_null());
+        if usage.is_some() && self.usage.is_some() {
+            return Err(MeterError::DuplicateUsage);
+        }
         if failed {
-            return match chunk.get("usage") {
-                Some(value) if !value.is_null() && self.usage.is_some() => {
-                    Err(MeterError::DuplicateUsage)
-                }
-                _ => Ok(()),
-            };
+            return Ok(());
         }
         match chunk.get("choices") {
             None | Some(Value::Null) => {}
@@ -142,14 +142,10 @@ impl StreamState {
             }
             Some(_) => return Err(MeterError::InvalidEvent),
         }
-        match chunk.get("usage") {
-            None | Some(Value::Null) => Ok(()),
-            Some(_) if self.usage.is_some() => Err(MeterError::DuplicateUsage),
-            Some(value) => {
-                self.usage = Some(token_usage(value)?);
-                Ok(())
-            }
+        if let Some(value) = usage {
+            self.usage = Some(token_usage(value)?);
         }
+        Ok(())
     }
 }
 
@@ -236,9 +232,12 @@ impl UsageMeter for OpenAiMeter {
             Mode::Stream(state) => state.output.count_output(self.encoding)?,
             Mode::Whole(body) => whole_output(body, self.encoding)?,
         };
-        let input_tokens = self.input_segments.iter().fold(0_u64, |total, segment| {
-            total.saturating_add(self.encoding.count(segment))
-        });
+        let input_tokens = self
+            .input_segments
+            .iter()
+            .fold(self.input_overhead, |total, segment| {
+                total.saturating_add(self.encoding.count(segment))
+            });
         Some(TokenUsage {
             input_tokens,
             cached_input_tokens: 0,
@@ -285,6 +284,7 @@ impl OpenAiMeter {
             limit,
             encoding: BpeEncoding::O200kBase,
             input_segments: Vec::new(),
+            input_overhead: 0,
         }
     }
 }
@@ -333,8 +333,8 @@ mod buffer_limit {
 
     #[test]
     fn production_limit_is_the_published_constant() {
-        let whole = OpenAiMeter::new(false, "gpt-4o-mini", Vec::new());
-        let stream = OpenAiMeter::new(true, "gpt-4o-mini", Vec::new());
+        let whole = OpenAiMeter::new(false, "gpt-4o-mini", Vec::new(), 0);
+        let stream = OpenAiMeter::new(true, "gpt-4o-mini", Vec::new(), 0);
         assert_eq!(whole.limit, MAX_BUFFER_BYTES);
         assert_eq!(stream.limit, MAX_BUFFER_BYTES);
         match &stream.mode {
@@ -467,11 +467,8 @@ mod buffer_limit {
     }
 
     fn delta_event(content: &str) -> Vec<u8> {
-        format!(
-            "data: {}\n\n",
-            serde_json::json!({"choices":[{"delta":{"content":content}}]})
-        )
-        .into_bytes()
+        let j = serde_json::json!({"choices":[{"delta":{"content":content}}]});
+        format!("data: {j}\n\n").into_bytes()
     }
 
     fn tool_event(idx: usize, func: &str) -> Vec<u8> {
@@ -490,19 +487,19 @@ mod buffer_limit {
             "привет мир αβγ δεζ مرحبا بالعالم こんにちは 世界 안녕하세요 세계",
         ]);
         let o200k = tiktoken_rs::o200k_base_singleton();
+        let cl100k = tiktoken_rs::cl100k_base_singleton();
         assert_ne!(
             o200k.count_ordinary(" inter") + o200k.count_ordinary("nationalization"),
             o200k.count_ordinary(" internationalization")
         );
-        for (encoding, bpe) in [
+        let full = parts.concat();
+        let specs = [
             (super::BpeEncoding::O200kBase, o200k),
-            (
-                super::BpeEncoding::Cl100kBase,
-                tiktoken_rs::cl100k_base_singleton(),
-            ),
-        ] {
+            (super::BpeEncoding::Cl100kBase, cl100k),
+        ];
+        for (enc, bpe) in specs {
             let mut m = OpenAiMeter::with_limit(true, 160);
-            m.encoding = encoding;
+            m.encoding = enc;
             for (idx, part) in parts.iter().enumerate() {
                 assert_eq!(m.feed(&delta_event(part)), Ok(()));
                 if idx == 7 {
@@ -511,62 +508,62 @@ mod buffer_limit {
                     assert!((1..=160).contains(&stream_output(&m).buffered_bytes()));
                 }
             }
-            let output_tokens = u64::try_from(bpe.count_ordinary(&parts.concat())).unwrap();
-            assert_eq!(
-                m.generated_usage(),
-                Some(TokenUsage {
-                    input_tokens: 0,
-                    cached_input_tokens: 0,
-                    output_tokens
-                })
-            );
+            let out = u64::try_from(bpe.count_ordinary(&full)).unwrap();
+            let want = TokenUsage {
+                input_tokens: 0,
+                cached_input_tokens: 0,
+                output_tokens: out,
+            };
+            assert_eq!(m.generated_usage(), Some(want));
         }
     }
 
     #[test]
     fn estimator_overflow_disables_fallback_without_dropping_upstream_usage() {
-        let usage_ev = format!("data: {{\"choices\":[],\"usage\":{USAGE}}}\n\n");
+        let uev = format!("data: {{\"choices\":[],\"usage\":{USAGE}}}\n\n");
         let (a250, a201) = (delta_event(&"a".repeat(250)), delta_event(&"a".repeat(201)));
+        let ok = (None, Ok(EXPECTED));
         let mut after = OpenAiMeter::with_limit(true, 450);
-        for ev in [
+        let pre = [
             delta_event("hello "),
             delta_event(&"a".repeat(220)),
             delta_event(&"a".repeat(229)),
-        ] {
+        ];
+        for ev in pre {
             assert_eq!(after.feed(&ev), Ok(()));
         }
         assert!(after.generated_usage().is_some());
-        assert_eq!(after.feed(&delta_event("a")), Ok(()));
-        assert_eq!(after.feed(&delta_event("more")), Ok(()));
+        for ev in [delta_event("a"), delta_event("more")] {
+            assert_eq!(after.feed(&ev), Ok(()));
+        }
         assert_eq!(stream_output(&after).buffered_bytes(), 0);
-        assert_eq!(after.generated_usage(), None);
         assert_eq!(after.feed(&usage_and_done()), Ok(()));
         assert!(after.ended());
-        assert_eq!(after.finish(), Ok(EXPECTED));
+        assert_eq!((after.generated_usage(), after.finish()), ok);
 
         let mut before = OpenAiMeter::with_limit(true, 450);
-        for ev in [usage_ev.as_bytes(), &a250, &a201, b"data: [DONE]\n\n"] {
+        for ev in [uev.as_bytes(), &a250, &a201, b"data: [DONE]\n\n"] {
             assert_eq!(before.feed(ev), Ok(()));
         }
-        assert_eq!(before.generated_usage(), None);
-        assert_eq!(before.finish(), Ok(EXPECTED));
+        assert_eq!((before.generated_usage(), before.finish()), ok);
 
         let mut same = OpenAiMeter::with_limit(true, 450);
-        assert_eq!(same.feed(&delta_event(&"a".repeat(300))), Ok(()));
-        assert_eq!(same.feed(&delta_event(&"a".repeat(145))), Ok(()));
-        let combined = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"aaaaaa\"}}}}],\"usage\":{USAGE}}}\n\ndata: [DONE]\n\n");
-        assert_eq!(same.feed(combined.as_bytes()), Ok(()));
-        assert_eq!(same.generated_usage(), None);
-        assert_eq!(same.finish(), Ok(EXPECTED));
+        let comb = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"aaaaaa\"}}}}],\"usage\":{USAGE}}}\n\ndata: [DONE]\n\n");
+        let seq = [
+            delta_event(&"a".repeat(300)),
+            delta_event(&"a".repeat(145)),
+            comb.into_bytes(),
+        ];
+        for ev in seq {
+            assert_eq!(same.feed(&ev), Ok(()));
+        }
+        assert_eq!((same.generated_usage(), same.finish()), ok);
 
         let mut dup = OpenAiMeter::with_limit(true, 450);
-        for ev in [a250.as_slice(), &a201, usage_ev.as_bytes()] {
+        for ev in [a250.as_slice(), &a201, uev.as_bytes()] {
             assert_eq!(dup.feed(ev), Ok(()));
         }
-        assert_eq!(
-            dup.feed(usage_ev.as_bytes()),
-            Err(MeterError::DuplicateUsage)
-        );
+        assert_eq!(dup.feed(uev.as_bytes()), Err(MeterError::DuplicateUsage));
         assert_eq!(dup.finish(), Err(MeterError::DuplicateUsage));
     }
 
@@ -576,22 +573,15 @@ mod buffer_limit {
         for i in 0..20 {
             assert_eq!(empty.feed(&tool_event(i, "{}")), Ok(()));
         }
-        assert_eq!(
-            (
-                stream_output(&empty).tool_call_entries(),
-                stream_output(&empty).buffered_bytes()
-            ),
-            (0, 0)
-        );
+        let eo = stream_output(&empty);
+        assert_eq!((eo.tool_call_entries(), eo.buffered_bytes()), (0, 0));
         assert_eq!(empty.generated_usage(), None);
 
         let mut cap = OpenAiMeter::with_limit(true, 400);
         for round in 0..4 {
+            let chunk = format!("r{round} word ").repeat(8);
+            let func = format!("{{\"arguments\":\"{chunk}\"}}");
             for idx in 0..4 {
-                let func = format!(
-                    "{{\"arguments\":\"{}\"}}",
-                    format!("r{round} word ").repeat(8)
-                );
                 assert_eq!(cap.feed(&tool_event(idx, &func)), Ok(()));
             }
         }
@@ -602,13 +592,8 @@ mod buffer_limit {
         for i in 0..7 {
             assert_eq!(bounded.feed(&tool_event(i, r#"{"name":"a"}"#)), Ok(()));
         }
-        assert_eq!(
-            (
-                stream_output(&bounded).tool_call_entries(),
-                stream_output(&bounded).total_capacity()
-            ),
-            (0, 0)
-        );
+        let bo = stream_output(&bounded);
+        assert_eq!((bo.tool_call_entries(), bo.total_capacity()), (0, 0));
         assert_eq!(bounded.generated_usage(), None);
         assert_eq!(bounded.feed(&usage_and_done()), Ok(()));
         assert_eq!(bounded.finish(), Ok(EXPECTED));
