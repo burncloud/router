@@ -8,6 +8,13 @@ use crate::sse::EventSplitter;
 use crate::usage::{check_error, check_service_tier, token_usage};
 
 /// `OpenAI` 聊天补全响应的 token 用量计量器，支持流式 SSE 与完整 JSON 两种模式。
+///
+/// 流式模式下，若已成功解析出合法上游 `usage`，后续出现 [`MeterError::InvalidEvent`] 或
+/// [`MeterError::DataAfterDone`] 时，`finish` 仍返回该合法 `usage`；若出现
+/// [`MeterError::DuplicateUsage`]、[`MeterError::UnsupportedServiceTier`] 或
+/// [`MeterError::UpstreamError`] 等令用量不可信的错误，或先出错后才出现 `usage`，
+/// `finish` 仍返回对应错误。计量器一旦记录任何错误，`generated_usage` 一律返回 `None`，
+/// 不把不完整输出当作完整输出估算。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiMeter {
     mode: Mode,
@@ -179,6 +186,9 @@ impl UsageMeter for OpenAiMeter {
     }
 
     fn generated_usage(&self) -> Option<TokenUsage> {
+        if self.failure.is_some() {
+            return None;
+        }
         let output_tokens = match &self.mode {
             Mode::Stream(state) => state.output.count_output(self.encoding)?,
             Mode::Whole(body) => whole_output(body, self.encoding)?,
@@ -194,12 +204,21 @@ impl UsageMeter for OpenAiMeter {
     }
 
     fn finish(self) -> Result<TokenUsage, MeterError> {
-        if let Some(error) = self.failure {
-            return Err(error);
-        }
         match self.mode {
-            Mode::Stream(state) => state.usage.ok_or(MeterError::MissingUsage),
-            Mode::Whole(body) => whole_usage(&body),
+            Mode::Stream(state) => match (self.failure, state.usage) {
+                (
+                    None | Some(MeterError::InvalidEvent | MeterError::DataAfterDone),
+                    Some(usage),
+                ) => Ok(usage),
+                (Some(error), _) => Err(error),
+                (None, None) => Err(MeterError::MissingUsage),
+            },
+            Mode::Whole(body) => {
+                if let Some(error) = self.failure {
+                    return Err(error);
+                }
+                whole_usage(&body)
+            }
         }
     }
 }

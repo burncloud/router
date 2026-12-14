@@ -57,8 +57,11 @@ impl Forward {
         }
     }
 
-    fn disconnected(&self) -> bool {
-        self.sender.as_ref().is_none_or(Sender::is_closed)
+    async fn wait_disconnected(self) -> bool {
+        match self.sender {
+            Some(sender) => sender.close_and_wait().await,
+            None => true,
+        }
     }
 }
 
@@ -124,10 +127,9 @@ pub(crate) async fn relay<S: Services>(
     }
     forward.send(Message::Head(reply.status)).await;
     let mut body = reply.body;
-    let (finished, meter_failed, client_disconnected) =
-        stream_body(&mut body, &mut meter, &mut forward, success).await;
-    drop(forward);
+    let (finished, meter_failed) = stream_body(&mut body, &mut meter, &mut forward, success).await;
     let Some(prices) = selected_prices.filter(|_| success) else {
+        drop(forward);
         count(services, watch, false, services.clock().now());
         return;
     };
@@ -146,7 +148,7 @@ pub(crate) async fn relay<S: Services>(
             meter,
             finished,
             meter_failed,
-            client_disconnected,
+            forward,
         },
     )
     .await;
@@ -244,29 +246,28 @@ async fn stream_body<B, M>(
     meter: &mut M,
     forward: &mut Forward,
     meter_body: bool,
-) -> (bool, bool, bool)
+) -> (bool, bool)
 where
     B: ByteStream,
     M: UsageMeter,
 {
     let mut meter_failed = false;
-    let (finished, client_disconnected) = loop {
+    let finished = loop {
         let chunk = match body.next_chunk().await {
             Some(Ok(bytes)) => Some(bytes),
             Some(Err(_)) => None,
-            None => break (true, forward.disconnected()),
+            None => break true,
         };
         let Some(bytes) = chunk else {
-            let disconnected = forward.disconnected();
             forward.send(Message::Broken).await;
-            break (false, disconnected);
+            break false;
         };
         if meter_body {
             meter_failed |= meter.feed(&bytes).is_err();
         }
         forward.send(Message::Chunk(bytes)).await;
     };
-    (finished, meter_failed, client_disconnected)
+    (finished, meter_failed)
 }
 
 struct SuccessOutcome<S: Services> {
@@ -277,7 +278,7 @@ struct SuccessOutcome<S: Services> {
     meter: Meter<S>,
     finished: bool,
     meter_failed: bool,
-    client_disconnected: bool,
+    forward: Forward,
 }
 
 async fn finish_success<S: Services>(
@@ -297,13 +298,22 @@ async fn finish_success<S: Services>(
         meter,
         finished,
         meter_failed,
-        client_disconnected,
+        forward,
     } = outcome;
     let ended = finished && meter.ended();
-    let fallback = client_disconnected
-        .then(|| meter.generated_usage())
-        .flatten();
-    match meter.finish().ok().or(fallback) {
+    let generated = meter.generated_usage();
+    let tokens = match (meter.finish().ok(), generated) {
+        (Some(tokens), _) => {
+            drop(forward);
+            Some(tokens)
+        }
+        (None, Some(fallback)) => forward.wait_disconnected().await.then_some(fallback),
+        (None, None) => {
+            drop(forward);
+            None
+        }
+    };
+    match tokens {
         Some(tokens) => {
             let actual = prices.price(&ModelUsage { model, tokens }).ok();
             let basis = pricing_basis(prices.version(), customer, at);

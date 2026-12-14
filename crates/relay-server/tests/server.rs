@@ -1796,3 +1796,281 @@ async fn tracked_spawn_admits_only_before_shutdown() {
     });
     assert!(tokio::time::timeout(LIMIT, rx).await.unwrap().is_err());
 }
+
+struct SharedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for SharedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct TrackedOpenAiGateway {
+    inner: StubGateway,
+    tasks: relay_server::chat::ActiveTasks,
+    report: relay_server::chat::JsonReport,
+}
+
+impl relay_gateway::Services for TrackedOpenAiGateway {
+    type Keys = StubKeys;
+    type Limiter = relay_server::chat::NoLimitReport;
+    type Adapter = relay_openai::OpenAiChat;
+    type Upstream = relay_http::HttpUpstream;
+    type Prices = relay_server::chat::StaticPrices;
+    type Wallet = StubWallet;
+    type Clock = relay_server::billing::SystemClock;
+    type Spawn = relay_server::chat::ActiveTasks;
+    type Ids = relay_server::chat::AtomicRequestIds;
+    type Report = relay_server::chat::JsonReport;
+    fn keys(&self) -> &Self::Keys {
+        &self.inner.keys
+    }
+    fn limiter(&self) -> &Self::Limiter {
+        &self.inner.limiter
+    }
+    fn adapter(&self) -> &Self::Adapter {
+        &self.inner.adapter
+    }
+    fn upstream(&self) -> &Self::Upstream {
+        &self.inner.upstream
+    }
+    fn prices(&self) -> &Self::Prices {
+        &self.inner.prices
+    }
+    fn wallet(&self) -> &Self::Wallet {
+        &self.inner.wallet
+    }
+    fn clock(&self) -> &Self::Clock {
+        &self.inner.clock
+    }
+    fn spawner(&self) -> &Self::Spawn {
+        &self.tasks
+    }
+    fn ids(&self) -> &Self::Ids {
+        &self.inner.ids
+    }
+    fn report(&self) -> &Self::Report {
+        &self.report
+    }
+    fn config(&self) -> &relay_gateway::GatewayConfig {
+        &self.inner.config
+    }
+    fn candidate_routes(
+        &self,
+        model: &kernel::model::ModelId,
+    ) -> Vec<relay_gateway::CandidateRoute> {
+        self.inner.candidate_routes(model)
+    }
+}
+
+fn chunk_frame(data: &[u8]) -> Vec<u8> {
+    let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+async fn read_http_request(stream: &mut TcpStream) {
+    let mut buf = Vec::new();
+    let mut tmp = [0_u8; 1024];
+    loop {
+        let n = tokio::time::timeout(LIMIT, stream.read(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = std::str::from_utf8(&buf[..pos]).unwrap();
+            let content_len = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if buf.len() >= pos + 4 + content_len {
+                return;
+            }
+        }
+    }
+}
+
+fn spawn_openai_meter_upstream(
+    listener: tokio::net::TcpListener,
+    mode: &'static str,
+    gate_rx: tokio::sync::oneshot::Receiver<()>,
+    eof_tx: tokio::sync::oneshot::Sender<()>,
+) -> tokio::task::JoinHandle<()> {
+    let sse_head =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let c1 = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n";
+    let c2 = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"}}]}\n\n";
+    let usage = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":7,\"total_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":3,\"audio_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":0,\"audio_tokens\":0,\"accepted_prediction_tokens\":0,\"rejected_prediction_tokens\":0}}}\n\n";
+    let bad = b"data: {not json\n\n";
+    let done = b"data: [DONE]\n\n";
+    tokio::spawn(async move {
+        let (mut sock, _) = tokio::time::timeout(LIMIT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        read_http_request(&mut sock).await;
+        sock.write_all(sse_head).await.unwrap();
+        match mode {
+            "usage_then_bad" => {
+                sock.write_all(&chunk_frame(c1)).await.unwrap();
+                sock.flush().await.unwrap();
+                let _ = gate_rx.await;
+                sock.write_all(&chunk_frame(c2)).await.unwrap();
+                sock.write_all(&chunk_frame(usage)).await.unwrap();
+                sock.write_all(&chunk_frame(bad)).await.unwrap();
+                sock.write_all(&chunk_frame(done)).await.unwrap();
+                sock.write_all(b"0\r\n\r\n").await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            "mid_error_done" => {
+                sock.write_all(&chunk_frame(c1)).await.unwrap();
+                sock.flush().await.unwrap();
+                let _ = gate_rx.await;
+                sock.write_all(&chunk_frame(bad)).await.unwrap();
+                sock.write_all(&chunk_frame(c2)).await.unwrap();
+                sock.write_all(&chunk_frame(done)).await.unwrap();
+                sock.write_all(b"0\r\n\r\n").await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            "mid_error_break" => {
+                sock.write_all(&chunk_frame(c1)).await.unwrap();
+                sock.flush().await.unwrap();
+                let _ = gate_rx.await;
+                sock.write_all(&chunk_frame(bad)).await.unwrap();
+                sock.flush().await.unwrap();
+                drop(sock);
+            }
+            "eof_before_disconnect" => {
+                sock.write_all(&chunk_frame(c1)).await.unwrap();
+                sock.write_all(&chunk_frame(c2)).await.unwrap();
+                sock.write_all(&chunk_frame(done)).await.unwrap();
+                sock.write_all(b"0\r\n\r\n").await.unwrap();
+                sock.flush().await.unwrap();
+                let _ = sock.shutdown().await;
+                let _ = eof_tx.send(());
+            }
+            _ => panic!("unexpected mode {mode}"),
+        }
+    })
+}
+
+async fn run_openai_meter_gateway_case(
+    mode: &'static str,
+    deposit: u64,
+) -> (i64, usize, u64, String) {
+    use billing::ports::{Funding, Wallet};
+    use identity::ports::KeyLifecycle;
+    use kernel::model::{AccountId, CreditId, Currency, Money, UnixMillis};
+    use router::ports::ByteStream;
+    use runtime::ports::Gateway;
+
+    let req_body = br#"{"model":"gpt-4o-mini","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hi"}]}"#;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+    let up = spawn_openai_meter_upstream(listener, mode, gate_rx, eof_tx);
+
+    let wallet = std::sync::Arc::new(StubWallet::default());
+    let keys = std::sync::Arc::new(StubKeys::default());
+    let account = AccountId(String::from("alice"));
+    wallet.open_account(&account, Currency::Usd).await.unwrap();
+    wallet
+        .credit(
+            &account,
+            &CreditId(format!("c-{mode}")),
+            Money {
+                currency: Currency::Usd,
+                minor_units: deposit,
+            },
+        )
+        .await
+        .unwrap();
+    let key = keys.issue(&account).await.unwrap().plaintext.0;
+    let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tasks = relay_server::chat::ActiveTasks::default();
+    let inner = stub_gateway(keys, std::sync::Arc::clone(&wallet), up_addr).unwrap();
+    let gateway = relay_gateway::RelayGateway::new(TrackedOpenAiGateway {
+        inner,
+        tasks: tasks.clone(),
+        report: relay_server::chat::JsonReport::new(SharedLog(std::sync::Arc::clone(&logs))),
+    });
+    let mut reply = gateway.handle(&key, Some(mode), req_body).await.unwrap();
+    if mode == "eof_before_disconnect" {
+        tokio::time::timeout(LIMIT, eof_rx).await.unwrap().unwrap();
+        drop(reply);
+    } else {
+        let first = tokio::time::timeout(LIMIT, reply.body.next_chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("hello"));
+        drop(reply);
+        let _ = gate_tx.send(());
+    }
+    tokio::time::timeout(LIMIT, up).await.unwrap().unwrap();
+    tokio::time::timeout(LIMIT, tasks.drain()).await.unwrap();
+    let bal = wallet.balance(&account, Currency::Usd).await.unwrap();
+    let open = wallet
+        .open_holds_created_before(UnixMillis(u64::MAX))
+        .await
+        .unwrap();
+    let open_amount: u64 = open.iter().map(|h| h.amount.minor_units).sum();
+    let log_text = String::from_utf8(
+        logs.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    )
+    .unwrap();
+    (bal.minor_units, open.len(), open_amount, log_text)
+}
+
+#[tokio::test]
+async fn openai_meter_with_gateway_preserves_valid_usage_rejects_partial_error_and_handles_queued_disconnect(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deposit: u64 = 20_000;
+    let dep = i64::try_from(deposit)?;
+
+    let (bal, open, _, logs) = run_openai_meter_gateway_case("usage_then_bad", deposit).await;
+    let actual_cost: i64 = 10 * 2 + 3 + 7 * 10;
+    assert_eq!(bal, dep - actual_cost);
+    assert_eq!(open, 0);
+    assert!(!logs.contains("gateway_usage_unreadable"), "{logs}");
+    assert!(!logs.contains("gateway_meter_failed"), "{logs}");
+
+    let (bal, open, held_amount, logs) =
+        run_openai_meter_gateway_case("mid_error_done", deposit).await;
+    assert_eq!(open, 1);
+    assert!(held_amount > 0);
+    assert_eq!(bal, dep - i64::try_from(held_amount)?);
+    assert!(logs.contains("gateway_usage_unreadable"), "{logs}");
+
+    let (bal, open, _, logs) = run_openai_meter_gateway_case("mid_error_break", deposit).await;
+    assert_eq!(bal, dep);
+    assert_eq!(open, 0);
+    assert!(logs.contains("gateway_meter_failed"), "{logs}");
+
+    let (bal, open, _, logs) =
+        run_openai_meter_gateway_case("eof_before_disconnect", deposit).await;
+    let fallback_cost: i64 = 2 * 2 + 2 * 10;
+    assert_eq!(bal, dep - fallback_cost);
+    assert_eq!(open, 0);
+    assert!(!logs.contains("gateway_usage_unreadable"), "{logs}");
+    assert!(!logs.contains("gateway_meter_failed"), "{logs}");
+
+    Ok(())
+}

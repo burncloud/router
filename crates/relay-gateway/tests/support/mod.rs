@@ -294,27 +294,29 @@ impl UsageMeter for ScriptMeter {
         let text = String::from_utf8_lossy(bytes);
         if text == "done" {
             self.done = true;
-        } else if text == "garbled" {
-            self.failure.get_or_insert(MeterFault::Garbled);
-        } else if let Some(generated) = text.strip_prefix("generated:") {
-            let mut parts = generated.split(',').map(str::parse::<u64>);
-            if let (Some(Ok(input)), Some(Ok(output)), None) =
-                (parts.next(), parts.next(), parts.next())
-            {
-                self.generated = Some(TokenUsage {
-                    input_tokens: input,
-                    cached_input_tokens: 0,
-                    output_tokens: output,
-                });
-            }
-        } else if let Some(usage) = text.strip_prefix("usage:") {
-            match (self.usage, parse_usage(usage)) {
-                (None, Some(parsed)) => self.usage = Some(parsed),
-                (Some(_), _) => {
-                    self.failure.get_or_insert(MeterFault::Duplicate);
+        } else if self.failure.is_none() {
+            if text == "garbled" {
+                self.failure = Some(MeterFault::Garbled);
+            } else if let Some(generated) = text.strip_prefix("generated:") {
+                let mut parts = generated.split(',').map(str::parse::<u64>);
+                if let (Some(Ok(input)), Some(Ok(output)), None) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    self.generated = Some(TokenUsage {
+                        input_tokens: input,
+                        cached_input_tokens: 0,
+                        output_tokens: output,
+                    });
                 }
-                (None, None) => {
-                    self.failure.get_or_insert(MeterFault::Garbled);
+            } else if let Some(usage) = text.strip_prefix("usage:") {
+                match (self.usage, parse_usage(usage)) {
+                    (None, Some(parsed)) => self.usage = Some(parsed),
+                    (Some(_), _) => {
+                        self.failure = Some(MeterFault::Duplicate);
+                    }
+                    (None, None) => {
+                        self.failure = Some(MeterFault::Garbled);
+                    }
                 }
             }
         }
@@ -327,14 +329,15 @@ impl UsageMeter for ScriptMeter {
     }
 
     fn generated_usage(&self) -> Option<TokenUsage> {
-        self.generated
+        self.failure.is_none().then_some(self.generated).flatten()
     }
 
     fn finish(self) -> Result<TokenUsage, MeterFault> {
-        if let Some(failure) = self.failure {
-            return Err(failure);
+        match (self.failure, self.usage) {
+            (None | Some(MeterFault::Garbled), Some(usage)) => Ok(usage),
+            (Some(failure), _) => Err(failure),
+            (None, None) => Err(MeterFault::Missing),
         }
-        self.usage.ok_or(MeterFault::Missing)
     }
 }
 
@@ -451,6 +454,7 @@ pub struct ScriptBody {
     steps: VecDeque<Step>,
     read: Arc<AtomicUsize>,
     exhausted: Arc<AtomicBool>,
+    finished: Arc<Gate>,
 }
 
 impl ByteStream for ScriptBody {
@@ -466,10 +470,12 @@ impl ByteStream for ScriptBody {
                 }
                 Some(Step::Break) => {
                     self.exhausted.store(true, Ordering::SeqCst);
+                    self.finished.open();
                     break Some(Err(Reset));
                 }
                 None => {
                     self.exhausted.store(true, Ordering::SeqCst);
+                    self.finished.open();
                     break None;
                 }
             }
@@ -486,6 +492,7 @@ pub struct ScriptUpstream {
     pub no_response_calls: AtomicUsize,
     pub read: Arc<AtomicUsize>,
     pub exhausted: Arc<AtomicBool>,
+    pub finished: Arc<Gate>,
 }
 
 impl ScriptUpstream {
@@ -526,6 +533,7 @@ impl Upstream for ScriptUpstream {
                     steps: steps.into(),
                     read: Arc::clone(&self.read),
                     exhausted: Arc::clone(&self.exhausted),
+                    finished: Arc::clone(&self.finished),
                 },
             }),
             Some(Script::Timeout) => Err(Unreachable::TimedOut),

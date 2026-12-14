@@ -2041,7 +2041,7 @@ fn client_disconnect_without_usage_settles_generated_usage_and_drains_upstream()
 }
 
 #[test]
-fn client_disconnect_with_meter_error_after_output_settles_without_meter_failed() {
+fn client_disconnect_with_meter_error_does_not_charge_partial_output() {
     let gateway = stack();
     streaming(&gateway);
     let gate = Gate::new();
@@ -2062,7 +2062,120 @@ fn client_disconnect_with_meter_error_after_output_settles_without_meter_failed(
     drop(reply);
     gate.open();
     gateway.services().threads.join();
-    settled(&gateway, gpt_price(4, 0, 9));
+    released_without_charge(&gateway);
+    assert!(matches!(
+        gateway.services().report.events().as_slice(),
+        [Event::MeterFailed(_)]
+    ));
+
+    let gateway = stack();
+    streaming(&gateway);
+    let gate = Gate::new();
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![
+            chunk("c0"),
+            Step::Wait(Arc::clone(&gate)),
+            chunk("generated:4,9"),
+            chunk("garbled"),
+            chunk("done"),
+        ],
+    ));
+    let Ok(mut reply) = call(&gateway, None, "gpt") else {
+        panic!("request failed");
+    };
+    assert_eq!(block_on(reply.body.next_chunk()), Some(Ok(b"c0".to_vec())));
+    drop(reply);
+    gate.open();
+    gateway.services().threads.join();
+    unreadable(&gateway);
+}
+
+#[test]
+fn client_disconnect_after_upstream_finishes_with_queued_chunks_settles_generated_usage() {
+    let cases = [
+        (
+            true,
+            true,
+            vec![chunk("c0"), chunk("generated:4,9"), chunk("done")],
+        ),
+        (
+            true,
+            false,
+            vec![chunk("c0"), chunk("generated:4,9"), chunk("done")],
+        ),
+        (
+            true,
+            true,
+            vec![chunk("c0"), chunk("generated:4,9"), Step::Break],
+        ),
+        (false, false, vec![chunk("generated:4,9"), chunk("done")]),
+    ];
+    let unlimited = Some(KeyLimit {
+        spend: None,
+        requests_per_minute: None,
+    });
+    for (is_streaming, read_first, steps) in cases {
+        let mut cfg = config(1);
+        cfg.channel_capacity = std::num::NonZeroUsize::MIN.saturating_add(15);
+        let gateway = stack_with(unlimited, cfg);
+        if is_streaming {
+            streaming(&gateway);
+        }
+        gateway.services().upstream.push(Script::Reply(200, steps));
+        let Ok(mut reply) = call(&gateway, None, "gpt") else {
+            panic!("request failed");
+        };
+        gateway.services().upstream.finished.wait();
+        if read_first {
+            assert_eq!(block_on(reply.body.next_chunk()), Some(Ok(b"c0".to_vec())));
+        }
+        drop(reply);
+        gateway.services().threads.join();
+        settled(&gateway, gpt_price(4, 0, 9));
+        assert_eq!(gateway.services().report.events(), []);
+    }
+}
+
+#[test]
+fn connected_client_draining_after_upstream_finishes_does_not_use_generated_usage() {
+    let unlimited = Some(KeyLimit {
+        spend: None,
+        requests_per_minute: None,
+    });
+    let mut cfg = config(1);
+    cfg.channel_capacity = std::num::NonZeroUsize::MIN.saturating_add(15);
+    let gateway = stack_with(unlimited, cfg);
+    streaming(&gateway);
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("c0"), chunk("generated:4,9"), chunk("done")],
+    ));
+    let Ok(reply) = call(&gateway, None, "gpt") else {
+        panic!("request failed");
+    };
+    gateway.services().upstream.finished.wait();
+    let (chunks, interrupted) = drain(reply.body);
+    assert_eq!(texts(&chunks), ["c0", "generated:4,9", "done"]);
+    assert!(!interrupted);
+    gateway.services().threads.join();
+    unreadable(&gateway);
+
+    let gateway = stack_with(unlimited, cfg);
+    streaming(&gateway);
+    gateway.services().upstream.push(Script::Reply(
+        200,
+        vec![chunk("c0"), chunk("generated:4,9"), Step::Break],
+    ));
+    let Ok(reply) = call(&gateway, None, "gpt") else {
+        panic!("request failed");
+    };
+    gateway.services().upstream.finished.wait();
+    let (chunks, interrupted) = drain(reply.body);
+    assert_eq!(texts(&chunks), ["c0", "generated:4,9"]);
+    assert!(interrupted);
+    gateway.services().threads.join();
+    released_without_charge(&gateway);
     assert_eq!(gateway.services().report.events(), []);
 }
 

@@ -20,6 +20,7 @@ struct Shared {
     capacity: usize,
     sender_alive: bool,
     receiver_alive: bool,
+    terminal_seen: bool,
     receiver_waker: Option<Waker>,
     sender_waker: Option<Waker>,
 }
@@ -56,6 +57,7 @@ pub(crate) fn channel(capacity: NonZeroUsize) -> (Sender, Receiver) {
         capacity: capacity.get(),
         sender_alive: true,
         receiver_alive: true,
+        terminal_seen: false,
         receiver_waker: None,
         sender_waker: None,
     }));
@@ -68,8 +70,26 @@ pub(crate) fn channel(capacity: NonZeroUsize) -> (Sender, Receiver) {
 }
 
 impl Sender {
-    pub(crate) fn is_closed(&self) -> bool {
-        !lock(&self.shared).receiver_alive
+    pub(crate) async fn close_and_wait(self) -> bool {
+        {
+            let mut shared = lock(&self.shared);
+            shared.sender_alive = false;
+            let waker = shared.receiver_waker.take();
+            drop(shared);
+            wake(waker);
+        }
+        poll_fn(|context| {
+            let mut shared = lock(&self.shared);
+            if shared.terminal_seen {
+                return Poll::Ready(false);
+            }
+            if !shared.receiver_alive {
+                return Poll::Ready(true);
+            }
+            shared.sender_waker = Some(context.waker().clone());
+            Poll::Pending
+        })
+        .await
     }
 
     pub(crate) async fn send(&mut self, message: Message) -> Result<(), Closed> {
@@ -110,12 +130,19 @@ impl Receiver {
         poll_fn(|context| {
             let mut shared = lock(&self.shared);
             if let Some(message) = shared.queue.pop_front() {
+                if matches!(message, Message::Broken) {
+                    shared.terminal_seen = true;
+                }
                 let waker = shared.sender_waker.take();
                 drop(shared);
                 wake(waker);
                 return Poll::Ready(Some(message));
             }
             if !shared.sender_alive {
+                shared.terminal_seen = true;
+                let waker = shared.sender_waker.take();
+                drop(shared);
+                wake(waker);
                 return Poll::Ready(None);
             }
             shared.receiver_waker = Some(context.waker().clone());
@@ -214,10 +241,70 @@ mod tests {
     #[test]
     fn dropped_receiver_closes_the_sender() {
         let (mut sender, receiver) = channel(NonZeroUsize::MIN);
-        assert!(!sender.is_closed());
         drop(receiver);
-        assert!(sender.is_closed());
         assert_eq!(poll_once(sender.send(bytes(1))), Poll::Ready(Err(Closed)));
+    }
+
+    #[test]
+    fn close_and_wait_distinguishes_complete_delivery_from_disconnect() {
+        let rx_count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let tx_count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let rx_waker = Waker::from(Arc::clone(&rx_count));
+        let tx_waker = Waker::from(Arc::clone(&tx_count));
+
+        let (sender, mut receiver) = channel(NonZeroUsize::MIN);
+        assert_eq!(poll_with(receiver.recv(), &rx_waker), Poll::Pending);
+        let mut wait = pin!(sender.close_and_wait());
+        assert_eq!(
+            wait.as_mut().poll(&mut Context::from_waker(&tx_waker)),
+            Poll::Pending
+        );
+        assert_eq!(rx_count.0.load(Ordering::SeqCst), 1);
+        assert_eq!(poll_once(receiver.recv()), Poll::Ready(None));
+        assert_eq!(tx_count.0.load(Ordering::SeqCst), 1);
+        drop(receiver);
+        assert_eq!(
+            wait.as_mut().poll(&mut Context::from_waker(&tx_waker)),
+            Poll::Ready(false)
+        );
+
+        let (mut sender, mut receiver) = channel(NonZeroUsize::MIN.saturating_add(1));
+        assert_eq!(poll_once(sender.send(bytes(1))), Poll::Ready(Ok(())));
+        assert_eq!(poll_once(sender.send(Message::Broken)), Poll::Ready(Ok(())));
+        let mut wait = pin!(sender.close_and_wait());
+        assert_eq!(
+            wait.as_mut().poll(&mut Context::from_waker(&tx_waker)),
+            Poll::Pending
+        );
+        assert_eq!(poll_once(receiver.recv()), Poll::Ready(Some(bytes(1))));
+        assert_eq!(
+            wait.as_mut().poll(&mut Context::from_waker(&tx_waker)),
+            Poll::Pending
+        );
+        assert_eq!(
+            poll_once(receiver.recv()),
+            Poll::Ready(Some(Message::Broken))
+        );
+        drop(receiver);
+        assert_eq!(
+            wait.as_mut().poll(&mut Context::from_waker(&tx_waker)),
+            Poll::Ready(false)
+        );
+
+        let (mut sender, mut receiver) = channel(NonZeroUsize::MIN.saturating_add(1));
+        assert_eq!(poll_once(sender.send(bytes(1))), Poll::Ready(Ok(())));
+        assert_eq!(poll_once(sender.send(bytes(2))), Poll::Ready(Ok(())));
+        let mut wait = pin!(sender.close_and_wait());
+        assert_eq!(
+            wait.as_mut().poll(&mut Context::from_waker(&tx_waker)),
+            Poll::Pending
+        );
+        assert_eq!(poll_once(receiver.recv()), Poll::Ready(Some(bytes(1))));
+        drop(receiver);
+        assert_eq!(
+            wait.as_mut().poll(&mut Context::from_waker(&tx_waker)),
+            Poll::Ready(true)
+        );
     }
 
     #[test]

@@ -151,21 +151,128 @@ fn second_usage_is_an_error() {
 }
 
 #[test]
-fn data_after_done_is_an_error() {
+fn data_after_done_keeps_prior_usage_and_errors_without_usage() {
     let usage = usage_chunk(USAGE);
-    let bytes = sse(&[&usage, "[DONE]", CONTENT_CHUNK], "\n\n");
-    assert_eq!(stream(&bytes), (true, Err(MeterError::DataAfterDone)));
+    let with_usage = sse(&[&usage, "[DONE]", CONTENT_CHUNK], "\n\n");
+    let mut meter_with_usage = meter(true);
+    assert_eq!(
+        meter_with_usage.feed(&with_usage),
+        Err(MeterError::DataAfterDone)
+    );
+    assert!(meter_with_usage.ended());
+    assert_eq!(meter_with_usage.generated_usage(), None);
+    assert_eq!(meter_with_usage.finish(), Ok(EXPECTED));
+
+    let without_usage = sse(&[CONTENT_CHUNK, "[DONE]", CONTENT_CHUNK], "\n\n");
+    let mut meter_without_usage = meter(true);
+    assert_eq!(
+        meter_without_usage.feed(&without_usage),
+        Err(MeterError::DataAfterDone)
+    );
+    assert!(meter_without_usage.ended());
+    assert_eq!(meter_without_usage.generated_usage(), None);
+    assert_eq!(meter_without_usage.finish(), Err(MeterError::DataAfterDone));
 }
 
 #[test]
-fn bad_event_errors_but_done_is_still_tracked() {
+fn bad_event_before_usage_errors_but_done_is_still_tracked() {
     let usage = usage_chunk(USAGE);
     let bytes = sse(&["{not json", &usage, "[DONE]"], "\n\n");
     let mut meter = meter(true);
     assert_eq!(meter.feed(&bytes), Err(MeterError::InvalidEvent));
     assert_eq!(meter.feed(b""), Err(MeterError::InvalidEvent));
     assert!(meter.ended());
+    assert_eq!(meter.generated_usage(), None);
     assert_eq!(meter.finish(), Err(MeterError::InvalidEvent));
+}
+
+#[test]
+fn valid_usage_survives_later_invalid_event_but_not_untrusted_errors() {
+    let usage = usage_chunk(USAGE);
+    let invalid_after = sse(&[CONTENT_CHUNK, &usage, "{not json", "[DONE]"], "\n\n");
+    let mut meter_invalid = meter(true);
+    assert_eq!(
+        meter_invalid.feed(&invalid_after),
+        Err(MeterError::InvalidEvent)
+    );
+    assert!(meter_invalid.ended());
+    assert_eq!(meter_invalid.generated_usage(), None);
+    assert_eq!(meter_invalid.finish(), Ok(EXPECTED));
+
+    let tier_after = sse(
+        &[
+            CONTENT_CHUNK,
+            &usage,
+            r#"{"service_tier":"priority","choices":[]}"#,
+            "[DONE]",
+        ],
+        "\n\n",
+    );
+    let mut meter_tier = meter(true);
+    assert_eq!(
+        meter_tier.feed(&tier_after),
+        Err(MeterError::UnsupportedServiceTier)
+    );
+    assert_eq!(meter_tier.generated_usage(), None);
+    assert_eq!(meter_tier.finish(), Err(MeterError::UnsupportedServiceTier));
+
+    let error_after = sse(
+        &[
+            CONTENT_CHUNK,
+            &usage,
+            r#"{"error":{"message":"overloaded"}}"#,
+        ],
+        "\n\n",
+    );
+    let mut meter_error = meter(true);
+    assert_eq!(
+        meter_error.feed(&error_after),
+        Err(MeterError::UpstreamError)
+    );
+    assert_eq!(meter_error.generated_usage(), None);
+    assert_eq!(meter_error.finish(), Err(MeterError::UpstreamError));
+}
+
+#[test]
+fn stream_generated_usage_is_none_after_mid_output_parse_error() {
+    let cases = [
+        (
+            sse(
+                &[CONTENT_CHUNK, "{not json", CONTENT_CHUNK, "[DONE]"],
+                "\n\n",
+            ),
+            true,
+            MeterError::InvalidEvent,
+        ),
+        (
+            sse(&[CONTENT_CHUNK, "{not json"], "\n\n"),
+            false,
+            MeterError::InvalidEvent,
+        ),
+        (
+            sse(
+                &[CONTENT_CHUNK, r#"{"error":{"message":"overloaded"}}"#],
+                "\n\n",
+            ),
+            false,
+            MeterError::UpstreamError,
+        ),
+        (
+            sse(
+                &[CONTENT_CHUNK, r#"{"service_tier":"priority","choices":[]}"#],
+                "\n\n",
+            ),
+            false,
+            MeterError::UnsupportedServiceTier,
+        ),
+    ];
+    for (bytes, expected_ended, expected_error) in cases {
+        let mut m = meter(true);
+        assert_eq!(m.feed(&bytes), Err(expected_error));
+        assert_eq!(m.ended(), expected_ended);
+        assert_eq!(m.generated_usage(), None);
+        assert_eq!(m.finish(), Err(expected_error));
+    }
 }
 
 #[test]
