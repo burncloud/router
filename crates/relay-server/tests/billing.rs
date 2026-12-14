@@ -493,12 +493,82 @@ impl HoldUsageLookup for TestLookup {
         }))
     }
 }
+async fn lease_expires_at_us(pool: &PgPool) -> i64 {
+    ok(sqlx::query_scalar(
+        "SELECT (EXTRACT(EPOCH FROM expires_at) * 1000000)::BIGINT FROM relay_instance_lease WHERE id = 1",
+    )
+    .fetch_one(pool)
+    .await)
+}
+
+async fn has_blocked_lease_waiter(pool: &PgPool, schema: &str) -> bool {
+    ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'relay_instance_lease' AND NOT l.granted)",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await)
+}
+
+async fn db_past_us(pool: &PgPool, target_us: i64) -> bool {
+    ok(sqlx::query_scalar(
+        "SELECT clock_timestamp() > to_timestamp($1::DOUBLE PRECISION / 1000000.0)",
+    )
+    .bind(target_us)
+    .fetch_one(pool)
+    .await)
+}
+
+async fn wait_lease_renewed(pool: &PgPool, previous: i64, limit: Duration) -> i64 {
+    ok(timeout(limit, async {
+        loop {
+            let current = lease_expires_at_us(pool).await;
+            if current > previous {
+                return current;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await)
+}
+
+async fn verify_transient_lease_block_and_recovery(
+    pool: &PgPool,
+    schema: &str,
+    ttl: Duration,
+) -> i64 {
+    let initial = lease_expires_at_us(pool).await;
+    let synced = wait_lease_renewed(pool, initial, ttl + Duration::from_secs(2)).await;
+    let mut blocked = ok(pool.begin().await);
+    let lease_table = sqlx::query("LOCK TABLE relay_instance_lease IN ACCESS EXCLUSIVE MODE");
+    ok(lease_table.execute(&mut *blocked).await);
+    ok(timeout(ttl, async {
+        while !has_blocked_lease_waiter(pool, schema).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await);
+    let op_limit = (ttl / 5).min(Duration::from_secs(5));
+    tokio::time::sleep(op_limit + Duration::from_millis(50)).await;
+    ok(blocked.rollback().await);
+    wait_lease_renewed(pool, synced, ttl + Duration::from_secs(2)).await
+}
+
+async fn wait_db_past_us(pool: &PgPool, target_us: i64, limit: Duration) {
+    ok(timeout(limit, async {
+        while !db_past_us(pool, target_us).await {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await);
+}
+
 #[tokio::test]
 async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     use relay_server::chat::NoLimitReport as Nr;
     use BillingRejection::OverdraftLimitExceeded as Ode;
     let Some(url) = database_url() else { return };
-    let (t0, hour, ttl) = (1_000_u64, 3_600_000_u64, Duration::from_millis(1_800));
+    let (t0, hour, ttl) = (1_000_u64, 3_600_000_u64, Duration::from_secs(4));
     let (schema, pool) = schema_pool(&url).await;
     let sname = schema.schema.as_ref().expect("schema").0.clone();
     let sep = if url.contains('?') { '&' } else { '?' };
@@ -509,17 +579,13 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let fenced = ok(lock.connect_wallet_with_clock(c0()).await);
     assert_eq!(format!("{:?}", fenced.clone()), "FencedWallet(..)");
     let (wallet, rogue) = (fenced.wallet(), PostgresWallet::new(pool.clone(), c0()));
-    let mut blocked = ok(pool.begin().await);
-    let lease_table = sqlx::query("LOCK TABLE relay_instance_lease IN ACCESS EXCLUSIVE MODE");
-    ok(lease_table.execute(&mut *blocked).await);
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
-    ok(blocked.rollback().await);
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    let recovered_exp = verify_transient_lease_block_and_recovery(&pool, &sname, ttl).await;
     let (acct, key) = (AccountId("scan".into()), KeyId("ks".into()));
     let (cid, big) = (|s: &str| CreditId(s.into()), usd(6_000_000_000));
     ok(wallet.open_account(&acct, Currency::Usd).await);
     assert!(rogue.credit(&acct, &cid("rg"), usd(1)).await.is_err());
-    tokio::time::sleep(Duration::from_millis(1_950)).await;
+    wait_db_past_us(&pool, recovered_exp, ttl + Duration::from_secs(2)).await;
+    assert!(lease_expires_at_us(&pool).await > recovered_exp);
     ok(wallet.credit(&acct, &cid("sc-1"), usd(800)).await);
     let reqs = ["act", "act-res", "exp", "od", "ext", "zero", "err"].map(|s| RequestId(s.into()));
     let (mut hs, basis) = (Vec::new(), test_basis());
