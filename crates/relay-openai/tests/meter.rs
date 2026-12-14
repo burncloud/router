@@ -586,10 +586,8 @@ fn meter_for(model: &str, streaming: bool, body: &Value) -> OpenAiMeter {
     chat.prepare(payload.to_string().as_bytes()).unwrap().meter
 }
 
-fn sum_bpe(bpe: &tiktoken_rs::CoreBPE, items: &[&str]) -> u64 {
-    items
-        .iter()
-        .fold(0, |a, s| a + bpe.count_ordinary(s) as u64)
+fn sum_bpe(b: &tiktoken_rs::CoreBPE, xs: &[&str]) -> u64 {
+    xs.iter().map(|s| b.count_ordinary(s) as u64).sum()
 }
 
 fn est(i: u64, o: u64) -> TokenUsage {
@@ -603,14 +601,15 @@ fn est(i: u64, o: u64) -> TokenUsage {
 #[test]
 fn stream_generated_usage_counts_o200k_and_cl100k_and_zero_cached() {
     let cjk = "你好世界，今天天气真不错";
-    let o200k = tiktoken_rs::o200k_base_singleton();
-    let cl100k = tiktoken_rs::cl100k_base_singleton();
-    assert_ne!(o200k.count_ordinary(cjk), cl100k.count_ordinary(cjk));
+    let o = tiktoken_rs::o200k_base_singleton();
+    let c = tiktoken_rs::cl100k_base_singleton();
+    assert_ne!(o.count_ordinary(cjk), c.count_ordinary(cjk));
     let tools = json!([{"type":"function","function":{"name":"lookup"}}]);
     let request = json!({"messages":[{"role":"system","name":"sys","content":[{"type":"text","text":cjk},{"type":"refusal","refusal":"no"}]},{"role":"assistant","content":null,"refusal":"nope","tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup","arguments":"{\"q\":1}"}}]},{"role":"user","content":"Hello, world!"}],"tools":tools});
     let tj = tools.to_string();
     let in1 = ["system", "sys", cjk, "no", "assistant", "nope"];
-    let in2 = ["lookup", "{\"q\":1}", "user", "Hello, world!", &tj];
+    let in2 = ["c1", "function", "lookup", "{\"q\":1}"];
+    let in3 = ["user", "Hello, world!", &tj];
     let outs = [cjk, "sorry", "step one", "get_weather", "{\"c\":\"BJ\"}"];
     let wire = sse(
         &[
@@ -625,33 +624,31 @@ fn stream_generated_usage_counts_o200k_and_cl100k_and_zero_cached() {
         ],
         "\n\n",
     );
-    let models = [
-        ("gpt-4o-mini", o200k),
-        ("gpt-4", cl100k),
-        ("deepseek", o200k),
-    ];
-    for (model, bpe) in models {
+    for (model, bpe) in [("gpt-4o-mini", o), ("gpt-4", c), ("deepseek", o)] {
         let mut m = meter_for(model, true, &request);
         assert_eq!(m.feed(&wire), Ok(()));
-        let in_tok = sum_bpe(bpe, &in1) + sum_bpe(bpe, &in2) + 13;
+        let in_tok = sum_bpe(bpe, &in1) + sum_bpe(bpe, &in2) + sum_bpe(bpe, &in3) + 13;
         let got = m.generated_usage();
         assert_eq!(got, Some(est(in_tok, sum_bpe(bpe, &outs))), "{model}");
     }
 }
 
 #[test]
-fn input_estimation_counts_message_reasoning_content_and_ignores_null() {
+fn input_estimation_counts_reasoning_and_tool_call_metadata() {
     let bpe = tiktoken_rs::o200k_base_singleton();
-    let rc = "step by step reasoning before tool call";
-    let mk = |v: Value| json!({"messages":[{"role":"assistant","content":null,"reasoning_content":v},{"role":"user","content":"next"}]});
-    let mut with_rc = meter_for("deepseek", true, &mk(json!(rc)));
-    let mut null_rc = meter_for("deepseek", true, &mk(Value::Null));
+    let (rc, id, ty) = ("step by step reasoning", "call_abc_1", "function");
+    let mk = |r: Value, i: Value, t: Value, tid: Value| json!({"messages":[{"role":"assistant","content":null,"reasoning_content":r,"tool_calls":[{"id":i,"type":t,"function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":tid,"content":"ok"},{"role":"user","content":"next"}]});
+    let r_full = mk(json!(rc), json!(id), json!(ty), json!(id));
+    let r_plain = mk(Value::Null, json!(9), Value::Null, Value::Null);
+    let mut full = meter_for("deepseek", true, &r_full);
+    let mut plain = meter_for("deepseek", true, &r_plain);
     let ev = sse(&[CONTENT_CHUNK], "\n\n");
-    assert_eq!((with_rc.feed(&ev), null_rc.feed(&ev)), (Ok(()), Ok(())));
-    let base = null_rc.generated_usage().unwrap().input_tokens;
-    let got = with_rc.generated_usage().unwrap().input_tokens;
-    assert_eq!(base, sum_bpe(bpe, &["assistant", "user", "next"]) + 9);
-    assert_eq!(got, base + bpe.count_ordinary(rc) as u64);
+    assert_eq!((full.feed(&ev), plain.feed(&ev)), (Ok(()), Ok(())));
+    let base = plain.generated_usage().unwrap().input_tokens;
+    let got = full.generated_usage().unwrap().input_tokens;
+    let exp = ["assistant", "f", "{}", "tool", "ok", "user", "next"];
+    assert_eq!(base, sum_bpe(bpe, &exp) + 12);
+    assert_eq!(got, base + sum_bpe(bpe, &[rc, id, ty, id]));
 }
 
 #[test]

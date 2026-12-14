@@ -46,20 +46,24 @@ pub(crate) fn extract_input(request: &Map<String, Value>) -> (Vec<String>, u64) 
                 continue;
             };
             overhead = overhead.saturating_add(3);
-            push_string(&mut segments, message.get("role"));
             if let Some(Value::String(name)) = message.get("name") {
                 segments.push(name.clone());
                 overhead = overhead.saturating_add(1);
             }
             push_content(&mut segments, message.get("content"));
-            push_string(&mut segments, message.get("refusal"));
-            push_string(&mut segments, message.get("reasoning_content"));
+            for key in ["role", "refusal", "reasoning_content", "tool_call_id"] {
+                push_string(&mut segments, message.get(key));
+            }
             if let Some(func) = message.get("function_call").and_then(Value::as_object) {
                 push_func(&mut segments, func);
             }
             if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-                for func in calls.iter().filter_map(|c| c.get("function")?.as_object()) {
-                    push_func(&mut segments, func);
+                for call in calls.iter().filter_map(Value::as_object) {
+                    push_string(&mut segments, call.get("id"));
+                    push_string(&mut segments, call.get("type"));
+                    if let Some(func) = call.get("function").and_then(Value::as_object) {
+                        push_func(&mut segments, func);
+                    }
                 }
             }
         }
