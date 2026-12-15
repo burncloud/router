@@ -75,7 +75,7 @@ struct Charge {
     at: u64,
     cost: [u64; 3],
     selling: [u64; 3],
-    amount: u64,
+    amount: Option<u64>,
 }
 
 fn checked(value: u64) -> PRes<u64> {
@@ -93,8 +93,8 @@ fn prices(p: TokenPrices) -> PRes<[u64; 3]> {
     Ok([unit(p.input)?, unit(p.cached_input)?, unit(p.output)?])
 }
 
-fn encode(amount: Money, basis: &PricingBasis) -> PRes<String> {
-    if amount.currency != Currency::Usd {
+pub(super) fn encode(amount: Option<Money>, basis: &PricingBasis) -> PRes<String> {
+    if amount.is_some_and(|v| v.currency != Currency::Usd) {
         return Err(WalletError::Rejected(BillingRejection::CurrencyMismatch));
     }
     let customer = match basis.customer {
@@ -103,7 +103,7 @@ fn encode(amount: Money, basis: &PricingBasis) -> PRes<String> {
         CustomerType::Quality => "quality",
     };
     serde_json::to_string(&Charge {
-        amount: checked(amount.minor_units)?,
+        amount: amount.map(|v| checked(v.minor_units)).transpose()?,
         channel: basis.channel.0.clone(),
         model: basis.model.0.clone(),
         price: basis.price.0.clone(),
@@ -115,7 +115,7 @@ fn encode(amount: Money, basis: &PricingBasis) -> PRes<String> {
     .map_err(|_| WalletError::Storage(PostgresError::UnknownEntry))
 }
 
-fn decode(payload: &str) -> Result<(Money, PricingBasis), PostgresError> {
+pub(super) fn decode(payload: &str) -> Result<(Option<Money>, PricingBasis), PostgresError> {
     let item: Charge = serde_json::from_str(payload).map_err(|_| PostgresError::UnknownEntry)?;
     let usd = |minor_units| Money {
         currency: Currency::Usd,
@@ -133,7 +133,7 @@ fn decode(payload: &str) -> Result<(Money, PricingBasis), PostgresError> {
         _ => return Err(PostgresError::UnknownEntry),
     };
     Ok((
-        usd(item.amount),
+        item.amount.map(usd),
         PricingBasis {
             channel: ChannelId(item.channel),
             model: ModelId(item.model),
@@ -146,11 +146,16 @@ fn decode(payload: &str) -> Result<(Money, PricingBasis), PostgresError> {
     ))
 }
 
-fn storage(e: sqlx::Error) -> WalletError<PostgresError> {
+pub(super) fn storage(e: sqlx::Error) -> WalletError<PostgresError> {
     WalletError::Storage(PostgresError::Database(Box::new(e)))
 }
 
-async fn lock_open<'a>(pool: &'a PgPool, a: &str, r: &str, h: &str) -> PRes<super::PgTx<'a>> {
+pub(super) async fn lock_open<'a>(
+    pool: &'a PgPool,
+    a: &str,
+    r: &str,
+    h: &str,
+) -> PRes<super::PgTx<'a>> {
     let mut tx = pool.begin().await.map_err(storage)?;
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT hold_token,state FROM holds WHERE account=$1 AND request=$2 FOR UPDATE",
@@ -200,7 +205,7 @@ pub(super) async fn stage(
     amount: Money,
     basis: &PricingBasis,
 ) -> PRes<()> {
-    let payload = encode(amount, basis)?;
+    let payload = encode(Some(amount), basis)?;
     let (a, r, h) = (&key.0 .0, &key.1 .0, &key.2 .0);
     let mut tx = lock_open(pool, a, r, h).await?;
     let confirmed: bool = sqlx::query_scalar(
@@ -256,7 +261,9 @@ pub(super) async fn restore<C>(
         let Some((account, request, token, payload)) = row else {
             return Ok(());
         };
-        let (amount, basis) = decode(&payload)?;
+        let (Some(amount), basis) = decode(&payload)? else {
+            return Err(PostgresError::UnknownEntry);
+        };
         let key = (AccountId(account), RequestId(request), HoldId(token));
         let saved = wallet
             .record_hold_settlement(&key.0, &key.1, &key.2, amount, &basis)

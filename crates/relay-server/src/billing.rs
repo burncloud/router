@@ -25,6 +25,7 @@ use tokio::{
     time::Instant,
 };
 
+mod dispatch;
 mod receipt;
 
 fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -475,7 +476,11 @@ impl InstanceLock {
         let check = |held| lease_ok(held, self.1.load(Ordering::Acquire));
         let mut ok = check(check_holder(&mut tx, holder).await?);
         if ok {
-            for ddl in FENCE_DDL.into_iter().chain(receipt::SCHEMA) {
+            for ddl in FENCE_DDL
+                .into_iter()
+                .chain(receipt::SCHEMA)
+                .chain(dispatch::SCHEMA)
+            {
                 exec_tx(&mut tx, ddl).await?;
             }
             ok = check(check_holder(&mut tx, holder).await?);
@@ -489,6 +494,7 @@ impl InstanceLock {
         tx.commit().await?;
         let w = Arc::new(PostgresWallet::new(pool.clone(), clock));
         receipt::restore(&pool, &w).await?;
+        dispatch::restore(&pool, &w).await?;
         Ok(FencedWallet(
             w,
             Arc::clone(&self.2),

@@ -440,6 +440,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
 }
 
 struct GatewayFixture {
+    active: relay_server::billing::ActiveHolds,
     bp: PgPool,
     ip: PgPool,
     bs: String,
@@ -505,6 +506,7 @@ async fn start_gateway(
         );
         let up =
             HttpUpstream::from_channels([(ChannelId("ch-openai".into()), ep)], Timeouts::DEFAULT)?;
+        let active = relay_server::billing::ActiveHolds::default();
         let svc = ChatServices::new(
             keys,
             Arc::clone(&wallet),
@@ -515,7 +517,8 @@ async fn start_gateway(
             NoLimitReport,
         )
         .with_listings(list)
-        .with_customer_types(ct);
+        .with_customer_types(ct)
+        .with_active_holds(active.clone());
         let bound = Bound::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let addr = bound.local_addr();
         let (stx, srx) = oneshot::channel::<()>();
@@ -528,6 +531,7 @@ async fn start_gateway(
             },
         ));
         Ok(GatewayFixture {
+            active,
             bp: bp.clone(),
             ip: ip.clone(),
             bs: bs.clone(),
@@ -820,6 +824,103 @@ async fn actual_cost_above_hold_posts_once_and_blocks_new_requests_in_debt() -> 
         err_eq(fx.addr, &fx.auth, &body, 402, "insufficient_quota", "insufficient_balance").await?;
         assert_eq!(entries_count(&fx.bp).await?, before);
         assert_eq!(balance_row(&fx.bp).await?, (-23, 0, 2_000));
+        Ok(())
+    }.await;
+    let clean = teardown_gateway(fx, &mut admin).await;
+    admin.close().await?;
+    run?;
+    clean
+}
+
+async fn assert_billing_response(
+    fx: &GatewayFixture,
+    listener: &TcpListener,
+    id: &str,
+    streaming: bool,
+    payload: &str,
+) -> Res<i64> {
+    let body = format!(
+        r#"{{"model":"{MODEL}","stream":{streaming},"max_tokens":100,"messages":[{{"role":"user","content":"{id}"}}]}}"#
+    );
+    let header = format!("{}Idempotency-Key: {id}\r\n", fx.auth);
+    let (kind, content) = if streaming {
+        (
+            "text/event-stream",
+            format!("data: {payload}\n\ndata: [DONE]\n\n"),
+        )
+    } else {
+        ("application/json", payload.to_owned())
+    };
+    let serve = async {
+        let (mut socket, _) = timeout(LIM, listener.accept()).await??;
+        let (_, req) = read_req(&mut socket).await?;
+        assert_eq!(req["messages"][0]["content"], id);
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{content}", content.len());
+        timeout(LIM, socket.write_all(response.as_bytes())).await??;
+        Ok::<(), Box<dyn Error + Send + Sync>>(())
+    };
+    let ((), (status, _, received)) = tokio::try_join!(serve, post(fx.addr, CHAT, &header, &body))?;
+    assert_eq!(status, 200);
+    assert_eq!(received, content.as_bytes());
+    let account = AccountId("alice".into());
+    let request = RequestId(id.into());
+    timeout(LIM, async {
+        while fx.active.contains(&account, &request) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    err_eq(
+        fx.addr,
+        &header,
+        &body,
+        409,
+        "invalid_request_error",
+        "duplicate_request",
+    )
+    .await?;
+    Ok(i64::try_from(body.len())? * 2 + 100 * 10)
+}
+
+#[tokio::test]
+async fn conflicting_usage_keeps_funds_pending_and_valid_response_still_posts() -> Res {
+    let url = std::env::var("DATABASE_URL")?;
+    let mut admin = PgConnection::connect(&url).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fx = start_gateway(
+        &mut admin,
+        &url,
+        ("wire_b", "wire_i"),
+        10_000,
+        listener.local_addr()?,
+    )
+    .await?;
+    let run: Res = async {
+        let conflicting = format!(r#"{{"usage":null,"usage":{USAGE}}}"#);
+        let ambiguous_cache = USAGE.replace(r#""cached_tokens":3"#, r#""cached_tokens":9,"cached_tokens":3"#);
+        let nested = format!(r#"{{"usage":{ambiguous_cache}}}"#);
+        let valid = format!(r#"{{"usage":{USAGE}}}"#);
+        let first = assert_billing_response(&fx, &listener, "json", false, &conflicting).await?;
+        let second = assert_billing_response(&fx, &listener, "sse", true, &nested).await?;
+        let _ = assert_billing_response(&fx, &listener, "valid", true, &valid).await?;
+        let holds: Vec<(String, String)> = sqlx::query_as(
+            "SELECT request, state FROM holds WHERE account='alice' ORDER BY request",
+        ).fetch_all(&fx.bp).await?;
+        assert_eq!(holds, [
+            ("json".into(), "open".into()),
+            ("sse".into(), "open".into()),
+            ("valid".into(), "settled".into()),
+        ]);
+        let charged: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT reference, amount FROM entries WHERE account_kind='revenue'",
+        ).fetch_all(&fx.bp).await?;
+        let cost = i64::try_from(COST)?;
+        assert_eq!(charged, [("valid".into(), cost)]);
+        assert_eq!(balance_row(&fx.bp).await?, (10_000 - first - second - cost, first + second, 10_000));
+        let net: i64 = sqlx::query_scalar(
+            "SELECT SUM(CASE WHEN direction='debit' THEN amount ELSE -amount END)::bigint FROM entries",
+        ).fetch_one(&fx.bp).await?;
+        assert_eq!(net, 0);
         Ok(())
     }.await;
     let clean = teardown_gateway(fx, &mut admin).await;

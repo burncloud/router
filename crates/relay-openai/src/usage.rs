@@ -1,8 +1,18 @@
 use billing::model::TokenUsage;
+use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::error::MeterError;
+
+#[derive(Deserialize)]
+struct BillingFields {
+    usage: Option<WireUsage>,
+    #[serde(rename = "error")]
+    _error: Option<IgnoredAny>,
+    #[serde(rename = "service_tier")]
+    _tier: Option<IgnoredAny>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,8 +44,42 @@ struct CompletionDetails {
     rejected_prediction: u64,
 }
 
-pub(crate) fn token_usage(value: &Value) -> Result<TokenUsage, MeterError> {
-    let wire = WireUsage::deserialize(value).map_err(|_| MeterError::InvalidUsage)?;
+pub(crate) fn read_usage(
+    raw: &[u8],
+    object: &Map<String, Value>,
+    previous: Option<TokenUsage>,
+) -> Result<Option<TokenUsage>, MeterError> {
+    if !object.contains_key("usage")
+        && !object.contains_key("error")
+        && !object.contains_key("service_tier")
+    {
+        return Ok(previous);
+    }
+    check_error(object)?;
+    check_service_tier(object)?;
+    if let Some(value) = object.get("usage").filter(|value| !value.is_null()) {
+        if previous.is_some() {
+            return Err(MeterError::DuplicateUsage);
+        }
+        if !value
+            .get("prompt_tokens_details")
+            .is_some_and(Value::is_object)
+            || !value
+                .get("completion_tokens_details")
+                .is_some_and(Value::is_object)
+        {
+            return Err(MeterError::InvalidUsage);
+        }
+    }
+    let fields: BillingFields =
+        serde_json::from_slice(raw).map_err(|_| MeterError::InvalidUsage)?;
+    match fields.usage {
+        Some(wire) => token_usage(&wire).map(Some),
+        None => Ok(previous),
+    }
+}
+
+fn token_usage(wire: &WireUsage) -> Result<TokenUsage, MeterError> {
     if wire.prompt_tokens_details.audio_tokens != 0 || wire.completion_tokens_details.audio != 0 {
         return Err(MeterError::UnsupportedBillingItem("audio_tokens"));
     }
@@ -61,7 +105,7 @@ pub(crate) fn token_usage(value: &Value) -> Result<TokenUsage, MeterError> {
     })
 }
 
-pub(crate) fn check_service_tier(object: &Map<String, Value>) -> Result<(), MeterError> {
+fn check_service_tier(object: &Map<String, Value>) -> Result<(), MeterError> {
     match object.get("service_tier") {
         None => Ok(()),
         Some(Value::String(tier)) if tier == "default" => Ok(()),
@@ -69,7 +113,7 @@ pub(crate) fn check_service_tier(object: &Map<String, Value>) -> Result<(), Mete
     }
 }
 
-pub(crate) fn check_error(object: &Map<String, Value>) -> Result<(), MeterError> {
+fn check_error(object: &Map<String, Value>) -> Result<(), MeterError> {
     match object.get("error") {
         None | Some(Value::Null) => Ok(()),
         Some(_) => Err(MeterError::UpstreamError),
