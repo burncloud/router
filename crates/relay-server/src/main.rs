@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
+mod outbox;
 use std::collections::VecDeque;
 use std::env;
 use std::future::Future;
@@ -30,7 +31,9 @@ fn main() -> ExitCode {
     }
 }
 fn report_exit_error(error: &MainError) {
-    let message = error.to_string();
+    write_status(error.to_string());
+}
+fn write_status(message: String) {
     let (done, finished) = mpsc::channel();
     if std::thread::Builder::new()
         .spawn(move || {
@@ -57,6 +60,7 @@ enum ReportError {
 }
 #[derive(Default)]
 struct LogQueue {
+    dropped: usize,
     cap: usize,
     normal: VecDeque<Vec<u8>>,
     critical: VecDeque<(Vec<u8>, CriticalAck)>,
@@ -64,7 +68,12 @@ struct LogQueue {
     dead: bool,
     failed: Option<io::ErrorKind>,
 }
-struct LogHub(Mutex<LogQueue>, Condvar, AtomicUsize);
+struct LogHub(
+    Mutex<LogQueue>,
+    Condvar,
+    AtomicUsize,
+    std::sync::OnceLock<outbox::Outbox>,
+);
 impl LogHub {
     fn lock(&self) -> std::sync::MutexGuard<'_, LogQueue> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -95,12 +104,20 @@ impl LogSink {
             Mutex::new(q),
             Condvar::new(),
             AtomicUsize::new(1),
+            std::sync::OnceLock::new(),
         )))
     }
     fn spawn<W: Write + Send + 'static>(writer: W, cap: usize) -> io::Result<Self> {
         let sink = Self::new(cap);
         let hub = Arc::clone(&sink.0);
         drop(std::thread::Builder::new().spawn(move || run_log_worker(&hub, writer))?);
+        Ok(sink)
+    }
+    fn production() -> io::Result<Self> {
+        let sink = Self::spawn(io::stderr(), LOG_QUEUE_CAPACITY)?;
+        if let Some(out) = outbox::Outbox::configured()? {
+            let _ = sink.0 .3.set(out);
+        }
         Ok(sink)
     }
     fn normal_writer(&self) -> LogWriter {
@@ -140,6 +157,19 @@ fn run_log_worker<W: Write>(hub: &Arc<LogHub>, mut out: W) {
                     .critical
                     .pop_front()
                     .map(|(b, a)| (b, Some(a)))
+                    .or_else(|| {
+                        (q.dropped > 0).then(|| {
+                            let n = std::mem::take(&mut q.dropped);
+                            (
+                                format!(
+                                    "{}\n",
+                                    serde_json::json!({"event":"gateway_log_dropped","count":n})
+                                )
+                                .into_bytes(),
+                                None,
+                            )
+                        })
+                    })
                     .or_else(|| q.normal.pop_front().map(|b| (b, None)));
                 if next.is_some() || q.closed {
                     break next;
@@ -171,11 +201,16 @@ impl Write for LogWriter {
     }
     fn flush(&mut self) -> io::Result<()> {
         let bytes = std::mem::take(&mut self.1);
+        let receipt = self.0 .0 .3.get().and_then(|out| out.record(&bytes));
         let mut q = self.0 .0.lock();
-        if !q.dead && q.normal.len() < q.cap {
-            q.normal.push_back(bytes);
-            self.0 .0 .1.notify_one();
+        for item in receipt.into_iter().chain(std::iter::once(bytes)) {
+            if !q.dead && q.normal.len() < q.cap {
+                q.normal.push_back(item);
+            } else {
+                q.dropped = q.dropped.saturating_add(1);
+            }
         }
+        self.0 .0 .1.notify_one();
         Ok(())
     }
 }
@@ -265,6 +300,12 @@ impl Write for CriticalWriter {
         let (dl, limit) = self.budget_window();
         let dl = dl.or_else(|| Instant::now().checked_add(limit));
         let _ = remaining_from(dl, limit).map_err(|e| self.fail(e))?;
+        let mut bytes = bytes;
+        if let Some(out) = self.0 .0 .3.get() {
+            if let Some(receipt) = out.record(&bytes) {
+                bytes.extend_from_slice(&receipt);
+            }
+        }
         let (ack, rx) = mpsc::sync_channel(1);
         let enq = {
             let mut q = self.0 .0.lock();
@@ -281,7 +322,13 @@ impl Write for CriticalWriter {
         enq.map_err(|e| self.fail(e))?;
         let rem = remaining_from(dl, limit).map_err(|e| self.fail(e))?;
         match rx.recv_timeout(rem) {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => self
+                .0
+                 .0
+                 .3
+                .get()
+                .map_or(Ok(()), outbox::Outbox::check)
+                .map_err(|e| self.fail(ReportError::Write(e.kind()))),
             Ok(Err(kind)) => Err(self.fail(ReportError::Write(kind))),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let f = self.0 .0.lock().failed;
@@ -400,7 +447,7 @@ async fn listen_database<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let logs = LogSink::spawn(io::stderr(), LOG_QUEUE_CAPACITY).map_err(ie)?;
+    let logs = LogSink::production().map_err(ie)?;
     let tasks = ActiveTasks::default();
     let init = async {
         let fenced = lock.connect_wallet().await.map_err(ie)?;
@@ -420,6 +467,7 @@ where
             catalog::Routes::new(config.catalog_reader(cat)).with_models_pool(cat_pool.clone());
         let (pr, pr_pool) = connect_prices(db.url()).await?;
         let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
+            .with_tasks(tasks.clone())
             .with_key_limits(limits.clone())
             .with_customer_types(identity_postgres::PostgresKeys::new(identity_pool))
             .with_postgres_wallet(fenced.clone(), active.clone())
@@ -478,19 +526,40 @@ where
         gateway,
         admin,
         async move {
-            tokio::select! {
-                () = shutdown => {}
-                _ = http_rx => {}
-            }
+            let _ = http_rx.await;
         },
     );
     let retry = spawn_pending_retry(wallet.clone(), JsonReport::new(logs.normal_writer()));
-    let result = supervise(lock, serve, stop_http, &tasks).await;
+    let result = supervise(lock, serve, stop_http, &tasks, shutdown).await;
     stop_hold_scanner(stop_scan, scan).await;
     let lim = (DRAIN_LIMIT, LOSS_DRAIN_LIMIT, DRAIN_LIMIT, REPORT_LIMIT);
     let reports = logs.reports(REPORT_LIMIT);
     *critical = Some(reports.1.clone());
-    finish_pending(lock, &tasks, retry, &wallet, &reports, result, lim).await
+    let result = finish_pending(lock, &tasks, retry, &wallet, &reports, result, lim).await;
+    let check = report_drain(&tasks, &wallet, &logs).await;
+    result.and(check)
+}
+
+async fn report_drain(
+    tasks: &ActiveTasks,
+    wallet: &billing::PersistingWallet,
+    logs: &LogSink,
+) -> Result<(), MainError> {
+    let (active, admitting) = tasks.counts();
+    let staged = tokio::time::timeout(REPORT_LIMIT, wallet.pending_handoff())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let (persisted, unpersisted) = staged.unzip();
+    write_status(serde_json::json!({"event":"gateway_drain","active":active,"admitting":admitting,"pending_settlements":wallet.pending().len(),"handed_off":persisted,"unpersisted":unpersisted}).to_string());
+    if active != 0 || admitting != 0 || unpersisted != Some(0) {
+        return Err(MainError::IncompleteDrain);
+    }
+    logs.0
+         .3
+        .get()
+        .map_or(Ok(()), outbox::Outbox::check)
+        .map_err(ie)
 }
 
 async fn stop_hold_scanner(
@@ -641,6 +710,7 @@ async fn supervise<F>(
     serve: F,
     stop_http: tokio::sync::oneshot::Sender<()>,
     tasks: &ActiveTasks,
+    shutdown: impl Future<Output = ()>,
 ) -> Result<(), MainError>
 where
     F: Future<Output = Result<(), ServeError>>,
@@ -653,6 +723,15 @@ where
             tasks.abort_all();
             let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut serve).await;
             Err(MainError::LeaseLost)
+        }
+        () = shutdown => {
+            tasks.close();
+            let _=stop_http.send(());
+            tokio::select! {
+                biased;
+                () = lock.wait_lost()=> Err(MainError::LeaseLost),
+                done=tokio::time::timeout(DRAIN_LIMIT,&mut serve)=>done.map_err(|_|MainError::IncompleteDrain)?.map_err(MainError::Serve)
+            }
         }
         result = &mut serve => result.map_err(MainError::Serve),
     }
@@ -671,6 +750,8 @@ enum MainError {
     Signal(io::Error),
     #[error("failed to build runtime: {0}")]
     Runtime(io::Error),
+    #[error("incomplete drain or unconfirmed settlement handoff")]
+    IncompleteDrain,
     #[error("billing instance lease lost")]
     LeaseLost,
     #[error("{0}")]
@@ -822,6 +903,7 @@ mod tests {
         writer.flush().unwrap();
         writer.write_all(b"second\n").unwrap();
         writer.flush().unwrap();
+        assert_eq!(sink.0.lock().dropped, 1);
         assert_eq!(sink.0.lock().normal.pop_front().unwrap(), b"first\n");
         assert!(sink.0.lock().normal.pop_front().is_none());
         writer.write_all(b"third\n").unwrap();
