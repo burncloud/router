@@ -299,7 +299,70 @@ async fn transfer<C>(
     Ok(saved)
 }
 
+pub(crate) enum OpenStatus {
+    Closed,
+    Release,
+    Charge(Money),
+    Unreadable,
+}
+
+type Snapshot = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
 impl<C> super::FencedWallet<C> {
+    pub(crate) async fn open_status(&self, item: &billing::model::PendingHold) -> PRes<OpenStatus> {
+        let row:Option<Snapshot>=sqlx::query_as(
+            "SELECT h.hold_token,r.hold_token,c.resolved_currency,c.resolved_amount,q.hold_token,q.payload
+             FROM holds h LEFT JOIN relay_pending_releases r USING(account,request)
+             LEFT JOIN hold_settlement_contexts c USING(account,request)
+             LEFT JOIN relay_pending_charges q USING(account,request)
+             WHERE h.account=$1 AND h.request=$2 AND h.state='open'"
+        ).bind(&item.account.0).bind(&item.request.0).fetch_optional(&self.3).await.map_err(storage)?;
+        let Some((token, release, currency, amount, charge, payload)) = row else {
+            return Ok(OpenStatus::Closed);
+        };
+        let invalid = || WalletError::Storage(PostgresError::UnknownEntry);
+        if token != item.hold.0
+            || release.as_ref().is_some_and(|t| *t != token)
+            || charge.as_ref().is_some_and(|t| *t != token)
+        {
+            return Err(WalletError::Rejected(BillingRejection::HoldMismatch));
+        }
+        let confirmed = match (currency.as_deref(), amount) {
+            (Some("usd"), Some(value)) => Some(Money {
+                currency: Currency::Usd,
+                minor_units: value.try_into().map_err(|_| invalid())?,
+            }),
+            (None, None) => None,
+            _ => return Err(invalid()),
+        };
+        let staged = match (charge, payload) {
+            (Some(_), Some(raw)) => {
+                let (amount, _) = decode(&raw).map_err(WalletError::Storage)?;
+                let value = amount.ok_or_else(invalid)?;
+                checked(value.minor_units)?;
+                Some(value)
+            }
+            (None, None) => None,
+            _ => return Err(invalid()),
+        };
+        if confirmed.zip(staged).is_some_and(|(a, b)| a != b) {
+            return Err(invalid());
+        }
+        match (release, confirmed.or(staged)) {
+            (Some(_), Some(_)) => Err(invalid()),
+            (Some(_), None) => Ok(OpenStatus::Release),
+            (None, Some(value)) => Ok(OpenStatus::Charge(value)),
+            (None, None) => Ok(OpenStatus::Unreadable),
+        }
+    }
+
     pub(crate) async fn settlement_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.1.lock().await
     }

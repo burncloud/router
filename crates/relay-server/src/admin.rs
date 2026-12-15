@@ -220,6 +220,32 @@ where
         })
     }
 }
+impl<C> FencedWallet<C> {
+    pub(crate) async fn suspension(
+        &self,
+        item: PendingHold,
+    ) -> Result<Option<SuspendedWire>, ErrorCode> {
+        use crate::billing::OpenStatus;
+        let state = self
+            .open_status(&item)
+            .await
+            .map_err(|error| map_wallet_error(&error))?;
+        let hold = map_pending_hold(item);
+        Ok(match state {
+            OpenStatus::Closed => None,
+            OpenStatus::Release => Some(SuspendedWire::ReleaseUnfinished(hold)),
+            OpenStatus::Charge(amount) => Some(SuspendedWire::SettleUnfinished {
+                hold,
+                amount: MoneyWire {
+                    currency: map_currency_code(amount.currency),
+                    minor_units: amount.minor_units,
+                },
+            }),
+            OpenStatus::Unreadable => Some(SuspendedWire::UsageUnreadable(hold)),
+        })
+    }
+}
+
 struct PostgresWalletHolds<C> {
     fenced: FencedWallet<C>,
     active: ActiveHolds,
@@ -242,33 +268,9 @@ where
                 if active.contains(&item.account, &item.request) {
                     continue;
                 }
-                if let Some((id, _)) = fenced
-                    .pending_release(&item.account, &item.request)
-                    .await
-                    .map_err(|_| ErrorCode::Storage)?
-                {
-                    if id != item.hold {
-                        return Err(ErrorCode::HoldMismatch);
-                    }
-                    holds.push(SuspendedWire::ReleaseUnfinished(map_pending_hold(item)));
-                    continue;
+                if let Some(suspended) = fenced.suspension(item).await? {
+                    holds.push(suspended);
                 }
-                let context = wallet
-                    .hold_settlement_context(&item.account, &item.request)
-                    .await
-                    .map_err(|_| ErrorCode::Storage)?;
-                let hold = map_pending_hold(item);
-                let suspended = match context.and_then(|stored| stored.resolved_amount) {
-                    Some(amount) => SuspendedWire::SettleUnfinished {
-                        hold,
-                        amount: MoneyWire {
-                            currency: map_currency_code(amount.currency),
-                            minor_units: amount.minor_units,
-                        },
-                    },
-                    None => SuspendedWire::UsageUnreadable(hold),
-                };
-                holds.push(suspended);
             }
             Ok(holds)
         })

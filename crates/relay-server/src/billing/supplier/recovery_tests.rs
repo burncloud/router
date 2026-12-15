@@ -132,6 +132,17 @@ async fn fail_context_transfer(wallet: &FencedWallet, p: &PendingHold) {
         .save_charge(wallet, p, &quote(), &NoLimitReport)
         .await;
     assert!(result.is_err());
+    let status = wallet.suspension(p.clone()).await.unwrap();
+    assert!(
+        matches!(status,Some(relay_admin::SuspendedWire::SettleUnfinished{hold,amount})
+        if hold.request_id==p.request.0 && amount.minor_units==93 && amount.currency==relay_admin::CurrencyCode::Usd)
+    );
+    let mut stale = p.clone();
+    stale.hold.0.push('x');
+    assert_eq!(
+        wallet.suspension(stale).await,
+        Err(relay_admin::ErrorCode::HoldMismatch)
+    );
     assert!(wallet
         .0
         .release(&p.account, &p.request, &p.hold)

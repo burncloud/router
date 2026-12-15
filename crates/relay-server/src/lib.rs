@@ -31,6 +31,7 @@ mod admin;
 pub use admin::{AdminCredential, AdminServices};
 pub mod billing;
 pub mod catalog;
+mod channel_files;
 mod channel_metrics;
 pub mod chat;
 pub mod fetcher;
@@ -71,6 +72,8 @@ impl DatabaseConfig {
 pub struct UpstreamConfig {
     url: Option<String>,
     key: Option<String>,
+    #[serde(default)]
+    require_key_files: bool,
     connect_timeout_ms: Option<u64>,
     first_byte_timeout_ms: Option<u64>,
     idle_timeout_ms: Option<u64>,
@@ -86,7 +89,12 @@ impl fmt::Debug for UpstreamConfig {
 pub struct ChannelUpstreamConfig {
     channel: String,
     url: String,
-    key: String,
+    key: Option<String>,
+    key_file: Option<String>,
+    #[serde(skip)]
+    from_file: bool,
+    #[serde(default)]
+    models: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     usage_lookup: bool,
 }
@@ -107,7 +115,10 @@ impl ChannelUpstreamConfig {
     /// URL 或密钥不合法时返回 [`relay_http::ConfigError`]。
     pub fn endpoint(&self) -> Result<(ChannelId, ChannelEndpoint), relay_http::ConfigError> {
         let url = UpstreamUrl::parse(&self.url)?;
-        let key = UpstreamKey::new(&self.key)?;
+        if self.key_file.is_some() {
+            return Err(relay_http::ConfigError::InvalidKey);
+        }
+        let key = UpstreamKey::new(self.key.as_deref().unwrap_or_default())?;
         let endpoint = ChannelEndpoint::new(url, key);
         let endpoint = if self.usage_lookup {
             endpoint.with_usage_lookup()?
@@ -140,6 +151,9 @@ impl UpstreamConfig {
     /// # Errors
     /// URL、密钥或超时配置不合法时返回 [`relay_http::ConfigError`]。
     pub fn client(&self) -> Result<HttpUpstream, relay_http::ConfigError> {
+        if self.require_key_files {
+            return Err(relay_http::ConfigError::InvalidKey);
+        }
         let url = UpstreamUrl::parse(self.url.as_deref().unwrap_or_default())?;
         let key = UpstreamKey::new(self.key.as_deref().unwrap_or_default())?;
         let timeouts = self.timeouts()?;
@@ -154,6 +168,9 @@ impl UpstreamConfig {
         channels: &[ChannelUpstreamConfig],
     ) -> Result<HttpUpstream, relay_http::ConfigError> {
         let timeouts = self.timeouts()?;
+        if self.require_key_files && channels.iter().any(|ch| !ch.from_file) {
+            return Err(relay_http::ConfigError::InvalidKey);
+        }
         let entries = channels
             .iter()
             .map(ChannelUpstreamConfig::endpoint)
@@ -237,6 +254,26 @@ impl Config {
     pub fn channels(&self) -> &[ChannelUpstreamConfig] {
         &self.channels
     }
+    /// Apply the validated provider names to a catalog reader. Prices still use public identifiers.
+    #[must_use]
+    pub fn catalog_reader(
+        &self,
+        catalog: supply_postgres::PostgresCatalog,
+    ) -> supply_postgres::PostgresCatalog {
+        let names = self
+            .channels
+            .iter()
+            .map(|ch| {
+                let map = ch
+                    .models
+                    .iter()
+                    .map(|(key, value)| (key.clone(), ModelId(value.clone())))
+                    .collect();
+                (ch.channel.clone(), map)
+            })
+            .collect();
+        catalog.with_upstream_names(names)
+    }
     /// 已配置的模型上限列表（运行时售价由数据库 pricing 表按渠道读取，不再使用静态单价字段）；未启用 `[database]` 时为空。
     #[must_use]
     pub fn models(&self) -> &[ModelConfig] {
@@ -280,8 +317,10 @@ impl Config {
             parsed.models,
         ) {
             (None, None, ch, m) if ch.is_empty() && m.is_empty() => (None, None, ch, m),
-            (Some(d), up, ch, m) if d.is_valid() => {
+            (Some(d), up, mut ch, m) if d.is_valid() => {
                 let default_up = UpstreamConfig::default();
+                channel_files::resolve(path, up.as_ref().unwrap_or(&default_up), &mut ch, &m)
+                    .ok_or_else(pe)?;
                 up.as_ref()
                     .unwrap_or(&default_up)
                     .channels_client(&ch)
