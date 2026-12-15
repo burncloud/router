@@ -1369,6 +1369,7 @@ fn default_services_methods_use_default_channel() {
         }
     }
     let only = DefaultOnly(stack());
+    assert_eq!(only.pending_event(&support::ScriptMeter::default()), None);
     assert!(only.channel_registered(&ChannelId(String::from("any"))));
     assert_eq!(
         only.candidate_routes(&ModelId(String::from("gpt"))),
