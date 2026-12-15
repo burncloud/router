@@ -1,0 +1,9 @@
+# o200k_base
+
+The original [OpenAI merge table](https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken) contains 199,998 byte sequences in merge-rank order. The [tiktoken 0.12.0 encoding definition](https://github.com/openai/tiktoken/blob/0.12.0/tiktoken_ext/openai_public.py) specifies the pre-tokenization pattern and SHA-256 `446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d`. The generated Rust string in o200k_base.rs lists the original base64 words in rank order, 512 per line. The build reconstructs the original table by pairing each word with its zero-based rank separated by a space and terminated by LF. It verifies that digest before packing the data. The [project's MIT license](https://github.com/openai/tiktoken/blob/0.12.0/LICENSE) is included as LICENSE-MIT. No tokenizer code is downloaded by the build.
+
+The Rust implementation counts ordinary text. Literal special-token strings remain text. Reference counts in tests use `tiktoken.get_encoding("o200k_base").encode_ordinary(text)` with tiktoken 0.12.0. Token counts for message bodies are estimates. They omit protocol framing, hidden prompts and any unobserved output.
+
+## Unicode compatibility
+
+The locked unicode-properties 0.1.5 table contains newer assignments than the tiktoken 0.12.0 wheel. The category overrides restore the reference behavior for 60 ranges and for U+0295. The case-insensitive apostrophe contraction also accepts U+017F. To reproduce the reference digest, iterate scalar values with a single-byte vocabulary in `tiktoken._tiktoken.CoreBPE`, independently matching the upper group, lower group, letters or numbers, numbers, whitespace and case-insensitive s from the original pattern. Store these booleans as bits 0–5 in a byte indexed by code point. Leave surrogates zero. The SHA-256 for all 1,114,112 bytes is `d8eadfd0d68ea9e1184592450b486986a0d8f0f3d5513fe82b68f7fda73252df`.
