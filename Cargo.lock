@@ -1011,7 +1011,7 @@ dependencies = [
 [[package]]
 name = "pricing-fetch"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/pricing?rev=e4b1163f7cd0885a57eb36b7feede5394b10b9dd#e4b1163f7cd0885a57eb36b7feede5394b10b9dd"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
 dependencies = [
  "kernel",
  "thiserror",
@@ -1021,7 +1021,7 @@ dependencies = [
 [[package]]
 name = "pricing-guard"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/pricing?rev=e4b1163f7cd0885a57eb36b7feede5394b10b9dd#e4b1163f7cd0885a57eb36b7feede5394b10b9dd"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
 dependencies = [
  "billing",
  "kernel",
@@ -1029,9 +1029,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pricing-mapping"
+version = "0.2.1"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
+dependencies = [
+ "kernel",
+ "thiserror",
+]
+
+[[package]]
 name = "pricing-openai"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/pricing?rev=e4b1163f7cd0885a57eb36b7feede5394b10b9dd#e4b1163f7cd0885a57eb36b7feede5394b10b9dd"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
 dependencies = [
  "billing",
  "kernel",
@@ -1042,12 +1051,33 @@ dependencies = [
 [[package]]
 name = "pricing-postgres"
 version = "0.3.0"
-source = "git+https://github.com/burncloud/pricing?rev=e4b1163f7cd0885a57eb36b7feede5394b10b9dd#e4b1163f7cd0885a57eb36b7feede5394b10b9dd"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
 dependencies = [
  "billing",
+ "hex",
+ "hmac",
  "kernel",
  "pricing-guard",
+ "pricing-openai",
+ "pricing-qiniu",
+ "serde",
+ "serde_json",
+ "sha2",
  "sqlx",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "pricing-qiniu"
+version = "0.2.0"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
+dependencies = [
+ "kernel",
+ "pricing-fetch",
+ "pricing-mapping",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
