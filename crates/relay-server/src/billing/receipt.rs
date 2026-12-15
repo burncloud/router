@@ -186,7 +186,52 @@ pub(super) async fn mark_release(
     h: &HoldId,
     verified_zero: bool,
 ) -> PRes<()> {
+    release_intent(pool, a, r, h, verified_zero, None).await
+}
+
+pub(super) async fn verified_zero(
+    pool: &PgPool,
+    key: &PendingKey,
+    trace: &str,
+    basis: &PricingBasis,
+    accepted: bool,
+) -> PRes<()> {
+    release_intent(
+        pool,
+        &key.0,
+        &key.1,
+        &key.2,
+        true,
+        Some((key, trace, basis, accepted)),
+    )
+    .await
+}
+
+async fn release_intent(
+    pool: &PgPool,
+    a: &AccountId,
+    r: &RequestId,
+    h: &HoldId,
+    verified_zero: bool,
+    source: Option<(&PendingKey, &str, &PricingBasis, bool)>,
+) -> PRes<()> {
     let mut tx = lock_open(pool, &a.0, &r.0, &h.0).await?;
+    if let Some((key, trace, basis, accepted)) = source {
+        super::completion::verified(&mut tx, key, trace, basis).await?;
+        let current:bool=sqlx::query_scalar(
+           "SELECT d.accepted OR d.unreadable OR EXISTS(
+              SELECT 1 FROM hold_settlement_contexts c WHERE c.account=d.account AND c.request=d.request)
+            FROM relay_dispatches d WHERE trace=$1::text::uuid")
+            .bind(trace).fetch_one(&mut *tx).await.map_err(storage)?;
+        if current != accepted {
+            return Err(WalletError::Storage(PostgresError::UnknownEntry));
+        }
+        if accepted {
+            super::usage::append(&mut tx, &a.0, &r.0, [0, 0, 0])
+                .await
+                .map_err(storage)?;
+        }
+    }
     let result = sqlx::query(
         "INSERT INTO relay_pending_releases AS p (account,request,hold_token,verified_zero)
          SELECT $1,$2,$3,$4 WHERE NOT EXISTS (
@@ -208,9 +253,26 @@ pub(super) async fn stage(
     basis: &PricingBasis,
     counts: Option<[i64; 3]>,
 ) -> PRes<()> {
+    if let Some(values) = counts {
+        super::meter::capture(pool, key, amount, basis, values).await?;
+    }
+    stage_charge(pool, key, amount, basis, counts, None).await
+}
+
+pub(super) async fn stage_charge(
+    pool: &PgPool,
+    key: &PendingKey,
+    amount: Money,
+    basis: &PricingBasis,
+    counts: Option<[i64; 3]>,
+    supplier_trace: Option<&str>,
+) -> PRes<()> {
     let payload = encode(Some(amount), basis)?;
     let (a, r, h) = (&key.0 .0, &key.1 .0, &key.2 .0);
     let mut tx = lock_open(pool, a, r, h).await?;
+    if let Some(trace) = supplier_trace {
+        super::completion::verified(&mut tx, key, trace, basis).await?;
+    }
     let confirmed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM hold_settlement_contexts
          WHERE account=$1 AND request=$2 AND resolved_amount IS NOT NULL)",
@@ -221,6 +283,8 @@ pub(super) async fn stage(
     .await
     .map_err(storage)?;
     if confirmed {
+        sqlx::query("SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM relay_meter_receipts WHERE account=$1 AND request=$2)")
+            .bind(a).bind(r).fetch_one(&mut *tx).await.map_err(storage)?;
         return tx.commit().await.map_err(storage);
     }
     let inserted = sqlx::query(
@@ -242,6 +306,13 @@ pub(super) async fn stage(
         super::usage::append(&mut tx, a, r, values)
             .await
             .map_err(storage)?;
+    }
+    let transferred = super::meter::transfer(&mut tx, key, amount, basis).await?;
+    if transferred && supplier_trace.is_some() {
+        return Err(WalletError::Storage(PostgresError::UnknownEntry));
+    }
+    if !transferred && supplier_trace.is_none() {
+        super::completion::delivered(&mut tx, key, basis).await?;
     }
     tx.commit().await.map_err(storage)
 }

@@ -36,6 +36,26 @@ pub(super) async fn scope(task: impl Future<Output = ()>) {
         .await;
 }
 
+pub(crate) fn completed_trace(
+    account: &AccountId,
+    request: &RequestId,
+    hold: &::billing::model::HoldId,
+    channel: &ChannelId,
+) -> Option<String> {
+    COMPLETED
+        .try_with(|slot| {
+            let guard = slot.borrow();
+            let (id, binding) = guard.as_ref()?;
+            (id.channel == *channel
+                && id.customer == account.0
+                && id.request == request.0
+                && binding.hold == hold.0)
+                .then(|| binding.trace.clone())
+        })
+        .ok()
+        .flatten()
+}
+
 pub(super) async fn available(
     control: Option<&Control>,
     routes: Vec<CandidateRoute>,

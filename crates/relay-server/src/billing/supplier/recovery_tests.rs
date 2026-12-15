@@ -186,6 +186,9 @@ async fn fail_first_receipts(wallet: &FencedWallet) {
     let active = ActiveHolds::default();
     let live = PersistingWallet::fenced(wallet, active.clone());
     let p = create_hold(wallet, "live").await;
+    let client = upstream("http://127.0.0.1:1234/v1/chat/completions");
+    let trace = attempt(wallet, &p, &client).await;
+    accepted(&live, &p, &trace).await.unwrap();
     let supplier = create_hold(wallet, "supplier").await;
     let quote = quote();
     let (amount, basis) = (quote.amount, &quote.basis);
@@ -210,7 +213,8 @@ async fn fail_first_receipts(wallet: &FencedWallet) {
         .is_err());
     assert!(active.contains(&p.account, &p.request));
     assert_eq!(live.pending().len(), 1);
-    let result = batch(&supplier)
+    let supply = simulated(wallet, &supplier).await;
+    let result = supply
         .save_charge(wallet, &supplier, &quote, &NoLimitReport)
         .await;
     assert!(result.is_err());
@@ -223,28 +227,51 @@ async fn fail_first_receipts(wallet: &FencedWallet) {
     assert!(!active.contains(&p.account, &p.request));
     assert!(live.pending().is_empty());
     assert_eq!(rows(wallet).await, (0, 1, 1, 1));
-    fail_context_transfer(wallet, &supplier).await;
+    fail_context_transfer(wallet, &supplier, &supply).await;
 }
 
-fn batch(p: &PendingHold) -> Batch {
+async fn simulated(wallet: &FencedWallet, p: &PendingHold) -> Batch {
+    let client = upstream("http://127.0.0.1:1234/v1/chat/completions");
+    let trace = attempt(wallet, p, &client).await;
+    sqlx::query("UPDATE relay_dispatches SET accepted=TRUE WHERE trace::text=$1")
+        .bind(&trace)
+        .execute(&wallet.3)
+        .await
+        .unwrap();
+    batch(p, trace, quote())
+}
+
+fn batch(p: &PendingHold, trace: String, usage: ResolvedHoldUsage) -> Batch {
+    let (input_tokens, cached_input_tokens, output_tokens) = if usage.amount.minor_units == 0 {
+        (0, 0, 0)
+    } else {
+        (10, 3, 7)
+    };
     let tokens = TokenUsage {
-        input_tokens: 10,
-        cached_input_tokens: 3,
-        output_tokens: 7,
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
     };
     let mut result = Batch::default();
-    result.0.insert(key(p), Ok(Some((quote(), tokens))));
+    result.0.insert(
+        key(p),
+        Ok(Some(super::Observation {
+            trace,
+            accepted: true,
+            usage: Some((usage, tokens)),
+        })),
+    );
     result
 }
 
-async fn fail_context_transfer(wallet: &FencedWallet, p: &PendingHold) {
+async fn fail_context_transfer(wallet: &FencedWallet, p: &PendingHold, supply: &Batch) {
     let sql=match p.request.0.as_str(){
         "supplier"=>"ALTER TABLE hold_settlement_contexts ADD CONSTRAINT test_context_failure CHECK(request<>'supplier')",
         "restart"=>"ALTER TABLE hold_settlement_contexts ADD CONSTRAINT test_context_failure CHECK(request<>'restart')",
         _=>panic!("unexpected request"),
     };
     sqlx::query(sql).execute(&wallet.3).await.unwrap();
-    let result = batch(p)
+    let result = supply
         .save_charge(wallet, p, &quote(), &NoLimitReport)
         .await;
     assert!(result.is_err());
@@ -317,7 +344,8 @@ async fn meter_failures_rollback_and_recovery_retains_counts_across_scan_and_tak
     drain(&wallet).await;
     assert_eq!(rows(&wallet).await, (0, 2, 2, 2));
     let last = create_hold(&wallet, "restart").await;
-    fail_context_transfer(&wallet, &last).await;
+    let supply = simulated(&wallet, &last).await;
+    fail_context_transfer(&wallet, &last, &supply).await;
     assert_eq!(rows(&wallet).await, (1, 3, 2, 2));
     lock.release().await;
     let next = lease().await;
@@ -339,4 +367,51 @@ async fn meter_failures_rollback_and_recovery_retains_counts_across_scan_and_tak
         .execute(&mut db)
         .await
         .unwrap();
+}
+
+fn upstream(address: &str) -> super::HttpUpstream {
+    use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
+    let endpoint = ChannelEndpoint::new(
+        UpstreamUrl::parse(address).unwrap(),
+        UpstreamKey::new("local-test").unwrap(),
+    )
+    .with_usage_lookup()
+    .unwrap();
+    HttpUpstream::from_channels([(quote().basis.channel, endpoint)], Timeouts::DEFAULT).unwrap()
+}
+
+async fn attempt(wallet: &FencedWallet, p: &PendingHold, client: &super::HttpUpstream) -> String {
+    let live = PersistingWallet::fenced(wallet, ActiveHolds::default());
+    let b = quote().basis;
+    let dispatch = relay_gateway::Dispatch {
+        account: &p.account,
+        request: &p.request,
+        hold: &p.hold,
+        channel: &b.channel,
+        basis: &b,
+        upstream_model: &b.model,
+    };
+    live.dispatch(&dispatch, client, false)
+        .await
+        .unwrap()
+        .unwrap()
+        .1
+        .trace
+}
+
+async fn accepted(
+    live: &PersistingWallet,
+    p: &PendingHold,
+    trace: &str,
+) -> crate::billing::PRes<()> {
+    let b = quote().basis;
+    let dispatch = relay_gateway::Dispatch {
+        account: &p.account,
+        request: &p.request,
+        hold: &p.hold,
+        channel: &b.channel,
+        basis: &b,
+        upstream_model: &b.model,
+    };
+    live.record_response(&dispatch, trace, 200, false).await
 }
