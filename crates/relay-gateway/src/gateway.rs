@@ -98,7 +98,10 @@ pub trait Services: Send + Sync + 'static {
         _hold: &billing::model::HoldId,
         _amount: Money,
         _basis: &billing::model::PricingBasis,
-    ) -> impl core::future::Future<Output = Result<(), String>> + Send {
+    ) -> impl core::future::Future<Output = Result<(), String>> + Send
+    where
+        Self: Sized,
+    {
         core::future::ready(Ok(()))
     }
     /// 返回时钟端口。
