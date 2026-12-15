@@ -2,6 +2,8 @@
 
 mod capacity;
 pub(crate) use capacity::completed_trace;
+#[cfg(test)]
+mod capacity_tests;
 use channel_registry::capacity::Control;
 use std::borrow::Cow;
 use std::future::{ready, Future};
