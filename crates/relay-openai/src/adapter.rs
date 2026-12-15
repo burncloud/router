@@ -163,15 +163,14 @@ fn scan_string(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn count_wire_fields(valid_json: &[u8]) -> Option<usize> {
-    let mut index = 0;
+fn count_wire_fields(mut remaining: &[u8]) -> Option<usize> {
     let mut fields = 0;
-    while let Some(&byte) = valid_json.get(index) {
+    while let Some((&byte, tail)) = remaining.split_first() {
         if byte == b'"' {
-            index = scan_string(valid_json, index)?;
+            remaining = remaining.get(scan_string(remaining, 0)?..)?;
         } else {
             fields += usize::from(byte == b':');
-            index += 1;
+            remaining = tail;
         }
     }
     Some(fields)

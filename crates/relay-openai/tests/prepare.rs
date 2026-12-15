@@ -450,3 +450,14 @@ fn repeated_names_in_distinct_objects_and_json_in_text_remain_valid() {
         .unwrap()
         .contains("1.2345678901234567891234567"));
 }
+
+#[test]
+fn whitespace_and_colons_inside_escaped_keys_do_not_mask_duplicate_fields() {
+    let request = br#"  { "model" : "gpt-long", "messages": [], "nested": [{"a\":b": 1}]}  "#;
+    assert!(chat().prepare(request).is_ok());
+    let duplicate = br#" {"model":"gpt-long","messages":[],"nested":[{"a\":b":1,"a\u0022:b":2}]} "#;
+    assert_eq!(
+        chat().prepare(duplicate).unwrap_err(),
+        PrepareError::InvalidBody
+    );
+}
