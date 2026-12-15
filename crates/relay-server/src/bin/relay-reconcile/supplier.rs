@@ -11,6 +11,10 @@ use sqlx::PgConnection;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod compare;
+#[cfg(test)]
+mod snapshots;
+#[cfg(test)]
+mod tests;
 
 const MAX_ROWS: usize = 4096;
 const GAPS: &str = "SELECT count(*) FROM relay_dispatches d JOIN holds h USING(account,request)
