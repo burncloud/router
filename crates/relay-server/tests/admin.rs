@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
+#[path = "admin/receipts.rs"]
+mod receipts;
+
 use std::error::Error;
 use std::future::Future;
 use std::hash::BuildHasher;
