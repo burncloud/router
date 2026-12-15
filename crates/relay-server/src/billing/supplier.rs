@@ -372,3 +372,6 @@ mod tests {
         assert!(parse(valid.as_bytes(), "tr", "c", "m", false).is_err());
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;
