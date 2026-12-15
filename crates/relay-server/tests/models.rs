@@ -401,3 +401,37 @@ async fn models_http_error_paths_with_real_postgres() -> Res {
     r2?;
     c2
 }
+
+#[tokio::test]
+async fn model_listing_deduplicates_active_channels_and_keeps_other_routes() -> Res {
+    use supply::ports::Listings;
+
+    let url = std::env::var("DATABASE_URL")?;
+    let mut adm = PgConnection::connect(&url).await?;
+    let fx = start_fixture(&mut adm, &url, ("multi_b", "multi_i"), true).await?;
+    let run: Res = async {
+        let mut first = rec("official", ListingStatus::Listed, 5210);
+        let mut second = rec("official", ListingStatus::Listed, 1700);
+        second.channel = ChannelId("other".to_string());
+        fx.cat.upsert(&first).await?;
+        fx.cat.upsert(&second).await?;
+        let visible = |created| json!({"object":"list","data":[{"id":"official","object":"model","created":created,"owned_by":"burncloud"}]});
+        let listings = ok(fx.cat.channels(&first.model).await)?;
+        assert_eq!(listings.len(), 2);
+        assert_eq!(fetch_models(fx.addr, &fx.auth, &fx.token).await?, visible(5));
+        first.status = ListingStatus::Delisted;
+        fx.cat.upsert(&first).await?;
+        assert_eq!(fetch_models(fx.addr, &fx.auth, &fx.token).await?, visible(1));
+        let remaining = ok(fx.cat.channels(&first.model).await)?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].channel, second.channel);
+        second.status = ListingStatus::Delisted;
+        fx.cat.upsert(&second).await?;
+        assert_eq!(fetch_models(fx.addr, &fx.auth, &fx.token).await?, json!({"object":"list","data":[]}));
+        Ok(())
+    }.await;
+    let clean = teardown(fx, &mut adm).await;
+    adm.close().await?;
+    run?;
+    clean
+}

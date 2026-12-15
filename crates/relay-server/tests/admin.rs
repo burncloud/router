@@ -2343,3 +2343,293 @@ async fn pr_check_crash_and_races(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn key_lifecycle_requires_admin_and_stops_authentication() -> TestResult {
+    use identity_postgres::{KeyStatus, PostgresKeys};
+    use relay_admin::{DISABLE_KEY, REVOKE_KEY};
+    let url = std::env::var("DATABASE_URL")?;
+    let (bg, bp) = schema_pool(&url, "key_life_b").await?;
+    let (ig, ip) = schema_pool(&url, "key_life_i").await?;
+    PostgresWallet::<SystemClock>::migrate(&bp).await?;
+    let wallet = Arc::new(PostgresWallet::new(bp, SystemClock));
+    let store = PostgresKeys::new(ip.clone());
+    let keys = Arc::new(from_pool(ip, Arc::clone(&wallet)).await?);
+    let token = secret();
+    let server = Server::start(
+        Some(load_admin(&token)?),
+        AdminServices::new(wallet, Arc::clone(&keys)),
+    )
+    .await?;
+    let client = Client {
+        addr: server.addr,
+        auth: format!("Bearer {token}"),
+    };
+    client
+        .ok(OPEN_ACCOUNT.path, r#"{"account":"alice","currency":"USD"}"#)
+        .await?;
+    for (action, other, expected) in [
+        (DISABLE_KEY, REVOKE_KEY, KeyStatus::Disabled),
+        (REVOKE_KEY, DISABLE_KEY, KeyStatus::Revoked),
+    ] {
+        let body = client.ok(ISSUE_KEY.path, r#"{"account":"alice"}"#).await?;
+        let issued: IssuedBody = serde_json::from_str(&body)?;
+        let key = KeyId(issued.key_id);
+        let payload = serde_json::json!({"key_id": key.0}).to_string();
+        client.unauth(action.path, None, &payload).await?;
+        let user = format!("Bearer {}", issued.plaintext);
+        client.unauth(action.path, Some(&user), &payload).await?;
+        for bad in [
+            "{}",
+            r#"{"key_id":"x","extra":true}"#,
+            r#"["unknown"]"#,
+            r#"{"key_id":"test\u0000"}"#,
+            r#"{"key_id":"   "}"#,
+        ] {
+            let (code, _, _) = client.send(action.path, Some(&client.auth), bad).await?;
+            assert_eq!(code, 400);
+        }
+        assert!(keys.authenticate(&issued.plaintext).await?.is_some());
+        let reply = client.ok(action.path, &payload).await?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply)?,
+            serde_json::json!({"key_id":key.0})
+        );
+        assert!(keys.authenticate(&issued.plaintext).await?.is_none());
+        client
+            .err(
+                action.path,
+                r#"{"key_id":"unknown"}"#,
+                ErrorCode::UnknownKey,
+            )
+            .await?;
+        for route in [action, other] {
+            client
+                .err(route.path, &payload, ErrorCode::AlreadyInactive)
+                .await?;
+        }
+        assert_eq!(store.get(&key).await?.status, expected);
+    }
+    server.stop().await?;
+    ig.cleanup().await?;
+    bg.cleanup().await
+}
+
+#[tokio::test]
+async fn postgres_rpm_slides_counts_only_allowed_and_isolates_keys() -> TestResult {
+    use identity::model::{
+        Admission::{Allowed, Throttled},
+        RequestsPerMinute as Rpm,
+    };
+    use identity::ports::RateLimiter;
+    use relay_server::identity::KeyLimits;
+    let url = std::env::var("DATABASE_URL")?;
+    let (bg, bp) = schema_pool(&url, "rpm_b").await?;
+    let (ig, ip) = schema_pool(&url, "rpm_i").await?;
+    PostgresWallet::<SystemClock>::migrate(&bp).await?;
+    let wallet = Arc::new(PostgresWallet::new(bp, SystemClock));
+    let keys = from_pool(ip.clone(), Arc::clone(&wallet)).await?;
+    let owner = AccountId("rpm-owner".into());
+    wallet
+        .open_account(&owner, Currency::Usd)
+        .await
+        .map_err(|err| format!("{err:?}"))?;
+    let a = keys.issue(&owner).await.map_err(|_| "issue")?.key;
+    let b = keys.issue(&owner).await.map_err(|_| "issue")?.key;
+    let limiter = KeyLimits::new(ip.clone());
+    assert_eq!(limiter.admit(&a, Rpm(2), UnixMillis(0)).await?, Allowed);
+    assert_eq!(limiter.admit(&a, Rpm(2), UnixMillis(1)).await?, Allowed);
+    assert_eq!(
+        limiter.admit(&a, Rpm(2), UnixMillis(59_999)).await?,
+        Throttled
+    );
+    assert_eq!(
+        limiter.admit(&b, Rpm(0), UnixMillis(59_999)).await?,
+        Throttled
+    );
+    assert_eq!(
+        limiter.admit(&b, Rpm(1), UnixMillis(59_999)).await?,
+        Allowed
+    );
+    assert_eq!(
+        limiter.admit(&a, Rpm(2), UnixMillis(60_000)).await?,
+        Allowed
+    );
+    assert_eq!(
+        limiter.admit(&a, Rpm(2), UnixMillis(60_000)).await?,
+        Throttled
+    );
+    assert_eq!(
+        limiter.admit(&a, Rpm(2), UnixMillis(60_001)).await?,
+        Allowed
+    );
+    let mut group = tokio::task::JoinSet::new();
+    for _ in 0..24 {
+        let independent = KeyLimits::new(ip.clone());
+        let id = a.clone();
+        group.spawn(async move { independent.admit(&id, Rpm(4), UnixMillis(120_001)).await });
+    }
+    let mut count = 0;
+    while let Some(result) = timeout(LIMIT, group.join_next()).await? {
+        count += usize::from(result?? == Allowed);
+    }
+    assert_eq!(count, 4);
+    assert_eq!(
+        limiter.admit(&a, Rpm(4), UnixMillis(180_000)).await?,
+        Throttled
+    );
+    assert_eq!(
+        limiter.admit(&a, Rpm(4), UnixMillis(180_001)).await?,
+        Allowed
+    );
+    assert!(limiter
+        .admit(&a, Rpm(4), UnixMillis(u64::MAX))
+        .await
+        .is_err());
+    assert!(limiter
+        .admit(&KeyId("missing".into()), Rpm(1), UnixMillis(1))
+        .await
+        .is_err());
+    keys.disable(&a).await.map_err(|_| "disable")?;
+    assert!(limiter
+        .admit(&a, Rpm(4), UnixMillis(180_002))
+        .await
+        .is_err());
+    ip.close().await;
+    assert!(limiter
+        .admit(&b, Rpm(4), UnixMillis(180_002))
+        .await
+        .is_err());
+    ig.cleanup().await?;
+    bg.cleanup().await
+}
+
+#[tokio::test]
+async fn key_limit_policy_is_explicit_scoped_and_durable() -> TestResult {
+    use relay_server::identity::KeyLimits;
+    use serde_json::json;
+    let url = std::env::var("DATABASE_URL")?;
+    let (bg, bp) = schema_pool(&url, "limits_b").await?;
+    let (ig, ip) = schema_pool(&url, "limits_i").await?;
+    PostgresWallet::<SystemClock>::migrate(&bp).await?;
+    let wallet = Arc::new(PostgresWallet::new(bp, SystemClock));
+    let keys = Arc::new(from_pool(ip.clone(), Arc::clone(&wallet)).await?);
+    let token = secret();
+    let limits = KeyLimits::new(ip.clone());
+    let server = Server::start(
+        Some(load_admin(&token)?),
+        AdminServices::new(wallet, Arc::clone(&keys)).with_key_limits(limits.clone()),
+    )
+    .await?;
+    let client = Client {
+        addr: server.addr,
+        auth: format!("Bearer {token}"),
+    };
+    let path = "/admin/v1/keys/limits";
+    client
+        .ok(OPEN_ACCOUNT.path, r#"{"account":"alice","currency":"USD"}"#)
+        .await?;
+    let body = client.ok(ISSUE_KEY.path, r#"{"account":"alice"}"#).await?;
+    let issued: IssuedBody = serde_json::from_str(&body)?;
+    let key = KeyId(issued.key_id);
+    let blank = ::identity::model::KeyLimit {
+        spend: None,
+        requests_per_minute: None,
+    };
+    assert_eq!(limits.get(&key).await?, Some(blank));
+    assert_eq!(limits.get(&KeyId("ghost".into())).await?, None);
+    let payload = json!({"account":"alice","key_id":key.0,"requests_per_minute":0,"spend":{"period":"daily","amount":{"currency":"USD","minor_units":0}}});
+    client.unauth(path, None, &payload.to_string()).await?;
+    let token = format!("Bearer {}", issued.plaintext);
+    client
+        .unauth(path, Some(&token), &payload.to_string())
+        .await?;
+    let response = client.ok(path, &payload.to_string()).await?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response)?,
+        payload
+    );
+    invalid_key_limits(&client, path, &payload).await?;
+    let saved = KeyLimits::new(ip.clone())
+        .get(&key)
+        .await?
+        .ok_or("missing")?;
+    assert_eq!(
+        saved.requests_per_minute,
+        Some(::identity::model::RequestsPerMinute(0))
+    );
+    assert_eq!(
+        saved.spend,
+        Some(::identity::model::SpendLimit {
+            period: ::identity::model::LimitPeriod::Daily,
+            amount: Money {
+                currency: Currency::Usd,
+                minor_units: 0
+            }
+        })
+    );
+    keys.revoke(&key).await.map_err(|_| "revoke")?;
+    client
+        .err(path, &payload.to_string(), ErrorCode::AlreadyInactive)
+        .await?;
+    assert_eq!(limits.get(&key).await?, None);
+    ip.close().await;
+    assert!(limits.get(&key).await.is_err());
+    client
+        .err(path, &payload.to_string(), ErrorCode::Storage)
+        .await?;
+    server.stop().await?;
+    ig.cleanup().await?;
+    bg.cleanup().await
+}
+
+async fn invalid_key_limits(
+    client: &Client,
+    path: &str,
+    payload: &serde_json::Value,
+) -> TestResult {
+    use serde_json::json;
+    for field in ["requests_per_minute", "spend", "account", "key_id"] {
+        let mut missing = payload.clone();
+        missing.as_object_mut().ok_or("object")?.remove(field);
+        let (status, _, _) = client
+            .send(path, Some(&client.auth), &missing.to_string())
+            .await?;
+        assert_eq!(status, 400);
+    }
+    for (field, bad) in [
+        ("key_id", json!("bad\0id")),
+        ("account", json!("bad\0owner")),
+        ("key_id", json!("  ")),
+        ("account", json!("")),
+        ("requests_per_minute", json!(-1)),
+        ("requests_per_minute", json!(u64::MAX)),
+        ("unknown", json!(true)),
+        (
+            "spend",
+            json!({"period":"weekly","amount":{"currency":"USD","minor_units":1}}),
+        ),
+    ] {
+        let mut wrong = payload.clone();
+        wrong[field] = bad;
+        let (status, _, _) = client
+            .send(path, Some(&client.auth), &wrong.to_string())
+            .await?;
+        assert_eq!(status, 400);
+    }
+    let mut wrong = payload.clone();
+    wrong["account"] = json!("other");
+    client
+        .err(path, &wrong.to_string(), ErrorCode::UnknownKey)
+        .await?;
+    let mut invalid = payload.clone();
+    invalid["spend"]["amount"]["currency"] = json!("CNY");
+    client
+        .err(path, &invalid.to_string(), ErrorCode::UnsupportedCurrency)
+        .await?;
+    invalid["spend"]["amount"] = json!({"currency":"USD","minor_units":u64::MAX});
+    client
+        .err(path, &invalid.to_string(), ErrorCode::Overflow)
+        .await?;
+    Ok(())
+}

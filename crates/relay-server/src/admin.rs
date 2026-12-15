@@ -365,6 +365,7 @@ struct HoldEndpoints {
 pub struct AdminServices<F, K> {
     funding: Arc<F>,
     keys: Arc<K>,
+    limits: Option<AssertUnwindSafe<crate::identity::KeyLimits>>,
     holds: Option<AssertUnwindSafe<HoldEndpoints>>,
     pool: Option<AssertUnwindSafe<sqlx::PgPool>>,
     catalog: Option<AssertUnwindSafe<Arc<PostgresCatalog>>>,
@@ -375,6 +376,7 @@ impl<F, K> Clone for AdminServices<F, K> {
         Self {
             funding: Arc::clone(&self.funding),
             keys: Arc::clone(&self.keys),
+            limits: self.limits.as_ref().map(|l| AssertUnwindSafe(l.0.clone())),
             holds: self.holds.as_ref().map(|h| AssertUnwindSafe(h.0.clone())),
             pool: self.pool.as_ref().map(|p| AssertUnwindSafe(p.0.clone())),
             catalog: self
@@ -400,11 +402,18 @@ impl<F, K> AdminServices<F, K> {
         Self {
             funding,
             keys,
+            limits: None,
             holds: None,
             pool: None,
             catalog: None,
             price_reviews: None,
         }
+    }
+    /// 启用密钥限额管理，使用与聊天请求相同的身份库。
+    #[must_use]
+    pub fn with_key_limits(mut self, limits: crate::identity::KeyLimits) -> Self {
+        self.limits = Some(AssertUnwindSafe(limits));
+        self
     }
     /// 装配挂起冻结管理接口使用的 `Wallet` 实现，操作日志默认写到标准错误。
     #[must_use]
@@ -463,6 +472,7 @@ where
     F: Funding + Send + Sync + 'static,
     K: KeyLifecycle + Send + Sync + 'static,
 {
+    let limits = services.limits.take().map(|inner| inner.0);
     let holds = services.holds.take().map(|inner| inner.0);
     let billing_pool = services.pool.take().map(|inner| inner.0);
     let catalog = services.catalog.take().map(|inner| inner.0);
@@ -471,7 +481,29 @@ where
         .route(OPEN_ACCOUNT.path, post(open_account::<F, K>))
         .route(CREDIT.path, post(credit::<F, K>))
         .route(ISSUE_KEY.path, post(issue_key::<F, K>))
+        .route(
+            relay_admin::DISABLE_KEY.path,
+            post(|State(s): State<AdminServices<F, K>>, body| {
+                deactivate(s.keys, body, StopKey::Disable)
+            }),
+        )
+        .route(
+            relay_admin::REVOKE_KEY.path,
+            post(|State(s): State<AdminServices<F, K>>, body| {
+                deactivate(s.keys, body, StopKey::Revoke)
+            }),
+        )
         .with_state(services);
+    if let Some(limits) = limits {
+        router = router.merge(
+            Router::new()
+                .route(
+                    relay_admin::limits::SET_KEY_LIMITS.path,
+                    post(set_key_limits),
+                )
+                .with_state(limits),
+        );
+    }
     if let Some(holds) = holds {
         router = router.merge(
             Router::new()
@@ -554,6 +586,60 @@ where
         }
         Err(error) => error_response(map_funding_error(&error)),
     }
+}
+fn valid_identifier(value: &str) -> bool {
+    !value.trim().is_empty() && !value.contains('\0')
+}
+async fn set_key_limits(State(limits): State<crate::identity::KeyLimits>, body: Bytes) -> Response {
+    use crate::identity::ChangeError;
+    let Some(policy) = decode_object::<relay_admin::limits::KeyLimitsWire>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !valid_identifier(&policy.account.0) || !valid_identifier(&policy.key_id.0) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let account = policy.account.clone().into();
+    let key = policy.key_id.clone().into();
+    match limits.replace(&account, &key, (&policy).into()).await {
+        Ok(()) => json_response(StatusCode::OK, &policy),
+        Err(error) => error_response(match error {
+            ChangeError::Missing => ErrorCode::UnknownKey,
+            ChangeError::Inactive => ErrorCode::AlreadyInactive,
+            ChangeError::Overflow => ErrorCode::Overflow,
+            ChangeError::Currency => ErrorCode::UnsupportedCurrency,
+            ChangeError::Storage => ErrorCode::Storage,
+        }),
+    }
+}
+enum StopKey {
+    Disable,
+    Revoke,
+}
+async fn deactivate<K: KeyLifecycle>(keys: Arc<K>, body: Bytes, action: StopKey) -> Response {
+    let Some(request) = decode_object::<relay_admin::DeactivateKey>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !valid_identifier(&request.key_id.0) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let key = request.key_id.into();
+    let result = match action {
+        StopKey::Disable => keys.disable(&key).await,
+        StopKey::Revoke => keys.revoke(&key).await,
+    };
+    match result {
+        Ok(()) => json_response(
+            StatusCode::OK,
+            &relay_admin::DeactivateKey { key_id: key.into() },
+        ),
+        Err(error) => error_response(ErrorCode::from(error)),
+    }
+}
+fn decode_object<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    decode(body)
 }
 async fn issue_key<F, K>(State(services): State<AdminServices<F, K>>, body: Bytes) -> Response
 where

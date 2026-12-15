@@ -1683,7 +1683,7 @@ dependencies = [
 [[package]]
 name = "supply-postgres"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/supply?rev=3321676d00276c359e5b15c012282b345d8926a3#3321676d00276c359e5b15c012282b345d8926a3"
+source = "git+https://github.com/burncloud/supply?rev=a291a7bc72d6aab2db73311ad75850c801d3765e#a291a7bc72d6aab2db73311ad75850c801d3765e"
 dependencies = [
  "kernel",
  "sqlx",

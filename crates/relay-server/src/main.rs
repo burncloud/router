@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
-use relay_server::chat::{ActiveTasks, ChatServices, JsonReport, NoLimitReport};
+use relay_server::chat::{ActiveTasks, ChatServices, JsonReport};
 use relay_server::{billing, catalog, identity, migrate, pricing, ModelConfig, UpstreamConfig};
 use relay_server::{AdminServices, Bound, Config, ConfigError, DatabaseConfig, ServeError};
 use runtime::ports::Report as _;
@@ -392,7 +392,9 @@ where
         let (active, wl) = (billing::ActiveHolds::default(), fenced.wallet());
         let (_, wl_pool) = billing::connect_with_pool(db.url()).await.map_err(ie)?;
         let w2 = Arc::clone(&wl);
-        let (ks, ct) = identity::connect_with_customers(db.identity_url(), w2)
+        let identity_pool = sqlx::PgPool::connect(db.identity_url()).await.map_err(ie)?;
+        let limits = identity::KeyLimits::new(identity_pool.clone());
+        let (ks, ct) = identity::from_pool_with_customers(identity_pool, w2)
             .await
             .map_err(ie)?;
         let ks = Arc::new(ks);
@@ -405,6 +407,7 @@ where
             .await
             .map_err(ie)?;
         let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
+            .with_key_limits(limits.clone())
             .with_postgres_wallet(fenced.clone(), active.clone())
             .with_billing_queries(wl_pool)
             .with_catalog(supply_postgres::PostgresCatalog::new(cat_pool))
@@ -418,7 +421,7 @@ where
         );
         let wallet = billing::PersistingWallet::fenced(&fenced, active.clone());
         let report = JsonReport::new(logs.normal_writer());
-        let svc = ChatServices::new(ks, wl, ad, uc, pr, NoLimitReport, report)
+        let svc = ChatServices::with_postgres_limits(ks, wl, ad, uc, pr, limits, report)
             .with_listings(list)
             .with_customer_types(ct)
             .with_persisting(wallet.clone(), tasks.clone());

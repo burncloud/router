@@ -20,15 +20,15 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 ## relay-server
 `relay-server <配置文件>` 启动。参数个数不对时向 stderr 打印用法，退出码 2。不读环境变量。配置是 TOML，`[server]` 里的 `listen = "127.0.0.1:8080"`，以及下面说的可选 `[admin]`。`listen` 必填，是套接字地址，允许端口 0。顶层、`[server]` 和 `[admin]` 都拒绝未知字段。缺字段、地址不合法或文件读不到时，进程把错误打到 stderr 并以非 0 退出。绑定成功后向 stdout 打印 `listening on <实际地址>`（端口 0 时是系统分配的端口）。`GET /healthz` 返回 200，`content-type: text/plain; charset=utf-8`，正文 `ok`。收到 Ctrl-C 或 SIGTERM 后不再接受新连接，处理完已在进行的请求，退出码 0。
 
-运营管理接口鉴权：可选的 `[admin]` 里 `credential_sha256_file = "<路径>"` 引用一个文件，内容是运营凭证 SHA-256 的 64 位十六进制（大小写均可，首尾空白忽略），相对路径按配置文件所在目录解析。配置和进程里只有哈希，没有明文；`[admin]` 拒绝未知字段，不能内联凭证。路径是 `/admin` 或以 `/admin/` 开头的请求必须带 `Authorization: Bearer <运营凭证>`，服务端算 SHA-256 后用常量时间与配置的哈希比较。没带、格式不对、凭证错误、带的是客户 API key，或者没配 `[admin]`，都返回 401、`www-authenticate: Bearer`，正文 `{"code":"unauthorized"}`（`relay_admin::ErrorCode::Unauthorized`）。通过鉴权后，未配置 `[database]` 时进程走 `Bound::serve`（仅注册 `GET /healthz`），`/admin` 下没有处理器，返回 404；配置了 `[database]` 时进程走 `Bound::serve_chat_with_admin`，已注册 `POST /admin/v1/accounts`、`POST /admin/v1/credits`、`POST /admin/v1/keys`、`POST /admin/v1/holds`、`POST /admin/v1/holds/settle`、`POST /admin/v1/holds/release`、`POST /admin/v1/balances`、`POST /admin/v1/ledger`、`POST /admin/v1/catalog`、`POST /admin/v1/price-reviews`、`POST /admin/v1/price-reviews/confirm` 与 `POST /admin/v1/price-reviews/reject`，已注册路径之外的 `/admin` 路径通过鉴权后仍返回 404。服务不记录请求头，凭证和哈希都不进日志。哈希文件读不到或内容不合法时启动失败，错误里只有文件路径。生成哈希：`printf %s "$TOKEN" | sha256sum | cut -d' ' -f1 > admin.sha256`。
+运营管理接口鉴权：可选的 `[admin]` 里 `credential_sha256_file = "<路径>"` 引用一个文件，内容是运营凭证 SHA-256 的 64 位十六进制（大小写均可，首尾空白忽略），相对路径按配置文件所在目录解析。配置和进程里只有哈希，没有明文；`[admin]` 拒绝未知字段，不能内联凭证。路径是 `/admin` 或以 `/admin/` 开头的请求必须带 `Authorization: Bearer <运营凭证>`，服务端算 SHA-256 后用常量时间与配置的哈希比较。没带、格式不对、凭证错误、带的是客户 API key，或者没配 `[admin]`，都返回 401、`www-authenticate: Bearer`，正文 `{"code":"unauthorized"}`（`relay_admin::ErrorCode::Unauthorized`）。通过鉴权后，未配置 `[database]` 时进程走 `Bound::serve`（仅注册 `GET /healthz`），`/admin` 下没有处理器，返回 404；配置了 `[database]` 时进程走 `Bound::serve_chat_with_admin`，已注册 `POST /admin/v1/accounts`、`POST /admin/v1/credits`、`POST /admin/v1/keys`、`POST /admin/v1/keys/disable`、`POST /admin/v1/keys/revoke`、`POST /admin/v1/keys/limits`、`POST /admin/v1/holds`、`POST /admin/v1/holds/settle`、`POST /admin/v1/holds/release`、`POST /admin/v1/balances`、`POST /admin/v1/ledger`、`POST /admin/v1/catalog`、`POST /admin/v1/price-reviews`、`POST /admin/v1/price-reviews/confirm` 与 `POST /admin/v1/price-reviews/reject`，已注册路径之外的 `/admin` 路径通过鉴权后仍返回 404。服务不记录请求头，凭证和哈希都不进日志。哈希文件读不到或内容不合法时启动失败，错误里只有文件路径。生成哈希：`printf %s "$TOKEN" | sha256sum | cut -d' ' -f1 > admin.sha256`。
 
-模型目录与多渠道配置：`relay_server::catalog::Routes` 包装 next 的 `Catalog`（通过 `Routes::new` 构造），`resolve` 按模型原文精确匹配，不做前缀、别名或大小写回退。可选的 `[database]`（`url` 与独立 schema 的 `identity_url`，避免与 billing 冲突默认 `_sqlx_migrations`）须与 `[upstream]`（超时参数及向后兼容字段）、非空 `[[channels]]`（每渠道 `channel`、`url`、`key`，按渠道路由上游地址与密钥）及 `[[models]]`（`id`、`max_output_tokens` 等；其中 `input_minor`/`cached_minor`/`output_minor` 仅保留配置字段兼容，运行时售价一律从数据库 `pricing` 表按请求时刻 `at` 读取，不再读取静态单价）成套配置（全部拒绝未知字段、`Debug` 脱敏、解析失败不回显值）。配置后进程依次执行 `billing::connect`、`identity::connect_with_customers`、`catalog::connect_pair`、`pricing::connect` 装配真实服务（`Listings`、`CustomerTypes`、`PostgresPrices` 与 `HttpUpstream::from_channels`）并注册 `POST /v1/chat/completions` 与 `GET /v1/models`；未配置 `[database]` 时仅暴露 `/healthz`。其中 `GET /v1/models` 须带客户 API key（`Authorization: Bearer`，缺少或无效返回 401 `unauthenticated`，身份或目录查询失败返回 503 `identity_unavailable`/`catalog_unavailable`），按 OpenAI 列表格式仅返回当前已上架模型（`object` 为 `list`，每项 `object` 为 `model`、`owned_by` 为 `burncloud`）。
+模型目录与多渠道配置：`relay_server::catalog::Routes` 包装 next 的 `Catalog`（通过 `Routes::new` 构造），`resolve` 按模型原文精确匹配，不做前缀、别名或大小写回退。可选的 `[database]`（`url` 与独立 schema 的 `identity_url`，避免与 billing 冲突默认 `_sqlx_migrations`）须与 `[upstream]`（超时参数及向后兼容字段）、非空 `[[channels]]`（每渠道 `channel`、`url`、`key`，按渠道路由上游地址与密钥）及 `[[models]]`（`id`、`max_output_tokens` 等；其中 `input_minor`/`cached_minor`/`output_minor` 仅保留配置字段兼容，运行时售价一律从数据库 `pricing` 表按请求时刻 `at` 读取，不再读取静态单价）成套配置（全部拒绝未知字段、`Debug` 脱敏、解析失败不回显值）。配置后进程依次执行 `billing::connect`、`identity::from_pool_with_customers`、`catalog::connect_pair`、`pricing::connect` 装配真实服务（`Listings`、`CustomerTypes`、`PostgresPrices` 与 `HttpUpstream::from_channels`）并注册 `POST /v1/chat/completions` 与 `GET /v1/models`；未配置 `[database]` 时仅暴露 `/healthz`。其中 `GET /v1/models` 须带客户 API key（`Authorization: Bearer`，缺少或无效返回 401 `unauthenticated`，身份或目录查询失败返回 503 `identity_unavailable`/`catalog_unavailable`），按 OpenAI 列表格式仅返回当前已上架模型（`object` 为 `list`，每项 `object` 为 `model`、`owned_by` 为 `burncloud`）。
 
 升级说明（相对旧版单上游静态价配置为刻意破坏性变更）：升级已有 `[database]` 部署前必须完成三步——（1）在配置文件中补充非空 `[[channels]]`（否则启动在监听前按预期拒绝退出，不再回退 `default` 占位）；（2）在 `supply` 目录中为目标模型上架对应渠道及上游模型名（`Listings`）；（3）在 `pricing` 数据库售价表中写入各渠道生效中的 USD 售价快照（旧配置 `[[models]]` 中的静态单价不会自动迁移入库；无生效售价或 `input`/`output` 为 0 的渠道按 T-0045 规则拒绝，`cached_input` 允许为 0 并按 `input` 单价计费）。
 
-计费装配：`relay_server::billing::connect` 连接 Postgres、执行 billing 的迁移，返回 billing 的 `PostgresWallet`，网关服务用它做冻结、结算、释放和开户入账。只收 USD；结算超过冻结额时由网关按冻结额封顶。Postgres 测试需要 `DATABASE_URL`，本机没有时跳过，CI 通过 `postgres: true` 提供。
+计费装配：`relay_server::billing::connect` 连接 Postgres、执行 billing 的迁移，返回 billing 的 `PostgresWallet`，网关服务用它做冻结、结算、释放和开户入账。只收 USD；实际费用超过冻结额时仍按实际费用结算。若结算后可用余额低于 −5 USD，保留冻结并告警。仅计价溢出、金额超出 i64 范围或币种不匹配时按冻结额封顶并报告差额。运行 Postgres 测试前须设置 `DATABASE_URL`。
 
-管理接口与密钥装配：`relay_server::identity::connect` / `from_pool` 执行 `identity-postgres` 迁移并用 `WalletAccounts` 查 `PostgresWallet`（USD）判定账户是否已开户；`Bound::serve_admin` 与数据库模式下的 `Bound::serve_chat_with_admin` 在同一运营鉴权中间件之后注册 `POST /admin/v1/accounts`、`POST /admin/v1/credits`、`POST /admin/v1/keys`，分别接到 `Funding` 与 `KeyLifecycle`。通过 `AdminServices::with_wallet` / `with_wallet_log` 装配 `Wallet` 后，同时注册 `POST /admin/v1/holds`、`/admin/v1/holds/settle`、`/admin/v1/holds/release` 列出挂起冻结并带 `HoldId` 显式结算或释放（不做自动过期），每次 settle/release 输出一条不含凭证的结构化 JSON 日志；通过 `AdminServices::with_billing_queries` 启用 `POST /admin/v1/balances` 与 `POST /admin/v1/ledger`，通过 `AdminServices::with_catalog` 启用 `POST /admin/v1/catalog`，通过 `AdminServices::with_price_reviews` 启用 `POST /admin/v1/price-reviews`、`POST /admin/v1/price-reviews/confirm` 与 `POST /admin/v1/price-reviews/reject`（配置 `[database]` 时进程均会装配上述接口）。`Bound::serve` 保持不变。
+管理接口与密钥装配：`relay_server::identity::connect` / `from_pool` 执行 `identity-postgres` 迁移并用 `WalletAccounts` 查 `PostgresWallet`（USD）判定账户是否已开户；`Bound::serve_admin` 与数据库模式下的 `Bound::serve_chat_with_admin` 在同一运营鉴权中间件之后注册 `POST /admin/v1/accounts`、`POST /admin/v1/credits`、`POST /admin/v1/keys`，分别接到 `Funding` 与 `KeyLifecycle`。运营方还可以调用 `POST /admin/v1/keys/disable` 禁用、`POST /admin/v1/keys/revoke` 吊销密钥。请求和成功回执均为 `{"key_id":"<签发时返回的编号>"}`。不传密钥明文。操作后新请求将无法通过鉴权。重复停用返回 409，未知编号返回 404。通过 `AdminServices::with_wallet` / `with_wallet_log` 装配 `Wallet` 后，同时注册 `POST /admin/v1/holds`、`/admin/v1/holds/settle`、`/admin/v1/holds/release` 列出挂起冻结并带 `HoldId` 显式结算或释放（不做自动过期），每次 settle/release 输出一条不含凭证的结构化 JSON 日志；通过 `AdminServices::with_billing_queries` 启用 `POST /admin/v1/balances` 与 `POST /admin/v1/ledger`，通过 `AdminServices::with_catalog` 启用 `POST /admin/v1/catalog`，通过 `AdminServices::with_price_reviews` 启用 `POST /admin/v1/price-reviews`、`POST /admin/v1/price-reviews/confirm` 与 `POST /admin/v1/price-reviews/reject`（配置 `[database]` 时进程均会装配上述接口）。`Bound::serve` 保持不变。
 
 数据库迁移命令：`relay-migrate <config>` 与 `relay-server` 共用同一份 TOML 配置文件，从中读取 `[database]`；参数为 `--help` 或 `-h` 时向 stdout 打印 `usage: relay-migrate <config>`。配置文件读不到、TOML 不合法、缺少 `[database]` 或数据库连接串为空白时，`relay-migrate` 失败。迁移按 `billing` → `identity` → `supply` → `pricing` 顺序执行，每个阶段向 stderr 写一条事件名为 `migration_stage` 的结构化 JSON 日志；随后幂等创建只插入决定表 `router_price_review_decisions` 及其触发器，重复执行无变化。单机 Compose 中对应 `migrate` 服务，步骤见 [`docs/deploy-single-host.md`](docs/deploy-single-host.md)。
 
@@ -87,7 +87,7 @@ IO 依赖和 `relay-openai` 由 `crates/relay-gateway/bans.toml` 和清单测试
 
 ## relay-admin
 
-`relay-admin` 只定义运营管理接口的 HTTP 契约：路径、请求与响应类型、错误码；本 crate 不鉴权、不接路由、不写处理器。契约说明 `/admin/v1/` 下的路径认运营凭证、不认客户 API key，实际鉴权由 `relay-server` 完成。除上文 `relay-server` 已注册的管理接口外，契约里还定义了 `POST /admin/v1/keys/revoke`、`POST /admin/v1/keys/disable`、`POST /admin/v1/usage`、`POST /admin/v1/ledger/export`、`POST /admin/v1/upstream-checks` 与 `POST /admin/v1/upstream-checks/lookup`；这六条路径未在 `relay-server` 中注册，通过鉴权后，已注册路径之外的 `/admin` 路径仍返回 404。
+`relay-admin` 只定义运营管理接口的 HTTP 契约：路径、请求与响应类型、错误码；本 crate 不鉴权、不接路由、不写处理器。契约说明 `/admin/v1/` 下的路径认运营凭证、不认客户 API key，实际鉴权由 `relay-server` 完成。除上文 `relay-server` 已注册的管理接口外，契约里还定义了 `POST /admin/v1/usage`、`POST /admin/v1/ledger/export`、`POST /admin/v1/upstream-checks` 与 `POST /admin/v1/upstream-checks/lookup`；这四条路径未在 `relay-server` 中注册，通过鉴权后，已注册路径之外的 `/admin` 路径仍返回 404。
 
 ## 本地复现
 
@@ -120,3 +120,27 @@ docker run --rm -p 8080:8080 -v /path/to/config.toml:/etc/relay-server/config.to
 ```
 
 单机 Docker Compose 编排见根目录 [`compose.yaml`](compose.yaml)，完整的单机部署步骤与已知限制见 [`docs/deploy-single-host.md`](docs/deploy-single-host.md)。
+
+## 密钥限额
+
+服务使用身份库执行滑动窗口限流。部署前请保留身份库、业务库及原有账户的对应关系。运行 `relay-migrate` 在身份库新增 `router_key_limits` 和 `router_key_admissions`。服务启动时也会执行同一幂等迁移。已有密钥尚未配置策略时不限制请求数或金额。禁止回退到没有限额检查的网关实例。
+
+运营方通过 `POST /admin/v1/keys/limits` 提交完整策略。请求和成功回执结构相同。只使用密钥编号。下列示例使用虚构的测试额度。
+
+```json
+{
+  "account": "alpha",
+  "key_id": "<密钥编号>",
+  "requests_per_minute": 3,
+  "spend": {
+    "period": "daily",
+    "amount": {"currency": "USD", "minor_units": 1000000000}
+  }
+}
+```
+
+- 两项限制都要写。某项为 `null` 则撤销该项限制。数值 0 表示不允许对应请求或支出。仅接受 USD 整数纳单位，金额上限为 9223372036854775807。
+- 每个策略版本随提交时间追加。账户和编号不匹配返回 404，已停用返回 409。新的鉴权请求读取最新提交的策略。限额变更不追溯已准入的请求。
+- 每分钟限流只统计配置 RPM 时放行的聊天请求。相同密钥在同一毫秒可放行多次。窗口排除恰好 60 秒前的记录，达到上限即返回 429。并发请求按密钥行锁串行化，保留乱序或回拨后落在未来的已记录次数。下一次限流时清理该密钥过期的时间桶。重新启用 RPM 不重置仍有效的时间桶。
+- 每把密钥同时支持一项消费上限。可选 `daily`（UTC 自然日）、`monthly`（UTC 自然月）或 `lifetime`（累计）。钱包在持有余额行锁时检查已结算、在途冻结和本次拟冻结费用。超过上限的请求返回 402，不会调用上游。实际结算费用仍按原有规则入账。
+- 服务启动时通过 `ChatServices::with_postgres_limits` 绑定相同策略源和限流器。单独使用 `ChatServices::new` 与旧身份依赖组合时不会启用本适配器。
