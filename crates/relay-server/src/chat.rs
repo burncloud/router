@@ -253,6 +253,9 @@ impl PriceSource for StaticPrices {
             minor_units: 0,
         };
         let prices = match rate.map(convert) {
+            Some(Some(prices)) if prices.cached_input.minor_units > prices.input.minor_units => {
+                return ready(Err("static cached rate exceeds input rate"));
+            }
             Some(Some(prices)) => prices,
             Some(None) => return ready(Err("static rate out of range")),
             None => TokenPrices {
@@ -386,16 +389,25 @@ impl Spawn for ActiveTasks {
     }
 }
 
-/// 进程内递增请求标识生成器，附带启动时间戳与进程号以避免重启后冲突。
+/// 进程内递增请求标识生成器，附带启动随机数与进程号以避免重启后冲突。
 #[derive(Debug)]
 pub struct AtomicRequestIds(String, AtomicU64);
 impl AtomicRequestIds {
     /// 创建请求标识生成器。
     #[must_use]
     pub fn new() -> Self {
-        let now = kernel::ports::Clock::now(&SystemClock).0;
+        use ring::rand::{SecureRandom as _, SystemRandom};
+        let mut bytes = [0u8; 16];
+        let nonce = if SystemRandom::new().fill(&mut bytes).is_ok() {
+            u128::from_le_bytes(bytes)
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        };
         Self(
-            format!("req-{now}-{}", std::process::id()),
+            format!("req-{nonce:032x}-{}", std::process::id()),
             AtomicU64::new(1),
         )
     }
@@ -1458,6 +1470,10 @@ mod tests {
             NoLimitReport.admit(&k, rpm, t).await,
             Ok(::identity::model::Admission::Allowed)
         );
+    }
+
+    #[tokio::test]
+    async fn static_rates_match_million_token_quotes_and_reject_invalid_cache_prices() {
         let raw = "id='m'\nmax_output_tokens=8\ninput_minor=2\ncached_minor=1\noutput_minor=10";
         let cfg: crate::ModelConfig = toml::from_str(raw).unwrap();
         let src = StaticPrices::new(&[cfg]);
@@ -1486,6 +1502,12 @@ mod tests {
         );
         let big = raw.replace("input_minor=2", "input_minor=9223372036855");
         let invalid = StaticPrices::new(&[toml::from_str(&big).unwrap()]);
+        assert!(invalid
+            .snapshot(&ch, &usage.model, UnixMillis(42))
+            .await
+            .is_err());
+        let invalid = raw.replace("cached_minor=1", "cached_minor=3");
+        let invalid = StaticPrices::new(&[toml::from_str(&invalid).unwrap()]);
         assert!(invalid
             .snapshot(&ch, &usage.model, UnixMillis(42))
             .await

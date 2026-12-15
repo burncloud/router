@@ -45,6 +45,11 @@ pub mod pricing;
 pub struct DatabaseConfig {
     url: String,
     identity_url: String,
+    /// 开启基于供应目录的逐次并发和配额准入，默认关闭。
+    #[serde(default)]
+    pub capacity_control: bool,
+    #[serde(default)]
+    capacity_loopback: bool,
 }
 impl fmt::Debug for DatabaseConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -63,7 +68,9 @@ impl DatabaseConfig {
         &self.identity_url
     }
     pub(crate) fn is_valid(&self) -> bool {
-        !self.url.trim().is_empty() && !self.identity_url.trim().is_empty()
+        !self.url.trim().is_empty()
+            && !self.identity_url.trim().is_empty()
+            && (!self.capacity_loopback || self.capacity_control)
     }
 }
 /// 上游超时参数与向后兼容的单地址/密钥配置。`Debug` 脱敏，不输出密钥。
@@ -609,6 +616,25 @@ mod tests {
         assert_eq!(position("abc\n\n", Some(5..5)), Some((3, 1)));
         assert_eq!(position("a\n中文x", Some(8..9)), Some((2, 3)));
         assert_eq!(position("abc", None), None);
+    }
+
+    #[test]
+    fn capacity_config_is_explicit_and_strict() {
+        let db = "url='one'\nidentity_url='two'\n";
+        let enabled = format!("{db}capacity_control = true");
+        assert!(
+            !toml::from_str::<super::DatabaseConfig>(db)
+                .unwrap()
+                .capacity_control
+        );
+        assert!(
+            toml::from_str::<super::DatabaseConfig>(&enabled)
+                .unwrap()
+                .capacity_control
+        );
+        for bad in ["capacity_controls = true", "capacity_control = 1"] {
+            assert!(toml::from_str::<super::DatabaseConfig>(&format!("{db}{bad}")).is_err());
+        }
     }
 
     #[test]
