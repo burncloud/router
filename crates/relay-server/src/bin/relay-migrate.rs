@@ -41,7 +41,22 @@ fn run() -> Result<(), ErrKind> {
             .map_err(ErrKind::PriceReviews)?;
         migrate::migrate_channel_metrics(db.url())
             .await
-            .map_err(ErrKind::ChannelMetrics)
+            .map_err(ErrKind::ChannelMetrics)?;
+        if db.capacity_control {
+            let pool = sqlx::PgPool::connect(db.url())
+                .await
+                .map_err(|_| ErrKind::Capacity)?;
+            channel_registry::ChannelRegistry::new(pool.clone())
+                .migrate()
+                .await
+                .map_err(|_| ErrKind::Capacity)?;
+            channel_registry::capacity::Control::new(pool.clone())
+                .migrate()
+                .await
+                .map_err(|_| ErrKind::Capacity)?;
+            pool.close().await;
+        }
+        Ok(())
     })
 }
 #[derive(Debug, thiserror::Error)]
@@ -58,4 +73,6 @@ enum ErrKind {
     ChannelMetrics(ChannelMetricsMigrateError),
     #[error("{0}")]
     Io(io::Error),
+    #[error("channel capacity migration failed")]
+    Capacity,
 }

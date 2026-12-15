@@ -16,6 +16,38 @@ const LIMIT: Duration = Duration::from_secs(5);
 const UPSTREAM_ACCEPT_LIMIT: Duration = Duration::from_secs(60);
 struct TempFile(PathBuf);
 impl TempFile {
+    fn provider(name: &str, body: &str, credential: &str) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let folder =
+            std::env::temp_dir().join(format!("relay-config-{name}-{}-{n}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&folder)
+                .unwrap();
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(&folder).unwrap();
+        let config = folder.join("gateway.toml");
+        let key = folder.join("fixture.key");
+        for (target, contents) in [(&config, body), (&key, credential)] {
+            use std::io::Write as _;
+            let mut options = std::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options
+                .open(target)
+                .unwrap()
+                .write_all(contents.as_bytes())
+                .unwrap();
+        }
+        Self(config)
+    }
+
     fn write(name: &str, body: &str) -> Self {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
@@ -27,6 +59,12 @@ impl TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         drop(std::fs::remove_file(&self.0));
+        if self.0.file_name() == Some(OsStr::new("gateway.toml")) {
+            if let Some(dir) = self.0.parent() {
+                drop(std::fs::remove_file(dir.join("fixture.key")));
+                drop(std::fs::remove_dir(dir));
+            }
+        }
     }
 }
 const EXE: &str = env!("CARGO_BIN_EXE_relay-server");
@@ -482,12 +520,14 @@ fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::
     let base = load(srv)?;
     assert!(base.database().is_none() && base.upstream().is_none() && base.models().is_empty());
     let db = format!("[database]\nurl = \"{url}\"\nidentity_url = \"{id}\"\n");
-    let up = format!("[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"{uk}\"\n");
-    let ch = format!(
-        "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"{uk}\"\n"
-    );
+    let up = "[upstream]\nconnect_timeout_ms = 1500\n";
+    let ch = "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1\"\nkey_file = \"fixture.key\"\n";
     let md = "[[models]]\nid = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
-    let valid = TempFile::write("db-ok", &format!("{srv}{db}{up}{ch}{md}"));
+    let valid = TempFile::provider("db-ok", &format!("{srv}{db}{up}{ch}{md}"), &uk);
+    if !cfg!(unix) {
+        assert!(Config::load(&valid.0).is_err());
+        return Ok(());
+    }
     let cfg = Config::load(&valid.0)?;
     let ldb = cfg.database().ok_or("missing db")?;
     assert!(ldb.url() == url && ldb.identity_url() == id);
@@ -505,9 +545,14 @@ fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::
         format!("{srv}[database]\nurl = \"x\"\nidentity_url = \"  \"\n{up}{ch}{md}"),
         format!("{srv}{db}extra = 1\n{up}{ch}{md}"),
         format!("{srv}{db}[upstream]\nconnect_timeout_ms = 0\n{ch}{md}"),
-        format!("{srv}{db}{up}{ch}[[models]]\nid = \"m\"\nmax_output_tokens = 0\ninput_minor = 1\ncached_minor = 0\noutput_minor = 1\n"),
+        format!(
+            "{srv}{db}{up}{ch}[[models]]\nid = \"m\"\nmax_output_tokens = 0\ninput_minor = 1\ncached_minor = 0\noutput_minor = 1\n"
+        ),
     ] {
-        let msg = load(&bad).err().ok_or("expected parse error")?.to_string();
+        let msg = Config::load(&TempFile::provider("invalid", &bad, &uk).0)
+            .err()
+            .ok_or("expected parse error")?
+            .to_string();
         assert!(msg.contains("failed to parse config") && !msg.contains("extra"));
         assert!(!msg.contains(&pw) && !msg.contains(&uk));
     }
@@ -518,6 +563,23 @@ fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::
     assert!(!so.contains("listening on") && !se.contains(&pw) && !se.contains(&uk));
     Ok(())
 }
+#[cfg(unix)]
+async fn database_start_slot() -> tokio::sync::SemaphorePermit<'static> {
+    static STARTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    tokio::time::timeout(Duration::from_secs(30), STARTS.acquire())
+        .await
+        .expect("waiting for a database fixture startup slot")
+        .unwrap()
+}
+
+#[cfg(unix)]
+async fn start_database_child(cfg: &TempFile) -> (Reap, SocketAddr) {
+    let _slot = database_start_slot().await;
+    let mut child = Reap::pipe(Command::new(EXE).arg(&cfg.0));
+    let addr = child.addr().await;
+    (child, addr)
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn std::error::Error>> {
@@ -538,20 +600,21 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     }
     let sep = if url.contains('?') { '&' } else { '?' };
     let tail = "id = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
-    let ch_cfg = "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey = \"sk-up-test\"\n";
+    let ch_cfg = "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey_file = \"fixture.key\"\n";
     let scoped_b = format!("{url}{sep}options=-c%20search_path%3D{sb}");
-    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n{ch_cfg}[[models]]\n{tail}");
-    let cfg = TempFile::write("boot", &body);
-    let mut cmd = Command::new(EXE);
-    cmd.arg(&cfg.0);
-    let mut child = Reap::pipe(&mut cmd);
-    let addr = child.addr().await;
+    let body = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n{ch_cfg}[[models]]\n{tail}"
+    );
+    let cfg = TempFile::provider("boot", &body, "sk-up-test");
+    let (mut child, addr) = start_database_child(&cfg).await;
     let (ttl, dup, mut swept) = (Duration::from_secs(5), run(&[cfg.0.as_os_str()]), false);
     let busy = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl).await?;
     let raw = exchange(addr, GET).await;
     let req = "POST /v1/chat/completions HTTP/1.1\r\nHost:h\r\nContent-Type:application/json\r\nContent-Length:2\r\nConnection:close\r\n\r\n{}";
     let chat = exchange(addr, req).await;
-    let mq = format!("SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.relay_instance_lease') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.router_price_review_decisions') IS NOT NULL AND to_regclass('{sb}.router_channel_metric_samples') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname='{sb}' AND t.tgname='relay_lease_holds')");
+    let mq = format!(
+        "SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.relay_instance_lease') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.router_price_review_decisions') IS NOT NULL AND to_regclass('{sb}.router_channel_metric_samples') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname='{sb}' AND t.tgname='relay_lease_holds')"
+    );
     let mig: bool = sqlx::query_scalar(AssertSqlSafe(mq))
         .fetch_one(&mut c)
         .await?;
@@ -573,8 +636,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     wl.credit(&acc, &credit, amt).await.expect("credit");
     let _ = wl.hold(&acc, &req, &key, None, amt).await.expect("hold");
     lock.release().await;
-    let mut child2 = Reap::pipe(Command::new(EXE).arg(&cfg.0));
-    let _ = child2.addr().await;
+    let (mut child2, _) = start_database_child(&cfg).await;
     let sq = format!("SELECT state FROM {sb}.holds WHERE account = 'b' AND request = 'e'");
     for _ in 0..200 {
         let qry = sqlx::query_scalar::<_, String>(AssertSqlSafe(sq.clone()));
@@ -601,11 +663,19 @@ fn channel_upstream_config_validates_and_redacts_keys() -> Result<(), Box<dyn st
     let ck = secret();
     let srv = "[server]\nlisten = \"127.0.0.1:0\"\n";
     let db = "[database]\nurl = \"postgres://u:p@127.0.0.1:1/db\"\nidentity_url = \"postgres://u:p@127.0.0.1:1/id\"\n";
-    let up = "[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-def\"\n";
+    let up = "[upstream]\nrequire_key_files = true\n";
+    let load = |body: &str| Config::load(&TempFile::provider("config", body, &ck).0);
     let md = "[[models]]\nid = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
-    let ch = format!(
-        "[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"http://127.0.0.1:2/v1\"\nkey = \"{ck}\"\n"
-    );
+    let ch = "[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"http://127.0.0.1:2/v1\"\nkey_file = \"fixture.key\"\n";
+    let inline = ch.replace("key_file = \"fixture.key\"", &format!("key = \"{ck}\""));
+    for option in ["", "[upstream]\nrequire_key_files = false\n", up] {
+        let error = load(&format!("{srv}{db}{option}{inline}{md}")).unwrap_err();
+        assert!(!format!("{error:?}").contains(&ck));
+    }
+    if !cfg!(unix) {
+        assert!(load(&format!("{srv}{db}{ch}{md}")).is_err());
+        return Ok(());
+    }
     let cfg = load(&format!("{srv}{db}{up}{ch}{md}"))?;
     assert_eq!(cfg.channels().len(), 1);
     assert_eq!(cfg.channels()[0].channel(), "ch-qiniu");
@@ -629,26 +699,21 @@ fn channel_upstream_config_validates_and_redacts_keys() -> Result<(), Box<dyn st
         format!("{srv}{db}[upstream]\nurl = \"ftp://bad\"\nkey = \"{ck}\"\n{ch}{md}"),
         format!("{srv}{db}[upstream]\nurl = \"not-a-url\"\nkey = \"\"\n{ch}{md}"),
     ] {
-        let ok = load(&legacy_bad)?;
-        assert!(!format!("{ok:?}").contains(&ck));
-        assert!(ok
-            .upstream()
-            .ok_or("up")?
-            .channels_client(ok.channels())
-            .is_ok());
+        let error = load(&legacy_bad).unwrap_err();
+        assert!(!format!("{error:?}").contains(&ck));
     }
     let https_ch = format!(
-        "{srv}{db}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"https://api.qnaigc.com/v1/chat/completions\"\nkey = \"{ck}\"\n{md}"
+        "{srv}{db}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"https://api.qnaigc.com/v1/chat/completions\"\nkey_file = \"fixture.key\"\n{md}"
     );
     let ok_https = load(&https_ch)?;
     assert!(relay_server::UpstreamConfig::default()
         .channels_client(ok_https.channels())
         .is_ok());
     let empty_ch = format!(
-        "{srv}{db}{up}[[channels]]\nchannel = \"\"\nurl = \"http://127.0.0.1:2/v1\"\nkey = \"{ck}\"\n{md}"
+        "{srv}{db}{up}[[channels]]\nchannel = \"\"\nurl = \"http://127.0.0.1:2/v1\"\nkey_file = \"fixture.key\"\n{md}"
     );
     let bad_url = format!(
-        "{srv}{db}{up}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"ftp://bad\"\nkey = \"{ck}\"\n{md}"
+        "{srv}{db}{up}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"ftp://bad\"\nkey_file = \"fixture.key\"\n{md}"
     );
     let bad_key = format!(
         "{srv}{db}{up}[[channels]]\nchannel = \"ch-qiniu\"\nurl = \"http://127.0.0.1:2/v1\"\nkey = \"\"\n{md}"
@@ -1116,7 +1181,6 @@ async fn verify_mounted_admin_models_and_chat(
         let r = exchange(addr, &post_json_req(p, Some(&adm), "{}")).await;
         assert!(r.starts_with("HTTP/1.1 400"), "{p}: {r}");
     }
-    verify_mounted_catalog_upsert(addr, &adm, &cust).await?;
     let pr_sql = format!(
         "INSERT INTO {sb}.selling_price_versions (id, channel, model, input_currency, \
          input_minor, cached_input_currency, cached_input_minor, output_currency, \
@@ -1125,6 +1189,13 @@ async fn verify_mounted_admin_models_and_chat(
          'gpt-4o-mini', 'USD', 2000000, 'USD', 1000000, 'USD', 10000000, 1, 'off-1', 'pricing:no-discount', \
          'USD', 2, 1, 10)"
     );
+    let temporary = pr_sql
+        .replace("sp-1", "sp-temp")
+        .replace("gpt-4o-mini", "temp-delist");
+    sqlx::query(AssertSqlSafe(temporary))
+        .execute(&mut *c)
+        .await?;
+    verify_mounted_catalog_upsert(addr, &adm, &cust).await?;
     sqlx::query(AssertSqlSafe(pr_sql)).execute(&mut *c).await?;
     let models = exchange(addr, &get_req(MODELS_PATH, Some(&cust))).await;
     assert!(
@@ -1238,7 +1309,7 @@ async fn verify_mounted_catalog_upsert(
     let _: UpsertCatalogResponse = post_json_ok(addr, UPSERT_CATALOG.path, adm, tmp_on).await?;
     let m1 = exchange(addr, &get_req(MODELS_PATH, Some(cust))).await;
     assert!(
-        m1.starts_with("HTTP/1.1 200") && m1.contains("temp-delist"),
+        m1.starts_with("HTTP/1.1 200") && m1.contains("temp-delist") && !m1.contains("gpt-4o-mini"),
         "{m1}"
     );
     let tmp_off = r#"{"model":"temp-delist","channel":"ch-openai","status":"delisted","max_output_tokens":1024}"#;
@@ -1452,7 +1523,7 @@ async fn binary_database_mode_mounts_admin_models_and_chat_on_same_port(
     }
     let token = secret();
     let hash = TempFile::write("adm-hash", &sha256_hex(&token));
-    let hname = hash.0.file_name().and_then(OsStr::to_str).ok_or("hname")?;
+    let hname = hash.0.to_str().ok_or("hname")?;
     let (up_addr, up_task) = start_fake_chat_upstream().await?;
     let sep = if url.contains('?') { '&' } else { '?' };
     let body = format!(
@@ -1460,14 +1531,11 @@ async fn binary_database_mode_mounts_admin_models_and_chat_on_same_port(
          [database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\n\
          identity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n\
          [[channels]]\nchannel = \"ch-openai\"\nurl = \"http://{up_addr}/v1/chat/completions\"\n\
-         key = \"sk-up-test\"\n[[models]]\nid = \"gpt-4o-mini\"\nmax_output_tokens = 4096\n\
+         key_file = \"fixture.key\"\n[[models]]\nid = \"gpt-4o-mini\"\nmax_output_tokens = 4096\n\
          input_minor = 2\ncached_minor = 1\noutput_minor = 10\n"
     );
-    let cfg = TempFile::write("adm-boot", &body);
-    let mut cmd = Command::new(EXE);
-    cmd.arg(&cfg.0);
-    let mut child = Reap::pipe(&mut cmd);
-    let addr = child.addr().await;
+    let cfg = TempFile::provider("adm-boot", &body, "sk-up-test");
+    let (mut child, addr) = start_database_child(&cfg).await;
     let run = verify_mounted_admin_models_and_chat(addr, &token, &sb, &mut c).await;
     let cpid = child.0.as_ref().ok_or("child")?.id().to_string();
     drop(Command::new("kill").args(["-TERM", &cpid]).status());
@@ -1545,11 +1613,11 @@ impl LeaseProcessFixture {
             "[server]\nlisten = \"{addr}\"\n[database]\nurl = \"{}\"\n\
              identity_url = \"{}{sep}options=-c%20search_path%3D{}\"\n\
              [[channels]]\nchannel = \"lease-test\"\nurl = \"http://127.0.0.1:9/v1\"\n\
-             key = \"test-only\"\n[[models]]\nid = \"lease-model\"\nmax_output_tokens = 16\n\
+             key_file = \"fixture.key\"\n[[models]]\nid = \"lease-model\"\nmax_output_tokens = 16\n\
              input_minor = 1\ncached_minor = 1\noutput_minor = 1\n",
             self.scoped, self.url, self.identity
         );
-        TempFile::write("lease-process", &body)
+        TempFile::provider("lease-process", &body, "test-only")
     }
 
     async fn cleanup(self) {
@@ -1636,8 +1704,7 @@ async fn lease_takeover_stops_http_and_exits_nonzero() {
         return;
     };
     let cfg = fixture.config(SocketAddr::from(([127, 0, 0, 1], 0)));
-    let mut child = launch_lease_process(&cfg);
-    let addr = child.addr().await;
+    let (mut child, addr) = start_database_child(&cfg).await;
     assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {}.relay_instance_lease SET expires_at = clock_timestamp() - interval '1 second'",
@@ -1664,8 +1731,7 @@ async fn transient_renewal_failure_keeps_service() {
         return;
     };
     let cfg = fixture.config(SocketAddr::from(([127, 0, 0, 1], 0)));
-    let mut child = launch_lease_process(&cfg);
-    let addr = child.addr().await;
+    let (mut child, addr) = start_database_child(&cfg).await;
     assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
     let blocked = fixture.block_renewal().await;
     tokio::time::sleep(Duration::from_secs(16)).await;
@@ -1692,8 +1758,7 @@ async fn local_lease_deadline_stops_http_and_exits_nonzero() {
         return;
     };
     let cfg = fixture.config(SocketAddr::from(([127, 0, 0, 1], 0)));
-    let mut child = launch_lease_process(&cfg);
-    let addr = child.addr().await;
+    let (mut child, addr) = start_database_child(&cfg).await;
     assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
     let blocked = fixture.block_renewal().await;
     let status = wait_lease_process_exit(&mut child, Duration::from_secs(40)).await;
@@ -1721,8 +1786,10 @@ async fn database_startup_bind_failure_releases_lease() {
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let cfg = fixture.config(listener.local_addr().unwrap());
+    let slot = database_start_slot().await;
     let mut child = launch_lease_process(&cfg);
     let status = wait_lease_process_exit(&mut child, Duration::from_secs(15)).await;
+    drop(slot);
     assert_eq!(status.code(), Some(1));
     let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {}.relay_instance_lease",
@@ -1748,8 +1815,7 @@ async fn normal_shutdown_keeps_zero_exit_when_lease_cleanup_is_blocked() {
         return;
     };
     let cfg = fixture.config(SocketAddr::from(([127, 0, 0, 1], 0)));
-    let mut child = launch_lease_process(&cfg);
-    let addr = child.addr().await;
+    let (mut child, addr) = start_database_child(&cfg).await;
     assert!(exchange(addr, GET).await.starts_with("HTTP/1.1 200"));
     let blocked = fixture.block_renewal().await;
     let pid = child.0.as_ref().unwrap().id().to_string();
@@ -1822,6 +1888,7 @@ async fn blocked_stdout_does_not_prevent_startup_lease_loss_exit() {
     cmd.arg(&cfg.0)
         .stdout(Stdio::from(fd))
         .stderr(Stdio::null());
+    let slot = database_start_slot().await;
     drop(reservation);
     let mut child = Reap(Some(cmd.spawn().unwrap()));
     tokio::time::timeout(LIMIT, async {
@@ -1834,6 +1901,7 @@ async fn blocked_stdout_does_not_prevent_startup_lease_loss_exit() {
     })
     .await
     .expect("startup did not bind the listener");
+    drop(slot);
     assert!(child.0.as_mut().unwrap().try_wait().unwrap().is_none());
     let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {}.relay_instance_lease SET expires_at = clock_timestamp() - interval '1 second'",

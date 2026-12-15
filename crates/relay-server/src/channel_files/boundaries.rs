@@ -165,6 +165,7 @@ mod unix {
             ch.models.insert("model".into(), provider.into());
             resolve(
                 &config,
+                "",
                 &options,
                 std::slice::from_mut(&mut ch),
                 std::slice::from_ref(&model),
@@ -191,6 +192,6 @@ mod unix {
         }
         let mut global = options.clone();
         global.key = Some("inline-fixture".into());
-        assert!(resolve(&config, &global, &mut [channel], &[model]).is_none());
+        assert!(resolve(&config, "", &global, &mut [channel], &[model]).is_none());
     }
 }
