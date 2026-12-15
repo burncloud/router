@@ -1,5 +1,8 @@
 #![deny(warnings)]
 
+#[path = "billing/receipts.rs"]
+mod receipts;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
