@@ -1041,7 +1041,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(r_http.body.output_timings(), (None, None));
         assert_eq!(read_body(&mut r_http.body).await, b"http");
+        r_http.body.observe_output(true);
+        assert!(matches!(
+            r_http.body.output_timings(),
+            (Some(_), Some(Duration::ZERO))
+        ));
         tokio::time::timeout(limit, tls_srv).await.unwrap().unwrap();
         tokio::time::timeout(limit, http_srv)
             .await
