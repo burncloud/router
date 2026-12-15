@@ -21,10 +21,16 @@ impl TempFile {
         let n = N.fetch_add(1, Ordering::Relaxed);
         let folder =
             std::env::temp_dir().join(format!("relay-config-{name}-{}-{n}", std::process::id()));
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&folder).unwrap();
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&folder)
+                .unwrap();
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(&folder).unwrap();
         let config = folder.join("gateway.toml");
         let key = folder.join("fixture.key");
         for (target, contents) in [(&config, body), (&key, credential)] {
@@ -539,9 +545,14 @@ fn database_config_redacts_url_and_rejects_invalid() -> Result<(), Box<dyn std::
         format!("{srv}[database]\nurl = \"x\"\nidentity_url = \"  \"\n{up}{ch}{md}"),
         format!("{srv}{db}extra = 1\n{up}{ch}{md}"),
         format!("{srv}{db}[upstream]\nconnect_timeout_ms = 0\n{ch}{md}"),
-        format!("{srv}{db}{up}{ch}[[models]]\nid = \"m\"\nmax_output_tokens = 0\ninput_minor = 1\ncached_minor = 0\noutput_minor = 1\n"),
+        format!(
+            "{srv}{db}{up}{ch}[[models]]\nid = \"m\"\nmax_output_tokens = 0\ninput_minor = 1\ncached_minor = 0\noutput_minor = 1\n"
+        ),
     ] {
-        let msg = Config::load(&TempFile::provider("invalid",&bad,&uk).0).err().ok_or("expected parse error")?.to_string();
+        let msg = Config::load(&TempFile::provider("invalid", &bad, &uk).0)
+            .err()
+            .ok_or("expected parse error")?
+            .to_string();
         assert!(msg.contains("failed to parse config") && !msg.contains("extra"));
         assert!(!msg.contains(&pw) && !msg.contains(&uk));
     }
@@ -591,7 +602,9 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let tail = "id = \"gpt-4o-mini\"\nmax_output_tokens = 4096\ninput_minor = 2\ncached_minor = 1\noutput_minor = 10\n";
     let ch_cfg = "[[channels]]\nchannel = \"ch-openai\"\nurl = \"http://127.0.0.1:1/v1/chat/completions\"\nkey_file = \"fixture.key\"\n";
     let scoped_b = format!("{url}{sep}options=-c%20search_path%3D{sb}");
-    let body = format!("[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n{ch_cfg}[[models]]\n{tail}");
+    let body = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\n[database]\nurl = \"{url}{sep}options=-c%20search_path%3D{sb}\"\nidentity_url = \"{url}{sep}options=-c%20search_path%3D{si}\"\n{ch_cfg}[[models]]\n{tail}"
+    );
     let cfg = TempFile::provider("boot", &body, "sk-up-test");
     let (mut child, addr) = start_database_child(&cfg).await;
     let (ttl, dup, mut swept) = (Duration::from_secs(5), run(&[cfg.0.as_os_str()]), false);
@@ -599,7 +612,9 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let raw = exchange(addr, GET).await;
     let req = "POST /v1/chat/completions HTTP/1.1\r\nHost:h\r\nContent-Type:application/json\r\nContent-Length:2\r\nConnection:close\r\n\r\n{}";
     let chat = exchange(addr, req).await;
-    let mq = format!("SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.relay_instance_lease') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.router_price_review_decisions') IS NOT NULL AND to_regclass('{sb}.router_channel_metric_samples') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname='{sb}' AND t.tgname='relay_lease_holds')");
+    let mq = format!(
+        "SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.relay_instance_lease') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.router_price_review_decisions') IS NOT NULL AND to_regclass('{sb}.router_channel_metric_samples') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname='{sb}' AND t.tgname='relay_lease_holds')"
+    );
     let mig: bool = sqlx::query_scalar(AssertSqlSafe(mq))
         .fetch_one(&mut c)
         .await?;

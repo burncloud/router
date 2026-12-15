@@ -19,6 +19,9 @@ pub(super) struct Source {
     prices: PostgresPrices,
 }
 
+#[cfg(test)]
+mod lookup_tests;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SupplierReceipt {

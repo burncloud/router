@@ -255,7 +255,7 @@ type KeyLoad = std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>
 #[derive(Clone)]
 enum KeySource {
     Fixed(HeaderValue),
-    Dynamic(std::sync::Arc<dyn Fn() -> KeyLoad + Send + Sync>),
+    Dynamic(std::sync::Arc<dyn Fn() -> KeyLoad + Send + Sync + std::panic::RefUnwindSafe>),
 }
 
 impl UpstreamKey {
@@ -272,7 +272,7 @@ impl UpstreamKey {
     #[must_use]
     pub fn rotating<F, Fut>(load: F) -> Self
     where
-        F: Fn() -> Fut + Send + Sync + 'static,
+        F: Fn() -> Fut + Send + Sync + std::panic::RefUnwindSafe + 'static,
         Fut: std::future::Future<Output = Option<String>> + Send + 'static,
     {
         Self(KeySource::Dynamic(std::sync::Arc::new(move || {

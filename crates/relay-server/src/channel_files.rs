@@ -8,12 +8,10 @@ use std::sync::{Arc, OnceLock};
 
 type Deployment = ([u64; 5], i64, i64);
 
-#[cfg(unix)]
-fn private_key(config: &Path, name: &str) -> Option<String> {
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
+#[cfg(test)]
+mod boundaries;
 
-    let dir = config.parent()?;
+fn private_key(config: &Path, name: &str) -> Option<String> {
     if Path::new(name).extension().and_then(|ext| ext.to_str()) != Some("key")
         || name.starts_with('.')
         || name.len() > 128
@@ -23,6 +21,23 @@ fn private_key(config: &Path, name: &str) -> Option<String> {
     {
         return None;
     }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        None
+    }
+    #[cfg(unix)]
+    {
+        read_private_file(config, name)
+    }
+}
+
+#[cfg(unix)]
+fn read_private_file(config: &Path, name: &str) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = config.parent()?;
     let root = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -40,16 +55,7 @@ fn private_key(config: &Path, name: &str) -> Option<String> {
     }
     let file = std::fs::File::open(&path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.uid() != folder.uid()
-        || meta.dev() != before.dev()
-        || meta.ino() != before.ino()
-        || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
-        || meta.len() > 4096
-    {
-        return None;
-    }
+    validate_opened(&meta, folder.uid(), before.dev(), before.ino())?;
     let mut raw = String::new();
     file.take(4097).read_to_string(&mut raw).ok()?;
     let after = path.symlink_metadata().ok()?;
@@ -61,9 +67,32 @@ fn private_key(config: &Path, name: &str) -> Option<String> {
         || after.mode() != meta.mode()
         || after.uid() != meta.uid()
         || after.nlink() != 1
-        || raw.len() > 4096
-        || raw.len() as u64 != meta.len()
     {
+        return None;
+    }
+    parse_contents(raw, meta.len())
+}
+
+#[cfg(unix)]
+fn validate_opened(meta: &std::fs::Metadata, owner: u32, device: u64, inode: u64) -> Option<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != owner
+        || meta.dev() != device
+        || meta.ino() != inode
+        || !matches!(meta.mode() & 0o7777, 0o400 | 0o600)
+        || meta.len() > 4096
+    {
+        return None;
+    }
+    Some(())
+}
+
+#[cfg(unix)]
+fn parse_contents(mut raw: String, expected: u64) -> Option<String> {
+    if raw.len() > 4096 || raw.len() as u64 != expected {
         return None;
     }
     if raw.ends_with('\n') {
@@ -71,11 +100,6 @@ fn private_key(config: &Path, name: &str) -> Option<String> {
     }
     relay_http::UpstreamKey::new(&raw).ok()?;
     Some(raw)
-}
-
-#[cfg(not(unix))]
-fn private_key(_: &Path, _: &str) -> Option<String> {
-    None
 }
 
 #[derive(Clone, PartialEq, Eq)]
