@@ -368,6 +368,31 @@ fn config_loading_validates_and_redacts() -> Res {
     Ok(())
 }
 #[tokio::test]
+async fn migrate_stops_at_billing_when_tcp_connection_is_refused() -> Res {
+    use relay_server::billing::BillingError;
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind("127.0.0.1:0".parse()?)?;
+    let url = format!(
+        "postgres://u:pw@{}/db?sslmode=disable",
+        socket.local_addr()?
+    );
+    let probe = PgConnection::connect(&url).await;
+    assert!(
+        matches!(probe, Err(sqlx::Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused)
+    );
+
+    tokio::time::pause();
+    let mut buf = Vec::new();
+    let err = rm::run_with_log(&url, "x", &mut buf).await.unwrap_err();
+    assert!(matches!(
+        err,
+        rm::MigrateError::Billing(BillingError::Connect(sqlx::Error::PoolTimedOut))
+    ));
+    assert_eq!(buf.as_slice(), b"");
+    assert_eq!(err.to_string(), "billing migration failed");
+    Ok(())
+}
+#[tokio::test]
 async fn migrate_runs_in_order_is_idempotent_and_fails_fast() -> Res {
     use rm::MigrateError as Me;
     let mut buf = Vec::new();

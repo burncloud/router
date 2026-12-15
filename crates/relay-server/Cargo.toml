@@ -41,7 +41,7 @@ toml = { version = "=1.2.3", default-features = false, features = ["parse", "ser
 
 [dev-dependencies]
 billing-memory = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
-tokio = { version = "=1.54.1", features = ["macros", "io-util", "time"] }
+tokio = { version = "=1.54.1", features = ["macros", "io-util", "time", "test-util"] }
 
 [lints]
 workspace = true
