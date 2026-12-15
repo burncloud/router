@@ -1092,6 +1092,40 @@ async fn restart_recovers_confirmed_charge_when_context_write_failed() {
 }
 
 #[tokio::test]
+async fn scanner_retries_verified_zero_release_without_another_lookup() {
+    use relay_server::chat::NoLimitReport;
+    let Some(url) = database_url() else { return };
+    let (schema, pool) = schema_pool(&url).await;
+    let scoped = lease_test_url(&url, &schema);
+    let lock =
+        ok(InstanceLock::try_acquire(&scoped, Duration::from_secs(30)).await).expect("lease");
+    let fenced = ok(lock.connect_wallet().await);
+    let wallet = fenced.wallet();
+    let (account, key, _) = ids("retry");
+    let request = RequestId("zero".into());
+    ok(wallet.open_account(&account, Currency::Usd).await);
+    ok(wallet
+        .credit(&account, &CreditId("fund".into()), usd(30))
+        .await);
+    let _ = ok(wallet.hold(&account, &request, &key, None, usd(30)).await);
+    let sql = |q| sqlx::query(q).execute(&pool);
+    ok(sql("CREATE FUNCTION refuse_close() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'update failed'; END; $$").await);
+    ok(sql("CREATE TRIGGER refuse_close BEFORE UPDATE ON holds FOR EACH ROW EXECUTE FUNCTION refuse_close()").await);
+    let active = ActiveHolds::default();
+    let now = UnixMillis(i64::MAX.unsigned_abs());
+    let lookup = TestLookup(test_basis(), None);
+    let first = ok(scan_lu(&fenced, &active, &lookup, now, &NoLimitReport).await);
+    assert_eq!(first.kept_pending, 1);
+    assert_eq!(hold_state(&pool, &account, &request).await, "open");
+    ok(sql("DROP TRIGGER refuse_close ON holds").await);
+    let retry = ok(scan_holds_once(&fenced, &active, now, &NoLimitReport).await);
+    assert_eq!(retry.released_zero_usage, 1);
+    assert_eq!(hold_state(&pool, &account, &request).await, "released");
+    lock.release().await;
+    schema.cleanup().await;
+}
+
+#[tokio::test]
 async fn interrupted_release_blocks_charges_and_accepts_only_original_token() {
     use relay_server::billing::PersistingWallet;
     let Some(url) = database_url() else { return };

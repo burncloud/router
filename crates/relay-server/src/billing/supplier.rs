@@ -295,6 +295,59 @@ impl<C: Clock + Send + Sync> FencedWallet<C> {
 mod tests {
     use super::parse;
 
+    #[tokio::test]
+    async fn saved_basis_confirms_acceptance_despite_missing_dispatch_flag() {
+        use super::{receipt, Failure, HttpUpstream, PostgresPrices, Source};
+        use relay_http::{ChannelEndpoint, Timeouts, UpstreamKey, UpstreamUrl};
+        use sha2::{Digest as _, Sha256};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let payload = String::from(
+            r#"{"channel":"c","model":"m","price":"v","customer":"stable","at":1,"cost":[2,1,10],"selling":[2,1,10]}"#,
+        );
+        let (_, basis) = receipt::decode(&payload).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = UpstreamUrl::parse(&format!("http://{addr}/v1/chat/completions")).unwrap();
+        let digest = Sha256::digest(url.as_str().as_bytes()).to_vec();
+        let endpoint = ChannelEndpoint::new(url, UpstreamKey::new("test").unwrap())
+            .with_usage_lookup()
+            .unwrap();
+        let upstream =
+            HttpUpstream::from_channels([(basis.channel.clone(), endpoint)], Timeouts::DEFAULT)
+                .unwrap();
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/test").unwrap();
+        pool.close().await;
+        let source = Source {
+            upstream,
+            prices: PostgresPrices::new(pricing_postgres::PostgresPriceVersions::new(pool)),
+        };
+        let trace = "12345678-1234-1234-1234-123456789abc";
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let doc = format!(
+                r#"{{"trace":"{trace}","model":"m","channel":"c","outcome":"failed","input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}"#
+            );
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{doc}",
+                doc.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let row = (trace.into(), "c".into(), "m".into(), digest, payload, false);
+        assert!(matches!(
+            source.resolve(row, Some(&basis)).await,
+            Err(Failure::Invalid)
+        ));
+        server.await.unwrap();
+    }
+
     #[test]
     fn supplier_receipt_has_exact_object_and_status_shapes() {
         let valid = r#"{"trace":"tr","model":"m","channel":"c","outcome":"usage","input_tokens":2,"cached_input_tokens":1,"output_tokens":3}"#;
