@@ -1253,6 +1253,55 @@ impl<P> From<GatewayError<PrepareError, P>> for ChatFailure {
         Self(status, code, param)
     }
 }
+fn valid_parameters(body: &[u8]) -> bool {
+    use serde_json::Value;
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let range = |value: &Value, min: f64, max: f64| {
+        value.as_f64().is_some_and(|n| (min..=max).contains(&n))
+    };
+    map.iter().all(|(name, v)| match name.as_str() {
+        "model" | "max_tokens" | "max_completion_tokens" | "service_tier" | "n" | "stream" => {
+            !v.is_null()
+        }
+        "modalities" => v == &json!(["text"]),
+        "stream_options" => {
+            map.get("stream") == Some(&Value::Bool(true))
+                && v.as_object().is_some_and(|opts| {
+                    opts.iter()
+                        .all(|(k, value)| k == "include_usage" && value.is_boolean())
+                })
+        }
+        "temperature" => range(v, 0.0, 2.0),
+        "top_p" => range(v, 0.0, 1.0),
+        "presence_penalty" | "frequency_penalty" => range(v, -2.0, 2.0),
+        "seed" => v.as_i64().is_some(),
+        "messages" => v.as_array().is_some_and(|a| {
+            (1..=1024).contains(&a.len())
+                && a.iter().all(|item| {
+                    let Some(msg) = item.as_object() else {
+                        return false;
+                    };
+                    msg.keys().all(|k| matches!(k.as_str(), "role" | "content"))
+                        && matches!(
+                            item["role"].as_str(),
+                            Some("user" | "system" | "assistant" | "developer")
+                        )
+                        && (item["content"].is_string()
+                            || item["content"].as_array().is_some_and(|parts| {
+                                !parts.is_empty()
+                                    && parts.iter().all(|p| {
+                                        p.as_object().is_some_and(|m| m.len() == 2)
+                                            && p["type"] == "text"
+                                            && p["text"].is_string()
+                                    })
+                            }))
+                })
+        }),
+        _ => false,
+    })
+}
 async fn completions<C, S>(
     State(state): State<Arc<(Routes<C>, RelayGateway<S>)>>,
     headers: HeaderMap,
@@ -1285,10 +1334,40 @@ where
                 }
             }
         }
-        Ok(())
+        if !valid_parameters(&body) {
+            let param = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    ["audio", "prediction", "web_search_options"]
+                        .into_iter()
+                        .find(|k| v.get(k).is_some())
+                });
+            return Err(ChatFailure(
+                StatusCode::BAD_REQUEST,
+                "unsupported_parameter",
+                param,
+            ));
+        }
+        let unavailable =
+            || ChatFailure(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable", None);
+        if let Some(model) = &model {
+            if let Some(max_output_tokens) = routes
+                .signed_limit(model)
+                .await
+                .map_err(|_| unavailable())?
+            {
+                return OpenAiChat::new([relay_openai::ModelLimit {
+                    model: model.clone(),
+                    max_output_tokens,
+                }])
+                .map(Some)
+                .map_err(|_| unavailable());
+            }
+        }
+        Ok(None)
     };
     let handled = scope_active_hold(async {
-        let handle = gateway.handle_checked(key, idem, &body, check);
+        let handle = gateway.handle_with_adapter(key, idem, &body, check);
         match &model {
             Some(m) => CURRENT_MODEL.scope(m.0.clone(), handle).await,
             None => handle.await,

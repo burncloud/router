@@ -209,7 +209,9 @@ async fn check_rejections(addr: SocketAddr, auth: &str, ns: &str, hits: &AtomicU
         (400, inv, "unsupported_parameter", Some("audio")),
     )
     .await?;
-    let big = format!(r#"{{"model":"{MODEL}","max_tokens":2000,"messages":[]}}"#);
+    let big = format!(
+        r#"{{"model":"{MODEL}","max_tokens":2000,"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
     err_eq(addr, auth, &big, 402, qt, "insufficient_balance").await?;
     assert_eq!(post(addr, "/admin/v1/keys", auth, "{}").await?.0, 401);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
