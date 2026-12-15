@@ -642,6 +642,19 @@ where
         report -> Self::Report : &self.0.report;
         config -> GatewayConfig : &self.0.config;
     );
+    async fn confirm_delivery(
+        &self,
+        account: &AccountId,
+        request: &RequestId,
+        hold: &HoldId,
+        amount: Money,
+        basis: &::billing::model::PricingBasis,
+    ) -> Result<(), String> {
+        self.1
+            .confirm_delivery(account, request, hold, amount, basis)
+            .await
+            .map_err(|_| String::from("charge receipt unavailable"))
+    }
     fn channel_registered(&self, channel: &ChannelId) -> bool {
         self.0.channel_registered(channel)
     }

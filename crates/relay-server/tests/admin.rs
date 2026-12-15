@@ -1117,6 +1117,7 @@ async fn check_active_admin_hold(
     client: &Client,
     active: &ActiveHolds,
     now: &AtomicU64,
+    pool: &PgPool,
 ) -> TestResult {
     let usd = |minor_units| Money {
         currency: Currency::Usd,
@@ -1184,9 +1185,74 @@ async fn check_active_admin_hold(
         visible.holds.as_slice(),
         [SuspendedWire::UsageUnreadable(hold)] if hold.hold_id == active_wire.hold_id
     ));
-    let body = release_body(active_wire)?;
+    check_missing_basis(client, pool, &active_wire).await?;
+    let body = release_body(active_wire.clone())?;
     client.ok(RELEASE_HOLD.path, &body).await?;
+    settle_err(
+        client,
+        &active_wire,
+        QuoteWire::Priced(usd_wire(50)),
+        ErrorCode::AlreadyReleased,
+    )
+    .await?;
     Ok(())
+}
+
+async fn check_missing_basis(client: &Client, pool: &PgPool, hold: &HoldWire) -> TestResult {
+    let price = || QuoteWire::Priced(usd_wire(50));
+    let mut wrong = hold.clone();
+    wrong.hold_id.push('x');
+    settle_err(client, &wrong, price(), ErrorCode::HoldMismatch).await?;
+    let mut unknown = hold.clone();
+    unknown.request_id.push('x');
+    settle_err(client, &unknown, price(), ErrorCode::HoldNotFound).await?;
+    settle_err(
+        client,
+        hold,
+        QuoteWire::Priced(usd_wire(0)),
+        ErrorCode::ZeroPrice,
+    )
+    .await?;
+    settle_err(client, hold, price(), ErrorCode::MissingPrice).await?;
+    assert_eq!(list_holds(client).await?, std::slice::from_ref(hold));
+    let state: (String, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT h.state, b.available, b.held, \
+         (SELECT count(*) FROM entries WHERE reference_kind = 'request' AND reference = h.request), \
+         (SELECT count(*) FROM hold_settlement_contexts c WHERE c.account=h.account AND c.request=h.request) \
+         FROM holds h JOIN balances b USING(account, currency) WHERE h.account=$1 AND h.request=$2",
+    )
+    .bind(&hold.account.0)
+    .bind(&hold.request_id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(state, (String::from("open"), 400, 100, 2, 0));
+    let fake_bases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM settlement_bases WHERE price_version='admin'")
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(fake_bases, 0);
+    Ok(())
+}
+
+fn original_basis(now: &AtomicU64) -> PricingBasis {
+    let usd = |minor_units| Money {
+        currency: Currency::Usd,
+        minor_units,
+    };
+    let prices = TokenPrices {
+        input: usd(11),
+        cached_input: usd(5),
+        output: usd(29),
+    };
+    PricingBasis {
+        channel: ChannelId("channel-real".into()),
+        model: ModelId("model-real".into()),
+        price: SellingPriceVersionId("price-real".into()),
+        cost: prices,
+        selling: prices,
+        customer: CustomerType::Stable,
+        at: UnixMillis(now.load(Ordering::SeqCst)),
+    }
 }
 
 async fn check_confirmed_admin_hold(
@@ -1212,20 +1278,7 @@ async fn check_confirmed_admin_hold(
         )
         .await
         .map_err(|error| format!("{error:?}"))?;
-    let prices = TokenPrices {
-        input: usd(11),
-        cached_input: usd(5),
-        output: usd(29),
-    };
-    let basis = PricingBasis {
-        channel: ChannelId("channel-real".into()),
-        model: ModelId("model-real".into()),
-        price: SellingPriceVersionId("price-real".into()),
-        cost: prices,
-        selling: prices,
-        customer: CustomerType::Stable,
-        at: UnixMillis(now.load(Ordering::SeqCst)),
-    };
+    let basis = original_basis(now);
     wallet
         .record_hold_settlement(
             &context_account,
@@ -1370,6 +1423,11 @@ async fn check_negative_admin_balance(
         )
         .await
         .map_err(|error| format!("{error:?}"))?;
+    let basis = original_basis(now);
+    wallet
+        .save_hold_basis(&negative_account, &negative_request, &negative_id, &basis)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
     let negative_wire = HoldWire {
         hold_id: negative_id.0,
         account: AccountWire(negative_account.0.clone()),
@@ -1380,6 +1438,12 @@ async fn check_negative_admin_balance(
     };
     let body = settle_body(negative_wire, QuoteWire::Priced(usd_wire(600)))?;
     client.ok(SETTLE_HOLD.path, &body).await?;
+    let saved = wallet
+        .hold_settlement_context(&negative_account, &negative_request)
+        .await?
+        .ok_or("missing settlement context")?;
+    assert_eq!(saved.basis, basis);
+    assert_eq!(saved.resolved_amount, Some(usd(600)));
     let balance_body = r#"{"account":"negative","currency":"USD"}"#;
     let balance: BalanceResponse =
         serde_json::from_str(&client.ok(BALANCE.path, balance_body).await?)?;
@@ -1427,6 +1491,16 @@ async fn check_admin_overdraft_limit(
         )
         .await
         .map_err(|error| format!("{error:?}"))?;
+    let basis = original_basis(now);
+    wallet
+        .save_hold_basis(
+            &overdraft_account,
+            &overdraft_request,
+            &overdraft_id,
+            &basis,
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
     let overdraft_wire = HoldWire {
         hold_id: overdraft_id.0,
         account: AccountWire(overdraft_account.0.clone()),
@@ -1467,6 +1541,12 @@ async fn check_admin_overdraft_limit(
             if hold.hold_id == overdraft_wire.hold_id
                 && *amount == usd_wire(5_000_000_101)
     ));
+    let saved = wallet
+        .hold_settlement_context(&overdraft_account, &overdraft_request)
+        .await?
+        .ok_or("missing overdraft context")?;
+    assert_eq!(saved.basis, basis);
+    assert_eq!(saved.resolved_amount, Some(usd(5_000_000_101)));
     release_err(client, &overdraft_wire, ErrorCode::WrongAction).await?;
     Ok(())
 }
@@ -1502,7 +1582,7 @@ async fn admin_postgres_hold_context_guards_and_overdraft_are_consistent() -> Te
     };
     let run: TestResult = async {
         seed_admin_hold_accounts(&wallet).await?;
-        check_active_admin_hold(&wallet, &client, &active, &now).await?;
+        check_active_admin_hold(&wallet, &client, &active, &now, &pool).await?;
         check_confirmed_admin_hold(&wallet, &client, &pool, &now).await?;
         check_negative_admin_balance(&wallet, &client, &now).await?;
         check_admin_overdraft_limit(&wallet, &client, &now).await?;

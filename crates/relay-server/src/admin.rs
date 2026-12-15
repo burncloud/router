@@ -225,7 +225,8 @@ where
     C: Clock + Send + Sync + 'static,
 {
     fn list_open(&self) -> BoxFuture<'_, Result<Vec<SuspendedWire>, ErrorCode>> {
-        let wallet = self.fenced.wallet();
+        let fenced = self.fenced.clone();
+        let wallet = fenced.wallet();
         let active = self.active.clone();
         Box::pin(async move {
             let pending = wallet
@@ -235,6 +236,17 @@ where
             let mut holds = Vec::with_capacity(pending.len());
             for item in pending {
                 if active.contains(&item.account, &item.request) {
+                    continue;
+                }
+                if let Some(id) = fenced
+                    .pending_release(&item.account, &item.request)
+                    .await
+                    .map_err(|_| ErrorCode::Storage)?
+                {
+                    if id != item.hold {
+                        return Err(ErrorCode::HoldMismatch);
+                    }
+                    holds.push(SuspendedWire::ReleaseUnfinished(map_pending_hold(item)));
                     continue;
                 }
                 let context = wallet
@@ -262,7 +274,8 @@ where
         hold: &'a HoldWire,
         amount: Money,
     ) -> BoxFuture<'a, Result<(), ErrorCode>> {
-        let wallet = self.fenced.wallet();
+        let fenced = self.fenced.clone();
+        let wallet = fenced.wallet();
         let active = self.active.clone();
         Box::pin(async move {
             let account = AccountId(hold.account.0.clone());
@@ -270,6 +283,21 @@ where
             let id = HoldId(hold.hold_id.clone());
             if active.contains(&account, &target) {
                 return Err(ErrorCode::NotSuspended);
+            }
+            fenced
+                .validate_open_hold(&account, &target, &id)
+                .await
+                .map_err(|error| map_wallet_error(&error))?;
+            if let Some(token) = fenced
+                .pending_release(&account, &target)
+                .await
+                .map_err(|_| ErrorCode::Storage)?
+            {
+                return Err(if token == id {
+                    ErrorCode::WrongAction
+                } else {
+                    ErrorCode::HoldMismatch
+                });
             }
             let context = wallet
                 .hold_settlement_context(&account, &target)
@@ -286,25 +314,14 @@ where
             {
                 return Err(ErrorCode::ZeroPrice);
             }
-            let saved = if let Some(context) = context {
-                let resolved = match context.resolved_amount {
-                    Some(resolved) if resolved != amount => {
-                        return Err(ErrorCode::AmountChanged);
-                    }
-                    Some(resolved) => resolved,
-                    None => amount,
-                };
-                wallet
-                    .record_hold_settlement(&account, &target, &id, resolved, &context.basis)
-                    .await
-                    .map_err(|error| map_wallet_error(&error))?
-            } else {
-                let basis = admin_settle_basis(hold);
-                wallet
-                    .record_hold_settlement(&account, &target, &id, amount, &basis)
-                    .await
-                    .map_err(|error| map_wallet_error(&error))?
-            };
+            let context = context.ok_or(ErrorCode::MissingPrice)?;
+            if context.resolved_amount.is_some_and(|saved| saved != amount) {
+                return Err(ErrorCode::AmountChanged);
+            }
+            let saved = wallet
+                .record_hold_settlement(&account, &target, &id, amount, &context.basis)
+                .await
+                .map_err(|error| map_wallet_error(&error))?;
             if saved.resolved_amount != Some(amount) {
                 return Err(ErrorCode::AmountChanged);
             }

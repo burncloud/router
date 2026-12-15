@@ -86,6 +86,21 @@ pub trait Services: Send + Sync + 'static {
     fn prices(&self) -> &Self::Prices;
     /// 返回钱包端口。
     fn wallet(&self) -> &Self::Wallet;
+    /// 在返回完整的成功响应前，向持久化服务提交费用和请求时的价格依据。
+    /// 无持久化端口的嵌入式实现沿用原来的转发顺序。
+    ///
+    /// # Errors
+    /// 要求持久化的服务无法保存费用时返回错误。上游调用不会重试，后台结算仍继续。
+    fn confirm_delivery(
+        &self,
+        _account: &AccountId,
+        _request: &RequestId,
+        _hold: &billing::model::HoldId,
+        _amount: Money,
+        _basis: &billing::model::PricingBasis,
+    ) -> impl core::future::Future<Output = Result<(), String>> + Send {
+        core::future::ready(Ok(()))
+    }
     /// 返回时钟端口。
     fn clock(&self) -> &Self::Clock;
     /// 返回后台任务派生端口。
