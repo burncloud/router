@@ -9,6 +9,8 @@ use kernel::model::{
 };
 use sqlx::{Connection, PgConnection};
 
+mod verification;
+
 fn usd(minor_units: u64) -> Money {
     Money {
         minor_units,
