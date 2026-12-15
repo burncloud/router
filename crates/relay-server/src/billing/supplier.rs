@@ -19,6 +19,9 @@ pub(super) struct Source {
     prices: PostgresPrices,
 }
 
+#[cfg(test)]
+mod lookup_tests;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SupplierReceipt {
@@ -30,6 +33,9 @@ struct SupplierReceipt {
     cached_input_tokens: u64,
     output_tokens: u64,
 }
+
+#[cfg(test)]
+mod startup_tests;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Failure {
