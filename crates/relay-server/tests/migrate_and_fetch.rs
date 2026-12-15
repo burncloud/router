@@ -347,7 +347,21 @@ fn config_loading_validates_and_redacts() -> Res {
 async fn migrate_runs_in_order_is_idempotent_and_fails_fast() -> Res {
     use rm::MigrateError as Me;
     let mut buf = Vec::new();
-    let r0 = rm::run_with_log("postgres://u:pw@127.0.0.1:1/db", "x", &mut buf).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!(
+        "postgres://u:pw@{}/db?sslmode=disable",
+        listener.local_addr()?
+    );
+    let reject = async {
+        let (mut socket, _) = listener.accept().await?;
+        socket.read_u8().await?;
+        socket.shutdown().await
+    };
+    let (r0, rejected) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(rm::run_with_log(&url, "x", &mut buf), reject)
+    })
+    .await?;
+    rejected?;
     let err = r0.unwrap_err();
     assert!(matches!(err, Me::Billing(_)) && buf.is_empty());
     assert_eq!(err.to_string(), "billing migration failed");
