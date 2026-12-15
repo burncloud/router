@@ -1,5 +1,7 @@
 //! `OpenAI` `POST /v1/chat/completions` 与 `GET /v1/models` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
+mod capacity;
+use channel_registry::capacity::Control;
 use std::borrow::Cow;
 use std::future::{ready, Future};
 use std::io::{self, Write};
@@ -600,7 +602,7 @@ impl<L, P, R> ChatServices<L, P, R> {
             self.config.settle_attempts,
             self.config.retry_delay,
         );
-        TrackedChatServices(self, gated, spawn)
+        TrackedChatServices(self, gated, spawn, None)
     }
 
     /// 注入实现 [`CustomerTypes`] 的账户存储，按账户读取客户类型用于选渠排序与计价依据。
@@ -689,7 +691,7 @@ impl<R> fmt::Debug for TrackedSpawn<R> {
 }
 impl<R: Report + Send + Sync + 'static> Spawn for TrackedSpawn<R> {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
-        if let Err(Some(mut guard)) = self.0.try_spawn(task) {
+        if let Err(Some(mut guard)) = self.0.try_spawn(capacity::scope(task)) {
             let permit = guard.take_permit();
             if let Some((a, r, h)) = guard.parts() {
                 let (w, rep, policy) = (self.1.clone(), Arc::clone(&self.2), (self.3, self.4));
@@ -708,7 +710,20 @@ impl<R: Report + Send + Sync + 'static> Spawn for TrackedSpawn<R> {
 }
 
 /// 生产聊天服务，在保持原有路由行为的同时跟踪后台任务与待补结记录。
-pub struct TrackedChatServices<L, P, R>(ChatServices<L, P, R>, PersistingWallet, TrackedSpawn<R>);
+pub struct TrackedChatServices<L, P, R>(
+    ChatServices<L, P, R>,
+    PersistingWallet,
+    TrackedSpawn<R>,
+    Option<Control>,
+);
+impl<L, P, R> TrackedChatServices<L, P, R> {
+    /// 为生产聊天服务启用渠道并发和上游请求次数控制。
+    #[must_use]
+    pub fn with_capacity(mut self, control: Control) -> Self {
+        self.3 = Some(control);
+        self
+    }
+}
 impl<L, P, R> fmt::Debug for TrackedChatServices<L, P, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("TrackedChatServices(..)")
@@ -770,7 +785,12 @@ where
         finished: bool,
         output_tokens: Option<u64>,
     ) -> impl Future<Output = ()> + Send + 'static + use<L, P, R> {
-        crate::channel_metrics::response(
+        let slot = capacity::finish(
+            Arc::clone(&self.0.report),
+            &version.channel,
+            finished || body.consumed_protocol_body(),
+        );
+        let sample = crate::channel_metrics::response(
             self.0.metrics.clone(),
             Arc::clone(&self.0.report),
             version,
@@ -778,7 +798,11 @@ where
             finished,
             output_tokens,
             current_attempt().map(|(_, trace)| trace),
-        )
+        );
+        async move {
+            slot.await;
+            sample.await;
+        }
     }
     async fn dispatch(
         &self,
@@ -807,12 +831,16 @@ where
         if started.elapsed() >= self.upstream().timeouts().response_budget() {
             return None;
         }
-        let Ok(client) = self.1.dispatch(&attempt, self.upstream(), false).await else {
-            return Some(Err(DispatchError::Storage));
+        let record = self.1.dispatch(&attempt, self.upstream(), self.3.is_some());
+        let prepared = capacity::prepare(self.3.as_ref(), &attempt, self.report(), record, || {
+            self.1.can_transmit()
+        })
+        .await;
+        let (client, permit) = match prepared {
+            Ok(ready) => ready,
+            Err(capacity::Failure::Unavailable) => return None,
+            Err(capacity::Failure::Storage) => return Some(Err(DispatchError::Storage)),
         };
-        if !self.1.can_transmit() {
-            return Some(Err(DispatchError::Storage));
-        }
         let trace = client.as_ref().map(|(_, binding)| binding.trace.clone());
         let _ = CURRENT_ATTEMPT.try_with(|slot| {
             slot.replace(
@@ -855,6 +883,9 @@ where
                     detail: "reason=attempt_confirmation_failed".to_owned(),
                 });
             }
+        }
+        if let Some(permit) = permit {
+            permit.response(&reply, self.report()).await;
         }
         if let Some(pool) = &self.0.metrics {
             let status = reply.as_ref().ok().map(|reply| reply.status);
@@ -949,10 +980,13 @@ where
         self.0.channel_registered(channel)
     }
     async fn list_routes(&self, model: &ModelId) -> Result<Vec<CandidateRoute>, String> {
-        self.0.list_routes(model).await
+        capacity::available(self.3.as_ref(), self.0.list_routes(model).await?).await
     }
     async fn resolve_routes(&self, model: &ModelId) -> Result<Option<Vec<CandidateRoute>>, String> {
-        self.0.resolve_routes(model).await
+        match self.0.resolve_routes(model).await? {
+            Some(routes) => capacity::available(self.3.as_ref(), routes).await.map(Some),
+            None => Ok(None),
+        }
     }
     fn model_not_found_error(&self) -> Option<PrepareError> {
         self.0.model_not_found_error()

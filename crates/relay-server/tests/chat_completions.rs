@@ -295,7 +295,7 @@ async fn check_channel_wiring(
         tracked.model_not_found_error(),
         Some(relay_openai::PrepareError::ModelNotFound)
     );
-    check_attempt_metrics(&tracked, &bp, listener).await?;
+    Box::pin(check_attempt_metrics(&tracked, &bp, listener)).await?;
     check_routing_window(&tracked, &bp).await?;
     Ok(())
 }

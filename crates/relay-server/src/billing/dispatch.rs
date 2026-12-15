@@ -102,7 +102,14 @@ impl<C> PersistingWallet<C> {
         let trace = record(pool, attempt).await.map_err(|_| failed())?;
         self.check().map_err(|_| failed())?;
         let client = upstream.for_attempt(&trace).map_err(|_| failed())?;
-        Ok(Some((client, Binding { trace })))
+        Ok(Some((
+            client,
+            Binding {
+                trace,
+                hold: request.hold.0.clone(),
+                pool: pool.clone(),
+            },
+        )))
     }
 }
 

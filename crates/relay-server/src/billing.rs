@@ -499,6 +499,7 @@ impl InstanceLock {
                 .chain(dispatch::SCHEMA)
                 .chain(history::SCHEMA)
                 .chain(completion::SCHEMA)
+                .chain(completion::orphan::SCHEMA)
             {
                 exec_tx(&mut tx, ddl).await?;
             }
@@ -596,6 +597,7 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
         ..ScanReport::default()
     };
     if holds.is_empty() {
+        completion::recover(fenced, active, false).await?;
         return Ok(out);
     }
     let local: std::collections::HashSet<_> = sqlx::query_as::<_, (String, String)>(
@@ -624,6 +626,7 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
     loop {
         let chunk: Vec<_> = items.by_ref().take(4).collect();
         if chunk.is_empty() {
+            completion::recover(fenced, active, false).await?;
             return Ok(out);
         }
         let lookup = supplier::collect_for(fenced, active, &chunk, false).await;

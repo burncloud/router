@@ -2,8 +2,11 @@
 //! 钱包状态本身不能证明派发已结束。缺少绑定的旧预留不自动处理。
 //! 本机只有读完响应或确认未发送才能主动核销。先锁核销凭证，再锁预留。
 //! 删除必须精确命中凭证，使提交时再次检查租约。重试遇到绑定冲突时保留凭证。
+pub(super) mod orphan;
 use super::{receipt, PRes, PostgresError, WalletError};
-use sqlx::PgConnection;
+use channel_registry::capacity::{Control, Error, Request};
+use kernel::model::ChannelId;
+use sqlx::{PgConnection, PgPool};
 
 pub(super) const SCHEMA: [&str; 5] = [
     "ALTER TABLE relay_dispatches ADD COLUMN IF NOT EXISTS capacity_bound BOOLEAN NOT NULL DEFAULT FALSE",
@@ -41,7 +44,101 @@ pub(super) async fn rejected(tx: &mut PgConnection, trace: &str, local: bool) ->
     remember(tx, trace, i16::from(!local)).await
 }
 
+type Proof = (String, String, String, String, String, i16);
+
+fn database(error: sqlx::Error) -> PostgresError {
+    PostgresError::Database(Box::new(error))
+}
+
+pub(super) async fn recover<C>(
+    wallet: &super::FencedWallet<C>,
+    active: &super::ActiveHolds,
+    startup: bool,
+) -> Result<(), PostgresError> {
+    orphan::collect(wallet, active, startup).await?;
+    drain(&wallet.3).await
+}
+
+async fn drain(pool: &PgPool) -> Result<(), PostgresError> {
+    let mut tx = pool.begin().await.map_err(database)?;
+    let proofs: Vec<Proof> = sqlx::query_as(
+        "SELECT trace::text,account,request,hold_token,channel,used FROM relay_capacity_returns
+         ORDER BY conflicts,relay_capacity_returns.trace LIMIT 256 FOR UPDATE SKIP LOCKED",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(database)?;
+    for (trace, customer, request, hold, channel, used) in proofs {
+        let id = Request {
+            channel: ChannelId(channel),
+            customer,
+            request,
+        };
+        let query = match Control::settle_bound_in(&mut tx, &id, &trace, &hold, i64::from(used)).await {
+            Ok(_) => sqlx::query(
+                "WITH removed AS (DELETE FROM relay_capacity_returns WHERE trace=$1::text::uuid RETURNING trace)
+                 DELETE FROM relay_capacity_lookups WHERE trace IN (SELECT trace FROM removed)"),
+            Err(Error::Conflict) => sqlx::query(
+                "UPDATE relay_capacity_returns SET conflicts=conflicts+1 WHERE trace=$1::text::uuid"),
+            Err(_) => return Err(PostgresError::UnknownEntry),
+        };
+        query
+            .bind(trace)
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+    }
+    tx.commit().await.map_err(database)
+}
+
 #[derive(Clone)]
 pub(crate) struct Binding {
     pub(crate) trace: String,
+    pub(crate) hold: String,
+    pub(super) pool: PgPool,
+}
+
+impl Binding {
+    pub(crate) async fn finish(&self, id: &Request, used: i64) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        if !self.take(&mut tx, id, used).await? {
+            let units = i16::try_from(used).map_err(|_| Error::Invalid)?;
+            remember(&mut tx, &self.trace, units)
+                .await
+                .map_err(|_| Error::Conflict)?;
+            tx.commit().await?;
+            tx = self.pool.begin().await?;
+            if !self.take(&mut tx, id, used).await? {
+                remember(&mut tx, &self.trace, units)
+                    .await
+                    .map_err(|_| Error::Conflict)?;
+                if !self.take(&mut tx, id, used).await? {
+                    return Err(Error::Conflict);
+                }
+            }
+        }
+        Control::settle_bound_in(&mut tx, id, &self.trace, &self.hold, used).await?;
+        sqlx::query("DELETE FROM relay_capacity_lookups WHERE trace=$1::text::uuid")
+            .bind(&self.trace)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn take(&self, conn: &mut PgConnection, id: &Request, used: i64) -> Result<bool, Error> {
+        let result = sqlx::query(
+            "DELETE FROM relay_capacity_returns WHERE trace=$1::text::uuid
+             AND account=$2 AND request=$3 AND channel=$4 AND hold_token=$5 AND used::bigint=$6",
+        )
+        .bind(&self.trace)
+        .bind(&id.customer)
+        .bind(&id.request)
+        .bind(&id.channel.0)
+        .bind(&self.hold)
+        .bind(used)
+        .execute(conn)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
 }
