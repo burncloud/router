@@ -2568,6 +2568,29 @@ async fn key_limit_policy_is_explicit_scoped_and_durable() -> TestResult {
             }
         })
     );
+    for (code, period, amount) in [
+        ("monthly", ::identity::model::LimitPeriod::Monthly, 31),
+        ("lifetime", ::identity::model::LimitPeriod::Lifetime, 73),
+    ] {
+        let mut update = payload.clone();
+        update["spend"]["period"] = json!(code);
+        update["spend"]["amount"]["minor_units"] = json!(amount);
+        client.ok(path, &update.to_string()).await?;
+        let current = KeyLimits::new(ip.clone())
+            .get(&key)
+            .await?
+            .ok_or("missing")?;
+        assert_eq!(
+            current.spend,
+            Some(::identity::model::SpendLimit {
+                period,
+                amount: Money {
+                    currency: Currency::Usd,
+                    minor_units: amount,
+                },
+            })
+        );
+    }
     keys.revoke(&key).await.map_err(|_| "revoke")?;
     client
         .err(path, &payload.to_string(), ErrorCode::AlreadyInactive)
