@@ -1,3 +1,4 @@
+mod sse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,7 @@ const REJECTED_REQUEST: &[u8] = br#"{"error":{"type":"upstream_error","code":"up
 
 pub(super) struct Protocol {
     dialect: Dialect,
+    sse: bool,
     models: BTreeMap<String, String>,
 }
 
@@ -33,7 +35,7 @@ fn valid_model(id: &str) -> bool {
 }
 
 impl ChannelEndpoint {
-    /// 启用文本协议。仅接受非流式请求。地址必须为版本化 API 根目录，模型为公开名到固定上游名的一对一映射。
+    /// 启用文本协议。协议名加 -sse-v1 后缀时额外启用严格增量响应。地址必须为版本化 API 根目录，模型为公开名到固定上游名的一对一映射。
     /// 支持 claude、gemini、deepseek、glm、qwen 和 compatible。
     ///
     /// # Errors
@@ -63,7 +65,8 @@ impl ChannelEndpoint {
         {
             return Err(ConfigError::TextProtocol);
         }
-        let dialect = match name {
+        let sse = name.ends_with("-sse-v1");
+        let dialect = match name.strip_suffix("-sse-v1").unwrap_or(name) {
             "claude" => Dialect::Claude,
             "gemini" => Dialect::Gemini,
             "deepseek" => Dialect::DeepSeek,
@@ -74,6 +77,7 @@ impl ChannelEndpoint {
         };
         self.protocol = Some(Arc::new(Protocol {
             dialect,
+            sse,
             models: models.clone(),
         }));
         Ok(self)
@@ -88,6 +92,7 @@ struct Forwarded {
     max_tokens: u32,
     #[serde(default)]
     stream: bool,
+    stream_options: Option<Value>,
     #[serde(rename = "messages")]
     _messages: Vec<Turn>,
 }
@@ -109,14 +114,23 @@ impl Protocol {
         let upstream = self.models.get(&public.0)?;
         let request: Forwarded = serde_json::from_slice(body).ok()?;
         if request.service_tier != "default"
-            || request.stream
-            || streaming
+            || request.stream != streaming
+            || (streaming && !self.sse)
             || &request.model != upstream
         {
             return None;
         }
         let mut json: Value = serde_json::from_slice(body).ok()?;
         json.as_object_mut()?.remove("service_tier")?;
+        if streaming {
+            if request.stream_options? != serde_json::json!({"include_usage":true}) {
+                return None;
+            }
+            json.as_object_mut()?.remove("stream_options")?;
+            json["stream"] = Value::Bool(false);
+        } else if json.get("stream_options").is_some() {
+            return None;
+        }
         json["model"] = Value::String(public.0.clone());
         let bytes = serde_json::to_vec(&json).ok()?;
         Prepared::new(
@@ -134,20 +148,37 @@ fn request_for(
     endpoint: &ChannelEndpoint,
     plan: &Prepared,
     auth: HeaderValue,
+    streaming: bool,
 ) -> Option<Request<Full<Bytes>>> {
     let mut parts = endpoint.url.uri.clone().into_parts();
     let base = endpoint.url.uri.path().trim_end_matches('/');
-    let suffix = plan.suffix();
+    let mut suffix = plan.suffix().to_owned();
+    let mut data = plan.body().clone();
+    if streaming {
+        if plan.dialect() == Dialect::Gemini {
+            suffix = format!("models/{}:streamGenerateContent?alt=sse", plan.upstream());
+        } else {
+            data["stream"] = Value::Bool(true);
+            if plan.dialect() != Dialect::Claude {
+                data["stream_options"] = serde_json::json!({"include_usage":true});
+            }
+        }
+    }
     parts.path_and_query = Some(format!("{base}/{suffix}").parse().ok()?);
-    let mut req = Request::new(Full::new(Bytes::from(
-        serde_json::to_vec(plan.body()).ok()?,
-    )));
+    let mut req = Request::new(Full::new(Bytes::from(serde_json::to_vec(&data).ok()?)));
     *req.uri_mut() = http::Uri::from_parts(parts).ok()?;
     *req.method_mut() = Method::POST;
     let headers = req.headers_mut();
     let json = HeaderValue::from_static("application/json");
     headers.insert(CONTENT_TYPE, json.clone());
-    headers.insert(ACCEPT, json);
+    headers.insert(
+        ACCEPT,
+        if streaming {
+            HeaderValue::from_static("text/event-stream")
+        } else {
+            json
+        },
+    );
     match plan.dialect() {
         Dialect::Claude | Dialect::Gemini => {
             let mut value =
@@ -173,6 +204,7 @@ pub(super) enum Conversion {
     Complete,
     Invalid,
     Interrupted,
+    Streaming(Box<sse::Decoder>),
 }
 
 impl ResponseBody {
@@ -248,7 +280,7 @@ pub(super) fn rejected() -> UpstreamReply<ResponseBody> {
 }
 
 impl HttpUpstream {
-    /// 以原始公开名校验渠道和已改写的请求。普通渠道沿用原有转发。
+    /// 以原始公开名校验渠道和已改写的请求。普通渠道沿用原有转发。增量渠道逐帧转换，
     /// 文本响应体读取总时间和单次空闲时间均受 idle 限制，原始与转换后正文分别限制 16 MiB。
     /// 上游 2xx 返回时须先检查 [`ResponseBody::protocol_failed`] 再交付或计费。
     ///
@@ -272,12 +304,20 @@ impl HttpUpstream {
         let Some(plan) = protocol.prepare(public, &body, streaming) else {
             return Ok(rejected());
         };
-        let Some(request) = request_for(endpoint, &plan, self.request_header(&endpoint.key).await?)
-        else {
+        let Some(request) = request_for(
+            endpoint,
+            &plan,
+            self.request_header(&endpoint.key).await?,
+            streaming,
+        ) else {
             return Ok(rejected());
         };
         let mut reply = self.send(request).await?;
         let body = &mut reply.body;
+        if streaming && reply.status == 200 {
+            body.conversion = Conversion::Streaming(Box::new(sse::Decoder::new(plan)));
+            return Ok(reply);
+        }
         let result = match reply.status {
             200..=299 => {
                 if let Ok(result) =
