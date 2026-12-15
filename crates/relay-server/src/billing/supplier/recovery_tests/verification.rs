@@ -40,6 +40,65 @@ async fn with_wallet(case: &str, check: impl std::ops::AsyncFnOnce(&FencedWallet
         .unwrap();
 }
 
+#[tokio::test]
+async fn recover_context_transfers_only_the_matching_hold_receipt() {
+    with_wallet("transfer", async |wallet| {
+        let p = create_hold(wallet, "transfer").await;
+        let q = quote();
+        let stale = format!("{}x", p.hold.0);
+        sqlx::query(
+            "INSERT INTO relay_pending_charges(account,request,hold_token,payload)
+             VALUES ($1,$2,$3,$4)",
+        )
+        .bind(&p.account.0)
+        .bind(&p.request.0)
+        .bind(&stale)
+        .bind(receipt::encode(Some(q.amount), &q.basis).unwrap())
+        .execute(&wallet.3)
+        .await
+        .unwrap();
+
+        let recover = async || {
+            wallet
+                .recover_context(&p.account, &p.request, &p.hold)
+                .await
+        };
+        assert!(matches!(recover().await, Err(PostgresError::UnknownEntry)));
+        assert!(wallet
+            .0
+            .hold_settlement_context(&p.account, &p.request)
+            .await
+            .unwrap()
+            .is_none());
+
+        let repaired = sqlx::query(
+            "UPDATE relay_pending_charges SET hold_token=$1
+             WHERE account=$2 AND request=$3 AND hold_token=$4",
+        )
+        .bind(&p.hold.0)
+        .bind(&p.account.0)
+        .bind(&p.request.0)
+        .bind(&stale)
+        .execute(&wallet.3)
+        .await
+        .unwrap();
+        assert_eq!(repaired.rows_affected(), 1);
+
+        for _ in 0..2 {
+            let saved = recover().await.unwrap().unwrap();
+            assert_eq!(saved.resolved_amount, Some(q.amount));
+            assert_eq!(saved.basis, q.basis);
+            let pending: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM relay_pending_charges)")
+                    .fetch_one(&wallet.3)
+                    .await
+                    .unwrap();
+            assert!(!pending);
+        }
+    })
+    .await;
+}
+
 fn conflicts() -> [ResolvedHoldUsage; 2] {
     let mut price = quote();
     price.basis.price = SellingPriceVersionId("other".into());
