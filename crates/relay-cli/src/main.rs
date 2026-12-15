@@ -160,7 +160,7 @@ enum Command {
     SettleHold {
         hold_id: HoldIdArg,
         currency: CurrencyCode,
-        minor_units: NonZeroU64,
+        minor_units: u64,
     },
     ReleaseHold {
         hold_id: HoldIdArg,
@@ -238,7 +238,9 @@ fn parse_command(slices: &[&str]) -> Result<Command, CliError> {
         ["settle-hold", hold_id, currency, minor_units] => Ok(Command::SettleHold {
             hold_id: HoldIdArg::parse(hold_id)?,
             currency: parse_currency(currency)?,
-            minor_units: parse_minor_units(minor_units)?,
+            minor_units: minor_units
+                .parse()
+                .map_err(|_| CliError::InvalidArg("minor_units"))?,
         }),
         ["release-hold", hold_id] => Ok(Command::ReleaseHold {
             hold_id: HoldIdArg::parse(hold_id)?,
@@ -376,7 +378,7 @@ fn execute(base: &BaseUrl, token: &AdminToken, command: Command) -> Result<Strin
                 hold,
                 quote: QuoteWire::Priced(MoneyWire {
                     currency,
-                    minor_units: minor_units.get(),
+                    minor_units,
                 }),
             };
             post_json::<_, SettleHoldResponse>(base, token, SETTLE_HOLD, &req)
@@ -898,13 +900,12 @@ mod tests {
         Ok((result, captured))
     }
 
-    fn settle_cmd(id: &str, currency: CurrencyCode, units: u64) -> TestResult<Command> {
-        let minor_units = NonZeroU64::new(units).ok_or("nonzero")?;
-        Ok(Command::SettleHold {
+    fn settle_cmd(id: &str, currency: CurrencyCode, minor_units: u64) -> Command {
+        Command::SettleHold {
             hold_id: HoldIdArg(id.to_owned()),
             currency,
             minor_units,
-        })
+        }
     }
 
     fn release_cmd(id: &str) -> Command {
@@ -952,8 +953,8 @@ mod tests {
         let ik = Command::IssueKey { account: ne("a") };
         assert_eq!(parse_command(&["issue-key", "a"])?, ik);
         assert_eq!(parse_command(&["list-holds"])?, Command::ListHolds);
-        let s1 = settle_cmd("h-1", CurrencyCode::Usd, 60)?;
-        let s2 = settle_cmd("h-2", CurrencyCode::Cny, 1)?;
+        let s1 = settle_cmd("h-1", CurrencyCode::Usd, 60);
+        let s2 = settle_cmd("h-2", CurrencyCode::Cny, 1);
         assert_eq!(parse_command(&[s, "h-1", "USD", "60"])?, s1);
         assert_eq!(parse_command(&[s, "h-2", "CNY", "1"])?, s2);
         assert_eq!(parse_command(&[r, "h-3"])?, release_cmd("h-3"));
@@ -978,7 +979,7 @@ mod tests {
             (&[s, "", "USD", "60"], "hold_id"),
             (&[s, "h 1", "USD", "60"], "hold_id"),
             (&[s, "h-1", "EUR", "60"], "currency"),
-            (&[s, "h-1", "USD", "0"], "minor_units"),
+            (&[s, "h-1", "USD", "18446744073709551616"], "minor_units"),
             (&[s, "h-1", "USD", "-5"], "minor_units"),
             (&[s, "h-1", "USD", "1.5"], "minor_units"),
             (&[s, "h-1", "USD", "abc"], "minor_units"),
@@ -998,6 +999,37 @@ mod tests {
         assert_eq!(CliError::AmbiguousHold.exit_code(), ExitCode::FAILURE);
         let amb = CliError::AmbiguousHold.to_string();
         assert_eq!(amb, "multiple open holds matched hold_id");
+        Ok(())
+    }
+
+    #[test]
+    fn zero_settlement_sends_priced_zero_but_credit_still_requires_positive_units() -> TestResult {
+        assert!(matches!(
+            parse_command(&["credit", "alice", "dep", "USD", "0"]),
+            Err(CliError::InvalidArg("minor_units"))
+        ));
+        let cmd = parse_command(&["settle-hold", "h-1", "USD", "0"])?;
+        let hold = sample_hold("h-1", "req-1", 100);
+        let amount = money(CurrencyCode::Usd, 0);
+        let list = serde_json::to_string(&ListHoldsResponse {
+            holds: vec![SuspendedWire::SettleUnfinished {
+                hold: hold.clone(),
+                amount,
+            }],
+        })?;
+        let response = serde_json::to_string(&SettleHoldResponse {
+            hold_id: hold.hold_id.clone(),
+            amount,
+        })?;
+        let replies = vec![http_json(200, &list), http_json(200, &response)];
+        let (out, calls) = serve_seq("", "tok", replies, cmd)?;
+        assert_eq!((out?, calls.len()), (response, 2));
+        assert!(calls[1]
+            .0
+            .starts_with("POST /admin/v1/holds/settle HTTP/1.1\r\n"));
+        let sent: SettleHoldRequest = serde_json::from_slice(&calls[1].1)?;
+        assert_eq!(sent.hold, hold);
+        assert_eq!(sent.quote, QuoteWire::Priced(amount));
         Ok(())
     }
 
@@ -1035,7 +1067,7 @@ mod tests {
             amount: cny42,
         };
         let s_json = serde_json::to_string(&s_resp)?;
-        let s_cmd = settle_cmd("h-2", CurrencyCode::Cny, 42)?;
+        let s_cmd = settle_cmd("h-2", CurrencyCode::Cny, 42);
         let (out, calls) = ops(vec![l200(), http_json(200, &s_json)], s_cmd)?;
         assert_eq!((out?, calls.len()), (s_json, 2));
         assert_eq!(calls[0].1, b"{}");
@@ -1079,7 +1111,7 @@ mod tests {
 
         let (o, c) = run(
             vec![http_json(200, &one)],
-            settle_cmd("x", CurrencyCode::Usd, 10)?,
+            settle_cmd("x", CurrencyCode::Usd, 10),
         )?;
         assert!(matches!(o, Err(CliError::HoldNotFound)) && c.len() == 1);
         let (o, c) = run(vec![http_json(200, r#"{"holds":[]}"#)], release_cmd("x"))?;
@@ -1097,11 +1129,11 @@ mod tests {
         let cases = [
             (false, Command::ListHolds, ErrorCode::Unauthorized),
             (false, Command::ListHolds, ErrorCode::Storage),
-            (false, s()?, ErrorCode::Unauthorized),
+            (false, s(), ErrorCode::Unauthorized),
             (false, release_cmd("h-1"), ErrorCode::Storage),
-            (true, s()?, ErrorCode::OverdraftLimitExceeded),
-            (true, s()?, ErrorCode::AlreadySettled),
-            (true, s()?, ErrorCode::CurrencyMismatch),
+            (true, s(), ErrorCode::OverdraftLimitExceeded),
+            (true, s(), ErrorCode::AlreadySettled),
+            (true, s(), ErrorCode::CurrencyMismatch),
             (true, release_cmd("h-1"), ErrorCode::AlreadyReleased),
         ];
         for (with_list, cmd, expected) in cases {

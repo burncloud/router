@@ -639,7 +639,7 @@ async fn cli_holds_reject_bad_auth_missing_args_and_invalid_inputs() -> TestResu
         &[st, "", "USD", "10"],
         &[st, "h 1", "USD", "10"],
         &[st, "h-1", "EUR", "10"],
-        &[st, "h-1", "USD", "0"],
+        &[st, "h-1", "USD", "18446744073709551616"],
         &[st, "h-1", "USD", "-5"],
         &[st, "h-1", "USD", "1.5"],
         &[rl],
@@ -650,6 +650,8 @@ async fn cli_holds_reject_bad_auth_missing_args_and_invalid_inputs() -> TestResu
     for bad in bads {
         cli.err(bad, 2, &[]).await?;
     }
+    cli.err(&[st, "h-1", "USD", "0"], 1, &["hold not found"])
+        .await?;
     server.stop().await
 }
 fn database_url() -> Option<String> {
@@ -804,6 +806,82 @@ async fn assert_pg_ledger(pool: &PgPool) -> TestResult {
     let res = check_ledger(&entries, &funds, &accounts);
     assert_eq!(res, Ok::<(), InvariantViolation>(()));
     Ok(())
+}
+#[tokio::test]
+async fn postgres_cli_zero_settlement_requires_a_confirmed_zero_amount() -> TestResult {
+    use billing::model::{PricingBasis, SellingPriceVersionId, TokenPrices};
+    use kernel::model::{ChannelId, CustomerType, ModelId};
+    use relay_server::billing::{ActiveHolds, InstanceLock};
+
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let db = schema_pool(&url, "clizero").await?;
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options=-c%20search_path%3D{}", db.schema);
+    let lock = InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
+        .await?
+        .ok_or("instance lock")?;
+    let fenced = lock.connect_wallet().await?;
+    let wallet = fenced.wallet();
+    let service = AdminServices::new(Arc::clone(&wallet), Arc::new(MemoryAdmin::default()))
+        .with_postgres_wallet(fenced, ActiveHolds::default());
+    let token = secret();
+    let server = Server::start_services(&token, service).await?;
+    let secrets = [token.as_str()];
+    let cli = Cli::env(&server.url, &token, &secrets);
+    let run: TestResult = async {
+        let _: OpenAccountResponse = cli.ok(&["open-account", "alice", "USD"]).await?;
+        let _: CreditResponse = cli.ok(&["credit", "alice", "dep", "USD", "100"]).await?;
+        let usd = |minor_units| Money {
+            currency: Currency::Usd,
+            minor_units,
+        };
+        let account = AccountId("alice".into());
+        let request = RequestId("confirmed-zero".into());
+        let key = KeyId("key".into());
+        let id = wallet
+            .hold(&account, &request, &key, None, usd(100))
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let args = ["settle-hold", &id.0, "USD", "0"];
+        cli.err(&args, 1, &["422", "zero price"]).await?;
+        let prices = TokenPrices {
+            input: usd(11),
+            cached_input: usd(5),
+            output: usd(29),
+        };
+        let basis = PricingBasis {
+            channel: ChannelId("channel".into()),
+            model: ModelId("model".into()),
+            price: SellingPriceVersionId("price".into()),
+            cost: prices,
+            selling: prices,
+            customer: CustomerType::Stable,
+            at: UnixMillis(1_700_000_000_000),
+        };
+        wallet
+            .record_hold_settlement(&account, &request, &id, usd(0), &basis)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let settled: SettleHoldResponse = cli.ok(&args).await?;
+        assert_eq!(settled.hold_id, id.0);
+        assert_eq!(settled.amount, usd_wire(0));
+        cli.err(&args, 1, &["hold not found"]).await?;
+        let state: (String, i64, i64) = sqlx::query_as(
+            "SELECT h.state, b.available, b.held FROM holds h JOIN balances b USING(account, currency) \
+             WHERE h.account = 'alice' AND h.request = 'confirmed-zero'",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(state, (String::from("settled"), 100, 0));
+        assert_pg_ledger(&db.pool).await
+    }
+    .await;
+    server.stop().await?;
+    lock.release().await;
+    db.cleanup().await?;
+    run
 }
 #[tokio::test]
 async fn postgres_e2e_cli_list_settle_release_holds_and_check_ledger() -> TestResult {

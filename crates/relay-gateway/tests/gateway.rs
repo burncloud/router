@@ -2012,3 +2012,22 @@ fn every_request_has_exactly_one_outcome() {
         gateway.services().wallet.check_books();
     }
 }
+
+#[test]
+fn services_can_still_be_used_through_a_trait_object() {
+    type Ports = dyn Services<
+        Keys = support::Keys,
+        Limiter = support::Limiter,
+        Adapter = support::ScriptAdapter,
+        Upstream = support::ScriptUpstream,
+        Prices = support::Prices,
+        Wallet = support::LedgerWallet,
+        Clock = support::FixedClock,
+        Spawn = support::Threads,
+        Ids = support::Counter,
+        Report = support::Recorder,
+    >;
+    let gateway = stack();
+    let services: &Ports = gateway.services();
+    assert_eq!(services.config(), gateway.services().config());
+}

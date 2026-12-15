@@ -291,15 +291,16 @@ pub mod model {
             }
         }
     }
-    /// 显式结算时的报价。没有价格或价格为 0 不能拿去结算。金额是 `10^-9` 纳单位的整数最小单位。
+    /// 显式结算的报价。缺少价格或单价为 0 时拒绝结算。金额用整数表示，单位为 `10^-9` 美元。
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum QuoteWire {
         /// 缺少可用报价。
         Missing,
-        /// 报价金额为 0。
+        /// 单价为 0。
         Zero,
-        /// 有效的非零报价金额。
+        /// 按有效单价计算的实际金额。`SettleUnfinished` 必须与已确认金额一致。
+        /// 仅当该笔冻结已确认费用为 0 时，才允许用 `Priced(0)` 补结。
         Priced(MoneyWire),
     }
     impl From<QuoteWire> for ReconcileQuote {
