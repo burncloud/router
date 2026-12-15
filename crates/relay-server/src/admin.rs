@@ -172,6 +172,9 @@ where
         amount: Money,
     ) -> BoxFuture<'a, Result<(), ErrorCode>> {
         Box::pin(async move {
+            if amount.minor_units == 0 {
+                return Err(ErrorCode::ZeroPrice);
+            }
             let account = AccountId(hold.account.0.clone());
             let target = RequestId(hold.request_id.clone());
             let id = HoldId(hold.hold_id.clone());
@@ -274,6 +277,14 @@ where
                 .map_err(|_| ErrorCode::Storage)?;
             if active.contains(&account, &target) {
                 return Err(ErrorCode::NotSuspended);
+            }
+            if amount.minor_units == 0
+                && context
+                    .as_ref()
+                    .and_then(|item| item.resolved_amount)
+                    .is_none()
+            {
+                return Err(ErrorCode::ZeroPrice);
             }
             let saved = if let Some(context) = context {
                 let resolved = match context.resolved_amount {
@@ -615,7 +626,10 @@ async fn settle_hold(State(holds): State<HoldEndpoints>, body: Bytes) -> Respons
         currency: map_currency(amount_wire.currency),
         minor_units: amount_wire.minor_units,
     };
-    let result = holds.ops.settle(&request.hold, amount).await;
+    let result = match amount.currency {
+        Currency::Usd => holds.ops.settle(&request.hold, amount).await,
+        Currency::Cny => Err(ErrorCode::CurrencyMismatch),
+    };
     let outcome = match result {
         Ok(()) => HoldActionOutcome::Ok,
         Err(code) => HoldActionOutcome::Rejected { code },
@@ -624,7 +638,7 @@ async fn settle_hold(State(holds): State<HoldEndpoints>, body: Bytes) -> Respons
         &holds.log,
         &request.hold,
         HoldAction::Settle,
-        Some(amount_wire),
+        (result != Err(ErrorCode::ZeroPrice)).then_some(amount_wire),
         outcome,
     );
     match result {
@@ -660,9 +674,7 @@ async fn release_hold(State(holds): State<HoldEndpoints>, body: Bytes) -> Respon
 const fn resolve_quote(quote: QuoteWire) -> Result<MoneyWire, ErrorCode> {
     match quote {
         QuoteWire::Missing => Err(ErrorCode::MissingPrice),
-        QuoteWire::Zero | QuoteWire::Priced(MoneyWire { minor_units: 0, .. }) => {
-            Err(ErrorCode::ZeroPrice)
-        }
+        QuoteWire::Zero => Err(ErrorCode::ZeroPrice),
         QuoteWire::Priced(money) => Ok(money),
     }
 }
@@ -986,7 +998,7 @@ mod tests {
             currency: CurrencyCode::Usd,
             minor_units: 0,
         };
-        assert_eq!(resolve_quote(QuoteWire::Priced(zero)), Err(C::ZeroPrice));
+        assert_eq!(resolve_quote(QuoteWire::Priced(zero)), Ok(zero));
         let priced = MoneyWire {
             currency: CurrencyCode::Cny,
             minor_units: 42,

@@ -493,6 +493,67 @@ impl HoldUsageLookup for TestLookup {
         }))
     }
 }
+#[tokio::test]
+async fn hold_scanner_settles_new_work_after_a_successful_cycle() {
+    use relay_server::chat::NoLimitReport;
+
+    let url = database_url().expect("scanner regression requires PostgreSQL");
+    let (schema, pool) = schema_pool(&url).await;
+    let name = &schema.schema.as_ref().expect("schema").0;
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options=-c%20search_path%3D{name}");
+    let lock = ok(InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL).await)
+        .expect("exclusive lease");
+    let fenced = ok(lock
+        .connect_wallet_with_clock(ManualClock::new(UnixMillis(10)))
+        .await);
+    let wallet = fenced.wallet();
+    let (account, key, first) = ids("repeat");
+    ok(wallet.open_account(&account, Currency::Usd).await);
+    ok(wallet
+        .credit(&account, &CreditId("repeat-credit".into()), usd(100))
+        .await);
+    let prepare = async |request: &RequestId, amount| {
+        let hold = ok(wallet.hold(&account, request, &key, None, usd(40)).await);
+        ok(wallet
+            .record_hold_settlement(&account, request, &hold, usd(amount), &test_basis())
+            .await);
+    };
+    let deadline = Duration::from_secs(5);
+    let wait_settled = async |request: &RequestId| {
+        timeout(deadline, async {
+            while hold_state(&pool, &account, request).await == "open" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("scanner did not process {}", request.0));
+        assert_eq!(hold_state(&pool, &account, request).await, "settled");
+    };
+    prepare(&first, 35).await;
+    let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
+    let scanner = spawn_hold_scanner(
+        fenced,
+        ActiveHolds::default(),
+        ManualClock::new(UnixMillis(3_600_011)),
+        NoLimitReport,
+        Duration::from_millis(10),
+        shutdown,
+    );
+    wait_settled(&first).await;
+    assert_eq!(revenue(&pool).await, 35);
+    let second = RequestId("second-cycle".into());
+    prepare(&second, 45).await;
+    wait_settled(&second).await;
+    ok(stop.send(()));
+    ok(ok(timeout(deadline, scanner).await));
+    let totals = funds(&pool).await;
+    assert_eq!((totals.available, totals.held, totals.revenue), (20, 0, 80));
+    assert_ledger(&pool).await;
+    lock.release().await;
+    schema.cleanup().await;
+}
+
 async fn lease_expires_at_us(pool: &PgPool) -> i64 {
     ok(sqlx::query_scalar(
         "SELECT (EXTRACT(EPOCH FROM expires_at) * 1000000)::BIGINT FROM relay_instance_lease WHERE id = 1",

@@ -353,10 +353,10 @@ fn capped(held: Money, actual: Option<Money>) -> Option<(ActualCost, Shortfall)>
         Some(actual) if actual.currency != held.currency => {
             Some((ActualCost::Priced(actual), Shortfall::CurrencyMismatch))
         }
+        Some(actual) if i64::try_from(actual.minor_units).is_ok() => None,
         Some(actual) => actual
             .minor_units
             .checked_sub(held.minor_units)
-            .filter(|shortfall| *shortfall > 0)
             .map(|shortfall| (ActualCost::Priced(actual), Shortfall::Minor(shortfall))),
         None => Some((ActualCost::Overflow, Shortfall::Overflow)),
     }
@@ -492,12 +492,13 @@ mod tests {
         let held = money(Currency::Usd, 10);
         assert_eq!(capped(held, Some(money(Currency::Usd, 10))), None);
         assert_eq!(capped(held, Some(money(Currency::Usd, 3))), None);
+        assert_eq!(capped(held, Some(money(Currency::Usd, 11))), None);
+        let last = i64::MAX.unsigned_abs();
+        assert_eq!(capped(held, Some(money(Currency::Usd, last))), None);
+        let beyond = money(Currency::Usd, last + 1);
         assert_eq!(
-            capped(held, Some(money(Currency::Usd, 11))),
-            Some((
-                ActualCost::Priced(money(Currency::Usd, 11)),
-                Shortfall::Minor(1)
-            ))
+            capped(held, Some(beyond)),
+            Some((ActualCost::Priced(beyond), Shortfall::Minor(last - 9)))
         );
         assert_eq!(
             capped(held, Some(money(Currency::Cny, 3))),
