@@ -23,8 +23,10 @@ pub struct ChannelMetricSample<'a> {
     pub output_millis: Option<i64>,
 }
 
-const MIGRATE_STATEMENTS: [&str; 3] = [
+const MIGRATE_STATEMENTS: [&str; 5] = [
     "CREATE TABLE IF NOT EXISTS router_channel_metric_samples (id BIGSERIAL NOT NULL, channel TEXT NOT NULL, model TEXT NOT NULL, recorded_at BIGINT NOT NULL, counted BOOLEAN NOT NULL, failed BOOLEAN NOT NULL, ttft_millis BIGINT, output_tokens BIGINT, output_millis BIGINT, CONSTRAINT router_channel_metric_samples_pkey PRIMARY KEY (id), CONSTRAINT router_channel_metric_samples_channel_check CHECK (channel <> ''), CONSTRAINT router_channel_metric_samples_model_check CHECK (model <> ''), CONSTRAINT router_channel_metric_samples_recorded_at_check CHECK (recorded_at >= 0), CONSTRAINT router_channel_metric_samples_ttft_check CHECK (ttft_millis IS NULL OR ttft_millis >= 0), CONSTRAINT router_channel_metric_samples_output_tokens_check CHECK (output_tokens IS NULL OR output_tokens >= 0), CONSTRAINT router_channel_metric_samples_output_millis_check CHECK (output_millis IS NULL OR output_millis >= 0))",
+    "ALTER TABLE router_channel_metric_samples ADD COLUMN IF NOT EXISTS attempt_trace UUID",
+    "CREATE UNIQUE INDEX IF NOT EXISTS router_channel_metric_attempt_idx ON router_channel_metric_samples (attempt_trace)",
     "CREATE INDEX IF NOT EXISTS router_channel_metric_samples_window_idx ON router_channel_metric_samples (channel, model, recorded_at DESC)",
     "CREATE INDEX IF NOT EXISTS router_channel_metric_samples_model_idx ON router_channel_metric_samples (model, recorded_at DESC)",
 ];
@@ -246,6 +248,7 @@ pub(crate) fn response<R: runtime::ports::Report + Send + Sync + 'static>(
     body: &relay_http::ResponseBody,
     finished: bool,
     output_tokens: Option<u64>,
+    trace: Option<String>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static + use<R> {
     let channel = version.channel.clone();
     let model = version.model.clone();
@@ -267,7 +270,7 @@ pub(crate) fn response<R: runtime::ports::Report + Send + Sync + 'static>(
                 .and_then(millis)
                 .filter(|n| *n > 0 && output_tokens.is_some()),
         };
-        record(&pool, report.as_ref(), sample).await;
+        record(&pool, report.as_ref(), sample, trace.as_deref()).await;
     }
 }
 
@@ -276,6 +279,7 @@ pub(crate) async fn rejected(
     report: &impl runtime::ports::Report,
     basis: &billing::model::PricingBasis,
     status: Option<u16>,
+    trace: Option<&str>,
 ) {
     let failed = matches!(status, None | Some(429 | 500..=599));
     let at = kernel::ports::Clock::now(&crate::billing::SystemClock);
@@ -289,18 +293,37 @@ pub(crate) async fn rejected(
         output_tokens: None,
         output_millis: None,
     };
-    record(pool, report, sample).await;
+    record(pool, report, sample, trace).await;
+}
+
+async fn insert_attempt(
+    pool: &PgPool,
+    sample: ChannelMetricSample<'_>,
+    trace: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let Some(trace) = trace else {
+        return insert_sample(pool, sample).await.map(|_| ());
+    };
+    sqlx::query("INSERT INTO router_channel_metric_samples
+        (channel,model,recorded_at,counted,failed,ttft_millis,output_tokens,output_millis,attempt_trace)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::text::uuid) ON CONFLICT (attempt_trace) DO NOTHING")
+        .bind(sample.channel).bind(sample.model).bind(sample.recorded_at)
+        .bind(sample.counted).bind(sample.failed).bind(sample.ttft_millis)
+        .bind(sample.output_tokens).bind(sample.output_millis).bind(trace)
+        .execute(pool).await?;
+    Ok(())
 }
 
 async fn record(
     pool: &PgPool,
     report: &impl runtime::ports::Report,
     sample: ChannelMetricSample<'_>,
+    trace: Option<&str>,
 ) {
     let deadline = std::time::Duration::from_millis(250);
     if !matches!(
-        tokio::time::timeout(deadline, insert_sample(pool, sample)).await,
-        Ok(Ok(_))
+        tokio::time::timeout(deadline, insert_attempt(pool, sample, trace)).await,
+        Ok(Ok(()))
     ) {
         report.fault(&runtime::events::Fault {
             stage: runtime::events::Stage::Upstream,

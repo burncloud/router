@@ -209,7 +209,9 @@ async fn check_rejections(addr: SocketAddr, auth: &str, ns: &str, hits: &AtomicU
         (400, inv, "unsupported_parameter", Some("audio")),
     )
     .await?;
-    let big = format!(r#"{{"model":"{MODEL}","max_tokens":2000,"messages":[]}}"#);
+    let big = format!(
+        r#"{{"model":"{MODEL}","max_tokens":2000,"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
     err_eq(addr, auth, &big, 402, qt, "insufficient_balance").await?;
     assert_eq!(post(addr, "/admin/v1/keys", auth, "{}").await?.0, 401);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
@@ -226,8 +228,14 @@ async fn check_channel_wiring(
     (bp, ip, alice): (PgPool, PgPool, &AccountId),
 ) -> Res {
     let endpoint = ChannelEndpoint::new(up_url, UpstreamKey::new(UP_KEY)?);
-    let upstream =
-        HttpUpstream::from_channels([(ChannelId("ch-a".into()), endpoint)], Timeouts::DEFAULT)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = UpstreamUrl::parse(&format!("http://{}{CHAT}", listener.local_addr()?))?;
+    let probe = ChannelEndpoint::new(url, UpstreamKey::new(UP_KEY)?);
+    let channels = [
+        (ChannelId("ch-a".into()), endpoint),
+        (ChannelId("probe".into()), probe),
+    ];
+    let upstream = HttpUpstream::from_channels(channels, Timeouts::DEFAULT)?;
     let (_, list) = catalog::from_pool_pair(bp.clone()).await?;
     let (_, ct) = identity::from_pool_with_customers(ip, Arc::clone(&wallet)).await?;
     let bare = ChatServices::new(
@@ -251,7 +259,7 @@ async fn check_channel_wiring(
         upstream,
         StaticPrices::new(mc),
         NoLimitReport,
-        NoLimitReport,
+        relay_server::chat::JsonReport::new(UnexpectedEvent),
     )
     .with_listings(list)
     .with_customer_types(ct);
@@ -289,7 +297,101 @@ async fn check_channel_wiring(
         tracked.model_not_found_error(),
         Some(relay_openai::PrepareError::ModelNotFound)
     );
+    Box::pin(check_attempt_metrics(&tracked, &bp, listener)).await?;
     check_routing_window(&tracked, &bp).await?;
+    Ok(())
+}
+
+struct UnexpectedEvent;
+impl std::io::Write for UnexpectedEvent {
+    fn write(&mut self, event: &[u8]) -> std::io::Result<usize> {
+        panic!(
+            "unexpected event after successful metric write: {}",
+            String::from_utf8_lossy(event)
+        );
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn check_attempt_metrics<
+    S: relay_gateway::Services<Upstream = HttpUpstream, Prices = StaticPrices>,
+>(
+    service: &S,
+    pool: &PgPool,
+    listener: TcpListener,
+) -> Res {
+    use billing::ports::Quoted as _;
+    use relay_gateway::PriceSource as _;
+    use router::ports::ByteStream as _;
+    type Sample = (bool, bool, Option<i64>, Option<i64>);
+    let channel = ChannelId("probe".into());
+    let model = ModelId(MODEL.into());
+    let snapshot = service
+        .prices()
+        .snapshot(&channel, &model, UnixMillis(1))
+        .await?;
+    let version = snapshot.version();
+    let basis = billing::model::PricingBasis {
+        channel: channel.clone(),
+        model: model.clone(),
+        price: version.id.clone(),
+        cost: version.cost,
+        selling: version.selling,
+        customer: CustomerType::Stable,
+        at: version.effective_at,
+    };
+    let listener = Arc::new(listener);
+    for (index, status) in [200, 200, 503].into_iter().enumerate() {
+        let peer = Arc::clone(&listener);
+        let (send, wait) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = peer.accept().await.unwrap();
+            read_req(&mut s).await.unwrap();
+            let header = format!(
+                "HTTP/1.1 {status} Reply\r\nContent-Length: 1\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(header.as_bytes()).await.unwrap();
+            wait.await.unwrap();
+            if index == 1 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            s.write_all(b"x").await.unwrap();
+        });
+        let attempt = relay_gateway::Dispatch {
+            account: &AccountId("a".into()),
+            request: &RequestId(format!("req-{index}")),
+            hold: &HoldId(format!("hold-{index}")),
+            channel: &channel,
+            upstream_model: &model,
+            basis: &basis,
+        };
+        let mut reply = ok(service.dispatch(attempt, b"{}".to_vec(), false).await)?;
+        assert_eq!(reply.status, status);
+        if index == 1 {
+            reply.body.observe_output(false);
+        }
+        send.send(()).unwrap();
+        assert_eq!(reply.body.next_chunk().await.unwrap()?, b"x");
+        server.await?;
+        if status == 200 {
+            reply.body.observe_output(true);
+            service
+                .observe_response(version, &reply.body, true, Some(3))
+                .await;
+        }
+    }
+    let rows: Vec<Sample> = sqlx::query_as(
+        "SELECT counted, failed, output_tokens, output_millis
+         FROM router_channel_metric_samples WHERE channel='probe' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], (true, false, Some(3), None));
+    assert!(matches!(rows[1], (true, false, Some(3), Some(n)) if n > 0));
+    assert_eq!(rows[2], (true, true, None, None));
     Ok(())
 }
 

@@ -266,6 +266,7 @@ pub enum MeterFault {
 
 #[derive(Debug, Default)]
 pub struct ScriptMeter {
+    generated: Option<TokenUsage>,
     usage: Option<TokenUsage>,
     done: bool,
     failure: Option<MeterFault>,
@@ -295,6 +296,8 @@ impl UsageMeter for ScriptMeter {
             self.done = true;
         } else if text == "garbled" {
             self.failure.get_or_insert(MeterFault::Garbled);
+        } else if let Some(values) = text.strip_prefix("generated:") {
+            self.generated = parse_usage(values);
         } else if let Some(usage) = text.strip_prefix("usage:") {
             match (self.usage, parse_usage(usage)) {
                 (None, Some(parsed)) => self.usage = Some(parsed),
@@ -315,7 +318,7 @@ impl UsageMeter for ScriptMeter {
     }
 
     fn generated_usage(&self) -> Option<TokenUsage> {
-        None
+        self.generated
     }
 
     fn finish(self) -> Result<TokenUsage, MeterFault> {
@@ -1276,6 +1279,7 @@ pub struct Stack {
     pub config: GatewayConfig,
     pub routes: Mutex<Option<Vec<CandidateRoute>>>,
     pub routes_err: Mutex<Option<String>>,
+    pub reject_success: AtomicBool,
     pub routes_missing: AtomicBool,
     pub not_found_err: AtomicBool,
     pub customer: Mutex<Result<CustomerType, String>>,
@@ -1304,6 +1308,9 @@ impl Services for Stack {
     }
     fn adapter(&self) -> &ScriptAdapter {
         &self.adapter
+    }
+    fn reject_response(&self, _: &ScriptBody) -> bool {
+        self.reject_success.load(Ordering::SeqCst)
     }
     fn upstream(&self) -> &ScriptUpstream {
         &self.upstream
@@ -1415,6 +1422,7 @@ pub fn stack_with(limit: Option<KeyLimit>, settings: GatewayConfig) -> RelayGate
         config: settings,
         routes: Mutex::new(None),
         routes_err: Mutex::new(None),
+        reject_success: AtomicBool::new(false),
         routes_missing: AtomicBool::new(false),
         not_found_err: AtomicBool::new(false),
         customer: Mutex::new(Ok(CustomerType::Stable)),

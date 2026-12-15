@@ -2,7 +2,9 @@
 #![deny(warnings)]
 //! 上游 HTTP 调用：实现 next 的 [`router::ports::Upstream`] 与 [`router::ports::ByteStream`]。
 //!
-//! 将请求体原样 `POST` 到配置的上游地址，返回状态码与按块拉取的响应体流，支持可配置的连接、首字节与读空闲超时，不整体缓冲响应体，也不做自动重试或渠道切换。
+//! 默认透传请求并按块返回响应。显式启用的文本协议按上限收齐响应后校验转换。均不自动重试或切换渠道。
+
+mod protocol;
 
 use core::fmt;
 use std::collections::BTreeMap;
@@ -61,6 +63,9 @@ pub enum ConfigError {
     /// 渠道标识重复登记。
     #[error("duplicate upstream channel id")]
     DuplicateChannel,
+    /// 文本协议、模型映射或回单设置冲突。
+    #[error("invalid text protocol or model mapping")]
+    TextProtocol,
 }
 
 /// 上游连接、首字节与响应体读空闲超时，三项均必须大于 0。
@@ -68,6 +73,7 @@ pub enum ConfigError {
 pub struct Timeouts {
     connect: Duration,
     first_byte: Duration,
+    response_budget: Duration,
     idle: Duration,
 }
 
@@ -76,6 +82,7 @@ impl Timeouts {
     pub const DEFAULT: Self = Self {
         connect: DEFAULT_CONNECT_TIMEOUT,
         first_byte: DEFAULT_FIRST_BYTE_TIMEOUT,
+        response_budget: DEFAULT_FIRST_BYTE_TIMEOUT.saturating_mul(2),
         idle: DEFAULT_IDLE_TIMEOUT,
     };
 
@@ -92,8 +99,27 @@ impl Timeouts {
         Ok(Self {
             connect,
             first_byte,
+            response_budget: first_byte.saturating_mul(2),
             idle,
         })
+    }
+
+    /// Set a shared budget up to the response head across all channel attempts.
+    ///
+    /// # Errors
+    /// Reject a zero duration.
+    pub const fn with_response_budget(mut self, budget: Duration) -> Result<Self, ConfigError> {
+        if budget.is_zero() {
+            return Err(ConfigError::InvalidTimeout);
+        }
+        self.response_budget = budget;
+        Ok(self)
+    }
+
+    /// Response-head budget shared by the candidates of one logical request.
+    #[must_use]
+    pub const fn response_budget(&self) -> Duration {
+        self.response_budget
     }
 
     /// 返回建立上游 TCP 连接的超时时长。
@@ -134,7 +160,10 @@ pub enum UpstreamError {
     /// 等待上游响应头超过首字节超时。
     #[error("timed out waiting for upstream response head")]
     FirstByteTimeout,
-    /// 请求指定的渠道未在客户端中登记。
+    /// The shared response budget expired before the HTTP client was called.
+    #[error("response budget exhausted before sending")]
+    BeforeSendTimeout,
+    /// 请求指定的渠道未登记或当前没有可用的鉴权凭据。
     #[error("unknown upstream channel")]
     UnknownChannel,
 }
@@ -149,6 +178,9 @@ pub enum StreamError {
     /// 等待下一个响应体数据块超过空闲超时。
     #[error("timed out waiting for upstream response body")]
     IdleTimeout,
+    /// 供应商 2xx 无法转换为可信的文本和用量。
+    #[error("invalid upstream text response")]
+    Protocol,
 }
 
 /// 经构造期校验的上游目标 URL。
@@ -216,8 +248,14 @@ impl UpstreamUrl {
 
 /// 上游鉴权密钥。`Debug` 脱敏，不输出明文，也不实现 `Display`。
 #[derive(Clone)]
-pub struct UpstreamKey {
-    header: HeaderValue,
+pub struct UpstreamKey(KeySource);
+
+type KeyLoad = std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>;
+
+#[derive(Clone)]
+enum KeySource {
+    Fixed(HeaderValue),
+    Dynamic(std::sync::Arc<dyn Fn() -> KeyLoad + Send + Sync>),
 }
 
 impl UpstreamKey {
@@ -227,13 +265,39 @@ impl UpstreamKey {
     ///
     /// 密钥为空或包含空白、控制字符或非 `ASCII` 字符时返回 [`ConfigError::InvalidKey`]。
     pub fn new(raw: &str) -> Result<Self, ConfigError> {
+        Self::validate(raw).map(|header| Self(KeySource::Fixed(header)))
+    }
+
+    /// 每次发起上游请求前重新读取密钥。读取失败时禁止发送，不保存上次读取的值。
+    #[must_use]
+    pub fn rotating<F, Fut>(load: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Option<String>> + Send + 'static,
+    {
+        Self(KeySource::Dynamic(std::sync::Arc::new(move || {
+            Box::pin(load())
+        })))
+    }
+
+    async fn header(&self) -> Result<HeaderValue, UpstreamError> {
+        match &self.0 {
+            KeySource::Fixed(header) => Ok(header.clone()),
+            KeySource::Dynamic(load) => {
+                let raw = load().await.ok_or(UpstreamError::UnknownChannel)?;
+                Self::validate(&raw).map_err(|_| UpstreamError::UnknownChannel)
+            }
+        }
+    }
+
+    fn validate(raw: &str) -> Result<HeaderValue, ConfigError> {
         if raw.is_empty() || !raw.as_bytes().iter().all(u8::is_ascii_graphic) {
             return Err(ConfigError::InvalidKey);
         }
         let mut header =
             HeaderValue::from_str(&format!("Bearer {raw}")).map_err(|_| ConfigError::InvalidKey)?;
         header.set_sensitive(true);
-        Ok(Self { header })
+        Ok(header)
     }
 }
 
@@ -249,6 +313,7 @@ pub struct ChannelEndpoint {
     url: UpstreamUrl,
     key: UpstreamKey,
     lookup: bool,
+    protocol: Option<std::sync::Arc<protocol::Protocol>>,
 }
 
 impl ChannelEndpoint {
@@ -259,18 +324,22 @@ impl ChannelEndpoint {
             url,
             key,
             lookup: false,
+            protocol: None,
         }
     }
 
     /// 为具备独立用量回单的渠道启用同源只读查询。默认关闭。
     ///
     /// # Errors
-    /// 除数字回环地址外，只允许 HTTPS。
+    /// 除数字回环地址外，只允许 HTTPS。拒绝与文本协议同时启用。
     pub fn with_usage_lookup(mut self) -> Result<Self, ConfigError> {
         if self.url.uri.scheme() != Some(&Scheme::HTTPS)
             && !matches!(self.url.uri.host(), Some("127.0.0.1" | "[::1]"))
         {
             return Err(ConfigError::UnsupportedScheme);
+        }
+        if self.protocol.is_some() {
+            return Err(ConfigError::TextProtocol);
         }
         self.lookup = true;
         Ok(self)
@@ -289,6 +358,7 @@ impl fmt::Debug for ChannelEndpoint {
             .field("url", &self.url)
             .field("key", &self.key)
             .field("lookup", &self.lookup)
+            .field("text_protocol", &self.protocol.is_some())
             .finish()
     }
 }
@@ -296,6 +366,8 @@ impl fmt::Debug for ChannelEndpoint {
 /// 按块读取上游响应体的流，实现 next 的 [`ByteStream`]。
 pub struct ResponseBody {
     inner: Option<Incoming>,
+    buffered: Option<Result<Vec<u8>, StreamError>>,
+    conversion: protocol::Conversion,
     idle_timeout: Duration,
     waited: Duration,
     first: Option<Duration>,
@@ -336,6 +408,14 @@ impl ByteStream for ResponseBody {
     type Error = StreamError;
 
     async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, Self::Error>> {
+        if let Some(item) = self.buffered.take() {
+            return Some(item);
+        }
+        self.convert_next().await
+    }
+}
+impl ResponseBody {
+    async fn raw_next(&mut self) -> Option<Result<Vec<u8>, StreamError>> {
         loop {
             let began = Instant::now();
             let next = tokio::time::timeout(self.idle_timeout, self.inner.as_mut()?.frame()).await;
@@ -381,13 +461,14 @@ fn native_tls_config() -> ClientConfig {
 
 /// 基于 `hyper` HTTP/1.1 与 `rustls` 的上游客户端，实现 next 的 [`Upstream`]。
 ///
-/// 支持 `http://` 与 `https://` 上游。每次 [`Upstream::call`] 把请求体原样 `POST` 到配置的上游地址，收到响应头即返回状态码与 [`ResponseBody`]，不做整体缓冲与自动重试。
+/// 支持 `http://` 与 `https://` 上游。普通渠道用 [`Upstream::call`] 原样转发。文本渠道需要 [`Self::call_model`] 绑定公开模型名。
 #[derive(Clone)]
 pub struct HttpUpstream {
     url: UpstreamUrl,
     key: UpstreamKey,
     channels: Option<BTreeMap<String, ChannelEndpoint>>,
     attempt: Option<HeaderValue>,
+    window: Option<Instant>,
     timeouts: Timeouts,
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
 }
@@ -428,6 +509,7 @@ impl HttpUpstream {
             key,
             channels: None,
             attempt: None,
+            window: None,
             timeouts,
             client,
         }
@@ -477,6 +559,59 @@ impl HttpUpstream {
             .is_some_and(|entry| entry.lookup)
     }
 
+    /// Check the one loaded model on a configured local worker without inference.
+    /// Only the authenticated IPv4 loopback endpoint is eligible.
+    pub async fn local_model_ready(&self, channel: &ChannelId, alias: &str) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Listing {
+            ready: bool,
+            data: Vec<Entry>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            id: String,
+        }
+        let check = async {
+            let endpoint = self.channels.as_ref()?.get(&channel.0)?;
+            let uri = &endpoint.url.uri;
+            if endpoint.protocol.is_some()
+                || endpoint.lookup
+                || uri.scheme_str() != Some("http")
+                || uri.host() != Some("127.0.0.1")
+                || uri.port_u16().is_none()
+                || uri.path_and_query()?.as_str() != "/v1/chat/completions"
+                || alias.is_empty()
+            {
+                return None;
+            }
+            let mut parts = uri.clone().into_parts();
+            parts.path_and_query = Some("/v1/models".parse().ok()?);
+            let req = Request::get(Uri::from_parts(parts).ok()?)
+                .header(AUTHORIZATION, endpoint.key.header().await.ok()?)
+                .body(Full::new(Bytes::new()))
+                .ok()?;
+            let response = self.client.request(req).await.ok()?;
+            if response.status() != 200 {
+                return None;
+            }
+            let mut body = response.into_body();
+            let mut data = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let bytes = frame.ok()?.into_data().ok()?;
+                if bytes.len() > 4096 - data.len() {
+                    return None;
+                }
+                data.extend_from_slice(&bytes);
+            }
+            let list: Listing = serde_json::from_slice(&data).ok()?;
+            (list.ready && matches!(list.data.as_slice(),[item] if item.id==alias)).then_some(())
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), check).await,
+            Ok(Some(()))
+        )
+    }
+
     /// 只读查询回单，固定同源路径，不跟随重定向。整次查询限制 2 秒及 8 KiB。
     ///
     /// # Errors
@@ -504,9 +639,10 @@ impl HttpUpstream {
         let mut request = Request::new(Full::new(Bytes::new()));
         *request.method_mut() = Method::GET;
         *request.uri_mut() = Uri::from_parts(parts).map_err(|_| UsageReadError)?;
-        request
-            .headers_mut()
-            .insert(AUTHORIZATION, endpoint.key.header.clone());
+        request.headers_mut().insert(
+            AUTHORIZATION,
+            endpoint.key.header().await.map_err(|_| UsageReadError)?,
+        );
         let read = async {
             let response = self
                 .client
@@ -545,6 +681,32 @@ impl HttpUpstream {
             attempt,
             ..self.clone()
         })
+    }
+
+    /// Attach the monotonic start shared by this request's candidates.
+    #[must_use]
+    pub fn within_window(&self, start: Instant) -> Self {
+        Self {
+            window: Some(start),
+            ..self.clone()
+        }
+    }
+
+    fn remaining_budget(&self) -> Result<Duration, UpstreamError> {
+        let remaining = self
+            .timeouts
+            .response_budget
+            .saturating_sub(self.window.map_or(Duration::ZERO, |start| start.elapsed()));
+        if remaining.is_zero() {
+            return Err(UpstreamError::BeforeSendTimeout);
+        }
+        Ok(remaining)
+    }
+
+    async fn request_header(&self, key: &UpstreamKey) -> Result<HeaderValue, UpstreamError> {
+        tokio::time::timeout(self.remaining_budget()?, key.header())
+            .await
+            .map_err(|_| UpstreamError::BeforeSendTimeout)?
     }
 
     /// 返回配置的上游目标 URL。
@@ -599,7 +761,9 @@ impl Upstream for HttpUpstream {
 
     fn no_response(&self, error: &Self::Error) -> NoResponse {
         match error {
-            UpstreamError::FirstByteTimeout => NoResponse::TimedOut,
+            UpstreamError::FirstByteTimeout | UpstreamError::BeforeSendTimeout => {
+                NoResponse::TimedOut
+            }
             UpstreamError::Connect(_)
             | UpstreamError::ResponseHead(_)
             | UpstreamError::UnknownChannel => NoResponse::ConnectFailed,
@@ -615,6 +779,9 @@ impl Upstream for HttpUpstream {
         let (url, key) = match &self.channels {
             Some(map) => {
                 let endpoint = map.get(&channel.0).ok_or(UpstreamError::UnknownChannel)?;
+                if endpoint.protocol.is_some() {
+                    return Ok(protocol::rejected());
+                }
                 (&endpoint.url, &endpoint.key)
             }
             None => (&self.url, &self.key),
@@ -628,15 +795,27 @@ impl Upstream for HttpUpstream {
         *request.method_mut() = Method::POST;
         *request.uri_mut() = url.uri.clone();
         let headers = request.headers_mut();
-        headers.insert(AUTHORIZATION, key.header.clone());
+        headers.insert(AUTHORIZATION, self.request_header(key).await?);
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT, accept);
+        self.send(request).await
+    }
+}
+
+impl HttpUpstream {
+    async fn send(
+        &self,
+        mut request: Request<Full<Bytes>>,
+    ) -> Result<UpstreamReply<ResponseBody>, UpstreamError> {
         if let Some(trace) = &self.attempt {
-            headers.insert("x-client-request-id", trace.clone());
+            request
+                .headers_mut()
+                .insert("x-client-request-id", trace.clone());
         }
 
         let began = Instant::now();
-        let response = tokio::time::timeout(self.timeouts.first_byte, self.client.request(request))
+        let wait = self.timeouts.first_byte.min(self.remaining_budget()?);
+        let response = tokio::time::timeout(wait, self.client.request(request))
             .await
             .map_err(|_| UpstreamError::FirstByteTimeout)?
             .map_err(|source| {
@@ -650,6 +829,8 @@ impl Upstream for HttpUpstream {
             status: response.status().as_u16(),
             body: ResponseBody {
                 inner: Some(response.into_body()),
+                buffered: None,
+                conversion: protocol::Conversion::None,
                 idle_timeout: self.timeouts.idle,
                 waited: began.elapsed(),
                 first: None,
@@ -672,8 +853,11 @@ mod tests {
     #[test]
     fn key_header_is_marked_sensitive() {
         let key = UpstreamKey::new("sk-sensitive-test").unwrap();
-        assert!(key.header.is_sensitive());
-        assert_eq!(key.header.as_bytes(), b"Bearer sk-sensitive-test");
+        let super::KeySource::Fixed(header) = &key.0 else {
+            panic!("expected a fixed key");
+        };
+        assert!(header.is_sensitive());
+        assert_eq!(header.as_bytes(), b"Bearer sk-sensitive-test");
         assert_eq!(format!("{key:?}"), "UpstreamKey(..)");
     }
 
@@ -1041,7 +1225,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(r_http.body.output_timings(), (None, None));
         assert_eq!(read_body(&mut r_http.body).await, b"http");
+        r_http.body.observe_output(true);
+        assert!(matches!(
+            r_http.body.output_timings(),
+            (Some(_), Some(Duration::ZERO))
+        ));
         tokio::time::timeout(limit, tls_srv).await.unwrap().unwrap();
         tokio::time::timeout(limit, http_srv)
             .await

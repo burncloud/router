@@ -54,6 +54,14 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 - 用量字段集合固定：`prompt_tokens`、`completion_tokens`、`total_tokens`、`prompt_tokens_details.{cached_tokens,audio_tokens}`、`completion_tokens_details.{reasoning_tokens,audio_tokens,accepted_prediction_tokens,rejected_prediction_tokens}`。缺字段、多字段、不是 u64、`total_tokens` 不等于两项之和、缓存数大于输入、推理数大于输出、audio 或 prediction 不为 0，都返回错误，不按 0 处理。
 - 换算：`input_tokens = prompt_tokens - cached_tokens`，`cached_input_tokens = cached_tokens`，`output_tokens = completion_tokens`。
 
+### 断开后的文本用量估算
+
+上游的合法用量优先。仅当下游响应接收端已关闭且上游没有返回用量时，才允许用 [o200k_base](crates/relay-openai/data/README.md) 补计。词表随程序编译，构建时核对原始 SHA-256。沿用请求时的卖价快照。客户端仍连接时不估算。无有效输出且上游异常中断时释放冻结。正常结束缺量且不能估算时挂起。
+
+仅支持 `gpt-4o`、`gpt-4o-mini` 和代码中精确列出的日期版本。按每条消息的正文分别分词，消息内各 text 部分拼接。输出将完整 SSE 事件中唯一选项的文本按顺序拼接后分词，也可按完整非流式响应的唯一消息正文分词。缓存记零。角色名、协议字段、隐藏提示与不可见推理不参与估算。仅统计已收到的文本，分词计数可能与供应商账单不同。
+
+未知模型、工具及复杂内容、重复字段、无效用量、协议错误、超出最大输出数均禁用回退。估算最多保留 1,024 条消息，输入和输出各 256 KiB，单个预分词片段最多 64 KiB。超过边界停用估算，继续接收实际用量。数据库 `relay_bpe_estimates` 按上游尝试标识记录估算来源及数量，不保存原文。估算记录本身不能触发恢复扣款，账务结果须核对实际结算分录。
+
 IO 依赖由 `crates/relay-openai/bans.toml` 禁止，`cargo test` 会核对清单。
 
 ## relay-gateway
@@ -69,9 +77,10 @@ IO 依赖由 `crates/relay-openai/bans.toml` 禁止，`cargo test` 会核对清�
 
 冻结成功后，「调用上游、读完、结算」整段交给 `Spawn`，字节经有界通道交给 `Reply::body`。结局只有一个：
 
-- 读到用量（包括上游没正常结束但已经给了用量）：按同一份快照计价，用这笔 `HoldId` `settle`。实际额超过冻结额或计价溢出时按冻结额结算，并报 `SettlementCapped`。
-- 上游正常结束（`ByteStream` 读完且 `UsageMeter::ended` 为真）但读不出用量：不结算也不释放，冻结挂起等对账，报 `UsageUnreadable`。
-- 上游没正常结束且没有用量、响应头之前失败、非 2xx：用这笔 `HoldId` `release`，不扣费。其中 meter 已在 `feed` 中报错过的，释放前记一条 `MeterFailed`。非 2xx 的响应体照常转发。
+- 读到用量（包括上游没正常结束但已经给了用量）：按同一份快照计价，用这笔 `HoldId` `settle`。可表示的实际金额按实结算。计价溢出或币种不符时沿用冻结额并报 `SettlementCapped`。
+- 客户端断开、上游 2xx、没有返回用量且已有可核实的非空文本时，按下述离线 BPE 估算。记录失败、计价失败、币种不符或估算成本超过冻结额时挂起。估算结果不计入上游实测速率。
+- 上游正常结束（`ByteStream` 读完且 `UsageMeter::ended` 为真）但读不出用量且不能估算：不结算也不释放，冻结挂起等对账，报 `UsageUnreadable`。
+- 上游没正常结束且没有用量和可用估算、响应头之前失败、非 2xx：用这笔 `HoldId` `release`，不扣费。其中 meter 已在 `feed` 中报错过的，释放前记一条 `MeterFailed`。非 2xx 的响应体照常转发。
 
 客户端丢弃 `Reply::body` 后停止转发，但继续读完上游并按上面的规则结算。`settle` 和 `release` 遇到存储失败按 `GatewayConfig::settle_attempts` 重试，用完仍失败就把冻结留给对账并报故障。重试时拿到 `AlreadySettled`（`settle`）或 `AlreadyReleased`（`release`）说明前一次其实已成功，按成功处理，不报故障。已经调过上游后不会因为内部错误去 `release`。`HoldMismatch` 和其它没有映射成 `Rejection` 的计费拒绝一样：报 `Stage::Settle` 或 `Stage::Release` 后返回，不扣费，也不改这笔冻结。
 
@@ -152,3 +161,13 @@ docker run --rm -p 8080:8080 -v /path/to/config.toml:/etc/relay-server/config.to
 - 调用 `POST /admin/v1/accounts/customer-type/lookup`，提交 `{"account":"<账户编号>"}` 查询配置。未设置时返回 `stable`。
 - 调用 `POST /admin/v1/accounts/customer-type`，提交 `{"account":"<账户编号>","customer_type":"quality"}` 设置客户类型。允许的值为 `cheapest`（便宜优先）、`stable`（稳定优先）和 `quality`（质量优先）。
 - 两个接口成功时都返回账户编号和客户类型。未开户返回 404。存储故障返回 500。账户下所有密钥共用该设置。已经选定渠道和计价依据的请求保留原客户类型。
+
+## 数据库网关的准入、增量协议和事件目录
+
+公开聊天入口额外校验消息角色、文本、流式选项、温度、采样和惩罚范围。未知控制字段在冻结前拒绝。独立适配器的透传规则不授予 HTTP 入口额外能力。
+
+渠道的 `text_protocol` 使用 `claude-sse-v1`、`gemini-sse-v1`、`deepseek-sse-v1`、`glm-sse-v1`、`qwen-sse-v1` 或 `compatible-sse-v1` 时，同时支持原非流式文本和严格的单候选增量协议。设置版本根地址、密钥文件和一对一模型映射。仅向已验证匹配该格式的渠道启用。每个事件使用单行 JSON，终止和用量均通过检查后再给出完成帧。限额 16 MiB。Claude 可转译返回的工具参数增量，不执行工具。旧协议名仍限非流式。这里的版本指本地解析规则，未认证商业服务。
+
+同一账户加原请求号排他准入。若冻结提交时客户端离线，网关沿用钱包的事务锁，重新核对账户、请求、密钥编号、金额和派发记录。确认未派发的已提交冻结按原令牌持久化补偿。未决期间保留准入计数。停机日志 `gateway_drain` 的交接及未持久化数量针对尚在内存的待补结项。查询异常返回空值并使进程异常退出。未确认用量的原冻结仍在管理接口中单独核实。
+
+在 Unix 环境将 `BURN_CLOUD_ROUTER_OUTBOX` 设为预先创建的、受信的绝对路径目录，权限须为 0700。默认关闭。选定的计费、冻结、上游故障按内容摘要写入 0600 的 JSONL 文件。数据和目录同步成功后才生成回执。需要受信消费进程按实际尝试记录关联、去重和送达。回执只证明本地落盘。启用后放入 `SEALED` 文件将拒绝后续写入。写入失败或超时不返回成功回执，并使正常退出失败。普通日志队列溢出时，日志线程恢复输出后报告累计丢弃数。

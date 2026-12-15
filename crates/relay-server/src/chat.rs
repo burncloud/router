@@ -1,5 +1,10 @@
 //! `OpenAI` `POST /v1/chat/completions` 与 `GET /v1/models` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
+mod capacity;
+pub(crate) use capacity::completed_trace;
+#[cfg(test)]
+mod capacity_tests;
+use channel_registry::capacity::Control;
 use std::borrow::Cow;
 use std::future::{ready, Future};
 use std::io::{self, Write};
@@ -88,6 +93,19 @@ impl Report for NoLimitReport {
 tokio::task_local! {
     static CURRENT_MODEL: String;
 }
+tokio::task_local! {
+    static RESPONSE_START: std::cell::OnceCell<std::time::Instant>;
+}
+tokio::task_local! {
+    static CURRENT_ATTEMPT: std::cell::RefCell<Option<(String,String)>>;
+}
+
+fn current_attempt() -> Option<(String, String)> {
+    CURRENT_ATTEMPT
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten()
+}
 /// 将网关事件与故障按行写入结构化 `JSON` 日志的 [`Report`] 实现，默认写往标准错误，不含密钥或令牌。
 pub struct JsonReport(Mutex<Box<dyn Write + Send>>);
 impl fmt::Debug for JsonReport {
@@ -158,7 +176,12 @@ impl Report for JsonReport {
     fn channel_failed(&self, e: &ChannelFailed) {
         let model = CURRENT_MODEL.try_with(Clone::clone).ok();
         let reason = failure_reason(e.failure);
-        self.emit(&json!({"event":"gateway_channel_failed","request":e.request.0,"channel":e.channel.0,"model":model,"reason":reason,"error_kind":reason,"at":e.at.0}));
+        let mut event = json!({"event":"gateway_channel_failed","request":e.request.0,"channel":e.channel.0,"model":model,"reason":reason,"error_kind":reason,"at":e.at.0});
+        if let Some((account, trace)) = current_attempt() {
+            event["account"] = json!(account);
+            event["trace"] = json!(trace);
+        }
+        self.emit(&event);
     }
     fn fault(&self, f: &Fault) {
         let (kind, ch, parsed) = fault_fields(&f.detail);
@@ -253,6 +276,9 @@ impl PriceSource for StaticPrices {
             minor_units: 0,
         };
         let prices = match rate.map(convert) {
+            Some(Some(prices)) if prices.cached_input.minor_units > prices.input.minor_units => {
+                return ready(Err("static cached rate exceeds input rate"));
+            }
             Some(Some(prices)) => prices,
             Some(None) => return ready(Err("static rate out of range")),
             None => TokenPrices {
@@ -304,16 +330,57 @@ pub struct ActiveTasks(Arc<Mutex<TaskState>>);
 struct TaskState {
     closed: bool,
     admitting: usize,
+    keys: std::collections::HashSet<(AccountId, RequestId)>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
-pub(crate) struct HoldPermit(ActiveTasks);
+pub(crate) struct HoldPermit(
+    ActiveTasks,
+    Box<(AccountId, RequestId)>,
+    bool,
+    pub(crate) Option<Box<crate::billing::Probe>>,
+);
 impl Drop for HoldPermit {
     fn drop(&mut self) {
-        let mut state = self.0 .0.lock().unwrap_or_else(PoisonError::into_inner);
-        state.admitting -= 1;
+        if let Some(probe) = self.3.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let tasks = self.0.clone();
+                let key = self.1.clone();
+                drop(handle.spawn(async move {
+                    while probe.resolve(&key.0, &key.1).await.is_err() {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    tasks.transfer_done(&key, true);
+                }));
+            }
+            return;
+        }
+        self.0.transfer_done(&self.1, self.2);
     }
 }
 impl ActiveTasks {
+    fn transfer_done(&self, key: &(AccountId, RequestId), admitting: bool) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.keys.remove(key) && admitting {
+            state.admitting -= 1;
+        }
+    }
+
+    /// 关闭准入，已登记的冻结必须交接或补偿。
+    pub fn close(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+    }
+    /// 读取仍在运行和仍在申请冻结的任务数。
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize) {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let running = state
+            .tasks
+            .iter()
+            .filter(|task| !task.is_finished())
+            .count();
+        (running, state.admitting)
+    }
+
     /// 关闭准入，并中止所有尚未完成的任务。
     pub fn abort_all(&self) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -340,14 +407,22 @@ impl ActiveTasks {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-    pub(crate) fn begin_hold(&self) -> Option<HoldPermit> {
+    pub(crate) fn begin_hold(
+        &self,
+        a: &AccountId,
+        r: &RequestId,
+    ) -> Result<Option<HoldPermit>, ()> {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
-            return None;
+            return Ok(None);
+        }
+        let key = (a.clone(), r.clone());
+        if !state.keys.insert(key.clone()) {
+            return Err(());
         }
         state.admitting += 1;
         drop(state);
-        Some(HoldPermit(self.clone()))
+        Ok(Some(HoldPermit(self.clone(), Box::new(key), true, None)))
     }
     pub(crate) fn try_spawn<F: Future<Output = ()> + Send + 'static>(
         &self,
@@ -359,17 +434,23 @@ impl ActiveTasks {
         if state.closed {
             return Err(hold);
         }
-        let permit = hold.as_mut().and_then(ActiveGuard::take_permit);
+        let mut permit = hold.as_mut().and_then(ActiveGuard::take_permit);
+        if let Some(p) = &mut permit {
+            p.2 = false;
+            state.admitting -= 1;
+        }
         state.tasks.retain(|task| !task.is_finished());
         state.tasks.push(tokio::spawn(async move {
+            let _permit = permit;
             let _hold = hold;
+            let task = CURRENT_ATTEMPT.scope(std::cell::RefCell::new(None), task);
+            let task = RESPONSE_START.scope(std::cell::OnceCell::new(), task);
             match model {
                 Some(model) => CURRENT_MODEL.scope(model, task).await,
                 None => task.await,
             }
         }));
         drop(state);
-        drop(permit);
         Ok(())
     }
     pub(crate) fn track_compensation(&self, handle: tokio::task::JoinHandle<()>) {
@@ -386,16 +467,25 @@ impl Spawn for ActiveTasks {
     }
 }
 
-/// 进程内递增请求标识生成器，附带启动时间戳与进程号以避免重启后冲突。
+/// 进程内递增请求标识生成器，附带启动随机数与进程号以避免重启后冲突。
 #[derive(Debug)]
 pub struct AtomicRequestIds(String, AtomicU64);
 impl AtomicRequestIds {
     /// 创建请求标识生成器。
     #[must_use]
     pub fn new() -> Self {
-        let now = kernel::ports::Clock::now(&SystemClock).0;
+        use ring::rand::{SecureRandom as _, SystemRandom};
+        let mut bytes = [0u8; 16];
+        let nonce = if SystemRandom::new().fill(&mut bytes).is_ok() {
+            u128::from_le_bytes(bytes)
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        };
         Self(
-            format!("req-{now}-{}", std::process::id()),
+            format!("req-{nonce:032x}-{}", std::process::id()),
             AtomicU64::new(1),
         )
     }
@@ -568,7 +658,7 @@ impl<L, P, R> ChatServices<L, P, R> {
             self.config.settle_attempts,
             self.config.retry_delay,
         );
-        TrackedChatServices(self, gated, spawn)
+        TrackedChatServices(self, gated, spawn, None)
     }
 
     /// 注入实现 [`CustomerTypes`] 的账户存储，按账户读取客户类型用于选渠排序与计价依据。
@@ -657,7 +747,7 @@ impl<R> fmt::Debug for TrackedSpawn<R> {
 }
 impl<R: Report + Send + Sync + 'static> Spawn for TrackedSpawn<R> {
     fn spawn<F: Future<Output = ()> + Send + 'static>(&self, task: F) {
-        if let Err(Some(mut guard)) = self.0.try_spawn(task) {
+        if let Err(Some(mut guard)) = self.0.try_spawn(capacity::scope(task)) {
             let permit = guard.take_permit();
             if let Some((a, r, h)) = guard.parts() {
                 let (w, rep, policy) = (self.1.clone(), Arc::clone(&self.2), (self.3, self.4));
@@ -676,7 +766,20 @@ impl<R: Report + Send + Sync + 'static> Spawn for TrackedSpawn<R> {
 }
 
 /// 生产聊天服务，在保持原有路由行为的同时跟踪后台任务与待补结记录。
-pub struct TrackedChatServices<L, P, R>(ChatServices<L, P, R>, PersistingWallet, TrackedSpawn<R>);
+pub struct TrackedChatServices<L, P, R>(
+    ChatServices<L, P, R>,
+    PersistingWallet,
+    TrackedSpawn<R>,
+    Option<Control>,
+);
+impl<L, P, R> TrackedChatServices<L, P, R> {
+    /// 为生产聊天服务启用渠道并发和上游请求次数控制。
+    #[must_use]
+    pub fn with_capacity(mut self, control: Control) -> Self {
+        self.3 = Some(control);
+        self
+    }
+}
 impl<L, P, R> fmt::Debug for TrackedChatServices<L, P, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("TrackedChatServices(..)")
@@ -711,6 +814,9 @@ where
         report -> Self::Report : &self.0.report;
         config -> GatewayConfig : &self.0.config;
     );
+    fn reject_response(&self, body: &relay_http::ResponseBody) -> bool {
+        body.protocol_failed()
+    }
     fn response_tail_limit(&self, meter: &relay_openai::OpenAiMeter) -> Option<usize> {
         meter
             .awaiting_confirmation()
@@ -735,14 +841,24 @@ where
         finished: bool,
         output_tokens: Option<u64>,
     ) -> impl Future<Output = ()> + Send + 'static + use<L, P, R> {
-        crate::channel_metrics::response(
+        let slot = capacity::finish(
+            Arc::clone(&self.0.report),
+            &version.channel,
+            finished || body.consumed_protocol_body(),
+        );
+        let sample = crate::channel_metrics::response(
             self.0.metrics.clone(),
             Arc::clone(&self.0.report),
             version,
             body,
             finished,
             output_tokens,
-        )
+            current_attempt().map(|(_, trace)| trace),
+        );
+        async move {
+            slot.await;
+            sample.await;
+        }
     }
     async fn dispatch(
         &self,
@@ -750,35 +866,71 @@ where
         body: Vec<u8>,
         streaming: bool,
     ) -> relay_gateway::DispatchResult<Self::Upstream> {
-        use relay_gateway::DispatchError;
-        use router::ports::Upstream as _;
-        if attempt.channel != &attempt.basis.channel {
-            return Err(DispatchError::Storage);
-        }
-        let client = self
-            .1
-            .dispatch(
-                attempt.account,
-                attempt.request,
-                attempt.hold,
-                attempt.basis,
-                attempt.upstream_model,
-                self.upstream(),
-            )
+        self.dispatch_available(attempt, body, streaming)
             .await
-            .map_err(|_| DispatchError::Storage)?;
-        let reply = client
+            .unwrap_or(Err(relay_gateway::DispatchError::Storage))
+    }
+    async fn dispatch_available(
+        &self,
+        attempt: relay_gateway::Dispatch<'_>,
+        body: Vec<u8>,
+        streaming: bool,
+    ) -> Option<relay_gateway::DispatchResult<Self::Upstream>> {
+        use relay_gateway::DispatchError;
+        if attempt.channel != &attempt.basis.channel {
+            return Some(Err(DispatchError::Storage));
+        }
+
+        let started = RESPONSE_START
+            .try_with(|slot| *slot.get_or_init(std::time::Instant::now))
+            .unwrap_or_else(|_| std::time::Instant::now());
+        if started.elapsed() >= self.upstream().timeouts().response_budget() {
+            return None;
+        }
+        let record = self.1.dispatch(&attempt, self.upstream(), self.3.is_some());
+        let prepared = capacity::prepare(self.3.as_ref(), &attempt, self.report(), record, || {
+            self.1.can_transmit()
+        })
+        .await;
+        let (client, permit) = match prepared {
+            Ok(ready) => ready,
+            Err(capacity::Failure::Unavailable) => return None,
+            Err(capacity::Failure::Storage) => return Some(Err(DispatchError::Storage)),
+        };
+        let trace = client.as_ref().map(|(_, binding)| binding.trace.clone());
+        let _ = CURRENT_ATTEMPT.try_with(|slot| {
+            slot.replace(
+                trace
+                    .as_ref()
+                    .map(|id| (attempt.account.0.clone(), id.clone())),
+            );
+        });
+        let mut reply = client
             .as_ref()
             .map_or_else(|| self.upstream(), |(http, _)| http)
-            .call(attempt.channel, body, streaming)
+            .within_window(started)
+            .call_model(attempt.channel, &attempt.basis.model, body, streaming)
             .await;
-        if let (Some((_, trace)), Ok(response)) = (&client, &reply) {
+        let observed = match &reply {
+            Ok(response) => Some((response.status, response.body.local_rejection())),
+            Err(
+                relay_http::UpstreamError::UnknownChannel
+                | relay_http::UpstreamError::BeforeSendTimeout,
+            ) => Some((503, true)),
+            Err(_) => None,
+        };
+        if let (Some((_, binding)), Some((status, local))) = (&client, observed) {
             if self
                 .1
-                .record_response(&attempt, trace, response.status)
+                .confirm_response(&attempt, &binding.trace, status, local)
                 .await
                 .is_err()
             {
+                if let Ok(response) = &mut reply {
+                    if (200..300).contains(&response.status) {
+                        response.body.withhold_unconfirmed();
+                    }
+                }
                 self.report().fault(&Fault {
                     stage: Stage::Upstream,
                     request: Some(attempt.request.clone()),
@@ -788,15 +940,29 @@ where
                 });
             }
         }
+        if let Some(permit) = permit {
+            permit.response(&reply, self.report()).await;
+        }
         if let Some(pool) = &self.0.metrics {
             let status = reply.as_ref().ok().map(|reply| reply.status);
             if !matches!(status, Some(200..=299))
-                && !matches!(reply, Err(relay_http::UpstreamError::UnknownChannel))
+                && !matches!(
+                    reply,
+                    Err(relay_http::UpstreamError::UnknownChannel
+                        | relay_http::UpstreamError::BeforeSendTimeout)
+                )
             {
-                crate::channel_metrics::rejected(pool, self.report(), attempt.basis, status).await;
+                crate::channel_metrics::rejected(
+                    pool,
+                    self.report(),
+                    attempt.basis,
+                    status,
+                    trace.as_deref(),
+                )
+                .await;
             }
         }
-        reply.map_err(DispatchError::Upstream)
+        Some(reply.map_err(DispatchError::Upstream))
     }
     async fn suspend_unreadable(
         &self,
@@ -834,6 +1000,24 @@ where
             .await
             .map_err(|_| String::from("charge receipt unavailable"))
     }
+    fn accepts_readings(&self, tokens: ::billing::model::TokenUsage) -> bool {
+        crate::billing::usage_counts(tokens).is_some()
+    }
+
+    async fn record_estimate(
+        &self,
+        account: &AccountId,
+        request: &RequestId,
+        hold: &HoldId,
+        basis: &::billing::model::PricingBasis,
+        tokens: ::billing::model::TokenUsage,
+    ) -> Result<(), String> {
+        self.1
+            .record_estimate(account, request, hold, basis, tokens)
+            .await
+            .map_err(|_| String::from("BPE evidence unavailable"))
+    }
+
     async fn confirm_metered_delivery(
         &self,
         account: &AccountId,
@@ -843,18 +1027,10 @@ where
         basis: &::billing::model::PricingBasis,
         tokens: ::billing::model::TokenUsage,
     ) -> Result<(), String> {
-        let counts = crate::billing::usage_counts(tokens);
-        if counts.is_none() {
-            self.report().fault(&Fault {
-                request: Some(request.clone()),
-                account: Some(account.clone()),
-                stage: Stage::Settle,
-                attempts: 1,
-                detail: String::from("reason=meter_count_overflow"),
-            });
-        }
+        let values = crate::billing::usage_counts(tokens)
+            .ok_or_else(|| String::from("meter count overflow"))?;
         self.1
-            .confirm_delivery(account, request, hold, amount, basis, counts)
+            .confirm_delivery(account, request, hold, amount, basis, Some(values))
             .await
             .map_err(|_| String::from("charge receipt unavailable"))
     }
@@ -870,10 +1046,13 @@ where
         self.0.channel_registered(channel)
     }
     async fn list_routes(&self, model: &ModelId) -> Result<Vec<CandidateRoute>, String> {
-        self.0.list_routes(model).await
+        capacity::available(self.3.as_ref(), self.0.list_routes(model).await?).await
     }
     async fn resolve_routes(&self, model: &ModelId) -> Result<Option<Vec<CandidateRoute>>, String> {
-        self.0.resolve_routes(model).await
+        match self.0.resolve_routes(model).await? {
+            Some(routes) => capacity::available(self.3.as_ref(), routes).await.map(Some),
+            None => Ok(None),
+        }
     }
     fn model_not_found_error(&self) -> Option<PrepareError> {
         self.0.model_not_found_error()
@@ -1074,6 +1253,55 @@ impl<P> From<GatewayError<PrepareError, P>> for ChatFailure {
         Self(status, code, param)
     }
 }
+fn valid_parameters(body: &[u8]) -> bool {
+    use serde_json::Value;
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let range = |value: &Value, min: f64, max: f64| {
+        value.as_f64().is_some_and(|n| (min..=max).contains(&n))
+    };
+    map.iter().all(|(name, v)| match name.as_str() {
+        "model" | "max_tokens" | "max_completion_tokens" | "service_tier" | "n" | "stream" => {
+            !v.is_null()
+        }
+        "modalities" => v == &json!(["text"]),
+        "stream_options" => {
+            map.get("stream") == Some(&Value::Bool(true))
+                && v.as_object().is_some_and(|opts| {
+                    opts.iter()
+                        .all(|(k, value)| k == "include_usage" && value.is_boolean())
+                })
+        }
+        "temperature" => range(v, 0.0, 2.0),
+        "top_p" => range(v, 0.0, 1.0),
+        "presence_penalty" | "frequency_penalty" => range(v, -2.0, 2.0),
+        "seed" => v.as_i64().is_some(),
+        "messages" => v.as_array().is_some_and(|a| {
+            (1..=1024).contains(&a.len())
+                && a.iter().all(|item| {
+                    let Some(msg) = item.as_object() else {
+                        return false;
+                    };
+                    msg.keys().all(|k| matches!(k.as_str(), "role" | "content"))
+                        && matches!(
+                            item["role"].as_str(),
+                            Some("user" | "system" | "assistant" | "developer")
+                        )
+                        && (item["content"].is_string()
+                            || item["content"].as_array().is_some_and(|parts| {
+                                !parts.is_empty()
+                                    && parts.iter().all(|p| {
+                                        p.as_object().is_some_and(|m| m.len() == 2)
+                                            && p["type"] == "text"
+                                            && p["text"].is_string()
+                                    })
+                            }))
+                })
+        }),
+        _ => false,
+    })
+}
 async fn completions<C, S>(
     State(state): State<Arc<(Routes<C>, RelayGateway<S>)>>,
     headers: HeaderMap,
@@ -1106,10 +1334,40 @@ where
                 }
             }
         }
-        Ok(())
+        if !valid_parameters(&body) {
+            let param = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    ["audio", "prediction", "web_search_options"]
+                        .into_iter()
+                        .find(|k| v.get(k).is_some())
+                });
+            return Err(ChatFailure(
+                StatusCode::BAD_REQUEST,
+                "unsupported_parameter",
+                param,
+            ));
+        }
+        let unavailable =
+            || ChatFailure(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable", None);
+        if let Some(model) = &model {
+            if let Some(max_output_tokens) = routes
+                .signed_limit(model)
+                .await
+                .map_err(|_| unavailable())?
+            {
+                return OpenAiChat::new([relay_openai::ModelLimit {
+                    model: model.clone(),
+                    max_output_tokens,
+                }])
+                .map(Some)
+                .map_err(|_| unavailable());
+            }
+        }
+        Ok(None)
     };
     let handled = scope_active_hold(async {
-        let handle = gateway.handle_checked(key, idem, &body, check);
+        let handle = gateway.handle_with_adapter(key, idem, &body, check);
         match &model {
             Some(m) => CURRENT_MODEL.scope(m.0.clone(), handle).await,
             None => handle.await,
@@ -1458,6 +1716,10 @@ mod tests {
             NoLimitReport.admit(&k, rpm, t).await,
             Ok(::identity::model::Admission::Allowed)
         );
+    }
+
+    #[tokio::test]
+    async fn static_rates_match_million_token_quotes_and_reject_invalid_cache_prices() {
         let raw = "id='m'\nmax_output_tokens=8\ninput_minor=2\ncached_minor=1\noutput_minor=10";
         let cfg: crate::ModelConfig = toml::from_str(raw).unwrap();
         let src = StaticPrices::new(&[cfg]);
@@ -1486,6 +1748,12 @@ mod tests {
         );
         let big = raw.replace("input_minor=2", "input_minor=9223372036855");
         let invalid = StaticPrices::new(&[toml::from_str(&big).unwrap()]);
+        assert!(invalid
+            .snapshot(&ch, &usage.model, UnixMillis(42))
+            .await
+            .is_err());
+        let invalid = raw.replace("cached_minor=1", "cached_minor=3");
+        let invalid = StaticPrices::new(&[toml::from_str(&invalid).unwrap()]);
         assert!(invalid
             .snapshot(&ch, &usage.model, UnixMillis(42))
             .await
@@ -2335,5 +2603,33 @@ mod tracked_compensation_tests {
         assert_eq!(w.0.load(Ordering::SeqCst), 2);
         assert!(t0.elapsed() >= Duration::from_millis(10));
         assert_eq!(rep.take(), []);
+    }
+}
+
+#[cfg(test)]
+mod task_observation {
+    use super::ActiveTasks;
+
+    #[tokio::test]
+    async fn reading_counters_does_not_close_admission() {
+        let tasks = ActiveTasks::default();
+        assert_eq!(tasks.counts(), (0, 0));
+        let a = kernel::model::AccountId("a".into());
+        let r = kernel::model::RequestId("r".into());
+        let permit = tasks.begin_hold(&a, &r).unwrap().unwrap();
+        assert!(tasks.begin_hold(&a, &r).is_err());
+        assert_eq!(tasks.counts(), (0, 1));
+        drop(permit);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        assert!(tasks
+            .try_spawn(async move {
+                let _ = rx.await;
+            })
+            .is_ok());
+        assert_eq!(tasks.counts(), (1, 0));
+        drop(tx);
+        tasks.drain().await;
+        assert!(tasks.begin_hold(&a, &r).unwrap().is_none());
+        assert_eq!(tasks.counts(), (0, 0));
     }
 }

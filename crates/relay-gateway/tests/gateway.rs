@@ -701,6 +701,26 @@ fn unreadable(gateway: &RelayGateway<Stack>) {
 }
 
 #[test]
+fn rejected_success_preserves_hold_and_never_forwards_or_retries() {
+    let gateway = stack();
+    let services = gateway.services();
+    services.reject_success.store(true, Ordering::SeqCst);
+    *lock(&services.routes) = Some(vec![route("a", "gpt"), route("b", "gpt")]);
+    services
+        .upstream
+        .push(Script::Reply(200, vec![chunk("usage:5,1,20")]));
+    services
+        .upstream
+        .push(Script::Reply(200, vec![chunk("done")]));
+    let result = call(&gateway, None, "gpt");
+    services.threads.join();
+    assert!(matches!(result, Err(GatewayError::Upstream)));
+    assert_eq!(services.upstream.calls(), 1);
+    assert_eq!(services.upstream.read.load(Ordering::SeqCst), 0);
+    unreadable(&gateway);
+}
+
+#[test]
 fn normal_end_without_usage_stays_pending() {
     let gateway = stack();
     streaming(&gateway);
@@ -1369,6 +1389,7 @@ fn default_services_methods_use_default_channel() {
         }
     }
     let only = DefaultOnly(stack());
+    assert_eq!(only.pending_event(&support::ScriptMeter::default()), None);
     assert!(only.channel_registered(&ChannelId(String::from("any"))));
     assert_eq!(
         only.candidate_routes(&ModelId(String::from("gpt"))),
@@ -1461,6 +1482,57 @@ fn client_disconnect_keeps_reading_and_settles() {
     assert_eq!(upstream.read.load(Ordering::SeqCst), 30);
     assert!(upstream.exhausted.load(Ordering::SeqCst));
     settled(&gateway, gpt_price(5, 1, 20));
+}
+
+#[test]
+fn generated_counts_never_apply_to_connected_clients() {
+    let gateway = stack();
+    streaming(&gateway);
+    run(
+        &gateway,
+        Script::Reply(200, vec![chunk("generated:2,0,3"), chunk("done")]),
+    );
+    unreadable(&gateway);
+    let gateway = stack();
+    streaming(&gateway);
+    run(
+        &gateway,
+        Script::Reply(200, vec![chunk("generated:2,0,3"), Step::Break]),
+    );
+    released_without_charge(&gateway);
+}
+
+#[test]
+fn client_disconnect_prefers_actual_and_refuses_empty_or_cached_estimates() {
+    for (values, measured, amount) in [
+        ("2,0,3", true, Some(gpt_price(5, 1, 20))),
+        ("2,0,3", false, Some(gpt_price(2, 0, 3))),
+        ("2,0,0", false, None),
+        ("2,1,3", false, None),
+    ] {
+        let gateway = stack();
+        streaming(&gateway);
+        let mut script: Vec<Step> = (0..28).map(|_| chunk("text")).collect();
+        script.push(chunk(&format!("generated:{values}")));
+        if measured {
+            script.push(chunk("usage:5,1,20"));
+        }
+        script.push(chunk("done"));
+        gateway.services().upstream.push(Script::Reply(200, script));
+        let mut reply = call(&gateway, None, "gpt").unwrap();
+        assert_eq!(
+            block_on(reply.body.next_chunk()),
+            Some(Ok(b"text".to_vec()))
+        );
+        drop(reply);
+        gateway.services().threads.join();
+        assert!(gateway.services().upstream.exhausted.load(Ordering::SeqCst));
+        if let Some(cost) = amount {
+            settled(&gateway, cost);
+        } else {
+            unreadable(&gateway);
+        }
+    }
 }
 
 #[test]

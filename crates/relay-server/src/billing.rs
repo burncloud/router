@@ -25,7 +25,13 @@ use tokio::{
     time::Instant,
 };
 
+mod admission;
+pub(crate) use admission::Probe;
+mod completion;
+pub(crate) use completion::Binding;
 mod dispatch;
+mod history;
+mod meter;
 mod receipt;
 pub(crate) use receipt::OpenStatus;
 mod supplier;
@@ -73,6 +79,9 @@ impl ActiveGuard {
         self.3.as_ref().map(|hold| (&self.1, &self.2, hold))
     }
     pub(crate) fn take_permit(&mut self) -> Option<crate::chat::HoldPermit> {
+        if let Some(permit) = &mut self.4 {
+            permit.3 = None;
+        }
         self.4.take()
     }
 }
@@ -108,7 +117,13 @@ impl<W: Wallet<Error: Send> + Send + Sync> ActiveWallet<W> {
     ) -> WRes<HoldId, W::Error> {
         self.1.insert(a.clone(), r.clone());
         let mut g = ActiveGuard(self.1.clone(), a.clone(), r.clone(), None, permit);
-        let id = self.0.hold(a, r, k, cap, amt).await?;
+        let result = self.0.hold(a, r, k, cap, amt).await;
+        if matches!(result, Err(WalletError::Rejected(_))) {
+            if let Some(permit) = &mut g.4 {
+                permit.3 = None;
+            }
+        }
+        let id = result?;
         g.3 = Some(id.clone());
         let _ = PENDING_HOLD.try_with(|s| *s.borrow_mut() = Some(g));
         Ok(id)
@@ -193,7 +208,7 @@ const FENCE_OWN_SQL: &str = "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat
 const OWN_ALIVE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1)";
 const RENEW_LEASE_SQL: &str = "UPDATE relay_instance_lease SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp() RETURNING holder";
 const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 AND holder = $1";
-const FENCE_DDL: [&str; 9] = [
+const FENCE_DDL: [&str; 13] = [
     "CREATE OR REPLACE FUNCTION relay_enforce_instance_lease() RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$ BEGIN IF NOT EXISTS (SELECT 1 FROM relay_instance_lease WHERE id = 1 AND app_name = current_setting('application_name', true) AND expires_at > clock_timestamp() FOR SHARE) THEN RAISE EXCEPTION 'instance lease lost' USING ERRCODE = 'P0001'; END IF; RETURN NULL; END; $$",
     "DROP TRIGGER IF EXISTS relay_lease_holds ON holds",
     "CREATE CONSTRAINT TRIGGER relay_lease_holds AFTER INSERT OR UPDATE OR DELETE ON holds DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
@@ -201,6 +216,10 @@ const FENCE_DDL: [&str; 9] = [
     "CREATE CONSTRAINT TRIGGER relay_lease_balances AFTER INSERT OR UPDATE OR DELETE ON balances DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
     "DROP TRIGGER IF EXISTS relay_lease_entries ON entries",
     "CREATE CONSTRAINT TRIGGER relay_lease_entries AFTER INSERT OR UPDATE OR DELETE ON entries DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
+    "DROP TRIGGER IF EXISTS relay_lease_credits ON credits",
+    "CREATE CONSTRAINT TRIGGER relay_lease_credits AFTER INSERT ON credits DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
+    "DROP TRIGGER IF EXISTS relay_lease_bases ON settlement_bases",
+    "CREATE CONSTRAINT TRIGGER relay_lease_bases AFTER INSERT ON settlement_bases DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
     "DROP TRIGGER IF EXISTS relay_lease_contexts ON hold_settlement_contexts",
     "CREATE CONSTRAINT TRIGGER relay_lease_contexts AFTER INSERT OR UPDATE OR DELETE ON hold_settlement_contexts DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
 ];
@@ -482,11 +501,18 @@ impl InstanceLock {
         let check = |held| lease_ok(held, self.1.load(Ordering::Acquire));
         let mut ok = check(check_holder(&mut tx, holder).await?);
         if ok {
+            sqlx::raw_sql(include_str!("billing/migrations/append_only.sql"))
+                .execute(&mut *tx)
+                .await?;
             for ddl in FENCE_DDL
                 .into_iter()
                 .chain(receipt::SCHEMA)
                 .chain(usage::SCHEMA)
                 .chain(dispatch::SCHEMA)
+                .chain(history::SCHEMA)
+                .chain(meter::SCHEMA)
+                .chain(completion::SCHEMA)
+                .chain(completion::orphan::SCHEMA)
             {
                 exec_tx(&mut tx, ddl).await?;
             }
@@ -500,6 +526,7 @@ impl InstanceLock {
         }
         tx.commit().await?;
         let w = Arc::new(PostgresWallet::new(pool.clone(), clock));
+        meter::restore(&pool).await?;
         receipt::restore(&pool, &w).await?;
         dispatch::restore(&pool, &w).await?;
         Ok(FencedWallet(
@@ -584,6 +611,7 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
         ..ScanReport::default()
     };
     if holds.is_empty() {
+        completion::recover(fenced, active, false).await?;
         return Ok(out);
     }
     let local: std::collections::HashSet<_> = sqlx::query_as::<_, (String, String)>(
@@ -612,6 +640,7 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
     loop {
         let chunk: Vec<_> = items.by_ref().take(4).collect();
         if chunk.is_empty() {
+            completion::recover(fenced, active, false).await?;
             return Ok(out);
         }
         let lookup = supplier::collect_for(fenced, active, &chunk, false).await;
@@ -644,6 +673,7 @@ async fn scan_candidates<C: Clock + Send + Sync>(
 }
 
 /// 在单实例租约围栏下执行一轮挂起冻结扫描，本地无已确认金额时先调用 `lookup` 查询外部用量再决定补结或过期释放。
+/// 通用回查接口不携带上游尝试标识。已有派发记录时保留待核冻结，改用 [`scan_holds_once`] 核对对应回单。
 /// # Errors
 /// 无法列出未结束冻结时返回 [`PostgresError`]。
 pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLookup, R: Report>(
@@ -660,6 +690,28 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
     };
     scan_batch(fenced, active, (lookup, None), now, report, holds, &mut out).await;
     Ok(out)
+}
+
+async fn release_zero<C: Clock>(
+    fenced: &FencedWallet<C>,
+    ph: &PendingHold,
+    usage: &billing_postgres::ResolvedHoldUsage,
+    measured: Option<&supplier::Batch>,
+) -> PRes<Riu> {
+    let marked = match measured {
+        Some(batch) => batch.save_zero(fenced, ph, usage).await,
+        None => receipt::mark_release(&fenced.3, &ph.account, &ph.request, &ph.hold, true).await,
+    };
+    match marked {
+        Ok(()) => {
+            fenced
+                .0
+                .release_if_unreadable(&ph.account, &ph.request, &ph.hold)
+                .await
+        }
+        Err(WalletError::Rejected(Ar | As)) => Ok(Riu::AlreadyFinalized),
+        Err(e) => Err(e),
+    }
 }
 
 async fn scan_batch<C: Clock + Send + Sync, L: HoldUsageLookup, R: Report>(
@@ -713,25 +765,16 @@ async fn scan_batch<C: Clock + Send + Sync, L: HoldUsageLookup, R: Report>(
                     continue;
                 }
             }
+            if measured.is_none() {
+                if let Err(err) = supplier::require_undispatched(fenced, &ph).await {
+                    sc.lk_fail(ph, err);
+                    continue;
+                }
+            }
             let z = |m: Money| m.minor_units == 0 && m.currency == Currency::Usd;
             match lookup.lookup(&ph, ctx.as_ref().map(|st| &st.basis)).await {
                 Ok(Some(ru)) if z(ru.amount) => {
-                    let res = match receipt::mark_release(
-                        &fenced.3,
-                        &ph.account,
-                        &ph.request,
-                        &ph.hold,
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            wl.release_if_unreadable(&ph.account, &ph.request, &ph.hold)
-                                .await
-                        }
-                        Err(WalletError::Rejected(Ar | As)) => Ok(Riu::AlreadyFinalized),
-                        Err(e) => Err(e),
-                    };
+                    let res = release_zero(fenced, &ph, &ru, measured).await;
                     sc.apply_release(ph, None, res);
                 }
                 Ok(Some(ru)) => {
@@ -757,6 +800,15 @@ async fn scan_batch<C: Clock + Send + Sync, L: HoldUsageLookup, R: Report>(
                     }
                 }
                 Ok(None) if od => {
+                    if let Some(batch) = measured {
+                        if let Err(err) = batch
+                            .expiry(fenced, &ph, ctx.as_ref().map(|s| &s.basis))
+                            .await
+                        {
+                            sc.lk_fail(ph, err);
+                            continue;
+                        }
+                    }
                     let res = wl
                         .release_if_unreadable(&ph.account, &ph.request, &ph.hold)
                         .await;
@@ -922,6 +974,29 @@ impl<C> PersistingWallet<C> {
     pub fn pending(&self) -> PendingSettlements {
         self.pending.clone()
     }
+    /// 停机时逐笔验证尚未结清的内存记录能否通过原持久回执或已确认金额恢复。
+    ///
+    /// # Errors
+    /// 数据库不可用、原报价无法序列化或库存发生变化时拒绝成功回执。
+    pub async fn pending_handoff(&self) -> Result<(usize, usize), sqlx::Error> {
+        let pool = self.receipts.as_ref().ok_or(sqlx::Error::PoolClosed)?;
+        let keys = self.pending.keys();
+        let mut handed = 0;
+        for key in &keys {
+            let (money, basis, _) = self.pending.get(key).ok_or(sqlx::Error::RowNotFound)?;
+            let payload =
+                receipt::encode(Some(money), &basis).map_err(|_| sqlx::Error::RowNotFound)?;
+            let ok:bool=sqlx::query_scalar("SELECT EXISTS(
+            SELECT 1 FROM holds h WHERE h.account=$1 AND h.request=$2 AND h.hold_token=$3 AND
+              (EXISTS (SELECT 1 FROM relay_meter_receipts WHERE account=$1 AND request=$2 AND hold_token=$3 AND payload=$4)
+            OR EXISTS (SELECT 1 FROM relay_pending_charges WHERE account=$1 AND request=$2 AND hold_token=$3 AND payload=$4)
+            OR EXISTS (SELECT 1 FROM hold_settlement_contexts WHERE account=$1 AND request=$2 AND resolved_amount=$5)))")
+            .bind(&key.0.0).bind(&key.1.0).bind(&key.2.0).bind(payload)
+            .bind(i64::try_from(money.minor_units).map_err(|_|sqlx::Error::RowNotFound)?).fetch_one(pool).await?;
+            handed += usize::from(ok);
+        }
+        Ok((handed, keys.len() - handed))
+    }
     fn check_open(open: bool) -> PRes<()> {
         let err = || PostgresError::Database(Box::new(sqlx::Error::PoolClosed));
         open.then_some(())
@@ -1025,14 +1100,19 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
         amount: Money,
     ) -> PRes<HoldId> {
         self.check()?;
-        let permit = match &self.tasks {
+        let mut permit = match &self.tasks {
             Some(tasks) => {
-                let permit = tasks.begin_hold();
+                let permit = tasks
+                    .begin_hold(a, r)
+                    .map_err(|()| WalletError::Rejected(BillingRejection::DuplicateRequest))?;
                 Self::check_open(permit.is_some())?;
                 permit
             }
             None => None,
         };
+        if let (Some(permit), Some(pool)) = (&mut permit, &self.receipts) {
+            permit.3 = Some(Box::new(Probe::begin(pool, a, r, k, amount).await?));
+        }
         self.active
             .hold_with_permit(a, r, k, cap, amount, permit)
             .await
@@ -1366,22 +1446,15 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    #[tokio::test]
-    async fn settle_cancelled_while_waiting_for_lock_keeps_pending_record() {
+    fn hold_basis() -> PricingBasis {
         use billing::model::{SellingPriceVersionId, TokenPrices};
         use kernel::model::{ChannelId, CustomerType, ModelId};
-        let pool = sqlx::PgPool::connect_lazy("postgres://user:secret@127.0.0.1/u").unwrap();
-        let active = ActiveHolds::default();
-        let raw = Arc::new(PostgresWallet::new(pool, SystemClock));
-        let wallet = PersistingWallet::new(raw, active.clone());
-        let (acc, req) = (AccountId("a-lock".into()), RequestId("r-lock".into()));
-        let hold = HoldId("h-lock".into());
         let p = TokenPrices {
             input: usd(2),
             cached_input: usd(1),
             output: usd(10),
         };
-        let basis = PricingBasis {
+        PricingBasis {
             channel: ChannelId("ch-1".into()),
             model: ModelId("gpt".into()),
             price: SellingPriceVersionId("sv-1".into()),
@@ -1389,7 +1462,72 @@ mod tests {
             selling: p,
             customer: CustomerType::Stable,
             at: UnixMillis(10),
+        }
+    }
+
+    #[tokio::test]
+    async fn suspend_preserves_storage_errors_and_marks_only_matching_dispatches() {
+        let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+            assert!(std::env::var_os("CI").is_none(), "DATABASE_URL required");
+            return;
         };
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        let schema = format!("relay_suspend_{}", std::process::id());
+        let ddl = |s: String| sqlx::query(sqlx::AssertSqlSafe(s)).execute(&admin);
+        ddl(format!("CREATE SCHEMA {schema}")).await.unwrap();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let scoped = format!("{url}{sep}options=-c%20search_path%3D{schema}");
+        let acquired = InstanceLock::try_acquire(&scoped, Duration::from_secs(60));
+        let lease = acquired.await.unwrap().unwrap();
+        let fenced = lease.connect_wallet().await.unwrap();
+        let raw = fenced.wallet();
+        let pool = &fenced.3;
+        let acc = AccountId("suspend-account".into());
+        let req = RequestId("suspend-request".into());
+        let (basis, key) = (hold_basis(), KeyId("key".into()));
+        raw.open_account(&acc, Currency::Usd).await.unwrap();
+        raw.credit(&acc, &CreditId("fund".into()), usd(50))
+            .await
+            .unwrap();
+        let hold = raw.hold(&acc, &req, &key, None, usd(20)).await.unwrap();
+        for sql in [
+            "CREATE FUNCTION fail_basis() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'basis failed'; END; $$",
+            "CREATE TRIGGER fail_basis BEFORE INSERT ON hold_settlement_contexts FOR EACH ROW EXECUTE FUNCTION fail_basis()",
+        ] {
+            sqlx::query(sql).execute(pool).await.unwrap();
+        }
+        let active = ActiveHolds::default();
+        let plain = PersistingWallet::new(raw, active.clone());
+        let wallet = PersistingWallet::fenced(&fenced, active);
+        assert!(matches!(
+            plain.suspend(&acc, &req, &hold, &basis).await,
+            Err(WalletError::Storage(PostgresError::Database(_)))
+        ));
+        assert!(matches!(
+            wallet.suspend(&acc, &req, &hold, &basis).await,
+            Err(WalletError::Storage(PostgresError::UnknownEntry))
+        ));
+        sqlx::query("INSERT INTO relay_dispatches(account,request,hold_token,channel,upstream_model,endpoint_hash,quote)
+                VALUES ($1,$2,$3,'ch-1','gpt',decode('00','hex'),$4)")
+            .bind(&acc.0).bind(&req.0).bind(&hold.0)
+            .bind(receipt::encode(None, &basis).unwrap()).execute(pool).await.unwrap();
+        let suspended = wallet.suspend(&acc, &req, &hold, &basis).await;
+        assert!(suspended.unwrap());
+        let marked = sqlx::query_scalar::<_, bool>("SELECT unreadable FROM relay_dispatches");
+        assert!(marked.fetch_one(pool).await.unwrap());
+        lease.release().await;
+        ddl(format!("DROP SCHEMA {schema} CASCADE")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settle_cancelled_while_waiting_for_lock_keeps_pending_record() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://user:secret@127.0.0.1/u").unwrap();
+        let active = ActiveHolds::default();
+        let raw = Arc::new(PostgresWallet::new(pool, SystemClock));
+        let wallet = PersistingWallet::new(raw, active.clone());
+        let (acc, req) = (AccountId("a-lock".into()), RequestId("r-lock".into()));
+        let hold = HoldId("h-lock".into());
+        let basis = hold_basis();
         let guard = wallet.serial.lock().await;
         let t = Duration::from_millis(20);
         let c1 = tokio::time::timeout(t, wallet.settle(&acc, &req, &hold, usd(42), &basis)).await;

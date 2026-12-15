@@ -43,7 +43,30 @@ pub enum ModelListError {
 }
 
 const LIST_LISTED_SQL: &str =
-    "SELECT model, CASE WHEN MIN(updated_at) < 0 THEN MIN(updated_at) ELSE MAX(updated_at) END FROM catalog WHERE status = 'listed' GROUP BY model ORDER BY model COLLATE \"C\" ASC";
+    "SELECT model, CASE WHEN MIN(updated_at) < 0 THEN MIN(updated_at) ELSE MAX(updated_at) END FROM catalog
+       LEFT JOIN catalog_feed_channels f USING(channel)
+       LEFT JOIN catalog_feed_names n USING(channel,model)
+       LEFT JOIN unnest($1::text[], $2::text[], $3::text[]) e(ch, label, loaded) ON e.ch=channel
+       WHERE (e.ch IS NULL OR (e.label=model AND (n.upstream IS NULL OR e.loaded=n.upstream)))
+         AND status = 'listed' AND (f.revision IS NULL OR n.upstream IS NOT NULL) GROUP BY model ORDER BY model COLLATE \"C\" ASC";
+
+const LIST_SELLABLE_SQL: &str = r#"
+    SELECT c.model, CASE WHEN MIN(c.updated_at)<0 THEN MIN(c.updated_at) ELSE MAX(c.updated_at) END
+    FROM catalog c
+    LEFT JOIN catalog_feed_channels f USING(channel)
+    LEFT JOIN catalog_feed_names n USING(channel,model)
+    LEFT JOIN unnest($1::text[], $2::text[], $3::text[]) e(ch, label, loaded) ON e.ch=c.channel
+    JOIN LATERAL (
+        SELECT input_currency,cached_input_currency,output_currency,input_minor,cached_input_minor,output_minor
+        FROM selling_price_versions WHERE channel=c.channel AND model=c.model
+          AND effective_at<=FLOOR(EXTRACT(EPOCH FROM statement_timestamp())*1000)::bigint
+        ORDER BY effective_at DESC LIMIT 1
+    ) p ON TRUE
+    WHERE (e.ch IS NULL OR (e.label=c.model AND (n.upstream IS NULL OR e.loaded=n.upstream)))
+      AND c.status='listed' AND (f.revision IS NULL OR n.upstream IS NOT NULL)
+      AND p.input_currency='USD' AND p.cached_input_currency='USD' AND p.output_currency='USD'
+      AND p.input_minor>0 AND p.output_minor>0 AND p.cached_input_minor BETWEEN 0 AND p.input_minor
+    GROUP BY c.model ORDER BY c.model COLLATE "C" ASC"#;
 
 #[derive(Debug)]
 struct ModelsPool(AssertUnwindSafe<sqlx::PgPool>);
@@ -59,6 +82,8 @@ impl Clone for ModelsPool {
 pub struct Routes<C> {
     catalog: C,
     models_pool: Option<ModelsPool>,
+    live_prices: bool,
+    engines: supply_postgres::LocalModels,
 }
 
 impl<C> Routes<C> {
@@ -68,7 +93,36 @@ impl<C> Routes<C> {
         Self {
             catalog,
             models_pool: None,
+            live_prices: false,
+            engines: supply_postgres::LocalModels::empty(),
         }
+    }
+
+    /// Use the same verified channel bindings in the public list and limit query.
+    #[must_use]
+    pub fn with_local_models(mut self, engines: supply_postgres::LocalModels) -> Self {
+        self.engines = engines;
+        self
+    }
+
+    pub(crate) async fn signed_limit(
+        &self,
+        model: &ModelId,
+    ) -> Result<Option<u64>, ModelListError> {
+        let Some(pool) = &self.models_pool else {
+            return Ok(None);
+        };
+        let (channels, public, loaded) = self.engines.columns();
+        let cap:Option<i64>=sqlx::query_scalar("SELECT CASE WHEN bool_or(f.revision IS NOT NULL)
+              THEN min(c.max_output_tokens) END FROM catalog c
+              LEFT JOIN catalog_feed_channels f USING(channel)
+              LEFT JOIN catalog_feed_names n USING(channel,model)
+              LEFT JOIN unnest($2::text[], $3::text[], $4::text[]) e(ch, label, loaded) ON e.ch=c.channel
+              WHERE (e.ch IS NULL OR (e.label=c.model AND (n.upstream IS NULL OR e.loaded=n.upstream)))
+                AND c.model=$1 AND c.status='listed' AND (f.revision IS NULL OR n.upstream IS NOT NULL)")
+              .bind(&model.0).bind(channels).bind(public).bind(loaded).fetch_one(&pool.0.0).await.map_err(ModelListError::Database)?;
+        cap.map(|n| u64::try_from(n).map_err(|_| ModelListError::InvalidTimestamp))
+            .transpose()
     }
 
     /// 绑定用于只读查询 `catalog` 表的 Postgres 连接池，以供 `GET /v1/models` 列出已上架模型。
@@ -76,6 +130,13 @@ impl<C> Routes<C> {
     pub fn with_models_pool(mut self, pool: sqlx::PgPool) -> Self {
         self.models_pool = Some(ModelsPool(AssertUnwindSafe(pool)));
         self
+    }
+
+    /// 使用动态报价时，只展示当前有有效销售报价的已上架模型。静态价适配器无需价格表。
+    #[must_use]
+    pub fn with_priced_models_pool(mut self, pool: sqlx::PgPool) -> Self {
+        self.live_prices = true;
+        self.with_models_pool(pool)
     }
 
     /// 直接从已绑定的 Postgres 连接池读取 `catalog` 表中 `status = 'listed'` 的模型，按官网模型去重后以模型原文 `COLLATE "C"` 升序返回。
@@ -87,10 +148,18 @@ impl<C> Routes<C> {
         let Some(pool) = &self.models_pool else {
             return Err(ModelListError::PoolNotConfigured);
         };
-        let rows: Vec<(String, i64)> = sqlx::query_as(LIST_LISTED_SQL)
-            .fetch_all(&pool.0 .0)
-            .await
-            .map_err(ModelListError::Database)?;
+        let (channels, public, loaded) = self.engines.columns();
+        let rows: Vec<(String, i64)> = sqlx::query_as(if self.live_prices {
+            LIST_SELLABLE_SQL
+        } else {
+            LIST_LISTED_SQL
+        })
+        .bind(channels)
+        .bind(public)
+        .bind(loaded)
+        .fetch_all(&pool.0 .0)
+        .await
+        .map_err(ModelListError::Database)?;
         rows.into_iter()
             .map(|(model, updated_at)| {
                 let millis =

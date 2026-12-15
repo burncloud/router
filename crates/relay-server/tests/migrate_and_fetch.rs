@@ -307,12 +307,36 @@ fn config_loading_validates_and_redacts() -> Res {
     assert_eq!(def.with_pending_ttl(custom_ttl).pending_ttl(), custom_ttl);
     let plain = Tmp::new("plain", "[server]\nlisten = \"127.0.0.1:0\"\n");
     let full_s = format!("[server]\nlisten = \"127.0.0.1:0\"\n{db}[upstream]\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[channels]]\nchannel = \"qiniu\"\nurl = \"http://127.0.0.1:1/v1\"\nkey = \"sk-t\"\n[[models]]\nid = \"gpt-4o\"\nmax_output_tokens = 4096\ninput_minor = 1\ncached_minor = 0\noutput_minor = 2\n[pricing]\nchannel = \"qiniu\"\ninterval_secs = 120\nofficial_url = \"{loc}\"\npending_ttl_secs = 300\n");
-    let full = Tmp::new("full", &full_s);
-    let (cfg, cur) = (Config::load(&full.0)?, rf::load_config(&full.0)?.1);
+    let legacy = Tmp::new("inline", &full_s);
+    assert!(matches!(Config::load(&legacy.0), Err(Ce::Parse { .. })));
+    let full_s = full_s
+        .replacen("key = \"sk-t\"\n", "", 1)
+        .replace("key = \"sk-t\"", "key_file = \"fixture.key\"");
+    let dir = TmpDir::new("pricing-config")?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))?;
+    let full = Tmp(dir.0.join("gateway.toml"));
+    let key = dir.0.join("fixture.key");
+    for (path, value) in [(&full.0, full_s.as_str()), (&key, "sk-t")] {
+        let mut create = OpenOptions::new();
+        create.write(true).create_new(true);
+        #[cfg(unix)]
+        create.mode(0o600);
+        create.open(path)?.write_all(value.as_bytes())?;
+    }
+    let cur = rf::load_config(&full.0)?.1;
     let ok_f = cur.interval().as_millis() == 120_000 && cur.official_url() == loc;
     assert!(Config::load(&plain.0)?.pricing().is_none() && ok_f);
     assert_eq!(cur.pending_ttl().as_millis(), 300_000);
-    assert_eq!(format!("{:?}", cfg.pricing()), "Some(PricingConfig(..))");
+    let loaded = Config::load(&full.0);
+    if cfg!(unix) {
+        assert_eq!(
+            format!("{:?}", loaded?.pricing()),
+            "Some(PricingConfig(..))"
+        );
+    } else {
+        assert!(matches!(loaded, Err(Ce::Parse { .. })));
+    }
     let bad = |chan, iv, raw| rf::PricingConfig::new(chan, iv, raw).unwrap_err();
     let bad_u = "ftp://a https:// https:///a https://?a=1 https://u:p@h/a https://h/\x7f";
     let mut bad_urls = bad_u.split(' ').chain(["https://h/a b", "https://h/a\nb"]);
@@ -1007,9 +1031,7 @@ async fn binaries_cli_help_exit_codes_and_local_http_fetch() -> Res {
     assert!(!e1.contains("secret-302") && !e2.contains("secret-503"));
     Ok(())
 }
-#[cfg(target_os = "linux")]
 struct TmpDir(PathBuf);
-#[cfg(target_os = "linux")]
 impl TmpDir {
     fn new(tag: &str) -> Res<Self> {
         let dt = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -1019,7 +1041,6 @@ impl TmpDir {
         Ok(Self(path))
     }
 }
-#[cfg(target_os = "linux")]
 impl Drop for TmpDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

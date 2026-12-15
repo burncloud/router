@@ -656,3 +656,126 @@ fn first_output_is_a_complete_nonempty_delta() {
     whole.feed(CONTENT_CHUNK.as_bytes()).unwrap();
     assert!(!whole.has_output());
 }
+
+#[test]
+fn generated_usage_joins_utf8_and_delta_boundaries_without_charging_framing() {
+    let mut parser = meter(true);
+    let events = sse(
+        &[
+            r#"{"choices":[{"delta":{"role":"assistant"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"H"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"i 你"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"好"}}],"usage":null}"#,
+            STOP_CHUNK,
+            "[DONE]",
+        ],
+        "\r\n\r\n",
+    );
+    for byte in events.chunks(1) {
+        parser.feed(byte).unwrap();
+    }
+    assert_eq!(
+        parser.generated_usage(),
+        Some(TokenUsage {
+            input_tokens: 1,
+            cached_input_tokens: 0,
+            output_tokens: 3
+        })
+    );
+    assert_eq!(parser.finish(), Err(MeterError::MissingUsage));
+}
+
+#[test]
+fn generated_usage_ignores_empty_incomplete_or_ambiguous_events() {
+    for event in [
+        r#"{"choices":[{"delta":{"role":"assistant"}}]}"#,
+        r#"{"choices":[{"delta":{"content":""}}]}"#,
+        r#"{"choices":[{"delta":{"content":null}}]}"#,
+        r#"{"choices":[{"delta":{"content":"a","content":"b"}}]}"#,
+        r#"{"choices":[{"delta":{"content":"a","reasoning_content":"b"}}]}"#,
+        r#"{"choices":[{"index":1,"delta":{"content":"wrong"}}]}"#,
+        r#"{"choices":[{"delta":{"content":"a"}},{"delta":{"content":"b"}}]}"#,
+        r#"{"model":"gpt-4o-fake","choices":[{"delta":{"content":"no"}}]}"#,
+        STOP_CHUNK,
+    ] {
+        let mut parser = meter(true);
+        parser.feed(&sse(&[event, "[DONE]"], "\n\n")).unwrap();
+        assert_eq!(parser.generated_usage(), None, "{event}");
+    }
+    let mut parser = meter(true);
+    parser
+        .feed(format!("data: {CONTENT_CHUNK}\n").as_bytes())
+        .unwrap();
+    assert_eq!(parser.generated_usage(), None);
+}
+
+#[test]
+fn generated_usage_never_replaces_actual_or_invalid_upstream_billing() {
+    let mut parser = meter(true);
+    parser.feed(&sse(&[CONTENT_CHUNK], "\n\n")).unwrap();
+    assert!(parser.generated_usage().is_some());
+    for event in [
+        r#"{"usage":{"prompt_tokens":1}}"#,
+        r#"{"error":"failed"}"#,
+        r#"{"service_tier":"priority"}"#,
+        "malformed",
+    ] {
+        let mut broken = parser.clone();
+        assert!(broken.feed(&sse(&[event, "[DONE]"], "\n\n")).is_err());
+        assert_eq!(broken.generated_usage(), None);
+        assert!(broken.finish().is_err());
+    }
+    parser.feed(&usage_and_done_for_estimate()).unwrap();
+    assert_eq!(parser.generated_usage(), None);
+    assert_eq!(parser.finish(), Ok(EXPECTED));
+}
+
+fn usage_and_done_for_estimate() -> Vec<u8> {
+    sse(&[&usage_chunk(USAGE), "[DONE]"], "\n\n")
+}
+
+#[test]
+fn generated_usage_rejects_unknown_models_tools_or_over_limit_text() {
+    for (model, tools, max, text) in [
+        ("gpt-4o-fake", Value::Null, 100, "ok".to_owned()),
+        ("gpt-4o", json!([{"type":"function"}]), 100, "ok".to_owned()),
+        ("gpt-4o", Value::Null, 1, "Hello world".to_owned()),
+        ("gpt-4o", Value::Null, 100, "a".repeat(262_145)),
+    ] {
+        let adapter = OpenAiChat::new([ModelLimit {
+            model: ModelId(model.into()),
+            max_output_tokens: max,
+        }])
+        .unwrap();
+        let req = json!({"model":model, "tools":tools, "messages":[{"role":"user","content":"Hello"}],"stream":true});
+        let mut parser = adapter.prepare(req.to_string().as_bytes()).unwrap().meter;
+        let chunk = json!({"choices":[{"delta":{"content":text}}]});
+        parser.feed(&sse(&[&chunk.to_string()], "\n\n")).unwrap();
+        assert_eq!(parser.generated_usage(), None);
+        parser.feed(&usage_and_done_for_estimate()).unwrap();
+        assert_eq!(parser.finish(), Ok(EXPECTED));
+    }
+}
+
+#[test]
+fn generated_whole_response_needs_complete_text_and_missing_usage() {
+    let mut parser = meter(false);
+    parser
+        .feed(br#"{"choices":[{"message":{"content":"Hello "#)
+        .unwrap();
+    assert_eq!(parser.generated_usage(), None);
+    parser.feed(br#"world"}}]}"#).unwrap();
+    assert_eq!(
+        parser.generated_usage(),
+        Some(TokenUsage {
+            input_tokens: 1,
+            cached_input_tokens: 0,
+            output_tokens: 2
+        })
+    );
+    let mut parser = meter(false);
+    parser
+        .feed(completion(USAGE).to_string().as_bytes())
+        .unwrap();
+    assert_eq!(parser.generated_usage(), None);
+}

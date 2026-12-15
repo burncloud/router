@@ -45,6 +45,11 @@ pub mod pricing;
 pub struct DatabaseConfig {
     url: String,
     identity_url: String,
+    /// 开启基于供应目录的逐次并发和配额准入，默认关闭。
+    #[serde(default)]
+    pub capacity_control: bool,
+    #[serde(default)]
+    capacity_loopback: bool,
 }
 impl fmt::Debug for DatabaseConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -63,7 +68,9 @@ impl DatabaseConfig {
         &self.identity_url
     }
     pub(crate) fn is_valid(&self) -> bool {
-        !self.url.trim().is_empty() && !self.identity_url.trim().is_empty()
+        !self.url.trim().is_empty()
+            && !self.identity_url.trim().is_empty()
+            && (!self.capacity_loopback || self.capacity_control)
     }
 }
 /// 上游超时参数与向后兼容的单地址/密钥配置。`Debug` 脱敏，不输出密钥。
@@ -76,6 +83,7 @@ pub struct UpstreamConfig {
     require_key_files: bool,
     connect_timeout_ms: Option<u64>,
     first_byte_timeout_ms: Option<u64>,
+    response_budget_ms: Option<u64>,
     idle_timeout_ms: Option<u64>,
 }
 impl fmt::Debug for UpstreamConfig {
@@ -92,11 +100,16 @@ pub struct ChannelUpstreamConfig {
     key: Option<String>,
     key_file: Option<String>,
     #[serde(skip)]
-    from_file: bool,
+    resolved_file: Option<String>,
+    #[serde(skip)]
+    source_config: Option<channel_files::Origin>,
     #[serde(default)]
     models: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     usage_lookup: bool,
+    #[serde(default)]
+    local_engine: bool,
+    text_protocol: Option<String>,
 }
 impl fmt::Debug for ChannelUpstreamConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -109,6 +122,23 @@ impl ChannelUpstreamConfig {
     pub fn channel(&self) -> &str {
         &self.channel
     }
+    /// Verify a declared local model before allowing the gateway to listen.
+    /// Remote providers do not participate in this loopback protocol.
+    pub async fn ready_for_registration(&self, upstream: &HttpUpstream) -> bool {
+        if !self.local_engine {
+            return true;
+        }
+        if self.resolved_file.is_none() || self.models.len() != 1 {
+            return false;
+        }
+        let Some(alias) = self.models.values().next() else {
+            return false;
+        };
+        upstream
+            .local_model_ready(&ChannelId(self.channel.clone()), alias)
+            .await
+    }
+
     /// 校验并构造该渠道的 [`ChannelEndpoint`]。
     ///
     /// # Errors
@@ -118,10 +148,22 @@ impl ChannelUpstreamConfig {
         if self.key_file.is_some() {
             return Err(relay_http::ConfigError::InvalidKey);
         }
-        let key = UpstreamKey::new(self.key.as_deref().unwrap_or_default())?;
+        let key = match (&self.source_config, &self.resolved_file, &self.key) {
+            (Some(path), Some(file), None) => channel_files::rotating(path.clone(), file.clone()),
+            (None, None, Some(key)) => UpstreamKey::new(key)?,
+            _ => return Err(relay_http::ConfigError::InvalidKey),
+        };
         let endpoint = ChannelEndpoint::new(url, key);
         let endpoint = if self.usage_lookup {
             endpoint.with_usage_lookup()?
+        } else {
+            endpoint
+        };
+        let endpoint = if let Some(protocol) = &self.text_protocol {
+            if self.resolved_file.is_none() {
+                return Err(relay_http::ConfigError::InvalidKey);
+            }
+            endpoint.with_text_protocol(protocol, &self.models)?
         } else {
             endpoint
         };
@@ -130,21 +172,18 @@ impl ChannelUpstreamConfig {
 }
 impl UpstreamConfig {
     fn timeouts(&self) -> Result<Timeouts, relay_http::ConfigError> {
-        let (None, None, None) = (
-            self.connect_timeout_ms,
-            self.first_byte_timeout_ms,
-            self.idle_timeout_ms,
-        ) else {
-            return Timeouts::new(
-                self.connect_timeout_ms
-                    .map_or(DEFAULT_CONNECT_TIMEOUT, Duration::from_millis),
-                self.first_byte_timeout_ms
-                    .map_or(DEFAULT_FIRST_BYTE_TIMEOUT, Duration::from_millis),
-                self.idle_timeout_ms
-                    .map_or(DEFAULT_IDLE_TIMEOUT, Duration::from_millis),
-            );
-        };
-        Ok(Timeouts::DEFAULT)
+        let timeouts = Timeouts::new(
+            self.connect_timeout_ms
+                .map_or(DEFAULT_CONNECT_TIMEOUT, Duration::from_millis),
+            self.first_byte_timeout_ms
+                .map_or(DEFAULT_FIRST_BYTE_TIMEOUT, Duration::from_millis),
+            self.idle_timeout_ms
+                .map_or(DEFAULT_IDLE_TIMEOUT, Duration::from_millis),
+        )?;
+        match self.response_budget_ms {
+            Some(ms) => timeouts.with_response_budget(Duration::from_millis(ms)),
+            None => Ok(timeouts),
+        }
     }
     /// 构造已校验的 [`HttpUpstream`]。
     ///
@@ -168,7 +207,7 @@ impl UpstreamConfig {
         channels: &[ChannelUpstreamConfig],
     ) -> Result<HttpUpstream, relay_http::ConfigError> {
         let timeouts = self.timeouts()?;
-        if self.require_key_files && channels.iter().any(|ch| !ch.from_file) {
+        if self.require_key_files && channels.iter().any(|ch| ch.resolved_file.is_none()) {
             return Err(relay_http::ConfigError::InvalidKey);
         }
         let entries = channels
@@ -254,6 +293,54 @@ impl Config {
     pub fn channels(&self) -> &[ChannelUpstreamConfig] {
         &self.channels
     }
+    /// 在启用容量控制的入口核对受控密钥文件名与供应目录登记。
+    ///
+    /// # Errors
+    /// 缺少渠道、使用内联密钥、文件引用不匹配或无法读取目录时拒绝启动。
+    pub async fn check_capacity_bindings(
+        &self,
+        pool: &sqlx::PgPool,
+    ) -> Result<channel_registry::capacity::Control, channel_registry::capacity::Error> {
+        use channel_registry::capacity::{Control, Error};
+        let db = self.database().ok_or(Error::Invalid)?;
+        if !db.capacity_control
+            || !self
+                .upstream()
+                .is_some_and(|up| up.require_key_files && up.key.is_none() && up.url.is_none())
+        {
+            return Err(Error::Invalid);
+        }
+        let mut registered = Vec::new();
+        let registry = channel_registry::ChannelRegistry::new(pool.clone());
+        for ch in self.channels() {
+            let record = registry
+                .get(&ChannelId(ch.channel.clone()))
+                .await
+                .map_err(|_| Error::Missing)?;
+            if ch.resolved_file.as_deref() != Some(record.key_ref.0.as_str())
+                || !channel_files::matches_endpoint(ch, record.endpoint(), db.capacity_loopback)
+            {
+                return Err(Error::Conflict);
+            }
+            registered.push(record);
+        }
+        Control::new(pool.clone()).with_registrations(registered)
+    }
+    /// Bind the public name and alias checked at local engine registration.
+    #[must_use]
+    pub fn local_models(&self) -> supply_postgres::LocalModels {
+        supply_postgres::LocalModels::new(
+            self.channels
+                .iter()
+                .filter(|c| c.local_engine)
+                .filter_map(|c| {
+                    let (name, alias) = c.models.first_key_value()?;
+                    Some((c.channel.clone(), (name.clone(), alias.clone())))
+                })
+                .collect(),
+        )
+    }
+
     /// Apply the validated provider names to a catalog reader. Prices still use public identifiers.
     #[must_use]
     pub fn catalog_reader(
@@ -272,7 +359,9 @@ impl Config {
                 (ch.channel.clone(), map)
             })
             .collect();
-        catalog.with_upstream_names(names)
+        catalog
+            .with_upstream_names(names)
+            .with_local_models(self.local_models())
     }
     /// 已配置的模型上限列表（运行时售价由数据库 pricing 表按渠道读取，不再使用静态单价字段）；未启用 `[database]` 时为空。
     #[must_use]
@@ -319,8 +408,14 @@ impl Config {
             (None, None, ch, m) if ch.is_empty() && m.is_empty() => (None, None, ch, m),
             (Some(d), up, mut ch, m) if d.is_valid() => {
                 let default_up = UpstreamConfig::default();
-                channel_files::resolve(path, up.as_ref().unwrap_or(&default_up), &mut ch, &m)
-                    .ok_or_else(pe)?;
+                channel_files::resolve(
+                    path,
+                    &text,
+                    up.as_ref().unwrap_or(&default_up),
+                    &mut ch,
+                    &m,
+                )
+                .ok_or_else(pe)?;
                 up.as_ref()
                     .unwrap_or(&default_up)
                     .channels_client(&ch)
@@ -612,6 +707,25 @@ mod tests {
     }
 
     #[test]
+    fn capacity_config_is_explicit_and_strict() {
+        let db = "url='one'\nidentity_url='two'\n";
+        let enabled = format!("{db}capacity_control = true");
+        assert!(
+            !toml::from_str::<super::DatabaseConfig>(db)
+                .unwrap()
+                .capacity_control
+        );
+        assert!(
+            toml::from_str::<super::DatabaseConfig>(&enabled)
+                .unwrap()
+                .capacity_control
+        );
+        for bad in ["capacity_controls = true", "capacity_control = 1"] {
+            assert!(toml::from_str::<super::DatabaseConfig>(&format!("{db}{bad}")).is_err());
+        }
+    }
+
+    #[test]
     fn upstream_config_timeouts() {
         let ms = Duration::from_millis;
         let base = "url = \"http://127.0.0.1:8080/v1\"\nkey = \"sk-cfg-secret\"\n";
@@ -627,6 +741,7 @@ mod tests {
         let keys = [
             "connect_timeout_ms",
             "first_byte_timeout_ms",
+            "response_budget_ms",
             "idle_timeout_ms",
         ];
         for key in keys {
