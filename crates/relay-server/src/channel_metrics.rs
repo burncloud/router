@@ -23,9 +23,10 @@ pub struct ChannelMetricSample<'a> {
     pub output_millis: Option<i64>,
 }
 
-const MIGRATE_STATEMENTS: [&str; 2] = [
+const MIGRATE_STATEMENTS: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS router_channel_metric_samples (id BIGSERIAL NOT NULL, channel TEXT NOT NULL, model TEXT NOT NULL, recorded_at BIGINT NOT NULL, counted BOOLEAN NOT NULL, failed BOOLEAN NOT NULL, ttft_millis BIGINT, output_tokens BIGINT, output_millis BIGINT, CONSTRAINT router_channel_metric_samples_pkey PRIMARY KEY (id), CONSTRAINT router_channel_metric_samples_channel_check CHECK (channel <> ''), CONSTRAINT router_channel_metric_samples_model_check CHECK (model <> ''), CONSTRAINT router_channel_metric_samples_recorded_at_check CHECK (recorded_at >= 0), CONSTRAINT router_channel_metric_samples_ttft_check CHECK (ttft_millis IS NULL OR ttft_millis >= 0), CONSTRAINT router_channel_metric_samples_output_tokens_check CHECK (output_tokens IS NULL OR output_tokens >= 0), CONSTRAINT router_channel_metric_samples_output_millis_check CHECK (output_millis IS NULL OR output_millis >= 0))",
     "CREATE INDEX IF NOT EXISTS router_channel_metric_samples_window_idx ON router_channel_metric_samples (channel, model, recorded_at DESC)",
+    "CREATE INDEX IF NOT EXISTS router_channel_metric_samples_model_idx ON router_channel_metric_samples (model, recorded_at DESC)",
 ];
 
 pub(crate) async fn migrate_pool(pool: &PgPool) -> Result<(), sqlx::Error> {
@@ -57,8 +58,12 @@ pub(crate) async fn insert_sample(
 
 const WINDOW_MILLIS: i64 = 3_600_000;
 
-const READ_AGGREGATE_SQL: &str = "
-SELECT
+macro_rules! aggregate_sql {
+    ($selector:literal, $grouping:literal) => {
+        concat!(
+            "SELECT ",
+            $selector,
+            "
     COUNT(*) FILTER (WHERE counted),
     COUNT(*) FILTER (WHERE counted AND failed),
     percentile_disc(0.5) WITHIN GROUP (ORDER BY ttft_millis)
@@ -85,7 +90,14 @@ WHERE ($1::TEXT IS NULL OR channel = $1)
     AND model = $2
     AND recorded_at > $3
     AND recorded_at <= $4
-";
+",
+            $grouping
+        )
+    };
+}
+
+const READ_AGGREGATE_SQL: &str = aggregate_sql!("", "");
+const READ_WINDOW_SQL: &str = aggregate_sql!("channel, ", "GROUP BY GROUPING SETS ((channel), ())");
 
 /// 单个渠道在滚动 1 小时窗口内的请求指标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,4 +171,143 @@ pub(crate) async fn read_model_averages(
             .map(decode_nonnegative)
             .transpose()?,
     })
+}
+
+type MetricRow = (Option<String>, i64, i64, Option<i64>, Option<i64>);
+
+pub(crate) async fn read_window(
+    pool: &PgPool,
+    model: &str,
+    candidates: &mut [router::model::ChannelCandidate],
+    now: u64,
+) -> Result<router::model::ModelAverages, sqlx::Error> {
+    let now = i64::try_from(now).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    let rows: Vec<MetricRow> = sqlx::query_as(READ_WINDOW_SQL)
+        .bind(None::<&str>)
+        .bind(model)
+        .bind(now.saturating_sub(WINDOW_MILLIS))
+        .bind(now)
+        .fetch_all(pool)
+        .await?;
+    let mut metrics = std::collections::HashMap::new();
+    let mut ttft_count = 0_u128;
+    let mut ttft_sum = 0_u128;
+    let mut total = None;
+    for (channel, requests, failures, latency, throughput) in rows {
+        let requests = decode_nonnegative(requests)?;
+        let output_tokens_per_second = throughput.map(decode_nonnegative).transpose()?;
+        let Some(channel) = channel else {
+            total = Some((requests, output_tokens_per_second));
+            continue;
+        };
+        let ttft_p50_millis = latency.map(decode_nonnegative).transpose()?;
+        if let Some(millis) = ttft_p50_millis {
+            ttft_count += 1;
+            ttft_sum += u128::from(millis);
+        }
+        metrics.insert(
+            channel,
+            router::model::ChannelMetrics {
+                requests,
+                failures: decode_nonnegative(failures)?,
+                ttft_p50_millis,
+                output_tokens_per_second,
+            },
+        );
+    }
+    let (count, output_tokens_per_second) = total.ok_or(sqlx::Error::RowNotFound)?;
+    for candidate in candidates {
+        candidate.metrics = metrics
+            .remove(&candidate.channel.0)
+            .unwrap_or(relay_gateway::EMPTY_METRICS);
+    }
+    if count < 20 {
+        return Ok(relay_gateway::EMPTY_AVERAGES);
+    }
+    let ttft_p50_millis = ttft_sum
+        .checked_div(ttft_count)
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    Ok(router::model::ModelAverages {
+        ttft_p50_millis,
+        output_tokens_per_second,
+    })
+}
+
+fn millis(duration: std::time::Duration) -> Option<i64> {
+    i64::try_from(duration.as_millis()).ok()
+}
+
+pub(crate) fn response<R: runtime::ports::Report + Send + Sync + 'static>(
+    pool: Option<PgPool>,
+    report: std::sync::Arc<R>,
+    version: &billing::model::SellingPriceVersion,
+    body: &relay_http::ResponseBody,
+    finished: bool,
+    output_tokens: Option<u64>,
+) -> impl std::future::Future<Output = ()> + Send + 'static + use<R> {
+    let channel = version.channel.clone();
+    let model = version.model.clone();
+    let (ttft, output) = body.output_timings();
+    let failed = body.idle_expired();
+    let at = kernel::ports::Clock::now(&crate::billing::SystemClock);
+    async move {
+        let Some(pool) = pool else { return };
+        let output_tokens = output_tokens.and_then(|n| i64::try_from(n).ok());
+        let sample = ChannelMetricSample {
+            channel: &channel.0,
+            model: &model.0,
+            recorded_at: i64::try_from(at.0).unwrap_or(i64::MAX),
+            counted: finished || failed,
+            failed,
+            ttft_millis: ttft.and_then(millis),
+            output_tokens,
+            output_millis: output
+                .and_then(millis)
+                .filter(|n| *n > 0 && output_tokens.is_some()),
+        };
+        record(&pool, report.as_ref(), sample).await;
+    }
+}
+
+pub(crate) async fn rejected(
+    pool: &PgPool,
+    report: &impl runtime::ports::Report,
+    basis: &billing::model::PricingBasis,
+    status: Option<u16>,
+) {
+    let failed = matches!(status, None | Some(429 | 500..=599));
+    let at = kernel::ports::Clock::now(&crate::billing::SystemClock);
+    let sample = ChannelMetricSample {
+        channel: &basis.channel.0,
+        model: &basis.model.0,
+        recorded_at: i64::try_from(at.0).unwrap_or(i64::MAX),
+        counted: failed,
+        failed,
+        ttft_millis: None,
+        output_tokens: None,
+        output_millis: None,
+    };
+    record(pool, report, sample).await;
+}
+
+async fn record(
+    pool: &PgPool,
+    report: &impl runtime::ports::Report,
+    sample: ChannelMetricSample<'_>,
+) {
+    let deadline = std::time::Duration::from_millis(250);
+    if !matches!(
+        tokio::time::timeout(deadline, insert_sample(pool, sample)).await,
+        Ok(Ok(_))
+    ) {
+        report.fault(&runtime::events::Fault {
+            stage: runtime::events::Stage::Upstream,
+            request: None,
+            account: None,
+            attempts: 1,
+            detail: String::from("reason=channel_metric_write_failed"),
+        });
+    }
 }

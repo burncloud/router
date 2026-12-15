@@ -343,16 +343,16 @@ impl<C> FencedWallet<C> {
         &self,
         account: &AccountId,
         request: &RequestId,
-    ) -> Result<Option<HoldId>, PostgresError> {
-        let row: Option<String> = sqlx::query_scalar(
-            "SELECT hold_token FROM relay_pending_releases WHERE account=$1 AND request=$2",
+    ) -> Result<Option<(HoldId, bool)>, PostgresError> {
+        let row: Option<(String, bool)> = sqlx::query_as(
+            "SELECT hold_token,verified_zero FROM relay_pending_releases WHERE account=$1 AND request=$2",
         )
         .bind(&account.0)
         .bind(&request.0)
         .fetch_optional(&self.3)
         .await
         .map_err(|err| PostgresError::Database(Box::new(err)))?;
-        Ok(row.map(HoldId))
+        Ok(row.map(|(id, zero)| (HoldId(id), zero)))
     }
 
     /// 返回受单实例租约围栏保护的底层 [`PostgresWallet`]。
@@ -565,7 +565,7 @@ fn spawn_renew_loop(
         pool.close().await;
     })
 }
-/// 在单实例租约围栏下执行一轮挂起冻结扫描（跳过 `active` 中处理中的请求），仅查持久化上下文。
+/// 在单实例租约围栏下执行一轮挂起冻结扫描（跳过 `active` 中处理中的请求），优先读取持久化上下文，按渠道配置回查。
 /// # Errors
 /// 无法列出未结束冻结时返回 [`PostgresError`]。
 pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
@@ -603,6 +603,13 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
     for ph in holds {
         if !active.contains(&ph.account, &ph.request) {
             match fenced.pending_release(&ph.account, &ph.request).await {
+                Ok(Some((token, true))) if token == ph.hold => {
+                    let res = wl
+                        .release_if_unreadable(&ph.account, &ph.request, &ph.hold)
+                        .await;
+                    sc.apply_release(ph, None, res);
+                    continue;
+                }
                 Ok(Some(_)) => {
                     sc.0.kept_pending += 1;
                     continue;
@@ -633,9 +640,22 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
             let z = |m: Money| m.minor_units == 0 && m.currency == Currency::Usd;
             match lookup.lookup(&ph, ctx.as_ref().map(|st| &st.basis)).await {
                 Ok(Some(ru)) if z(ru.amount) => {
-                    let res = wl
-                        .release_if_unreadable(&ph.account, &ph.request, &ph.hold)
-                        .await;
+                    let res = match receipt::mark_release(
+                        &fenced.3,
+                        &ph.account,
+                        &ph.request,
+                        &ph.hold,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            wl.release_if_unreadable(&ph.account, &ph.request, &ph.hold)
+                                .await
+                        }
+                        Err(WalletError::Rejected(Ar | As)) => Ok(Riu::AlreadyFinalized),
+                        Err(e) => Err(e),
+                    };
                     sc.apply_release(ph, None, res);
                 }
                 Ok(Some(ru)) => {
@@ -922,7 +942,7 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
     async fn release(&self, a: &AccountId, r: &RequestId, h: &HoldId) -> PRes<()> {
         self.check()?;
         if let Some(pool) = &self.receipts {
-            receipt::mark_release(pool, a, r, h).await?;
+            receipt::mark_release(pool, a, r, h, false).await?;
             self.check()?;
         }
         self.active.release(a, r, h).await

@@ -24,10 +24,17 @@ enum Mode {
 struct StreamState {
     splitter: EventSplitter,
     done: bool,
+    emitted: bool,
     usage: Option<TokenUsage>,
 }
 
 impl OpenAiMeter {
+    /// 是否已收到包含非空输出的完整 SSE 事件。角色、空增量、用量和结束标记不算首字。
+    #[must_use]
+    pub fn has_output(&self) -> bool {
+        matches!(&self.mode, Mode::Stream(state) if state.emitted)
+    }
+
     /// 读出实际用量或结束事件后保留后续流式数据。非流式 JSON 作为一个完整结果交付。
     #[must_use]
     pub fn awaiting_confirmation(&self) -> bool {
@@ -62,6 +69,33 @@ impl OpenAiMeter {
     }
 }
 
+fn nonempty_field(value: &Value, field: &str) -> bool {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
+fn has_delta(choice: &Value) -> bool {
+    let Some(delta) = choice.get("delta") else {
+        return false;
+    };
+    ["content", "refusal", "reasoning_content"]
+        .iter()
+        .any(|field| nonempty_field(delta, field))
+        || delta
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| {
+                calls
+                    .iter()
+                    .filter_map(|call| call.get("function"))
+                    .any(|function| {
+                        nonempty_field(function, "name") || nonempty_field(function, "arguments")
+                    })
+            })
+}
+
 impl StreamState {
     fn feed(&mut self, bytes: &[u8], failure: &mut Option<MeterError>) {
         if matches!(*failure, Some(MeterError::BufferLimitExceeded)) {
@@ -93,6 +127,12 @@ impl StreamState {
             return Err(MeterError::InvalidEvent);
         };
         self.usage = read_usage(data, &chunk, self.usage)?;
+        if !self.emitted {
+            self.emitted = chunk
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_some_and(|choices| choices.iter().any(has_delta));
+        }
         Ok(())
     }
 }

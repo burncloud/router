@@ -8,7 +8,7 @@ use kernel::model::{AccountId, ChannelId, CustomerType, ModelId, RequestId, Unix
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-pub(super) const SCHEMA: [&str; 16] = [
+pub(super) const SCHEMA: [&str; 17] = [
     "CREATE TABLE IF NOT EXISTS relay_pending_charges (
         account TEXT NOT NULL, request TEXT NOT NULL, hold_token TEXT NOT NULL,
         payload TEXT NOT NULL, PRIMARY KEY(account,request),
@@ -35,6 +35,7 @@ pub(super) const SCHEMA: [&str; 16] = [
     "CREATE TABLE IF NOT EXISTS relay_pending_releases (
         account TEXT NOT NULL, request TEXT NOT NULL, hold_token TEXT NOT NULL,
         PRIMARY KEY(account,request), FOREIGN KEY(account,request) REFERENCES holds(account,request))",
+    "ALTER TABLE relay_pending_releases ADD COLUMN IF NOT EXISTS verified_zero BOOLEAN NOT NULL DEFAULT FALSE",
     "DROP TRIGGER IF EXISTS relay_lease_release ON relay_pending_releases",
     "CREATE CONSTRAINT TRIGGER relay_lease_release AFTER INSERT OR UPDATE OR DELETE
         ON relay_pending_releases DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
@@ -183,16 +184,17 @@ pub(super) async fn mark_release(
     a: &AccountId,
     r: &RequestId,
     h: &HoldId,
+    verified_zero: bool,
 ) -> PRes<()> {
     let mut tx = lock_open(pool, &a.0, &r.0, &h.0).await?;
     let result = sqlx::query(
-        "INSERT INTO relay_pending_releases AS p (account,request,hold_token)
-         SELECT $1,$2,$3 WHERE NOT EXISTS (
+        "INSERT INTO relay_pending_releases AS p (account,request,hold_token,verified_zero)
+         SELECT $1,$2,$3,$4 WHERE NOT EXISTS (
              SELECT 1 FROM hold_settlement_contexts WHERE account=$1 AND request=$2 AND resolved_amount IS NOT NULL
              UNION ALL SELECT 1 FROM relay_pending_charges WHERE account=$1 AND request=$2)
          ON CONFLICT (account,request) DO UPDATE SET hold_token=p.hold_token
-         WHERE p.hold_token=excluded.hold_token")
-        .bind(&a.0).bind(&r.0).bind(&h.0).execute(&mut *tx).await.map_err(storage)?;
+         WHERE p.hold_token=excluded.hold_token AND p.verified_zero=excluded.verified_zero")
+        .bind(&a.0).bind(&r.0).bind(&h.0).bind(verified_zero).execute(&mut *tx).await.map_err(storage)?;
     if result.rows_affected() != 1 {
         return Err(WalletError::Storage(PostgresError::UnknownEntry));
     }

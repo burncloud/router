@@ -551,7 +551,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let raw = exchange(addr, GET).await;
     let req = "POST /v1/chat/completions HTTP/1.1\r\nHost:h\r\nContent-Type:application/json\r\nContent-Length:2\r\nConnection:close\r\n\r\n{}";
     let chat = exchange(addr, req).await;
-    let mq = format!("SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.relay_instance_lease') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.router_price_review_decisions') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname='{sb}' AND t.tgname='relay_lease_holds')");
+    let mq = format!("SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.relay_instance_lease') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.router_price_review_decisions') IS NOT NULL AND to_regclass('{sb}.router_channel_metric_samples') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname='{sb}' AND t.tgname='relay_lease_holds')");
     let mig: bool = sqlx::query_scalar(AssertSqlSafe(mq))
         .fetch_one(&mut c)
         .await?;
@@ -1143,9 +1143,36 @@ async fn verify_mounted_admin_models_and_chat(
         "{chat}"
     );
     verify_mounted_billing_queries(addr, &adm, &cust).await?;
+    verify_sample(sb, c).await?;
     verify_mounted_price_reviews(addr, &adm, &cust, sb, c).await?;
     Ok(())
 }
+#[cfg(unix)]
+async fn verify_sample(
+    sb: &str,
+    connection: &mut sqlx::PgConnection,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let query = format!(
+        "SELECT COUNT(*) FROM {sb}.router_channel_metric_samples
+        WHERE model='gpt-4o-mini' AND channel='ch-openai' AND counted AND NOT failed
+        AND ttft_millis IS NULL AND output_tokens=5 AND output_millis IS NULL AND recorded_at>0"
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(query.clone()))
+                .fetch_one(&mut *connection)
+                .await?;
+            if count > 0 {
+                assert_eq!(count, 1);
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn verify_mounted_catalog_upsert(
     addr: SocketAddr,

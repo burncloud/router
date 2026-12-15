@@ -6,7 +6,7 @@
 
 use core::fmt;
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
@@ -297,6 +297,33 @@ impl fmt::Debug for ChannelEndpoint {
 pub struct ResponseBody {
     inner: Option<Incoming>,
     idle_timeout: Duration,
+    waited: Duration,
+    first: Option<Duration>,
+    output: Option<Duration>,
+    idle_expired: bool,
+}
+
+impl ResponseBody {
+    /// 在完整事件产生输出时打点。首个有用事件和首个用量事件之间仅累计等待读取上游的耗时。
+    pub fn observe_output(&mut self, complete: bool) {
+        let first = self.first.get_or_insert(self.waited);
+        if complete {
+            self.output
+                .get_or_insert(self.waited.saturating_sub(*first));
+        }
+    }
+
+    /// 发起 HTTP 请求至首字以及首字至用量的上游等待时长。排除网关写库、解析和下游背压等待。
+    #[must_use]
+    pub const fn output_timings(&self) -> (Option<Duration>, Option<Duration>) {
+        (self.first, self.output)
+    }
+
+    /// 响应头后是否触发上游空闲超时。仅用于记录故障，不能切换渠道。
+    #[must_use]
+    pub const fn idle_expired(&self) -> bool {
+        self.idle_expired
+    }
 }
 
 impl fmt::Debug for ResponseBody {
@@ -310,7 +337,9 @@ impl ByteStream for ResponseBody {
 
     async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, Self::Error>> {
         loop {
+            let began = Instant::now();
             let next = tokio::time::timeout(self.idle_timeout, self.inner.as_mut()?.frame()).await;
+            self.waited = self.waited.saturating_add(began.elapsed());
             match next {
                 Ok(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data() {
@@ -327,6 +356,7 @@ impl ByteStream for ResponseBody {
                 }
                 Err(_) => {
                     self.inner = None;
+                    self.idle_expired = true;
                     return Some(Err(StreamError::IdleTimeout));
                 }
             }
@@ -605,6 +635,7 @@ impl Upstream for HttpUpstream {
             headers.insert("x-client-request-id", trace.clone());
         }
 
+        let began = Instant::now();
         let response = tokio::time::timeout(self.timeouts.first_byte, self.client.request(request))
             .await
             .map_err(|_| UpstreamError::FirstByteTimeout)?
@@ -620,6 +651,10 @@ impl Upstream for HttpUpstream {
             body: ResponseBody {
                 inner: Some(response.into_body()),
                 idle_timeout: self.timeouts.idle,
+                waited: began.elapsed(),
+                first: None,
+                output: None,
+                idle_expired: false,
             },
         })
     }

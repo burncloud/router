@@ -242,7 +242,7 @@ where
                 if active.contains(&item.account, &item.request) {
                     continue;
                 }
-                if let Some(id) = fenced
+                if let Some((id, _)) = fenced
                     .pending_release(&item.account, &item.request)
                     .await
                     .map_err(|_| ErrorCode::Storage)?
@@ -292,7 +292,7 @@ where
                 .validate_open_hold(&account, &target, &id)
                 .await
                 .map_err(|error| map_wallet_error(&error))?;
-            if let Some(token) = fenced
+            if let Some((token, _)) = fenced
                 .pending_release(&account, &target)
                 .await
                 .map_err(|_| ErrorCode::Storage)?

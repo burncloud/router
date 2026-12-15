@@ -101,11 +101,15 @@ fn parse(
 }
 
 impl Source {
-    async fn resolve(&self, row: Attempt) -> Checked {
+    async fn resolve(&self, row: Attempt, stored: Option<&PricingBasis>) -> Checked {
         let (trace, channel, model, digest, payload, accepted) = row;
         let (None, basis) = receipt::decode(&payload).map_err(|_| Failure::Invalid)? else {
             return Err(Failure::Invalid);
         };
+        if stored.is_some_and(|original| *original != basis) {
+            return Err(Failure::Changed);
+        }
+        let accepted = accepted || stored.is_some();
         let client = &self.upstream;
         let url = client.channel_url(&basis.channel).ok_or(Failure::Changed)?;
         if basis.channel.0 != channel
@@ -151,7 +155,7 @@ impl Source {
 
 async fn fetch<C>(wallet: &FencedWallet<C>, p: &PendingHold) -> Checked {
     let row:Option<Attempt>=sqlx::query_as(
-        "SELECT trace::text,channel,upstream_model,endpoint_hash,quote,accepted FROM relay_dispatches d
+        "SELECT trace::text,channel,upstream_model,endpoint_hash,quote,(accepted OR unreadable) FROM relay_dispatches d
          WHERE account=$1 AND request=$2 AND hold_token=$3 AND lookup_required
          AND NOT EXISTS(SELECT 1 FROM hold_settlement_contexts c
             WHERE c.account=d.account AND c.request=d.request AND c.resolved_amount IS NOT NULL)
@@ -160,11 +164,19 @@ async fn fetch<C>(wallet: &FencedWallet<C>, p: &PendingHold) -> Checked {
         .bind(&p.account.0).bind(&p.request.0).bind(&p.hold.0)
         .fetch_optional(&wallet.3).await.map_err(|_|Failure::Database)?;
     let Some(row) = row else { return Ok(None) };
+    let ctx = wallet
+        .0
+        .hold_settlement_context(&p.account, &p.request)
+        .await
+        .map_err(|_| Failure::Database)?;
+    if ctx.as_ref().is_some_and(|c| c.resolved_amount.is_some()) {
+        return Ok(None);
+    }
     wallet
         .4
         .as_ref()
         .ok_or(Failure::Changed)?
-        .resolve(row)
+        .resolve(row, ctx.as_ref().map(|c| &c.basis))
         .await
 }
 
@@ -226,7 +238,7 @@ pub(super) async fn collect<C: Clock + Send + Sync>(
 }
 
 impl<C: Clock + Send + Sync> FencedWallet<C> {
-    /// 在开放准入前核对明确启用回查的上游。只确认金额，保留原有补结时限和管理流程。
+    /// 在开放准入前核对明确启用回查的上游。记录确定金额或无费释放依据，保留原有补结时限。
     ///
     /// # Errors
     /// 无法读取冻结或保存已核实的金额时拒绝启动。供应商异常时保留未决冻结并报告。
@@ -261,7 +273,12 @@ impl<C: Clock + Send + Sync> FencedWallet<C> {
                         return Err(PostgresError::UnknownEntry);
                     }
                 }
-                Ok(Some(_) | None) => (),
+                Ok(Some(_)) => {
+                    receipt::mark_release(&self.3, &p.account, &p.request, &p.hold, true)
+                        .await
+                        .map_err(store_error)?;
+                }
+                Ok(None) => (),
                 Err(_) => emit_fault(
                     report,
                     Stage::Settle,

@@ -228,7 +228,7 @@ async fn check_channel_wiring(
     let endpoint = ChannelEndpoint::new(up_url, UpstreamKey::new(UP_KEY)?);
     let upstream =
         HttpUpstream::from_channels([(ChannelId("ch-a".into()), endpoint)], Timeouts::DEFAULT)?;
-    let (_, list) = catalog::from_pool_pair(bp).await?;
+    let (_, list) = catalog::from_pool_pair(bp.clone()).await?;
     let (_, ct) = identity::from_pool_with_customers(ip, Arc::clone(&wallet)).await?;
     let bare = ChatServices::new(
         Arc::clone(&keys),
@@ -277,7 +277,8 @@ async fn check_channel_wiring(
         Some(relay_openai::PrepareError::ModelNotFound)
     );
     assert_eq!(ch_svc.customer_type(alice).await?, CustomerType::Stable);
-    let tracked = ch_svc.with_persisting(
+    relay_server::migrate::migrate_channel_metrics_pool(&bp).await?;
+    let tracked = ch_svc.with_metrics(bp.clone()).with_persisting(
         relay_server::billing::PersistingWallet::new(
             wallet,
             relay_server::billing::ActiveHolds::default(),
@@ -288,6 +289,149 @@ async fn check_channel_wiring(
         tracked.model_not_found_error(),
         Some(relay_openai::PrepareError::ModelNotFound)
     );
+    check_routing_window(&tracked, &bp).await?;
+    Ok(())
+}
+
+fn routing_candidates() -> [router::model::ChannelCandidate; 3] {
+    use relay_gateway::EMPTY_METRICS;
+    use router::model::ChannelCandidate;
+    let candidate = |channel: &str, minor_units| ChannelCandidate {
+        channel: ChannelId(channel.to_owned()),
+        price: Money {
+            currency: Currency::Usd,
+            minor_units,
+        },
+        metrics: EMPTY_METRICS,
+    };
+    [
+        candidate("first", 10),
+        candidate("second", 2),
+        candidate("empty", 1),
+    ]
+}
+
+async fn check_routing_window<S: relay_gateway::Services>(service: &S, pool: &PgPool) -> Res {
+    use relay_gateway::{EMPTY_AVERAGES, EMPTY_METRICS};
+    use relay_server::migrate::{insert_channel_metric_sample_pool, ChannelMetricSample};
+    use router::model::{ChannelMetrics, ModelAverages};
+
+    let mut candidates = routing_candidates();
+    let now = UnixMillis(3_700_000);
+    let model = ModelId(MODEL.to_owned());
+    let sample = ChannelMetricSample {
+        channel: "first",
+        model: MODEL,
+        recorded_at: 3_700_000,
+        counted: true,
+        failed: false,
+        ttft_millis: Some(200),
+        output_tokens: Some(8),
+        output_millis: Some(100),
+    };
+    seed_routing_window(pool, sample).await?;
+    let second = ChannelMetricSample {
+        recorded_at: 100_001,
+        channel: "second",
+        ttft_millis: Some(400),
+        output_tokens: Some(2),
+        ..sample
+    };
+    insert_channel_metric_sample_pool(pool, second).await?;
+    let insufficient = service
+        .routing_metrics(&model, &mut candidates, now)
+        .await?;
+    assert_eq!(insufficient, EMPTY_AVERAGES);
+    insert_channel_metric_sample_pool(pool, sample).await?;
+    let window = service
+        .routing_metrics(&model, &mut candidates, now)
+        .await?;
+    assert_eq!(
+        window,
+        ModelAverages {
+            ttft_p50_millis: Some(300),
+            output_tokens_per_second: Some(77)
+        }
+    );
+    assert_eq!(
+        candidates[0].metrics,
+        ChannelMetrics {
+            requests: 19,
+            failures: 0,
+            ttft_p50_millis: Some(200),
+            output_tokens_per_second: Some(80)
+        }
+    );
+    assert_eq!(candidates[1].metrics.requests, 1);
+    assert_eq!(candidates[1].metrics.output_tokens_per_second, Some(20));
+    assert_eq!(candidates[2].metrics, EMPTY_METRICS);
+    insert_channel_metric_sample_pool(pool, sample).await?;
+    let failure = ChannelMetricSample {
+        failed: true,
+        ttft_millis: None,
+        output_tokens: None,
+        output_millis: None,
+        ..second
+    };
+    insert_channel_metric_sample_pool(pool, failure).await?;
+    let window = service
+        .routing_metrics(&model, &mut candidates, now)
+        .await?;
+    assert_eq!(candidates[1].metrics.failures, 1);
+    for kind in [CustomerType::Stable, CustomerType::Quality] {
+        assert_eq!(
+            service.rank_candidates(kind, &model, &candidates, &window),
+            [ChannelId("first".into())]
+        );
+    }
+    let next = service
+        .routing_metrics(&model, &mut candidates, UnixMillis(7_300_000))
+        .await?;
+    assert_eq!(next, EMPTY_AVERAGES);
+    assert_eq!(candidates[0].metrics.requests, 1);
+    let empty = service
+        .routing_metrics(&model, &mut candidates, UnixMillis(7_300_001))
+        .await?;
+    assert_eq!(empty, EMPTY_AVERAGES);
+    assert!(candidates.iter().all(|c| c.metrics == EMPTY_METRICS));
+    sqlx::query("DROP TABLE router_channel_metric_samples")
+        .execute(pool)
+        .await?;
+    assert!(service
+        .routing_metrics(&model, &mut candidates, now)
+        .await
+        .is_err());
+    Ok(())
+}
+
+async fn seed_routing_window(
+    pool: &PgPool,
+    sample: relay_server::migrate::ChannelMetricSample<'_>,
+) -> Res {
+    use relay_server::migrate::{insert_channel_metric_sample_pool, ChannelMetricSample};
+    for skipped in [
+        ChannelMetricSample {
+            recorded_at: 100_000,
+            ..sample
+        },
+        ChannelMetricSample {
+            recorded_at: 3_700_001,
+            ..sample
+        },
+        ChannelMetricSample {
+            counted: false,
+            ..sample
+        },
+        ChannelMetricSample {
+            model: "unknown",
+            ..sample
+        },
+    ] {
+        insert_channel_metric_sample_pool(pool, skipped).await?;
+    }
+    for _ in 0..18 {
+        insert_channel_metric_sample_pool(pool, sample).await?;
+    }
     Ok(())
 }
 

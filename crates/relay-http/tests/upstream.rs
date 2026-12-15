@@ -457,6 +457,7 @@ async fn mid_body_disconnect_returns_stream_error_for_content_length() {
         }
     };
     assert_eq!(got, partial);
+    assert!(!reply.body.idle_expired());
     assert!(matches!(stream_err, StreamError::Read(_)), "{stream_err:?}");
 
     timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
@@ -658,6 +659,7 @@ async fn idle_timeout_returns_error_and_stops_reading() {
         .unwrap();
     let err = next.unwrap().unwrap_err();
     assert!(matches!(err, StreamError::IdleTimeout), "{err:?}");
+    assert!(reply.body.idle_expired());
     assert_ne!(err.to_string(), "");
     assert!(!format!("{err}").contains(secret));
     assert!(timeout(TEST_TIMEOUT, reply.body.next_chunk())

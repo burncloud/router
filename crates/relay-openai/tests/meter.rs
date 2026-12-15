@@ -618,3 +618,41 @@ fn single_null_after_usage_is_allowed_but_second_object_is_duplicate() {
     let second = sse(&[&usage, r#"{"usage":{}}"#, "[DONE]"], "\n\n");
     assert_eq!(stream(&second), (true, Err(MeterError::DuplicateUsage)));
 }
+
+#[test]
+fn first_output_is_a_complete_nonempty_delta() {
+    for delta in [
+        json!({"content":" "}),
+        json!({"reasoning_content":"reason"}),
+        json!({"refusal":"declined"}),
+        json!({"tool_calls":[{"function":{"arguments":"{"}}]}),
+        json!({"tool_calls":[{"function":{"name":"lookup"}}]}),
+    ] {
+        let mut stream = meter(true);
+        let empty = json!({"choices":[{"delta":{"role":"assistant","content":""}}]});
+        let event = json!({"choices":[{"delta":delta}]});
+        stream
+            .feed(&sse(&[&empty.to_string(), STOP_CHUNK], "\n\n"))
+            .unwrap();
+        assert!(!stream.has_output());
+        let bytes = sse(&[&event.to_string()], "\n\n");
+        let (end, rest) = bytes.split_last().unwrap();
+        stream.feed(rest).unwrap();
+        assert!(!stream.has_output());
+        stream.feed(&[*end]).unwrap();
+        assert!(stream.has_output());
+        stream
+            .feed(&sse(&[&usage_chunk(USAGE), "[DONE]"], "\n\n"))
+            .unwrap();
+        assert!(stream.has_output());
+        assert_eq!(stream.finish().unwrap(), EXPECTED);
+    }
+    let mut stream = meter(true);
+    stream
+        .feed(&sse(&[&usage_chunk(USAGE), "[DONE]"], "\n\n"))
+        .unwrap();
+    assert!(!stream.has_output());
+    let mut whole = meter(false);
+    whole.feed(CONTENT_CHUNK.as_bytes()).unwrap();
+    assert!(!whole.has_output());
+}

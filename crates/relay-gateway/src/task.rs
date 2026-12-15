@@ -3,7 +3,7 @@ use core::future::Future;
 use std::sync::Arc;
 
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::{HoldId, ModelUsage, PricingBasis};
+use billing::model::{HoldId, ModelUsage, PricingBasis, TokenUsage};
 use billing::ports::{Pricing, Quoted, Wallet};
 use identity::model::Principal;
 use kernel::model::{ChannelId, CustomerType, ModelId, Money, RequestId, UnixMillis};
@@ -177,6 +177,15 @@ pub(crate) async fn relay<S: Services>(
         count(services, watch, false, services.clock().now());
         return;
     };
+    let ended = finished && meter.ended();
+    let tokens = meter.finish().ok();
+    let sample = services.observe_response(
+        prices.version(),
+        &body,
+        finished,
+        tokens.map(|t| t.output_tokens),
+    );
+    drop(body);
     finish_success(
         services,
         watch,
@@ -190,12 +199,13 @@ pub(crate) async fn relay<S: Services>(
             customer,
             at,
             prices,
-            meter,
-            finished,
+            tokens,
+            ended,
             meter_failed,
         },
     )
     .await;
+    sample.await;
 }
 
 enum AttemptResult<S: Services> {
@@ -319,9 +329,9 @@ async fn try_candidates<S: Services>(
     }
 }
 
-async fn stream_body<S: Services, B: ByteStream>(
+async fn stream_body<S: Services>(
     services: &S,
-    body: &mut B,
+    body: &mut UpstreamBody<S>,
     meter: &mut Meter<S>,
     forward: &mut Forward,
     meter_body: bool,
@@ -343,6 +353,7 @@ async fn stream_body<S: Services, B: ByteStream>(
         };
         if meter_body {
             meter_failed |= meter.feed(&bytes).is_err();
+            services.observe_chunk(body, meter);
             if let Some(limit) = services.response_tail_limit(meter) {
                 forward.retain(&bytes, limit).await;
                 continue;
@@ -362,8 +373,8 @@ struct SuccessOutcome<S: Services> {
     customer: CustomerType,
     at: UnixMillis,
     prices: Prices<S>,
-    meter: Meter<S>,
-    finished: bool,
+    tokens: Option<TokenUsage>,
+    ended: bool,
     meter_failed: bool,
 }
 
@@ -382,12 +393,11 @@ async fn finish_success<S: Services>(
         customer,
         at,
         prices,
-        meter,
-        finished,
+        tokens,
+        ended,
         meter_failed,
     } = outcome;
-    let ended = finished && meter.ended();
-    match meter.finish().ok() {
+    match tokens {
         Some(tokens) => {
             let actual = prices.price(&ModelUsage { model, tokens }).ok();
             let basis = pricing_basis(prices.version(), customer, at);

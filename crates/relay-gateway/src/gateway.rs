@@ -6,7 +6,7 @@ use std::sync::Arc;
 use billing::errors::{BillingRejection, WalletError};
 use billing::model::{KeyCap, ModelUsage, SellingPriceVersion};
 use billing::ports::{Pricing, Quoted, Wallet};
-use identity::model::{Admission, Principal};
+use identity::model::{Admission, Principal, SpendLimit};
 use identity::ports::{ApiKeys, RateLimiter};
 use kernel::model::{
     AccountId, ChannelId, Currency, CustomerType, ModelId, Money, RequestId, UnixMillis,
@@ -125,6 +125,28 @@ pub trait Services: Send + Sync + 'static {
     /// 返回尚未结束的事件所占的原始字节数和缓冲上限。无事件分帧的适配器直接转发。
     fn pending_event(&self, _meter: &<Self::Adapter as Adapter>::Meter) -> Option<(usize, usize)> {
         None
+    }
+
+    /// 按已解析的事件标记响应体的输出时间。无指标采集时无需处理。
+    fn observe_chunk(
+        &self,
+        _body: &mut <Self::Upstream as Upstream>::Body,
+        _meter: &<Self::Adapter as Adapter>::Meter,
+    ) {
+    }
+
+    /// 结束一次 2xx 响应时取样。只在资金处理完成后执行返回的持久化任务。
+    fn observe_response(
+        &self,
+        _version: &SellingPriceVersion,
+        _body: &<Self::Upstream as Upstream>::Body,
+        _finished: bool,
+        _output_tokens: Option<u64>,
+    ) -> impl core::future::Future<Output = ()> + Send + 'static + use<Self>
+    where
+        Self: Sized,
+    {
+        core::future::ready(())
     }
 
     /// 使用指定渠道发送一次请求。需要持久化的服务先保存原始价格和关联标识。
@@ -255,6 +277,25 @@ pub trait Services: Send + Sync + 'static {
         EMPTY_AVERAGES
     }
 
+    /// 读取请求时刻之前一小时的渠道样本和模型均值。未接数据库的实现沿用同步指标端口。
+    ///
+    /// # Errors
+    /// 已装配的指标存储不可用时返回错误，不能将读取失败当作没有样本。
+    fn routing_metrics(
+        &self,
+        model: &ModelId,
+        candidates: &mut [ChannelCandidate],
+        _at: UnixMillis,
+    ) -> impl core::future::Future<Output = Result<ModelAverages, String>> + Send
+    where
+        Self: Sized,
+    {
+        for candidate in candidates {
+            candidate.metrics = self.channel_metrics(&candidate.channel, model);
+        }
+        core::future::ready(Ok(self.model_averages(model)))
+    }
+
     /// 按客户类型对已通过取价校验的候选渠道排序；默认使用 [`DefaultChannelRanker`]。
     fn rank_candidates(
         &self,
@@ -321,7 +362,7 @@ impl<S: Services> RelayGateway<S> {
         });
     }
 
-    async fn admit(&self, key: &str) -> Result<(Principal, Option<KeyCap>), Failure<S>> {
+    async fn admit(&self, key: &str) -> Result<(Principal, Option<SpendLimit>), Failure<S>> {
         let services = &*self.services;
         let principal = match services.keys().authenticate(key).await {
             Ok(Some(principal)) => principal,
@@ -354,11 +395,7 @@ impl<S: Services> RelayGateway<S> {
                 }
             }
         }
-        let cap = limit.spend.map(|spend| KeyCap {
-            since: since(spend.period, services.clock().now()),
-            limit: spend.amount,
-        });
-        Ok((principal, cap))
+        Ok((principal, limit.spend))
     }
 
     fn request_id(&self, idempotency_key: Option<&str>) -> Result<RequestId, Failure<S>> {
@@ -446,31 +483,38 @@ impl<S: Services> RelayGateway<S> {
         if entries.is_empty() {
             return Err(last_error.unwrap_or(GatewayError::PricesUnavailable));
         }
-        rank_and_hold(services, customer, &limit.model, entries)
+        let mut inputs: Vec<_> = entries
+            .iter()
+            .map(|(candidate, price)| ChannelCandidate {
+                channel: candidate.channel.clone(),
+                price: *price,
+                metrics: EMPTY_METRICS,
+            })
+            .collect();
+        let averages = match customer {
+            CustomerType::Cheapest => EMPTY_AVERAGES,
+            CustomerType::Quality | CustomerType::Stable => services
+                .routing_metrics(&limit.model, &mut inputs, at)
+                .await
+                .map_err(|error| {
+                    self.fault(Stage::Upstream, Some(principal), &error);
+                    GatewayError::Storage
+                })?,
+        };
+        let order = services.rank_candidates(customer, &limit.model, &inputs, &averages);
+        rank_and_hold(entries, order)
     }
 }
 
 fn rank_and_hold<S: Services>(
-    services: &S,
-    customer: CustomerType,
-    model: &ModelId,
     mut priced: Vec<(PricedCandidate<S>, Money)>,
+    order: Vec<ChannelId>,
 ) -> Result<(Money, Vec<PricedCandidate<S>>), Failure<S>> {
     let max_minor = priced
         .iter()
         .map(|(_, price)| price.minor_units)
         .max()
         .unwrap_or(0);
-    let inputs: Vec<ChannelCandidate> = priced
-        .iter()
-        .map(|(candidate, price)| ChannelCandidate {
-            channel: candidate.channel.clone(),
-            price: *price,
-            metrics: services.channel_metrics(&candidate.channel, model),
-        })
-        .collect();
-    let averages = services.model_averages(model);
-    let order = services.rank_candidates(customer, model, &inputs, &averages);
     let mut ranked = Vec::with_capacity(order.len());
     for channel in order {
         if let Some(pos) = priced
@@ -565,11 +609,11 @@ impl<S: Services> Gateway for RelayGateway<S> {
 }
 
 impl<S: Services> RelayGateway<S> {
-    /// 在认证和限流之后检查请求标识与入口目录，再调用适配器。每个请求仅准入一次。
+    /// 认证和限流后确认请求标识，读取计价时刻与客户类型，再检查入口目录。每个请求仅准入一次。
     ///
     /// # Errors
     ///
-    /// 认证、限流或请求标识不合法时不执行入口检查。入口检查失败时不冻结、不调用上游。
+    /// 认证、限流、请求标识或客户类型检查失败时不执行入口检查。入口检查失败时不冻结、不调用上游。
     /// 其他错误沿用 [`Gateway::handle`] 的处理。
     pub async fn handle_checked<E: From<Failure<S>> + Send>(
         &self,
@@ -578,10 +622,22 @@ impl<S: Services> RelayGateway<S> {
         body: &[u8],
         preflight: impl core::future::Future<Output = Result<(), E>> + Send,
     ) -> Result<Reply<ReplyBody>, E> {
-        let (principal, cap) = self.admit(key).await?;
+        let (principal, spend) = self.admit(key).await?;
         let request = self.request_id(idempotency_key?)?;
+        let at = self.services.clock().now();
+        let cap = spend.map(|limit| KeyCap {
+            since: since(limit.period, at),
+            limit: limit.amount,
+        });
+        let customer = match self.services.customer_type(&principal.account).await {
+            Ok(customer) => customer,
+            Err(error) => {
+                self.fault(Stage::Authenticate, Some(&principal), &error);
+                return Err(E::from(GatewayError::Identity));
+            }
+        };
         preflight.await?;
-        self.forward(principal, cap, request, body)
+        self.forward(principal, cap, request, at, customer, body)
             .await
             .map_err(E::from)
     }
@@ -591,6 +647,8 @@ impl<S: Services> RelayGateway<S> {
         principal: Principal,
         cap: Option<KeyCap>,
         request: RequestId,
+        at: UnixMillis,
+        customer: CustomerType,
         body: &[u8],
     ) -> Result<Reply<ReplyBody>, Failure<S>> {
         let services = &*self.services;
@@ -598,14 +656,6 @@ impl<S: Services> RelayGateway<S> {
             .adapter()
             .prepare(body)
             .map_err(GatewayError::Prepare)?;
-        let at = services.clock().now();
-        let customer = match services.customer_type(&principal.account).await {
-            Ok(customer) => customer,
-            Err(error) => {
-                self.fault(Stage::Authenticate, Some(&principal), &error);
-                return Err(GatewayError::Identity);
-            }
-        };
         let (held, candidates) = self
             .select_candidates(&principal, &prepared.limit, customer, at)
             .await?;
