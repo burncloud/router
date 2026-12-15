@@ -34,6 +34,9 @@ struct SupplierReceipt {
     output_tokens: u64,
 }
 
+#[cfg(test)]
+mod startup_tests;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Failure {
     Database,

@@ -1246,22 +1246,15 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    #[tokio::test]
-    async fn settle_cancelled_while_waiting_for_lock_keeps_pending_record() {
+    fn hold_basis() -> PricingBasis {
         use billing::model::{SellingPriceVersionId, TokenPrices};
         use kernel::model::{ChannelId, CustomerType, ModelId};
-        let pool = sqlx::PgPool::connect_lazy("postgres://user:secret@127.0.0.1/u").unwrap();
-        let active = ActiveHolds::default();
-        let raw = Arc::new(PostgresWallet::new(pool, SystemClock));
-        let wallet = PersistingWallet::new(raw, active.clone());
-        let (acc, req) = (AccountId("a-lock".into()), RequestId("r-lock".into()));
-        let hold = HoldId("h-lock".into());
         let p = TokenPrices {
             input: usd(2),
             cached_input: usd(1),
             output: usd(10),
         };
-        let basis = PricingBasis {
+        PricingBasis {
             channel: ChannelId("ch-1".into()),
             model: ModelId("gpt".into()),
             price: SellingPriceVersionId("sv-1".into()),
@@ -1269,7 +1262,72 @@ mod tests {
             selling: p,
             customer: CustomerType::Stable,
             at: UnixMillis(10),
+        }
+    }
+
+    #[tokio::test]
+    async fn suspend_preserves_storage_errors_and_marks_only_matching_dispatches() {
+        let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
+            assert!(std::env::var_os("CI").is_none(), "DATABASE_URL required");
+            return;
         };
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        let schema = format!("relay_suspend_{}", std::process::id());
+        let ddl = |s: String| sqlx::query(sqlx::AssertSqlSafe(s)).execute(&admin);
+        ddl(format!("CREATE SCHEMA {schema}")).await.unwrap();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let scoped = format!("{url}{sep}options=-c%20search_path%3D{schema}");
+        let acquired = InstanceLock::try_acquire(&scoped, Duration::from_secs(60));
+        let lease = acquired.await.unwrap().unwrap();
+        let fenced = lease.connect_wallet().await.unwrap();
+        let raw = fenced.wallet();
+        let pool = &fenced.3;
+        let acc = AccountId("suspend-account".into());
+        let req = RequestId("suspend-request".into());
+        let (basis, key) = (hold_basis(), KeyId("key".into()));
+        raw.open_account(&acc, Currency::Usd).await.unwrap();
+        raw.credit(&acc, &CreditId("fund".into()), usd(50))
+            .await
+            .unwrap();
+        let hold = raw.hold(&acc, &req, &key, None, usd(20)).await.unwrap();
+        for sql in [
+            "CREATE FUNCTION fail_basis() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'basis failed'; END; $$",
+            "CREATE TRIGGER fail_basis BEFORE INSERT ON hold_settlement_contexts FOR EACH ROW EXECUTE FUNCTION fail_basis()",
+        ] {
+            sqlx::query(sql).execute(pool).await.unwrap();
+        }
+        let active = ActiveHolds::default();
+        let plain = PersistingWallet::new(raw, active.clone());
+        let wallet = PersistingWallet::fenced(&fenced, active);
+        assert!(matches!(
+            plain.suspend(&acc, &req, &hold, &basis).await,
+            Err(WalletError::Storage(PostgresError::Database(_)))
+        ));
+        assert!(matches!(
+            wallet.suspend(&acc, &req, &hold, &basis).await,
+            Err(WalletError::Storage(PostgresError::UnknownEntry))
+        ));
+        sqlx::query("INSERT INTO relay_dispatches(account,request,hold_token,channel,upstream_model,endpoint_hash,quote)
+                VALUES ($1,$2,$3,'ch-1','gpt',decode('00','hex'),$4)")
+            .bind(&acc.0).bind(&req.0).bind(&hold.0)
+            .bind(receipt::encode(None, &basis).unwrap()).execute(pool).await.unwrap();
+        let suspended = wallet.suspend(&acc, &req, &hold, &basis).await;
+        assert!(suspended.unwrap());
+        let marked = sqlx::query_scalar::<_, bool>("SELECT unreadable FROM relay_dispatches");
+        assert!(marked.fetch_one(pool).await.unwrap());
+        lease.release().await;
+        ddl(format!("DROP SCHEMA {schema} CASCADE")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settle_cancelled_while_waiting_for_lock_keeps_pending_record() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://user:secret@127.0.0.1/u").unwrap();
+        let active = ActiveHolds::default();
+        let raw = Arc::new(PostgresWallet::new(pool, SystemClock));
+        let wallet = PersistingWallet::new(raw, active.clone());
+        let (acc, req) = (AccountId("a-lock".into()), RequestId("r-lock".into()));
+        let hold = HoldId("h-lock".into());
+        let basis = hold_basis();
         let guard = wallet.serial.lock().await;
         let t = Duration::from_millis(20);
         let c1 = tokio::time::timeout(t, wallet.settle(&acc, &req, &hold, usd(42), &basis)).await;
