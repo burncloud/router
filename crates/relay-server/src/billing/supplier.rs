@@ -1,0 +1,298 @@
+//! 回查启用渠道提供的最终用量。网络请求在扫描器的共享锁之外执行，不重放推理请求。
+use super::{
+    emit_fault, receipt, ActiveHolds, Clock, FencedWallet, HoldUsageLookup, PendingHold,
+    PendingKey, PostgresError, PricingBasis, Report, Stage, UnixMillis, Wallet, WalletError,
+};
+use crate::pricing::PostgresPrices;
+use billing::model::{ModelUsage, TokenUsage};
+use billing::ports::Pricing;
+use billing_postgres::ResolvedHoldUsage;
+use futures_util::{stream, StreamExt as _};
+use relay_gateway::PriceSource;
+use relay_http::HttpUpstream;
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+pub(super) struct Source {
+    upstream: HttpUpstream,
+    prices: PostgresPrices,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SupplierReceipt {
+    trace: String,
+    model: String,
+    channel: String,
+    outcome: String,
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    output_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Failure {
+    Database,
+    Changed,
+    Invalid,
+    Unreachable,
+    Deferred,
+}
+
+type Checked = Result<Option<ResolvedHoldUsage>, Failure>;
+type Attempt = (String, String, String, Vec<u8>, String, bool);
+pub(super) struct Batch(HashMap<PendingKey, Checked>);
+
+fn key(p: &PendingHold) -> PendingKey {
+    (p.account.clone(), p.request.clone(), p.hold.clone())
+}
+
+impl HoldUsageLookup for Batch {
+    type Error = Failure;
+    fn lookup(
+        &self,
+        p: &PendingHold,
+        basis: Option<&PricingBasis>,
+    ) -> impl std::future::Future<Output = Checked> + Send {
+        std::future::ready(self.verified(p, basis))
+    }
+}
+
+impl Batch {
+    fn verified(&self, p: &PendingHold, basis: Option<&PricingBasis>) -> Checked {
+        let found = self.0.get(&key(p)).ok_or(Failure::Deferred)?.clone()?;
+        if let Some(item) = &found {
+            if basis.is_some_and(|saved| *saved != item.basis) {
+                return Err(Failure::Changed);
+            }
+        }
+        Ok(found)
+    }
+}
+
+fn parse(
+    raw: &[u8],
+    trace: &str,
+    channel: &str,
+    model: &str,
+    accepted: bool,
+) -> Result<Option<TokenUsage>, Failure> {
+    if !raw.trim_ascii_start().starts_with(b"{") {
+        return Err(Failure::Invalid);
+    }
+    let receipt: SupplierReceipt = serde_json::from_slice(raw).map_err(|_| Failure::Invalid)?;
+    if receipt.trace != trace || receipt.model != model || receipt.channel != channel {
+        return Err(Failure::Changed);
+    }
+    let tokens = TokenUsage {
+        input_tokens: receipt.input_tokens,
+        cached_input_tokens: receipt.cached_input_tokens,
+        output_tokens: receipt.output_tokens,
+    };
+    let empty =
+        tokens.input_tokens == 0 && tokens.cached_input_tokens == 0 && tokens.output_tokens == 0;
+    match receipt.outcome.as_str() {
+        "usage" if accepted => Ok(Some(tokens)),
+        "unavailable" if empty => Ok(None),
+        "failed" if empty && !accepted => Ok(Some(tokens)),
+        _ => Err(Failure::Invalid),
+    }
+}
+
+impl Source {
+    async fn resolve(&self, row: Attempt) -> Checked {
+        let (trace, channel, model, digest, payload, accepted) = row;
+        let (None, basis) = receipt::decode(&payload).map_err(|_| Failure::Invalid)? else {
+            return Err(Failure::Invalid);
+        };
+        let client = &self.upstream;
+        let url = client.channel_url(&basis.channel).ok_or(Failure::Changed)?;
+        if basis.channel.0 != channel
+            || !client.usage_enabled(&basis.channel)
+            || Sha256::digest(url.as_str().as_bytes()).to_vec() != digest
+        {
+            return Err(Failure::Changed);
+        }
+        let data = client
+            .usage_record(&basis.channel, &trace)
+            .await
+            .map_err(|_| Failure::Unreachable)?;
+        let Some(tokens) = parse(&data, &trace, &channel, &model, accepted)? else {
+            return Ok(None);
+        };
+        let snapshot = self
+            .prices
+            .snapshot(&basis.channel, &basis.model, basis.at)
+            .await
+            .map_err(|_| Failure::Database)?;
+        let version = snapshot.version();
+        if version.id != basis.price
+            || version.selling != basis.selling
+            || version.cost != basis.cost
+            || version.channel != basis.channel
+            || version.model != basis.model
+            || version.effective_at.0 > basis.at.0
+        {
+            return Err(Failure::Changed);
+        }
+        let amount = snapshot
+            .price(&ModelUsage {
+                model: basis.model.clone(),
+                tokens,
+            })
+            .map_err(|_| Failure::Invalid)?;
+        if i64::try_from(amount.minor_units).is_err() {
+            return Err(Failure::Invalid);
+        }
+        Ok(Some(ResolvedHoldUsage { amount, basis }))
+    }
+}
+
+async fn fetch<C>(wallet: &FencedWallet<C>, p: &PendingHold) -> Checked {
+    let row:Option<Attempt>=sqlx::query_as(
+        "SELECT trace::text,channel,upstream_model,endpoint_hash,quote,accepted FROM relay_dispatches d
+         WHERE account=$1 AND request=$2 AND hold_token=$3 AND lookup_required
+         AND NOT EXISTS(SELECT 1 FROM hold_settlement_contexts c
+            WHERE c.account=d.account AND c.request=d.request AND c.resolved_amount IS NOT NULL)
+         AND NOT EXISTS(SELECT 1 FROM relay_pending_releases r WHERE r.account=d.account AND r.request=d.request)
+         AND NOT EXISTS(SELECT 1 FROM relay_pending_charges q WHERE q.account=d.account AND q.request=d.request)")
+        .bind(&p.account.0).bind(&p.request.0).bind(&p.hold.0)
+        .fetch_optional(&wallet.3).await.map_err(|_|Failure::Database)?;
+    let Some(row) = row else { return Ok(None) };
+    wallet
+        .4
+        .as_ref()
+        .ok_or(Failure::Changed)?
+        .resolve(row)
+        .await
+}
+
+fn store_error(error: WalletError<PostgresError>) -> PostgresError {
+    match error {
+        WalletError::Storage(e) => e,
+        WalletError::Rejected(_) => PostgresError::UnknownEntry,
+    }
+}
+
+async fn collect_for<C: Clock + Send + Sync>(
+    wallet: &FencedWallet<C>,
+    active: &ActiveHolds,
+    holds: &[PendingHold],
+    startup: bool,
+) -> Batch {
+    let mut batch = HashMap::new();
+    let mut queries = stream::FuturesUnordered::new();
+    let collect = async {
+        for p in holds {
+            if active.contains(&p.account, &p.request) {
+                continue;
+            }
+            queries.push(async move { (key(p), fetch(wallet, p).await) });
+            if queries.len() == 4 {
+                if let Some((k, result)) = queries.next().await {
+                    batch.insert(k, result);
+                }
+            }
+        }
+        while let Some((k, result)) = queries.next().await {
+            batch.insert(k, result);
+        }
+    };
+    if startup {
+        if tokio::time::timeout(Duration::from_secs(5), collect)
+            .await
+            .is_err()
+        {
+            return Batch(batch);
+        }
+    } else {
+        collect.await;
+    }
+    Batch(batch)
+}
+
+pub(super) async fn collect<C: Clock + Send + Sync>(
+    wallet: &FencedWallet<C>,
+    active: &ActiveHolds,
+    cutoff: UnixMillis,
+) -> Result<Batch, PostgresError> {
+    let holds = wallet
+        .0
+        .open_holds_created_before(cutoff)
+        .await
+        .map_err(store_error)?;
+    Ok(collect_for(wallet, active, &holds, false).await)
+}
+
+impl<C: Clock + Send + Sync> FencedWallet<C> {
+    /// 在开放准入前核对明确启用回查的上游。只确认金额，保留原有补结时限和管理流程。
+    ///
+    /// # Errors
+    /// 无法读取冻结或保存已核实的金额时拒绝启动。供应商异常时保留未决冻结并报告。
+    pub async fn with_usage_source<R: Report>(
+        mut self,
+        upstream: HttpUpstream,
+        prices: PostgresPrices,
+        report: &R,
+    ) -> Result<Self, PostgresError> {
+        self.4 = Some(Arc::new(Source { upstream, prices }));
+        let holds = self
+            .0
+            .open_holds_created_before(UnixMillis(i64::MAX.unsigned_abs()))
+            .await
+            .map_err(store_error)?;
+        let batch = collect_for(&self, &ActiveHolds::default(), &holds, true).await;
+        for p in holds {
+            match batch.lookup(&p, None).await {
+                Ok(Some(item)) if item.amount.minor_units > 0 => {
+                    let saved = self
+                        .0
+                        .record_hold_settlement(
+                            &p.account,
+                            &p.request,
+                            &p.hold,
+                            item.amount,
+                            &item.basis,
+                        )
+                        .await
+                        .map_err(store_error)?;
+                    if saved.resolved_amount != Some(item.amount) || saved.basis != item.basis {
+                        return Err(PostgresError::UnknownEntry);
+                    }
+                }
+                Ok(Some(_) | None) => (),
+                Err(_) => emit_fault(
+                    report,
+                    Stage::Settle,
+                    Some(&p),
+                    "reason=usage_lookup_failed".into(),
+                ),
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn supplier_receipt_has_exact_object_and_status_shapes() {
+        let valid = r#"{"trace":"tr","model":"m","channel":"c","outcome":"usage","input_tokens":2,"cached_input_tokens":1,"output_tokens":3}"#;
+        let check = |s: &str| parse(s.as_bytes(), "tr", "c", "m", true);
+        assert!(matches!(check(valid), Ok(Some(t)) if t.cached_input_tokens == 1));
+        for doc in [
+            r#"["tr","m","c","usage",2,1,3]"#.to_owned(),
+            valid.replace("\"usage\"", r#"{"usage":null}"#),
+            valid.replace("\"usage\"", r#""usage","outcome":"usage""#),
+            valid.replace("\"tr\"", r#""tr","trace":"other""#),
+            valid.replace("usage", "failed"),
+            valid.replace("usage", "unavailable"),
+        ] {
+            assert!(check(&doc).is_err());
+        }
+        assert!(parse(valid.as_bytes(), "tr", "c", "m", false).is_err());
+    }
+}

@@ -11,8 +11,8 @@ use billing::errors::{BillingRejection, WalletError};
 use billing::model::{HoldId, KeyCap, PendingHold, PricingBasis};
 use billing::ports::Wallet;
 use billing_postgres::{
-    HoldUsageLookup, NoExternalUsageLookup, PostgresError, PostgresWallet, ReleaseIfUnreadable,
-    ScanAlert, ScanReport, EXPIRE_AGE_MILLIS, SETTLE_AGE_MILLIS,
+    HoldUsageLookup, PostgresError, PostgresWallet, ReleaseIfUnreadable, ScanAlert, ScanReport,
+    EXPIRE_AGE_MILLIS, SETTLE_AGE_MILLIS,
 };
 use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
 use kernel::ports::Clock;
@@ -27,6 +27,7 @@ use tokio::{
 
 mod dispatch;
 mod receipt;
+mod supplier;
 
 fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -294,6 +295,7 @@ pub struct FencedWallet<C = SystemClock>(
     Arc<tokio::sync::Mutex<()>>,
     Arc<AtomicBool>,
     sqlx::PgPool,
+    Option<Arc<supplier::Source>>,
 );
 impl<C> Clone for FencedWallet<C> {
     fn clone(&self) -> Self {
@@ -302,6 +304,7 @@ impl<C> Clone for FencedWallet<C> {
             Arc::clone(&self.1),
             Arc::clone(&self.2),
             self.3.clone(),
+            self.4.clone(),
         )
     }
 }
@@ -500,6 +503,7 @@ impl InstanceLock {
             Arc::clone(&self.2),
             Arc::clone(&self.1),
             pool,
+            None,
         ))
     }
     /// 停止续约、终止本实例全部钱包会话并删除租约行，确保释放后已借出的事务也无法提交。
@@ -570,7 +574,9 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
     now: UnixMillis,
     report: &R,
 ) -> Result<ScanReport, PostgresError> {
-    scan_holds_once_with_lookup(fenced, active, &NoExternalUsageLookup, now, report).await
+    let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
+    let lookup = supplier::collect(fenced, active, cutoff).await?;
+    scan_holds_once_with_lookup(fenced, active, &lookup, now, report).await
 }
 /// 在单实例租约围栏下执行一轮挂起冻结扫描，本地无已确认金额时先调用 `lookup` 查询外部用量再决定补结或过期释放。
 /// # Errors

@@ -394,7 +394,7 @@ where
         let w2 = Arc::clone(&wl);
         let identity_pool = sqlx::PgPool::connect(db.identity_url()).await.map_err(ie)?;
         let limits = identity::KeyLimits::new(identity_pool.clone());
-        let (ks, ct) = identity::from_pool_with_customers(identity_pool, w2)
+        let (ks, ct) = identity::from_pool_with_customers(identity_pool.clone(), w2)
             .await
             .map_err(ie)?;
         let ks = Arc::new(ks);
@@ -408,6 +408,7 @@ where
             .map_err(ie)?;
         let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
             .with_key_limits(limits.clone())
+            .with_customer_types(identity_postgres::PostgresKeys::new(identity_pool))
             .with_postgres_wallet(fenced.clone(), active.clone())
             .with_billing_queries(wl_pool)
             .with_catalog(supply_postgres::PostgresCatalog::new(cat_pool))
@@ -419,8 +420,12 @@ where
             OpenAiChat::new(lim).map_err(ie)?,
             up.channels_client(config.channels()).map_err(ie)?,
         );
-        let wallet = billing::PersistingWallet::fenced(&fenced, active.clone());
         let report = JsonReport::new(logs.normal_writer());
+        let fenced = fenced
+            .with_usage_source(uc.clone(), pr.clone(), &report)
+            .await
+            .map_err(ie)?;
+        let wallet = billing::PersistingWallet::fenced(&fenced, active.clone());
         let svc = ChatServices::with_postgres_limits(ks, wl, ad, uc, pr, limits, report)
             .with_listings(list)
             .with_customer_types(ct)
@@ -444,7 +449,7 @@ where
         result = init => result?,
     };
     let (stop_scan, scan_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut scan = billing::spawn_hold_scanner(
+    let scan = billing::spawn_hold_scanner(
         fenced,
         active,
         billing::SystemClock,
@@ -467,7 +472,18 @@ where
     );
     let retry = spawn_pending_retry(wallet.clone(), JsonReport::new(logs.normal_writer()));
     let result = supervise(lock, serve, stop_http, &tasks).await;
-    let _ = stop_scan.send(());
+    stop_hold_scanner(stop_scan, scan).await;
+    let lim = (DRAIN_LIMIT, LOSS_DRAIN_LIMIT, DRAIN_LIMIT, REPORT_LIMIT);
+    let reports = logs.reports(REPORT_LIMIT);
+    *critical = Some(reports.1.clone());
+    finish_pending(lock, &tasks, retry, &wallet, &reports, result, lim).await
+}
+
+async fn stop_hold_scanner(
+    stop: tokio::sync::oneshot::Sender<()>,
+    mut scan: tokio::task::JoinHandle<()>,
+) {
+    let _ = stop.send(());
     if tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut scan)
         .await
         .is_err()
@@ -475,11 +491,8 @@ where
         scan.abort();
         let _ = tokio::time::timeout(LOSS_DRAIN_LIMIT, &mut scan).await;
     }
-    let lim = (DRAIN_LIMIT, LOSS_DRAIN_LIMIT, DRAIN_LIMIT, REPORT_LIMIT);
-    let reports = logs.reports(REPORT_LIMIT);
-    *critical = Some(reports.1.clone());
-    finish_pending(lock, &tasks, retry, &wallet, &reports, result, lim).await
 }
+
 fn combine_report(
     result: Result<(), MainError>,
     report: Result<(), ReportError>,
