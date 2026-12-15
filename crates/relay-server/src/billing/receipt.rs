@@ -206,6 +206,7 @@ pub(super) async fn stage(
     key: &PendingKey,
     amount: Money,
     basis: &PricingBasis,
+    counts: Option<[i64; 3]>,
 ) -> PRes<()> {
     let payload = encode(Some(amount), basis)?;
     let (a, r, h) = (&key.0 .0, &key.1 .0, &key.2 .0);
@@ -237,6 +238,11 @@ pub(super) async fn stage(
     if inserted.rows_affected() != 1 {
         return Err(WalletError::Storage(PostgresError::UnknownEntry));
     }
+    if let Some(values) = counts {
+        super::usage::append(&mut tx, a, r, values)
+            .await
+            .map_err(storage)?;
+    }
     tx.commit().await.map_err(storage)
 }
 
@@ -263,22 +269,62 @@ pub(super) async fn restore<C>(
         let Some((account, request, token, payload)) = row else {
             return Ok(());
         };
-        let (Some(amount), basis) = decode(&payload)? else {
-            return Err(PostgresError::UnknownEntry);
-        };
         let key = (AccountId(account), RequestId(request), HoldId(token));
-        let saved = wallet
-            .record_hold_settlement(&key.0, &key.1, &key.2, amount, &basis)
-            .await
-            .map_err(|error| match error {
-                WalletError::Storage(inner) => inner,
-                WalletError::Rejected(_) => PostgresError::UnknownEntry,
-            })?;
-        if saved.resolved_amount != Some(amount) || saved.basis != basis {
+        transfer(pool, wallet, &key, &payload).await?;
+    }
+}
+
+async fn transfer<C>(
+    pool: &PgPool,
+    wallet: &PostgresWallet<C>,
+    key: &PendingKey,
+    payload: &str,
+) -> Result<billing_postgres::HoldSettlementContext, PostgresError> {
+    let (Some(amount), basis) = decode(payload)? else {
+        return Err(PostgresError::UnknownEntry);
+    };
+    let saved = wallet
+        .record_hold_settlement(&key.0, &key.1, &key.2, amount, &basis)
+        .await
+        .map_err(|error| match error {
+            WalletError::Storage(inner) => inner,
+            WalletError::Rejected(_) => PostgresError::UnknownEntry,
+        })?;
+    if saved.resolved_amount != Some(amount) || saved.basis != basis {
+        return Err(PostgresError::UnknownEntry);
+    }
+    transferred(pool, key)
+        .await
+        .map_err(|err| PostgresError::Database(Box::new(err)))?;
+    Ok(saved)
+}
+
+impl<C> super::FencedWallet<C> {
+    pub(crate) async fn settlement_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.1.lock().await
+    }
+
+    pub(crate) async fn recover_context(
+        &self,
+        account: &AccountId,
+        request: &RequestId,
+        hold: &HoldId,
+    ) -> Result<Option<billing_postgres::HoldSettlementContext>, PostgresError> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT hold_token,payload FROM relay_pending_charges WHERE account=$1 AND request=$2",
+        )
+        .bind(&account.0)
+        .bind(&request.0)
+        .fetch_optional(&self.3)
+        .await
+        .map_err(|err| PostgresError::Database(Box::new(err)))?;
+        let Some((token, payload)) = row else {
+            return self.0.hold_settlement_context(account, request).await;
+        };
+        if token != hold.0 {
             return Err(PostgresError::UnknownEntry);
         }
-        transferred(pool, &key)
-            .await
-            .map_err(|err| PostgresError::Database(Box::new(err)))?;
+        let key = (account.clone(), request.clone(), hold.clone());
+        transfer(&self.3, &self.0, &key, &payload).await.map(Some)
     }
 }

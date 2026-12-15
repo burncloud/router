@@ -383,6 +383,10 @@ async fn connect_prices(url: &str) -> Result<(pricing::PostgresPrices, sqlx::PgP
     migrate::migrate_channel_metrics_pool(&pool)
         .await
         .map_err(ie)?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS router_disabled_accounts (account TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .map_err(ie)?;
     Ok((prices, pool))
 }
 
@@ -435,6 +439,7 @@ where
             .map_err(ie)?;
         let wallet = billing::PersistingWallet::fenced(&fenced, active.clone());
         let svc = ChatServices::with_postgres_limits(ks, wl, ad, uc, pr, limits, report)
+            .with_account_access(pr_pool.clone())
             .with_metrics(pr_pool)
             .with_listings(list)
             .with_customer_types(ct)

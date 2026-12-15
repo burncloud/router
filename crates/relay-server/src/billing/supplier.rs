@@ -41,8 +41,10 @@ pub(super) enum Failure {
 }
 
 type Checked = Result<Option<ResolvedHoldUsage>, Failure>;
+type Measured = Result<Option<(ResolvedHoldUsage, TokenUsage)>, Failure>;
 type Attempt = (String, String, String, Vec<u8>, String, bool);
-pub(super) struct Batch(HashMap<PendingKey, Checked>);
+#[derive(Default)]
+pub(super) struct Batch(HashMap<PendingKey, Measured>);
 
 fn key(p: &PendingHold) -> PendingKey {
     (p.account.clone(), p.request.clone(), p.hold.clone())
@@ -62,12 +64,48 @@ impl HoldUsageLookup for Batch {
 impl Batch {
     fn verified(&self, p: &PendingHold, basis: Option<&PricingBasis>) -> Checked {
         let found = self.0.get(&key(p)).ok_or(Failure::Deferred)?.clone()?;
-        if let Some(item) = &found {
+        if let Some((item, _)) = &found {
             if basis.is_some_and(|saved| *saved != item.basis) {
                 return Err(Failure::Changed);
             }
         }
-        Ok(found)
+        Ok(found.map(|(item, _)| item))
+    }
+
+    pub(super) async fn save_charge<C, R: Report>(
+        &self,
+        wallet: &FencedWallet<C>,
+        pending: &PendingHold,
+        verified: &ResolvedHoldUsage,
+        report: &R,
+    ) -> super::PRes<billing_postgres::HoldSettlementContext> {
+        let key = key(pending);
+        let failed = || WalletError::Storage(PostgresError::UnknownEntry);
+        let Some(Ok(Some((item, tokens)))) = self.0.get(&key) else {
+            return Err(failed());
+        };
+        if item.amount != verified.amount || item.basis != verified.basis {
+            return Err(failed());
+        }
+        let counts = super::usage::counts(*tokens);
+        if counts.is_none() {
+            emit_fault(
+                report,
+                Stage::Settle,
+                Some(pending),
+                "reason=meter_count_overflow".into(),
+            );
+        }
+        receipt::stage(&wallet.3, &key, item.amount, &item.basis, counts).await?;
+        let saved = wallet
+            .recover_context(&pending.account, &pending.request, &pending.hold)
+            .await
+            .map_err(WalletError::Storage)?
+            .ok_or_else(failed)?;
+        if saved.resolved_amount != Some(item.amount) || saved.basis != item.basis {
+            return Err(failed());
+        }
+        Ok(saved)
     }
 }
 
@@ -101,7 +139,7 @@ fn parse(
 }
 
 impl Source {
-    async fn resolve(&self, row: Attempt, stored: Option<&PricingBasis>) -> Checked {
+    async fn resolve(&self, row: Attempt, stored: Option<&PricingBasis>) -> Measured {
         let (trace, channel, model, digest, payload, accepted) = row;
         let (None, basis) = receipt::decode(&payload).map_err(|_| Failure::Invalid)? else {
             return Err(Failure::Invalid);
@@ -149,11 +187,11 @@ impl Source {
         if i64::try_from(amount.minor_units).is_err() {
             return Err(Failure::Invalid);
         }
-        Ok(Some(ResolvedHoldUsage { amount, basis }))
+        Ok(Some((ResolvedHoldUsage { amount, basis }, tokens)))
     }
 }
 
-async fn fetch<C>(wallet: &FencedWallet<C>, p: &PendingHold) -> Checked {
+async fn fetch<C>(wallet: &FencedWallet<C>, p: &PendingHold) -> Measured {
     let row:Option<Attempt>=sqlx::query_as(
         "SELECT trace::text,channel,upstream_model,endpoint_hash,quote,(accepted OR unreadable) FROM relay_dispatches d
          WHERE account=$1 AND request=$2 AND hold_token=$3 AND lookup_required
@@ -187,7 +225,7 @@ fn store_error(error: WalletError<PostgresError>) -> PostgresError {
     }
 }
 
-async fn collect_for<C: Clock + Send + Sync>(
+pub(super) async fn collect_for<C: Clock + Send + Sync>(
     wallet: &FencedWallet<C>,
     active: &ActiveHolds,
     holds: &[PendingHold],
@@ -224,19 +262,6 @@ async fn collect_for<C: Clock + Send + Sync>(
     Batch(batch)
 }
 
-pub(super) async fn collect<C: Clock + Send + Sync>(
-    wallet: &FencedWallet<C>,
-    active: &ActiveHolds,
-    cutoff: UnixMillis,
-) -> Result<Batch, PostgresError> {
-    let holds = wallet
-        .0
-        .open_holds_created_before(cutoff)
-        .await
-        .map_err(store_error)?;
-    Ok(collect_for(wallet, active, &holds, false).await)
-}
-
 impl<C: Clock + Send + Sync> FencedWallet<C> {
     /// 在开放准入前核对明确启用回查的上游。记录确定金额或无费释放依据，保留原有补结时限。
     ///
@@ -258,20 +283,10 @@ impl<C: Clock + Send + Sync> FencedWallet<C> {
         for p in holds {
             match batch.lookup(&p, None).await {
                 Ok(Some(item)) if item.amount.minor_units > 0 => {
-                    let saved = self
-                        .0
-                        .record_hold_settlement(
-                            &p.account,
-                            &p.request,
-                            &p.hold,
-                            item.amount,
-                            &item.basis,
-                        )
+                    batch
+                        .save_charge(&self, &p, &item, report)
                         .await
                         .map_err(store_error)?;
-                    if saved.resolved_amount != Some(item.amount) || saved.basis != item.basis {
-                        return Err(PostgresError::UnknownEntry);
-                    }
                 }
                 Ok(Some(_)) => {
                     receipt::mark_release(&self.3, &p.account, &p.request, &p.hold, true)
@@ -312,4 +327,33 @@ mod tests {
         }
         assert!(parse(valid.as_bytes(), "tr", "c", "m", false).is_err());
     }
+
+    #[test]
+    fn failure_must_match_acceptance_and_all_counters() {
+        let failed = r#"{"trace":"tr","model":"m","channel":"c","outcome":"failed","input_tokens":0,"cached_input_tokens":0,"output_tokens":0}"#;
+        let check = |s: &str, accepted| parse(s.as_bytes(), "tr", "c", "m", accepted);
+        let unavailable = failed.replace("failed", "unavailable");
+        assert!(
+            matches!(check(failed, false), Ok(Some(t)) if t.input_tokens == 0
+            && t.cached_input_tokens == 0 && t.output_tokens == 0)
+        );
+        assert!(check(failed, true).is_err());
+        for accepted in [false, true] {
+            assert!(matches!(check(&unavailable, accepted), Ok(None)));
+            for field in ["input_tokens", "cached_input_tokens", "output_tokens"] {
+                let left = format!(r#""{field}":0"#);
+                let right = format!(r#""{field}":1"#);
+                for raw in [failed, &unavailable] {
+                    assert!(check(&raw.replace(&left, &right), accepted).is_err());
+                }
+            }
+        }
+        for bad in [("tr", "other"), ("m", "other"), ("c", "other")] {
+            let rejected = failed.replace(&format!(r#":"{}""#, bad.0), &format!(r#":"{}""#, bad.1));
+            assert!(check(&rejected, false).is_err());
+        }
+    }
 }
+
+#[cfg(test)]
+mod recovery_tests;

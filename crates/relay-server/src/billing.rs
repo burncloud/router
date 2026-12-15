@@ -28,6 +28,8 @@ use tokio::{
 mod dispatch;
 mod receipt;
 mod supplier;
+pub(crate) use usage::counts as usage_counts;
+mod usage;
 
 fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -482,6 +484,7 @@ impl InstanceLock {
             for ddl in FENCE_DDL
                 .into_iter()
                 .chain(receipt::SCHEMA)
+                .chain(usage::SCHEMA)
                 .chain(dispatch::SCHEMA)
             {
                 exec_tx(&mut tx, ddl).await?;
@@ -574,10 +577,71 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
     now: UnixMillis,
     report: &R,
 ) -> Result<ScanReport, PostgresError> {
-    let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
-    let lookup = supplier::collect(fenced, active, cutoff).await?;
-    scan_holds_once_with_lookup(fenced, active, &lookup, now, report).await
+    let holds = scan_candidates(fenced, now).await?;
+    let mut out = ScanReport {
+        scanned: holds.len(),
+        ..ScanReport::default()
+    };
+    if holds.is_empty() {
+        return Ok(out);
+    }
+    let local: std::collections::HashSet<_> = sqlx::query_as::<_, (String, String)>(
+        "SELECT h.account,h.request FROM holds h
+         WHERE h.state='open' AND (
+         EXISTS(SELECT 1 FROM hold_settlement_contexts c WHERE c.account=h.account
+           AND c.request=h.request AND c.resolved_amount IS NOT NULL)
+         OR EXISTS(SELECT 1 FROM relay_pending_releases r WHERE r.account=h.account AND r.request=h.request)
+         OR EXISTS(SELECT 1 FROM relay_pending_charges q WHERE q.account=h.account AND q.request=h.request))"
+    ).fetch_all(&fenced.3).await.map_err(|e| PostgresError::Database(Box::new(e)))?
+        .into_iter().map(|(a,r)| (AccountId(a), RequestId(r))).collect();
+    let (ready, deferred): (Vec<_>, Vec<_>) = holds
+        .into_iter()
+        .partition(|p| local.contains(&(p.account.clone(), p.request.clone())));
+    scan_batch(
+        fenced,
+        active,
+        (&supplier::Batch::default(), None),
+        now,
+        report,
+        ready,
+        &mut out,
+    )
+    .await;
+    let mut items = deferred.into_iter();
+    loop {
+        let chunk: Vec<_> = items.by_ref().take(4).collect();
+        if chunk.is_empty() {
+            return Ok(out);
+        }
+        let lookup = supplier::collect_for(fenced, active, &chunk, false).await;
+        scan_batch(
+            fenced,
+            active,
+            (&lookup, Some(&lookup)),
+            now,
+            report,
+            chunk,
+            &mut out,
+        )
+        .await;
+    }
 }
+
+async fn scan_candidates<C: Clock + Send + Sync>(
+    fenced: &FencedWallet<C>,
+    now: UnixMillis,
+) -> Result<Vec<PendingHold>, PostgresError> {
+    let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
+    fenced
+        .0
+        .open_holds_created_before(cutoff)
+        .await
+        .map_err(|e| match e {
+            WalletError::Storage(s) => s,
+            WalletError::Rejected(_) => PostgresError::UnknownEntry,
+        })
+}
+
 /// 在单实例租约围栏下执行一轮挂起冻结扫描，本地无已确认金额时先调用 `lookup` 查询外部用量再决定补结或过期释放。
 /// # Errors
 /// 无法列出未结束冻结时返回 [`PostgresError`]。
@@ -588,18 +652,26 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
     now: UnixMillis,
     report: &R,
 ) -> Result<ScanReport, PostgresError> {
-    let _scan = fenced.1.lock().await;
-    let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
-    let holds = fenced.0.open_holds_created_before(cutoff).await;
-    let holds = holds.map_err(|e| match e {
-        WalletError::Storage(s) => s,
-        WalletError::Rejected(_) => PostgresError::UnknownEntry,
-    })?;
+    let holds = scan_candidates(fenced, now).await?;
     let mut out = ScanReport {
         scanned: holds.len(),
         ..ScanReport::default()
     };
-    let (wl, mut sc) = (&fenced.0, ScanAcc(&mut out, report));
+    scan_batch(fenced, active, (lookup, None), now, report, holds, &mut out).await;
+    Ok(out)
+}
+
+async fn scan_batch<C: Clock + Send + Sync, L: HoldUsageLookup, R: Report>(
+    fenced: &FencedWallet<C>,
+    active: &ActiveHolds,
+    (lookup, measured): (&L, Option<&supplier::Batch>),
+    now: UnixMillis,
+    report: &R,
+    holds: Vec<PendingHold>,
+    out: &mut ScanReport,
+) {
+    let _scan = fenced.1.lock().await;
+    let (wl, mut sc) = (&fenced.0, ScanAcc(out, report));
     for ph in holds {
         if !active.contains(&ph.account, &ph.request) {
             match fenced.pending_release(&ph.account, &ph.request).await {
@@ -621,7 +693,10 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
                 Ok(None) => {}
             }
             let od = is_overdue_24h(now.0.saturating_sub(ph.created_at.0));
-            let ctx = match wl.hold_settlement_context(&ph.account, &ph.request).await {
+            let ctx = match fenced
+                .recover_context(&ph.account, &ph.request, &ph.hold)
+                .await
+            {
                 Ok(ctx) => ctx,
                 Err(err) => {
                     sc.lk_fail(ph, err);
@@ -659,9 +734,20 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
                     sc.apply_release(ph, None, res);
                 }
                 Ok(Some(ru)) => {
-                    let (ac, rq, hd) = (&ph.account, &ph.request, &ph.hold);
-                    let rec = wl.record_hold_settlement(ac, rq, hd, ru.amount, &ru.basis);
-                    let rec = rec.await.map(|st| (st.resolved_amount, st.basis));
+                    let rec = match measured {
+                        Some(batch) => batch.save_charge(fenced, &ph, &ru, report).await,
+                        None => {
+                            wl.record_hold_settlement(
+                                &ph.account,
+                                &ph.request,
+                                &ph.hold,
+                                ru.amount,
+                                &ru.basis,
+                            )
+                            .await
+                        }
+                    }
+                    .map(|st| (st.resolved_amount, st.basis));
                     if let Some((ph, amt, bas)) = sc.apply_record(ph, ru.amount, od, rec) {
                         let res = wl
                             .settle(&ph.account, &ph.request, &ph.hold, amt, &bas)
@@ -680,7 +766,6 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
             }
         }
     }
-    Ok(out)
 }
 const fn is_overdue_24h(age: u64) -> bool {
     age > EXPIRE_AGE_MILLIS
@@ -696,7 +781,8 @@ fn emit_fault<R: Report>(r: &R, stage: Stage, p: Option<&PendingHold>, detail: S
 }
 
 type PendingKey = (AccountId, RequestId, HoldId);
-type PendingEntry = (Money, PricingBasis, ActiveGuard);
+type PendingReceipt = (Money, PricingBasis, Option<[i64; 3]>);
+type PendingEntry = (Money, PricingBasis, Option<[i64; 3]>, ActiveGuard);
 type LateReport = Arc<dyn Fn(&Fault) + Send + Sync>;
 type PendingMap = HashMap<PendingKey, PendingEntry>;
 /// 内存待补结队列，不提供跨进程持久化。
@@ -719,16 +805,20 @@ impl PendingSettlements {
         key: &PendingKey,
         amount: Money,
         basis: &PricingBasis,
-    ) -> (Money, PricingBasis) {
+        counts: Option<[i64; 3]>,
+    ) -> PendingReceipt {
         let (rec, notify) = {
             let (mut g, mut added) = (lock_m(&self.0), false);
             let e = g.0.entry(key.clone()).or_insert_with(|| {
                 added = true;
                 active.insert(key.0.clone(), key.1.clone());
                 let guard = ActiveGuard(active.clone(), key.0.clone(), key.1.clone(), None, None);
-                (amount, basis.clone(), guard)
+                (amount, basis.clone(), counts, guard)
             });
-            ((e.0, e.1.clone()), added.then(|| g.1.clone()).flatten())
+            (
+                (e.0, e.1.clone(), e.2),
+                added.then(|| g.1.clone()).flatten(),
+            )
         };
         if let Some(report) = notify {
             let detail = format!("pending_unfinished:{}", rec.0.minor_units);
@@ -739,8 +829,8 @@ impl PendingSettlements {
     fn keys(&self) -> Vec<PendingKey> {
         lock_m(&self.0).0.keys().cloned().collect()
     }
-    fn get(&self, key: &PendingKey) -> Option<(Money, PricingBasis)> {
-        lock_m(&self.0).0.get(key).map(|e| (e.0, e.1.clone()))
+    fn get(&self, key: &PendingKey) -> Option<PendingReceipt> {
+        lock_m(&self.0).0.get(key).map(|e| (e.0, e.1.clone(), e.2))
     }
     fn finish(&self, key: &PendingKey) {
         lock_m(&self.0).0.remove(key);
@@ -852,6 +942,7 @@ impl<C: Clock + Send + Sync> PersistingWallet<C> {
         h: &HoldId,
         amount: Money,
         basis: &PricingBasis,
+        counts: Option<[i64; 3]>,
     ) -> PRes<()> {
         self.check()?;
         let pool = self
@@ -859,7 +950,13 @@ impl<C: Clock + Send + Sync> PersistingWallet<C> {
             .as_ref()
             .ok_or(WalletError::Storage(PostgresError::UnknownEntry))?;
         let key = (a.clone(), r.clone(), h.clone());
-        receipt::stage(pool, &key, amount, basis).await?;
+        if let Err(err) = receipt::stage(pool, &key, amount, basis, counts).await {
+            if counts.is_some() && matches!(&err, WalletError::Storage(_)) {
+                self.pending
+                    .record(&self.active.1, &key, amount, basis, counts);
+            }
+            return Err(err);
+        }
         self.check()
     }
     async fn write(&self, k: &PendingKey, amt: Money, b: &PricingBasis) -> PRes<()> {
@@ -897,10 +994,10 @@ impl<C: Clock + Send + Sync> PersistingWallet<C> {
             if self.check().is_err() {
                 break;
             }
-            if let Some((amount, basis)) = self.pending.get(&key) {
+            if let Some((amount, basis, counts)) = self.pending.get(&key) {
                 let result = async {
                     if let Some(pool) = &self.receipts {
-                        receipt::stage(pool, &key, amount, &basis).await?;
+                        receipt::stage(pool, &key, amount, &basis, counts).await?;
                     }
                     self.write(&key, amount, &basis).await
                 }
@@ -956,11 +1053,13 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
         basis: &PricingBasis,
     ) -> impl Future<Output = PRes<()>> + Send {
         let key = (a.clone(), r.clone(), h.clone());
-        let (amt, bas) = self.pending.record(&self.active.1, &key, amount, basis);
+        let (amt, bas, counts) = self
+            .pending
+            .record(&self.active.1, &key, amount, basis, None);
         async move {
             self.check()?;
             if let Some(pool) = &self.receipts {
-                receipt::stage(pool, &key, amt, &bas).await?;
+                receipt::stage(pool, &key, amt, &bas, counts).await?;
             }
             let _serial = self.serial.lock().await;
             let result = self.write(&key, amt, &bas).await;

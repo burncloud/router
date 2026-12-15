@@ -205,6 +205,25 @@ pub trait Services: Send + Sync + 'static {
     {
         core::future::ready(Ok(()))
     }
+    /// 交付前一并保存实际用量。未实现明细存储的服务仍按原路径确认费用。
+    ///
+    /// # Errors
+    /// 保存费用失败时返回错误，后台结算仍继续。
+    fn confirm_metered_delivery(
+        &self,
+        account: &AccountId,
+        request: &RequestId,
+        hold: &billing::model::HoldId,
+        amount: Money,
+        basis: &billing::model::PricingBasis,
+        _tokens: billing::model::TokenUsage,
+    ) -> impl core::future::Future<Output = Result<(), String>> + Send
+    where
+        Self: Sized,
+    {
+        self.confirm_delivery(account, request, hold, amount, basis)
+    }
+
     /// 返回时钟端口。
     fn clock(&self) -> &Self::Clock;
     /// 返回后台任务派生端口。
