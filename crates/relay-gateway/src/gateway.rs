@@ -559,9 +559,41 @@ impl<S: Services> Gateway for RelayGateway<S> {
         idempotency_key: Option<&str>,
         body: &[u8],
     ) -> Result<Reply<ReplyBody>, Failure<S>> {
-        let services = &*self.services;
+        self.handle_checked(key, Ok(idempotency_key), body, core::future::ready(Ok(())))
+            .await
+    }
+}
+
+impl<S: Services> RelayGateway<S> {
+    /// 在认证和限流之后检查请求标识与入口目录，再调用适配器。每个请求仅准入一次。
+    ///
+    /// # Errors
+    ///
+    /// 认证、限流或请求标识不合法时不执行入口检查。入口检查失败时不冻结、不调用上游。
+    /// 其他错误沿用 [`Gateway::handle`] 的处理。
+    pub async fn handle_checked<E: From<Failure<S>> + Send>(
+        &self,
+        key: &str,
+        idempotency_key: Result<Option<&str>, E>,
+        body: &[u8],
+        preflight: impl core::future::Future<Output = Result<(), E>> + Send,
+    ) -> Result<Reply<ReplyBody>, E> {
         let (principal, cap) = self.admit(key).await?;
-        let request = self.request_id(idempotency_key)?;
+        let request = self.request_id(idempotency_key?)?;
+        preflight.await?;
+        self.forward(principal, cap, request, body)
+            .await
+            .map_err(E::from)
+    }
+
+    async fn forward(
+        &self,
+        principal: Principal,
+        cap: Option<KeyCap>,
+        request: RequestId,
+        body: &[u8],
+    ) -> Result<Reply<ReplyBody>, Failure<S>> {
+        let services = &*self.services;
         let prepared = services
             .adapter()
             .prepare(body)

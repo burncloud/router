@@ -12,8 +12,12 @@ use ::billing::model::{
 };
 use ::billing::ports::{Funding, Wallet};
 use ::identity::errors::KeyLifecycleError;
-use ::identity::ports::KeyLifecycle;
+use ::identity::ports::{CustomerTypes, KeyLifecycle};
 use billing_postgres::ReleaseIfUnreadable;
+use identity_postgres::{Accounts, PostgresKeys};
+use relay_admin::customer::{
+    CustomerLookup, CustomerSetting, LOOKUP_CUSTOMER_TYPE, SET_CUSTOMER_TYPE,
+};
 
 use axum::body::Bytes;
 use axum::extract::{Request, State};
@@ -361,10 +365,16 @@ struct HoldEndpoints {
     ops: Arc<dyn HoldOps>,
     log: Arc<Mutex<Box<dyn Write + Send>>>,
 }
+#[derive(Clone)]
+struct Customers {
+    accounts: Arc<crate::identity::WalletAccounts<crate::billing::SystemClock>>,
+    keys: Arc<PostgresKeys>,
+}
 /// 管理接口依赖的资金、密钥、可选挂起冻结、可选余额/账本查询、可选目录写入与可选价格审核服务。
 pub struct AdminServices<F, K> {
     funding: Arc<F>,
     keys: Arc<K>,
+    customers: Option<AssertUnwindSafe<Customers>>,
     limits: Option<AssertUnwindSafe<crate::identity::KeyLimits>>,
     holds: Option<AssertUnwindSafe<HoldEndpoints>>,
     pool: Option<AssertUnwindSafe<sqlx::PgPool>>,
@@ -376,6 +386,10 @@ impl<F, K> Clone for AdminServices<F, K> {
         Self {
             funding: Arc::clone(&self.funding),
             keys: Arc::clone(&self.keys),
+            customers: self
+                .customers
+                .as_ref()
+                .map(|c| AssertUnwindSafe(c.0.clone())),
             limits: self.limits.as_ref().map(|l| AssertUnwindSafe(l.0.clone())),
             holds: self.holds.as_ref().map(|h| AssertUnwindSafe(h.0.clone())),
             pool: self.pool.as_ref().map(|p| AssertUnwindSafe(p.0.clone())),
@@ -402,6 +416,7 @@ impl<F, K> AdminServices<F, K> {
         Self {
             funding,
             keys,
+            customers: None,
             limits: None,
             holds: None,
             pool: None,
@@ -467,11 +482,25 @@ impl<F, K> AdminServices<F, K> {
         self
     }
 }
+impl<K> AdminServices<billing_postgres::PostgresWallet<crate::billing::SystemClock>, K> {
+    /// 启用客户类型管理。开户检查使用已有钱包，客户偏好使用与聊天接口同库的身份存储。
+    #[must_use]
+    pub fn with_customer_types(mut self, keys: PostgresKeys) -> Self {
+        self.customers = Some(AssertUnwindSafe(Customers {
+            accounts: Arc::new(crate::identity::WalletAccounts::new(Arc::clone(
+                &self.funding,
+            ))),
+            keys: Arc::new(keys),
+        }));
+        self
+    }
+}
 pub(crate) fn routes<F, K>(mut services: AdminServices<F, K>) -> Router
 where
     F: Funding + Send + Sync + 'static,
     K: KeyLifecycle + Send + Sync + 'static,
 {
+    let customers = services.customers.take().map(|inner| inner.0);
     let limits = services.limits.take().map(|inner| inner.0);
     let holds = services.holds.take().map(|inner| inner.0);
     let billing_pool = services.pool.take().map(|inner| inner.0);
@@ -494,6 +523,14 @@ where
             }),
         )
         .with_state(services);
+    if let Some(customers) = customers {
+        router = router.merge(
+            Router::new()
+                .route(SET_CUSTOMER_TYPE.path, post(set_customer_type))
+                .route(LOOKUP_CUSTOMER_TYPE.path, post(lookup_customer_type))
+                .with_state(customers),
+        );
+    }
     if let Some(limits) = limits {
         router = router.merge(
             Router::new()
@@ -589,6 +626,55 @@ where
 }
 fn valid_identifier(value: &str) -> bool {
     !value.trim().is_empty() && !value.contains('\0')
+}
+async fn set_customer_type(State(customers): State<Customers>, body: Bytes) -> Response {
+    let Some(setting) = decode_object::<CustomerSetting>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    customer_type(
+        &customers,
+        setting.account.into(),
+        Some(setting.customer_type.into()),
+    )
+    .await
+}
+async fn lookup_customer_type(State(customers): State<Customers>, body: Bytes) -> Response {
+    let Some(lookup) = decode_object::<CustomerLookup>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    customer_type(&customers, lookup.account.into(), None).await
+}
+async fn customer_type(
+    customers: &Customers,
+    account: AccountId,
+    setting: Option<CustomerType>,
+) -> Response {
+    if !valid_identifier(&account.0) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match customers.accounts.can_issue(&account).await {
+        Ok(true) => (),
+        Ok(false) => return error_response(ErrorCode::NotOpened),
+        Err(_) => return error_response(ErrorCode::Storage),
+    }
+    let result = match setting {
+        Some(value) => customers
+            .keys
+            .set_customer_type(&account, value)
+            .await
+            .map(|()| value),
+        None => customers.keys.customer_type(&account).await,
+    };
+    match result {
+        Ok(value) => json_response(
+            StatusCode::OK,
+            &CustomerSetting {
+                account: account.into(),
+                customer_type: value.into(),
+            },
+        ),
+        Err(_) => error_response(ErrorCode::Storage),
+    }
 }
 async fn set_key_limits(State(limits): State<crate::identity::KeyLimits>, body: Bytes) -> Response {
     use crate::identity::ChangeError;

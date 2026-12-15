@@ -514,5 +514,7 @@ impl From<IssuedKey> for IssueKeyResponse {
         }
     }
 }
+/// 按账户查询和设置客户类型的运营接口。
+pub mod customer;
 /// 按密钥替换限额的运营接口。
 pub mod limits;

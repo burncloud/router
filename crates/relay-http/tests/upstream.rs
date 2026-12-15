@@ -668,6 +668,115 @@ async fn idle_timeout_returns_error_and_stops_reading() {
     timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
 }
 
+const USAGE_TRACE: &str = "aB012345-6789-4abc-8def-0123456789ab";
+
+fn usage_endpoint(url: &str) -> Result<ChannelEndpoint, ConfigError> {
+    Ok(ChannelEndpoint::new(
+        UpstreamUrl::parse(url)?,
+        UpstreamKey::new("usage-fixture")?,
+    ))
+}
+
+#[test]
+fn usage_lookup_requires_https_except_for_numeric_loopback() -> Result<(), ConfigError> {
+    for url in [
+        "https://supplier.example/v1",
+        "http://127.0.0.1/v1",
+        "http://[::1]/v1",
+    ] {
+        usage_endpoint(url)?.with_usage_lookup()?;
+    }
+    for url in ["http://supplier.example/v1", "http://localhost/v1"] {
+        assert_eq!(
+            usage_endpoint(url)?.with_usage_lookup().unwrap_err(),
+            ConfigError::UnsupportedScheme
+        );
+    }
+    Ok(())
+}
+
+async fn usage_client() -> Result<(TcpListener, HttpUpstream), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!(
+        "http://{}/v1/chat/completions?stream=false",
+        listener.local_addr()?
+    );
+    let endpoint = usage_endpoint(&url)?;
+    let client = HttpUpstream::from_channels(
+        [
+            (ch(), endpoint.clone().with_usage_lookup()?),
+            (ChannelId("off".into()), endpoint),
+        ],
+        Timeouts::DEFAULT,
+    )?;
+    Ok((listener, client))
+}
+
+#[tokio::test]
+async fn disabled_channels_and_invalid_usage_traces_stay_local() -> Result<(), Box<dyn Error>> {
+    let (listener, client) = usage_client().await?;
+    let invalid_byte = USAGE_TRACE.replace('B', "g");
+    let too_long = format!("{USAGE_TRACE}0");
+    for (channel, trace) in [
+        (ChannelId("off".into()), USAGE_TRACE),
+        (ChannelId("absent".into()), USAGE_TRACE),
+        (ch(), &USAGE_TRACE[1..]),
+        (ch(), invalid_byte.as_str()),
+        (ch(), too_long.as_str()),
+    ] {
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("unexpected usage request"),
+            result = client.usage_record(&channel, trace) => assert!(result.is_err()),
+        }
+    }
+    Ok(())
+}
+
+async fn usage_reply(listener: &TcpListener, status: &str, chunks: &[&[u8]]) {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let request = read_http_request(&mut stream).await;
+    assert_eq!(request.method, "GET");
+    assert_eq!(request.target, format!("/v1/burncloud/usage/{USAGE_TRACE}"));
+    assert_eq!(
+        request.header("authorization"),
+        Some("Bearer usage-fixture")
+    );
+    assert_eq!(request.body, [] as [u8; 0]);
+    let mut reply =
+        format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            .into_bytes();
+    for chunk in chunks {
+        reply.extend(format_chunk(chunk));
+    }
+    reply.extend_from_slice(b"0\r\n\r\n");
+    stream.write_all(&reply).await.unwrap();
+}
+
+#[tokio::test]
+async fn usage_requires_200_and_enforces_the_cumulative_byte_limit() -> Result<(), Box<dyn Error>> {
+    let (listener, client) = usage_client().await?;
+    let channel = ch();
+    let first = vec![b'a'; 4096];
+    let second = vec![b'b'; 4097];
+    for (status, length) in [("200 OK", 4096), ("200 OK", 4097), ("202 Accepted", 1)] {
+        let chunks = [first.as_slice(), &second[..length]];
+        let (result, ()) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                client.usage_record(&channel, USAGE_TRACE),
+                usage_reply(&listener, status, &chunks),
+            )
+        })
+        .await?;
+        if status == "200 OK" && length == 4096 {
+            assert_eq!(result?, chunks.concat());
+        } else {
+            assert!(result.is_err(), "{status}, {} bytes", first.len() + length);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn from_channels_validates_inputs() {
     assert_eq!(

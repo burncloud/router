@@ -2659,3 +2659,65 @@ async fn invalid_key_limits(
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn customer_type_management_checks_account_payload_and_storage() -> TestResult {
+    let url = std::env::var("DATABASE_URL")?;
+    let (bg, bp) = schema_pool(&url, "cust_b").await?;
+    let (ig, ip) = schema_pool(&url, "cust_i").await?;
+    PostgresWallet::<SystemClock>::migrate(&bp).await?;
+    let wallet = Arc::new(PostgresWallet::new(bp, SystemClock));
+    let keys = Arc::new(from_pool(ip.clone(), Arc::clone(&wallet)).await?);
+    let token = secret();
+    let server = Server::start(
+        Some(load_admin(&token)?),
+        AdminServices::new(wallet, keys)
+            .with_customer_types(identity_postgres::PostgresKeys::new(ip.clone())),
+    )
+    .await?;
+    let client = Client {
+        addr: server.addr,
+        auth: format!("Bearer {token}"),
+    };
+    let set = "/admin/v1/accounts/customer-type";
+    let lookup = "/admin/v1/accounts/customer-type/lookup";
+    let account = r#"{"account":"alice"}"#;
+    let policy = r#"{"account":"alice","customer_type":"quality"}"#;
+    for (path, payload) in [(set, policy), (lookup, account)] {
+        client.unauth(path, None, payload).await?;
+        client.err(path, payload, ErrorCode::NotOpened).await?;
+    }
+    client
+        .ok(OPEN_ACCOUNT.path, r#"{"account":"alice","currency":"USD"}"#)
+        .await?;
+    assert_eq!(
+        client.ok(lookup, account).await?,
+        r#"{"account":"alice","customer_type":"stable"}"#
+    );
+    assert_eq!(client.ok(set, policy).await?, policy);
+    assert_eq!(client.ok(set, policy).await?, policy);
+    for (path, invalid) in [
+        (set, account),
+        (set, r#"{"account":"alice","customer_type":"fast"}"#),
+        (set, r#"{"account":"alice","customer_type":null}"#),
+        (
+            set,
+            r#"{"account":"alice","customer_type":"stable","key_id":"x"}"#,
+        ),
+        (set, r#"{"account":"a\u0000","customer_type":"stable"}"#),
+        (set, r#"["alice","stable"]"#),
+        (lookup, policy),
+        (lookup, r#"{"account":" "}"#),
+        (lookup, r#"{"account":"\u0000"}"#),
+    ] {
+        let (status, _, _) = client.send(path, Some(&client.auth), invalid).await?;
+        assert_eq!(status, 400);
+    }
+    assert_eq!(client.ok(lookup, account).await?, policy);
+    ip.close().await;
+    client.err(set, policy, ErrorCode::Storage).await?;
+    client.err(lookup, account, ErrorCode::Storage).await?;
+    server.stop().await?;
+    ig.cleanup().await?;
+    bg.cleanup().await
+}

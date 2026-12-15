@@ -926,6 +926,13 @@ fn idempotency_header(headers: &HeaderMap) -> Result<Option<&str>, ()> {
         (Some(_), Some(_)) => Err(()),
     }
 }
+struct ChatFailure(StatusCode, &'static str, Option<&'static str>);
+impl<P> From<GatewayError<PrepareError, P>> for ChatFailure {
+    fn from(error: GatewayError<PrepareError, P>) -> Self {
+        let (status, code, param) = error_mapping(&error);
+        Self(status, code, param)
+    }
+}
 async fn completions<C, S>(
     State(state): State<Arc<(Routes<C>, RelayGateway<S>)>>,
     headers: HeaderMap,
@@ -938,40 +945,38 @@ where
     let Some(key) = bearer_key(&headers) else {
         return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated", None);
     };
-    let Ok(idem) = idempotency_header(&headers) else {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_idempotency_key", None);
-    };
+    let idem = idempotency_header(&headers)
+        .map_err(|()| ChatFailure(StatusCode::BAD_REQUEST, "invalid_idempotency_key", None));
     let (routes, gateway) = &*state;
     let model = request_model(&body);
-    if let Some(model) = &model {
-        let missing = match routes.resolve(model).await {
-            Ok(_) => false,
-            Err(RouteError::UnknownModel) => true,
-            Err(RouteError::Storage(_)) => {
-                return err_resp(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable", None);
-            }
-        };
-        if missing {
-            match gateway.services().keys().authenticate(key).await {
-                Ok(None) => return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated", None),
-                Ok(Some(_)) => return err_resp(StatusCode::NOT_FOUND, "model_not_found", None),
-                Err(_) => {}
+    let check = async {
+        if let Some(model) = &model {
+            match routes.resolve(model).await {
+                Ok(_) => (),
+                Err(RouteError::UnknownModel) => {
+                    return Err(ChatFailure(StatusCode::NOT_FOUND, "model_not_found", None));
+                }
+                Err(RouteError::Storage(_)) => {
+                    return Err(ChatFailure(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "catalog_unavailable",
+                        None,
+                    ));
+                }
             }
         }
-    }
+        Ok(())
+    };
     let handled = scope_active_hold(async {
-        let handle = runtime::ports::Gateway::handle(gateway, key, idem, &body);
-        match model {
-            Some(m) => CURRENT_MODEL.scope(m.0, handle).await,
+        let handle = gateway.handle_checked(key, idem, &body, check);
+        match &model {
+            Some(m) => CURRENT_MODEL.scope(m.0.clone(), handle).await,
             None => handle.await,
         }
     });
     match handled.await {
         Ok(reply) => reply_resp(reply),
-        Err(error) => {
-            let (s, c, p) = error_mapping(&error);
-            err_resp(s, c, p)
-        }
+        Err(ChatFailure(status, code, param)) => err_resp(status, code, param),
     }
 }
 fn reply_resp(reply: Reply<ReplyBody>) -> Response {

@@ -2032,3 +2032,50 @@ fn services_can_still_be_used_through_a_trait_object() {
     let services: &Ports = gateway.services();
     assert_eq!(services.config(), gateway.services().config());
 }
+
+#[test]
+fn admission_precedes_id_and_catalog_checks_and_runs_once() {
+    let gateway = limited(None, Some(1));
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let check = || async {
+        checks.fetch_add(1, Ordering::SeqCst);
+        Err(GatewayError::PricesUnavailable)
+    };
+    let bad_id = || Err(GatewayError::InvalidIdempotencyKey);
+    let request =
+        |key, id| -> Outcome { block_on(gateway.handle_checked(key, id, b"gpt", check())) };
+    assert!(matches!(
+        request("invalid", bad_id()),
+        Err(GatewayError::Rejected(Rejection::Unauthenticated))
+    ));
+    assert_eq!(lock(&gateway.services().limiter.calls).len(), 0);
+    gateway
+        .services()
+        .limiter
+        .throttle
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        request(KEY, bad_id()),
+        Err(GatewayError::Rejected(Rejection::RateLimited))
+    ));
+    gateway
+        .services()
+        .limiter
+        .throttle
+        .store(false, Ordering::SeqCst);
+    assert!(matches!(
+        request(KEY, bad_id()),
+        Err(GatewayError::InvalidIdempotencyKey)
+    ));
+    assert!(matches!(
+        request(KEY, Ok(Some(""))),
+        Err(GatewayError::InvalidIdempotencyKey)
+    ));
+    assert_eq!(checks.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        request(KEY, Ok(None)),
+        Err(GatewayError::PricesUnavailable)
+    ));
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    assert_eq!(lock(&gateway.services().limiter.calls).len(), 4);
+}

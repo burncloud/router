@@ -248,13 +248,32 @@ impl fmt::Debug for UpstreamKey {
 pub struct ChannelEndpoint {
     url: UpstreamUrl,
     key: UpstreamKey,
+    lookup: bool,
 }
 
 impl ChannelEndpoint {
     /// 用已校验的上游地址与密钥构造渠道端点。
     #[must_use]
     pub const fn new(url: UpstreamUrl, key: UpstreamKey) -> Self {
-        Self { url, key }
+        Self {
+            url,
+            key,
+            lookup: false,
+        }
+    }
+
+    /// 为具备独立用量回单的渠道启用同源只读查询。默认关闭。
+    ///
+    /// # Errors
+    /// 除数字回环地址外，只允许 HTTPS。
+    pub fn with_usage_lookup(mut self) -> Result<Self, ConfigError> {
+        if self.url.uri.scheme() != Some(&Scheme::HTTPS)
+            && !matches!(self.url.uri.host(), Some("127.0.0.1" | "[::1]"))
+        {
+            return Err(ConfigError::UnsupportedScheme);
+        }
+        self.lookup = true;
+        Ok(self)
     }
 
     /// 返回该渠道的上游目标 URL。
@@ -269,6 +288,7 @@ impl fmt::Debug for ChannelEndpoint {
         f.debug_struct("ChannelEndpoint")
             .field("url", &self.url)
             .field("key", &self.key)
+            .field("lookup", &self.lookup)
             .finish()
     }
 }
@@ -418,6 +438,73 @@ impl HttpUpstream {
         Ok(upstream)
     }
 
+    /// 仅明确启用回单的渠道返回真。
+    #[must_use]
+    pub fn usage_enabled(&self, channel: &ChannelId) -> bool {
+        self.channels
+            .as_ref()
+            .and_then(|map| map.get(&channel.0))
+            .is_some_and(|entry| entry.lookup)
+    }
+
+    /// 只读查询回单，固定同源路径，不跟随重定向。整次查询限制 2 秒及 8 KiB。
+    ///
+    /// # Errors
+    /// 渠道未启用、标识不合法、非 200、超时、读取中断或超限均返回错误。
+    pub async fn usage_record(
+        &self,
+        channel: &ChannelId,
+        trace: &str,
+    ) -> Result<Vec<u8>, UsageReadError> {
+        let endpoint = self
+            .channels
+            .as_ref()
+            .and_then(|entries| entries.get(&channel.0))
+            .filter(|entry| entry.lookup)
+            .ok_or(UsageReadError)?;
+        if trace.len() != 36 || !trace.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+            return Err(UsageReadError);
+        }
+        let mut parts = endpoint.url.uri.clone().into_parts();
+        parts.path_and_query = Some(
+            format!("/v1/burncloud/usage/{trace}")
+                .parse()
+                .map_err(|_| UsageReadError)?,
+        );
+        let mut request = Request::new(Full::new(Bytes::new()));
+        *request.method_mut() = Method::GET;
+        *request.uri_mut() = Uri::from_parts(parts).map_err(|_| UsageReadError)?;
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, endpoint.key.header.clone());
+        let read = async {
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|_| UsageReadError)?;
+            if response.status() != 200 {
+                return Err(UsageReadError);
+            }
+            let mut body = response.into_body();
+            let mut output = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let bytes = frame
+                    .map_err(|_| UsageReadError)?
+                    .into_data()
+                    .map_err(|_| UsageReadError)?;
+                if bytes.len() > 8192 - output.len() {
+                    return Err(UsageReadError);
+                }
+                output.extend_from_slice(&bytes);
+            }
+            Ok(output)
+        };
+        tokio::time::timeout(Duration::from_secs(2), read)
+            .await
+            .map_err(|_| UsageReadError)?
+    }
+
     /// 为单次请求设置服务端生成的跟踪标识，其他并发请求不受影响。
     ///
     /// # Errors
@@ -459,6 +546,11 @@ impl HttpUpstream {
         }
     }
 }
+
+/// 无法取得完整、可信来源的上游回单。不包含请求头、地址或响应数据。
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("supplier usage read failed")]
+pub struct UsageReadError;
 
 impl fmt::Debug for HttpUpstream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
