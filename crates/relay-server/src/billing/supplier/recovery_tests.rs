@@ -68,6 +68,120 @@ async fn rows(wallet: &FencedWallet) -> (i64, i64, i64, i64) {
     ).fetch_one(&wallet.3).await.unwrap()
 }
 
+async fn check_pending_release(wallet: &FencedWallet) {
+    use crate::billing::receipt;
+    let p = create_hold(wallet, "release-status").await;
+    receipt::mark_release(&wallet.3, &p.account, &p.request, &p.hold, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        wallet.suspension(p.clone()).await.unwrap(),
+        Some(relay_admin::SuspendedWire::ReleaseUnfinished(hold))
+            if hold.hold_id == p.hold.0 && hold.request_id == p.request.0
+    ));
+    let changed = sqlx::query(
+        "UPDATE relay_pending_releases SET hold_token=hold_token || 'x'
+         WHERE account=$1 AND request=$2",
+    )
+    .bind(&p.account.0)
+    .bind(&p.request.0)
+    .execute(&wallet.3)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    assert_eq!(
+        wallet.suspension(p).await,
+        Err(relay_admin::ErrorCode::HoldMismatch)
+    );
+}
+
+async fn check_pending_charge(wallet: &FencedWallet) {
+    use crate::billing::receipt;
+    use billing::errors::WalletError;
+    use billing_postgres::PostgresError;
+    let p = create_hold(wallet, "charge-status").await;
+    let usage = quote();
+    let saved = wallet
+        .0
+        .record_hold_settlement(&p.account, &p.request, &p.hold, usage.amount, &usage.basis)
+        .await
+        .unwrap();
+    assert_eq!(saved.resolved_amount, Some(usd(93)));
+    let stage = async |token: &str, amount: Money| {
+        let payload = receipt::encode(Some(amount), &usage.basis).unwrap();
+        let result = sqlx::query(
+            "INSERT INTO relay_pending_charges(account,request,hold_token,payload)
+             VALUES ($1,$2,$3,$4) ON CONFLICT (account,request)
+             DO UPDATE SET hold_token=excluded.hold_token,payload=excluded.payload",
+        )
+        .bind(&p.account.0)
+        .bind(&p.request.0)
+        .bind(token)
+        .bind(payload)
+        .execute(&wallet.3)
+        .await
+        .unwrap();
+        assert_eq!(result.rows_affected(), 1);
+    };
+    stage(&p.hold.0, usd(93)).await;
+    assert!(matches!(
+        wallet.suspension(p.clone()).await.unwrap(),
+        Some(relay_admin::SuspendedWire::SettleUnfinished {hold, amount})
+            if hold.hold_id == p.hold.0 && amount.minor_units == 93 && amount.currency == relay_admin::CurrencyCode::Usd
+    ));
+    stage(&p.hold.0, usd(94)).await;
+    assert!(matches!(
+        wallet.open_status(&p).await,
+        Err(WalletError::Storage(PostgresError::UnknownEntry))
+    ));
+    stage(&format!("{}x", p.hold.0), usd(93)).await;
+    assert_eq!(
+        wallet.suspension(p.clone()).await,
+        Err(relay_admin::ErrorCode::HoldMismatch)
+    );
+    assert_eq!(
+        wallet.0.held(&p.account, &p.request).await.unwrap(),
+        p.amount
+    );
+}
+
+#[tokio::test]
+async fn suspension_rejects_stale_receipts_and_disagreement_with_confirmed_charges() {
+    let url = std::env::var("DATABASE_URL").expect("receipt status requires PostgreSQL");
+    let schema = format!("receipt_status_{}", std::process::id());
+    let mut db = PgConnection::connect(&url).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options=-c%20search_path%3D{schema}");
+    let lease = InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
+        .await
+        .unwrap()
+        .unwrap();
+    let wallet = lease.connect_wallet().await.unwrap();
+    let account = AccountId("meter".into());
+    wallet
+        .0
+        .open_account(&account, Currency::Usd)
+        .await
+        .unwrap();
+    wallet
+        .0
+        .credit(&account, &CreditId("fund".into()), usd(1000))
+        .await
+        .unwrap();
+    check_pending_release(&wallet).await;
+    check_pending_charge(&wallet).await;
+    assert_eq!(rows(&wallet).await, (1, 0, 1, 0));
+    lease.release().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut db)
+        .await
+        .unwrap();
+}
+
 async fn fail_first_receipts(wallet: &FencedWallet) {
     let active = ActiveHolds::default();
     let live = PersistingWallet::fenced(wallet, active.clone());
