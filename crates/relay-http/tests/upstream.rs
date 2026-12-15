@@ -897,3 +897,283 @@ async fn from_channels_routes_each_channel_to_its_url_and_key() {
     timeout(TEST_TIMEOUT, srv_a).await.unwrap().unwrap();
     timeout(TEST_TIMEOUT, srv_b).await.unwrap().unwrap();
 }
+
+fn text_endpoint(url: &str, name: &str) -> Result<ChannelEndpoint, ConfigError> {
+    ChannelEndpoint::new(
+        UpstreamUrl::parse(url)?,
+        UpstreamKey::new("synthetic-header-value")?,
+    )
+    .with_text_protocol(name, &[("public".into(), "pinned".into())].into())
+}
+
+fn text_input() -> Vec<u8> {
+    br#"{"model":"pinned","messages":[{"role":"system","content":"policy"},{"role":"user","content":"test"}],"service_tier":"default","max_tokens":4}"#.to_vec()
+}
+
+fn public_model() -> kernel::model::ModelId {
+    kernel::model::ModelId("public".into())
+}
+
+#[test]
+fn text_protocol_checks_mapping_origin_and_lookup_exclusivity() {
+    for bad in [
+        "http://example.org/v1",
+        "https://example.org/v1?key=not-allowed",
+        "https://example.org/v1/../",
+        "https://example.org//v1",
+    ] {
+        assert!(text_endpoint(bad, "gemini").is_err());
+    }
+    let base = "https://example.org/v1";
+    assert!(text_endpoint(base, "unknown").is_err());
+    assert!(text_endpoint(base, "claude")
+        .unwrap()
+        .with_usage_lookup()
+        .is_err());
+    let endpoint = ChannelEndpoint::new(
+        UpstreamUrl::parse(base).unwrap(),
+        UpstreamKey::new("synthetic-header-value").unwrap(),
+    );
+    let names = [("alpha".into(), "a".into()), ("beta".into(), "a".into())].into();
+    assert!(endpoint
+        .clone()
+        .with_text_protocol("claude", &names)
+        .is_err());
+    assert!(endpoint
+        .clone()
+        .with_text_protocol("claude", &std::collections::BTreeMap::new())
+        .is_err());
+    let names = [("alpha".into(), "bad/path".into())].into();
+    assert!(endpoint
+        .clone()
+        .with_text_protocol("claude", &names)
+        .is_err());
+    let names = [("alpha".into(), "a".into())].into();
+    assert!(endpoint
+        .with_usage_lookup()
+        .unwrap()
+        .with_text_protocol("claude", &names)
+        .is_err());
+}
+
+async fn text_client(name: &str) -> (TcpListener, HttpUpstream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let endpoint = text_endpoint(&root, name).unwrap();
+    let client = HttpUpstream::from_channels([(ch(), endpoint)], Timeouts::DEFAULT).unwrap();
+    assert!(!format!("{client:?}").contains("synthetic-header-value"));
+    (listener, client)
+}
+
+#[tokio::test]
+async fn text_protocol_unsupported_inputs_stay_local() {
+    let (listener, client) = text_client("gemini").await;
+    let input = String::from_utf8(text_input()).unwrap();
+    for (data, public, streaming) in [
+        (input.clone(), "public", true),
+        (input.clone(), "pinned", false),
+        (input.replace("pinned", "other"), "public", false),
+        (input.replace("default", "priority"), "public", false),
+        (input.replace("4}", "4,\"max_tokens\":4}"), "public", false),
+        (input.replace("4}", "4,\"tools\":[]}"), "public", false),
+        (input.replace("4}", "4,\"stream\":true}"), "public", false),
+        (input.replace("4}", "4,\"stream\":null}"), "public", false),
+    ] {
+        let mut reply = timeout(
+            TEST_TIMEOUT,
+            client.call_model(
+                &ch(),
+                &kernel::model::ModelId(public.into()),
+                data.into_bytes(),
+                streaming,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply.status, 400);
+        assert!(reply.body.local_rejection());
+        assert!(!reply.body.protocol_failed());
+        let raw = read_all_chunks(&mut reply.body).await;
+        assert!(!String::from_utf8_lossy(&raw).contains("policy"));
+    }
+    let result = timeout(TEST_TIMEOUT, client.call(&ch(), text_input(), false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.body.local_rejection());
+    assert!(timeout(Duration::from_millis(20), listener.accept())
+        .await
+        .is_err());
+}
+
+const CLAUDE_REPLY: &str = r#"{"id":"r","type":"message","role":"assistant","model":"pinned","content":[{"type":"text","text":"result"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":5,"cache_read_input_tokens":2,"cache_creation_input_tokens":0,"output_tokens":3}}"#;
+const GEMINI_REPLY: &str = r#"{"responseId":"r","modelVersion":"pinned","candidates":[{"content":{"role":"model","parts":[{"text":"result"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":7,"cachedContentTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":10}}"#;
+const CHAT_REPLY: &str = r#"{"id":"r","object":"chat.completion","model":"pinned","created":10,"choices":[{"index":0,"message":{"role":"assistant","content":"result"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":2}}}"#;
+
+async fn text_exchange(
+    name: &str,
+    status: u16,
+    raw: &str,
+    extra_len: usize,
+) -> (CapturedRequest, router::model::UpstreamReply<ResponseBody>) {
+    let (listener, client) = text_client(name).await;
+    let output = format!("HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{raw}", raw.len()+extra_len);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut stream).await;
+        for chunk in output.as_bytes().chunks(31) {
+            stream.write_all(chunk).await.unwrap();
+        }
+        request
+    });
+    let reply = timeout(
+        TEST_TIMEOUT,
+        client.call_model(&ch(), &public_model(), text_input(), false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    (timeout(TEST_TIMEOUT, server).await.unwrap().unwrap(), reply)
+}
+
+#[tokio::test]
+async fn text_protocol_sends_pinned_models_with_dialect_specific_auth_and_preserves_alias_and_usage(
+) {
+    let deep = CHAT_REPLY.replace(
+        r#""prompt_tokens_details":{"cached_tokens":2}"#,
+        r#""prompt_cache_hit_tokens":2,"prompt_cache_miss_tokens":5"#,
+    );
+    for (name, raw, path) in [
+        ("claude", CLAUDE_REPLY, "/v1/messages"),
+        ("gemini", GEMINI_REPLY, "/v1/models/pinned:generateContent"),
+        ("deepseek", deep.as_str(), "/v1/chat/completions"),
+        ("glm", CHAT_REPLY, "/v1/chat/completions"),
+        ("qwen", CHAT_REPLY, "/v1/chat/completions"),
+        ("compatible", CHAT_REPLY, "/v1/chat/completions"),
+    ] {
+        let (sent, mut reply) = text_exchange(name, 200, raw, 0).await;
+        assert_eq!(sent.target, path);
+        assert_eq!(sent.header("accept"), Some("application/json"));
+        let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+        assert!(body.get("service_tier").is_none());
+        match name {
+            "claude" => {
+                assert_eq!(sent.header("x-api-key"), Some("synthetic-header-value"));
+                assert_eq!(sent.header("anthropic-version"), Some("2023-06-01"));
+                assert_eq!(sent.header("authorization"), None);
+                assert_eq!(body["system"], "policy");
+                assert_eq!(body["model"], "pinned");
+            }
+            "gemini" => {
+                assert_eq!(
+                    sent.header("x-goog-api-key"),
+                    Some("synthetic-header-value")
+                );
+                assert_eq!(sent.header("authorization"), None);
+                assert_eq!(body["generationConfig"]["maxOutputTokens"], 4);
+                assert_eq!(body["systemInstruction"]["parts"][0]["text"], "policy");
+            }
+            _ => {
+                assert_eq!(
+                    sent.header("authorization"),
+                    Some("Bearer synthetic-header-value")
+                );
+                assert_eq!(body["model"], "pinned");
+                assert_eq!(body["max_tokens"], 4);
+            }
+        }
+        assert_eq!(reply.status, 200);
+        assert!(!reply.body.protocol_failed(), "{name}");
+        assert!(reply.body.consumed_protocol_body());
+        let result: serde_json::Value =
+            serde_json::from_slice(&read_all_chunks(&mut reply.body).await).unwrap();
+        assert_eq!(result["model"], "public");
+        assert_eq!(result["choices"][0]["message"]["content"], "result");
+        assert_eq!(result["usage"]["prompt_tokens"], 7);
+        assert_eq!(result["usage"]["completion_tokens"], 3);
+        assert_eq!(result["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+    }
+}
+
+#[tokio::test]
+async fn text_protocol_marks_malformed_success_without_exposing_raw_data_or_suggesting_a_retry() {
+    for (status, data, extra) in [
+        (200, CLAUDE_REPLY.replace("pinned", "other"), 0),
+        (
+            200,
+            CLAUDE_REPLY.replace("output_tokens\":3", "output_tokens\":5"),
+            0,
+        ),
+        (
+            200,
+            CLAUDE_REPLY.replace("output_tokens\":3", "output_tokens\":2,\"output_tokens\":3"),
+            0,
+        ),
+        (200, CLAUDE_REPLY.to_owned(), 10),
+        (201, CLAUDE_REPLY.to_owned(), 0),
+    ] {
+        let (_, mut reply) = text_exchange("claude", status, &data, extra).await;
+        assert_eq!(reply.status, status);
+        assert!(reply.body.protocol_failed());
+        assert_eq!(reply.body.consumed_protocol_body(), extra == 0);
+        assert!(!reply.body.local_rejection());
+        assert!(reply.body.next_chunk().await.unwrap().is_err());
+        assert!(reply.body.next_chunk().await.is_none());
+    }
+    for status in [401, 429, 503] {
+        let (_, mut reply) = text_exchange("claude", status, "private-error", 0).await;
+        assert_eq!(reply.status, status);
+        assert!(!reply.body.protocol_failed());
+        assert!(!reply.body.local_rejection());
+        let result = read_all_chunks(&mut reply.body).await;
+        assert!(!String::from_utf8_lossy(&result).contains("private-error"));
+    }
+}
+
+#[tokio::test]
+async fn text_protocol_enforces_a_total_deadline_even_with_continuous_progress() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let endpoint = text_endpoint(&root, "claude").unwrap();
+    let timeouts = Timeouts::new(TEST_TIMEOUT, TEST_TIMEOUT, Duration::from_millis(120)).unwrap();
+    let client = HttpUpstream::from_channels([(ch(), endpoint)], timeouts).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _request = read_http_request(&mut stream).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            CLAUDE_REPLY.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        for chunk in CLAUDE_REPLY.as_bytes().chunks(10) {
+            if stream.write_all(chunk).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let mut reply = timeout(
+        TEST_TIMEOUT,
+        client.call_model(&ch(), &public_model(), text_input(), false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply.status, 200);
+    assert!(reply.body.protocol_failed());
+    assert!(reply.body.idle_expired());
+    assert!(!reply.body.consumed_protocol_body());
+    assert!(matches!(
+        reply.body.next_chunk().await,
+        Some(Err(StreamError::IdleTimeout))
+    ));
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+}
+
+#[test]
+fn keys_and_endpoints_keep_unwind_guarantees() {
+    fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    check::<relay_http::UpstreamKey>();
+    check::<relay_http::ChannelEndpoint>();
+}

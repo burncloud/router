@@ -142,6 +142,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "burncloud-adapters"
+version = "0.1.0"
+source = "git+https://github.com/burncloud/adapters?rev=c09c53f00d8c9d8d6dbf9eadc2d7f3ac010d76db#c09c53f00d8c9d8d6dbf9eadc2d7f3ac010d76db"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1163,6 +1173,7 @@ dependencies = [
 name = "relay-http"
 version = "0.7.0"
 dependencies = [
+ "burncloud-adapters",
  "bytes",
  "http",
  "http-body-util",
@@ -1174,6 +1185,8 @@ dependencies = [
  "rustls",
  "rustls-graviola",
  "rustls-native-certs",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tokio-rustls",
