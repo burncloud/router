@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
+use fixtures::usd;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use billing::model::{
-    DiscountVersionId, ModelUsage, OfficialPriceVersionId, SellingPriceVersion,
-    SellingPriceVersionId, TokenPrices, TokenUsage,
-};
+use billing::model::{ModelUsage, SellingPriceVersion, TokenUsage};
 use billing::ports::{Pricing, Quoted};
-use kernel::model::{ChannelId, Currency, ModelId, Money, UnixMillis};
 use pricing_postgres::SnapshotError;
 use relay_gateway::PriceSource;
 use relay_server::pricing::{connect, connect_with_pool, from_pool, PricingConnectError};
@@ -30,13 +30,6 @@ fn database_url() -> Option<String> {
     }
 }
 
-fn usd(minor_units: u64) -> Money {
-    Money {
-        currency: Currency::Usd,
-        minor_units,
-    }
-}
-
 fn selling(
     id: &str,
     channel: &str,
@@ -46,20 +39,16 @@ fn selling(
     cached: u64,
     output: u64,
 ) -> SellingPriceVersion {
-    let prices = TokenPrices {
-        input: usd(input),
-        cached_input: usd(cached),
-        output: usd(output),
-    };
+    let prices = fixtures::prices(input, cached, output);
     SellingPriceVersion {
-        id: SellingPriceVersionId(id.to_owned()),
-        channel: ChannelId(channel.to_owned()),
-        model: ModelId(model.to_owned()),
+        id: fixtures::price(id),
+        channel: fixtures::channel(channel),
+        model: fixtures::model(model),
         cost: prices,
         selling: prices,
-        effective_at: UnixMillis(effective_at),
-        official: OfficialPriceVersionId(String::from("ov-1")),
-        discount: DiscountVersionId(String::from("dv-1")),
+        effective_at: fixtures::at(effective_at),
+        official: fixtures::official("ov-1"),
+        discount: fixtures::discount("dv-1"),
     }
 }
 
@@ -112,8 +101,8 @@ async fn postgres_prices_snapshots_effective_version_and_ignores_candidates() ->
     let prices = from_pool(pool.clone()).await?;
     assert_eq!(format!("{prices:?}"), "PostgresPrices(..)");
     let _again = from_pool(pool.clone()).await?;
-    let ch = ChannelId(String::from("ch-qiniu"));
-    let model = ModelId(String::from("gpt-4o-mini"));
+    let ch = fixtures::channel("ch-qiniu");
+    let model = fixtures::model("gpt-4o-mini");
     let v1 = selling(
         "sv-1",
         "ch-qiniu",
@@ -152,15 +141,15 @@ async fn postgres_prices_snapshots_effective_version_and_ignores_candidates() ->
         .await
         .map_err(|err| format!("{err:?}"))?;
 
-    let before = prices.snapshot(&ch, &model, UnixMillis(99)).await;
+    let before = prices.snapshot(&ch, &model, fixtures::at(99)).await;
     assert!(matches!(before, Err(SnapshotError::NoPrice)));
 
     let cand_err = prices
-        .snapshot(&ch, &ModelId(String::from("cand-only")), UnixMillis(150))
+        .snapshot(&ch, &fixtures::model("cand-only"), fixtures::at(150))
         .await;
     assert!(matches!(cand_err, Err(SnapshotError::NoPrice)));
 
-    let snap1 = prices.snapshot(&ch, &model, UnixMillis(150)).await?;
+    let snap1 = prices.snapshot(&ch, &model, fixtures::at(150)).await?;
     assert_eq!(Quoted::version(&snap1), &v1);
 
     prices
@@ -179,7 +168,7 @@ async fn postgres_prices_snapshots_effective_version_and_ignores_candidates() ->
     };
     assert_eq!(snap1.price(&usage)?, usd(22));
 
-    let snap2 = prices.snapshot(&ch, &model, UnixMillis(200)).await?;
+    let snap2 = prices.snapshot(&ch, &model, fixtures::at(200)).await?;
     assert_eq!(snap2.version(), &v2);
     assert_eq!(snap2.price(&usage)?, usd(52));
 
@@ -199,9 +188,9 @@ async fn connect_migrates_and_rejects_malformed_url() -> TestResult {
     let prices = connect(&url).await?;
     let missing = prices
         .snapshot(
-            &ChannelId(String::from("no-such-ch")),
-            &ModelId(String::from("no-such-model")),
-            UnixMillis(1),
+            &fixtures::channel("no-such-ch"),
+            &fixtures::model("no-such-model"),
+            fixtures::at(1),
         )
         .await;
     assert!(matches!(missing, Err(SnapshotError::NoPrice)));
@@ -210,9 +199,9 @@ async fn connect_migrates_and_rejects_malformed_url() -> TestResult {
     assert_eq!(ping, 1);
     let missing_again = prices_with_pool
         .snapshot(
-            &ChannelId(String::from("no-such-ch")),
-            &ModelId(String::from("no-such-model")),
-            UnixMillis(1),
+            &fixtures::channel("no-such-ch"),
+            &fixtures::model("no-such-model"),
+            fixtures::at(1),
         )
         .await;
     assert!(matches!(missing_again, Err(SnapshotError::NoPrice)));

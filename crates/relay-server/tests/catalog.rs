@@ -1,11 +1,15 @@
 #![deny(warnings)]
 
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
 use core::future::Future;
 
+use fixtures::model;
 use kernel::model::ModelId;
 use relay_server::catalog::{RouteError, Routes};
 use supply::errors::{CatalogError, CatalogRejection};
-use supply::model::{ChannelId, ModelRoute};
+use supply::model::ModelRoute;
 use supply::ports::Catalog;
 
 enum Listing {
@@ -44,7 +48,7 @@ impl Catalog for Memory {
             {
                 Some((_, Listing::Listed(channel))) => Ok(ModelRoute {
                     model: model.clone(),
-                    channel: ChannelId((*channel).to_owned()),
+                    channel: fixtures::channel(*channel),
                     upstream_model: model.clone(),
                 }),
                 Some((_, Listing::Delisted)) | None => {
@@ -54,10 +58,6 @@ impl Catalog for Memory {
         };
         core::future::ready(outcome)
     }
-}
-
-fn model(name: &str) -> ModelId {
-    ModelId(name.to_owned())
 }
 
 #[tokio::test]
@@ -71,12 +71,12 @@ async fn listed_model_routes_to_its_channel() {
         route,
         ModelRoute {
             model: model("gpt-4o-mini"),
-            channel: ChannelId(String::from("ch-openai")),
+            channel: fixtures::channel("ch-openai"),
             upstream_model: model("gpt-4o-mini"),
         }
     );
     let other = routes.resolve(&model("qwen-max")).await.unwrap();
-    assert_eq!(other.channel, ChannelId(String::from("ch-qwen")));
+    assert_eq!(other.channel, fixtures::channel("ch-qwen"));
 }
 
 #[tokio::test]

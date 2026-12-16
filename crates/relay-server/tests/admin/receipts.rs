@@ -1,4 +1,6 @@
 //! An interrupted release must stay visible and must never become a charge.
+use crate::fixtures;
+
 use super::{
     assert_ledger, database_url, list_holds, load_admin, pr_scoped_url, release_body, schema_pool,
     secret, seed_admin_hold_accounts, settle_err, usd_wire, Client, FailingBackend, Server,
@@ -6,7 +8,7 @@ use super::{
 };
 use billing::errors::WalletError;
 use billing::ports::Wallet;
-use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::model::Currency;
 use relay_admin::{
     ErrorCode, ListHoldsResponse, QuoteWire, SuspendedWire, LIST_HOLDS, RELEASE_HOLD,
 };
@@ -32,13 +34,10 @@ async fn pending_release_survives_expiry_and_can_only_be_released() -> TestResul
     seed_admin_hold_accounts(&raw).await?;
     let active = ActiveHolds::default();
     let wallet = PersistingWallet::fenced(&fenced, active.clone());
-    let account = AccountId("active".into());
-    let request = RequestId("release-interrupted".into());
-    let key = KeyId("active-key".into());
-    let amount = Money {
-        currency: Currency::Usd,
-        minor_units: 100,
-    };
+    let account = fixtures::account("active");
+    let request = fixtures::request("release-interrupted");
+    let key = fixtures::key("active-key");
+    let amount = fixtures::usd(100);
     let hold = wallet
         .hold(&account, &request, &key, None, amount)
         .await
@@ -54,7 +53,7 @@ async fn pending_release_survives_expiry_and_can_only_be_released() -> TestResul
     sqlx::query("DROP TRIGGER interrupt_release ON holds")
         .execute(&pool)
         .await?;
-    let expired = UnixMillis(start + 25 * 3_600_000);
+    let expired = fixtures::at(start + 25 * 3_600_000);
     let report = scan_holds_once(&fenced, &active, expired, &NoLimitReport).await?;
     assert_eq!((report.scanned, report.kept_pending), (1, 1));
     assert_eq!((report.released_expired, report.settled), (0, 0));

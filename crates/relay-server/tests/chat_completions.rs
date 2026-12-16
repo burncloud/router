@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{error::Error, fmt::Debug, net::SocketAddr, sync::Arc, time::Duration};
 
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::HoldId;
 use billing::ports::Wallet;
 use billing_postgres::PostgresWallet;
-use kernel::model::{
-    AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, RequestId, UnixMillis,
-};
+use kernel::model::{AccountId, Currency, CustomerType, ModelId};
 use relay_gateway::Services as _;
 use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
 use relay_server::chat::CHAT_COMPLETIONS_PATH as CHAT;
@@ -139,7 +139,7 @@ async fn settled_bal(pool: &PgPool, w: &PostgresWallet<SystemClock>, cnt: i64, b
         Ok::<(), sqlx::Error>(())
     })
     .await??;
-    let a = AccountId("alice".into());
+    let a = fixtures::account("alice");
     assert_eq!(ok(w.balance(&a, Currency::Usd).await)?.minor_units, bal);
     Ok(())
 }
@@ -232,8 +232,8 @@ async fn check_channel_wiring(
     let url = UpstreamUrl::parse(&format!("http://{}{CHAT}", listener.local_addr()?))?;
     let probe = ChannelEndpoint::new(url, UpstreamKey::new(UP_KEY)?);
     let channels = [
-        (ChannelId("ch-a".into()), endpoint),
-        (ChannelId("probe".into()), probe),
+        (fixtures::channel("ch-a"), endpoint),
+        (fixtures::channel("probe"), probe),
     ];
     let upstream = HttpUpstream::from_channels(channels, Timeouts::DEFAULT)?;
     let (_, list) = catalog::from_pool_pair(bp.clone()).await?;
@@ -247,9 +247,9 @@ async fn check_channel_wiring(
         NoLimitReport,
         NoLimitReport,
     );
-    let bare_routes = bare.list_routes(&ModelId(MODEL.into())).await;
+    let bare_routes = bare.list_routes(&fixtures::model(MODEL)).await;
     assert!(bare_routes.is_err());
-    assert!(bare.resolve_routes(&ModelId(MODEL.into())).await.is_err());
+    assert!(bare.resolve_routes(&fixtures::model(MODEL)).await.is_err());
     let bare_customer = bare.customer_type(alice).await;
     assert!(bare_customer.is_err());
     let ch_svc = ChatServices::new(
@@ -263,21 +263,21 @@ async fn check_channel_wiring(
     )
     .with_listings(list)
     .with_customer_types(ct);
-    assert!(ch_svc.channel_registered(&ChannelId("ch-a".into())));
-    assert!(!ch_svc.channel_registered(&ChannelId("ch-b".into())));
-    let routes = ch_svc.list_routes(&ModelId(MODEL.into())).await?;
+    assert!(ch_svc.channel_registered(&fixtures::channel("ch-a")));
+    assert!(!ch_svc.channel_registered(&fixtures::channel("ch-b")));
+    let routes = ch_svc.list_routes(&fixtures::model(MODEL)).await?;
     assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].channel, ChannelId("ch-openai".into()));
+    assert_eq!(routes[0].channel, fixtures::channel("ch-openai"));
     assert_eq!(
-        ch_svc.resolve_routes(&ModelId(MODEL.into())).await?,
+        ch_svc.resolve_routes(&fixtures::model(MODEL)).await?,
         Some(routes)
     );
     assert!(ch_svc
-        .list_routes(&ModelId("qwen-old".into()))
+        .list_routes(&fixtures::model("qwen-old"))
         .await
         .is_err());
     assert_eq!(
-        ch_svc.resolve_routes(&ModelId("qwen-old".into())).await?,
+        ch_svc.resolve_routes(&fixtures::model("qwen-old")).await?,
         None
     );
     assert_eq!(
@@ -326,11 +326,11 @@ async fn check_attempt_metrics<
     use relay_gateway::PriceSource as _;
     use router::ports::ByteStream as _;
     type Sample = (bool, bool, Option<i64>, Option<i64>);
-    let channel = ChannelId("probe".into());
-    let model = ModelId(MODEL.into());
+    let channel = fixtures::channel("probe");
+    let model = fixtures::model(MODEL);
     let snapshot = service
         .prices()
-        .snapshot(&channel, &model, UnixMillis(1))
+        .snapshot(&channel, &model, fixtures::at(1))
         .await?;
     let version = snapshot.version();
     let basis = billing::model::PricingBasis {
@@ -360,9 +360,9 @@ async fn check_attempt_metrics<
             s.write_all(b"x").await.unwrap();
         });
         let attempt = relay_gateway::Dispatch {
-            account: &AccountId("a".into()),
-            request: &RequestId(format!("req-{index}")),
-            hold: &HoldId(format!("hold-{index}")),
+            account: &fixtures::account("a"),
+            request: &fixtures::request(format!("req-{index}")),
+            hold: &fixtures::hold(format!("hold-{index}")),
             channel: &channel,
             upstream_model: &model,
             basis: &basis,
@@ -399,11 +399,8 @@ fn routing_candidates() -> [router::model::ChannelCandidate; 3] {
     use relay_gateway::EMPTY_METRICS;
     use router::model::ChannelCandidate;
     let candidate = |channel: &str, minor_units| ChannelCandidate {
-        channel: ChannelId(channel.to_owned()),
-        price: Money {
-            currency: Currency::Usd,
-            minor_units,
-        },
+        channel: fixtures::channel(channel),
+        price: fixtures::usd(minor_units),
         metrics: EMPTY_METRICS,
     };
     [
@@ -419,8 +416,8 @@ async fn check_routing_window<S: relay_gateway::Services>(service: &S, pool: &Pg
     use router::model::{ChannelMetrics, ModelAverages};
 
     let mut candidates = routing_candidates();
-    let now = UnixMillis(3_700_000);
-    let model = ModelId(MODEL.to_owned());
+    let now = fixtures::at(3_700_000);
+    let model = fixtures::model(MODEL);
     let sample = ChannelMetricSample {
         channel: "first",
         model: MODEL,
@@ -483,16 +480,16 @@ async fn check_routing_window<S: relay_gateway::Services>(service: &S, pool: &Pg
     for kind in [CustomerType::Stable, CustomerType::Quality] {
         assert_eq!(
             service.rank_candidates(kind, &model, &candidates, &window),
-            [ChannelId("first".into())]
+            [fixtures::channel("first")]
         );
     }
     let next = service
-        .routing_metrics(&model, &mut candidates, UnixMillis(7_300_000))
+        .routing_metrics(&model, &mut candidates, fixtures::at(7_300_000))
         .await?;
     assert_eq!(next, EMPTY_AVERAGES);
     assert_eq!(candidates[0].metrics.requests, 1);
     let empty = service
-        .routing_metrics(&model, &mut candidates, UnixMillis(7_300_001))
+        .routing_metrics(&model, &mut candidates, fixtures::at(7_300_001))
         .await?;
     assert_eq!(empty, EMPTY_AVERAGES);
     assert!(candidates.iter().all(|c| c.metrics == EMPTY_METRICS));
@@ -548,7 +545,7 @@ impl supply::ports::Catalog for AllowCat {
     > + Send {
         std::future::ready(Ok(supply::model::ModelRoute {
             model: m.clone(),
-            channel: ChannelId("ch-openai".into()),
+            channel: fixtures::channel("ch-openai"),
             upstream_model: m.clone(),
         }))
     }
@@ -599,15 +596,15 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let wallet = Arc::new(PostgresWallet::new(bp.clone(), SystemClock));
         let (cat, list) = catalog::from_pool_pair(bp.clone()).await?;
         for (m, status) in [(MODEL, ListingStatus::Listed), ("qwen-old", ListingStatus::Delisted)] {
-            cat.upsert(&CatalogRecord { model: ModelId(m.into()), channel: ChannelId("ch-openai".into()), status, max_output_tokens: 4096, updated_at: UnixMillis(1) }).await?;
+            cat.upsert(&CatalogRecord { model: fixtures::model(m), channel: fixtures::channel("ch-openai"), status, max_output_tokens: 4096, updated_at: fixtures::at(1) }).await?;
         }
         let (ks_raw, ct) =
             identity::from_pool_with_customers(ip.clone(), Arc::clone(&wallet)).await?;
         let keys = Arc::new(ks_raw);
-        let alice = AccountId("alice".into());
+        let alice = fixtures::account("alice");
         ok(wallet.open_account(&alice, Currency::Usd).await)?;
-        let dep = Money { currency: Currency::Usd, minor_units: 10_000 };
-        ok(wallet.credit(&alice, &CreditId("d1".into()), dep).await)?;
+        let dep = fixtures::usd(10_000);
+        ok(wallet.credit(&alice, &fixtures::credit("d1"), dep).await)?;
         let issued = ok(::identity::ports::KeyLifecycle::issue(&*keys, &alice).await)?;
         let auth = format!("Authorization: Bearer {}\r\n", issued.plaintext.0);
         let ln = TcpListener::bind("127.0.0.1:0").await?;
@@ -622,7 +619,7 @@ async fn chat_completions_end_to_end_with_real_postgres() -> Res {
         let ad = relay_openai::OpenAiChat::new(mc.iter().map(ModelConfig::limit))?;
         let endpoint = ChannelEndpoint::new(up_url.clone(), UpstreamKey::new(UP_KEY)?);
         let up = HttpUpstream::from_channels(
-            [(ChannelId("ch-openai".into()), endpoint)],
+            [(fixtures::channel("ch-openai"), endpoint)],
             Timeouts::DEFAULT,
         )?;
         let deps = (Arc::clone(&keys), Arc::clone(&wallet), ad.clone(), up_url);
@@ -714,27 +711,20 @@ async fn start_gateway(
         let wallet = Arc::new(PostgresWallet::new(bp.clone(), SystemClock));
         let (cat, list) = catalog::from_pool_pair(bp.clone()).await?;
         cat.upsert(&CatalogRecord {
-            model: ModelId(MODEL.into()),
-            channel: ChannelId("ch-openai".into()),
+            model: fixtures::model(MODEL),
+            channel: fixtures::channel("ch-openai"),
             status: ListingStatus::Listed,
             max_output_tokens: 4096,
-            updated_at: UnixMillis(1),
+            updated_at: fixtures::at(1),
         })
         .await?;
         let (ks_raw, ct) =
             identity::from_pool_with_customers(ip.clone(), Arc::clone(&wallet)).await?;
         let keys = Arc::new(ks_raw);
-        let alice = AccountId("alice".into());
+        let alice = fixtures::account("alice");
         ok(wallet.open_account(&alice, Currency::Usd).await)?;
         ok(wallet
-            .credit(
-                &alice,
-                &CreditId("d1".into()),
-                Money {
-                    currency: Currency::Usd,
-                    minor_units: deposit,
-                },
-            )
+            .credit(&alice, &fixtures::credit("d1"), fixtures::usd(deposit))
             .await)?;
         let issued = ok(::identity::ports::KeyLifecycle::issue(&*keys, &alice).await)?;
         let auth = format!("Authorization: Bearer {}\r\n", issued.plaintext.0);
@@ -751,7 +741,7 @@ async fn start_gateway(
             UpstreamKey::new(UP_KEY)?,
         );
         let up =
-            HttpUpstream::from_channels([(ChannelId("ch-openai".into()), ep)], Timeouts::DEFAULT)?;
+            HttpUpstream::from_channels([(fixtures::channel("ch-openai"), ep)], Timeouts::DEFAULT)?;
         let active = relay_server::billing::ActiveHolds::default();
         let svc = ChatServices::new(
             keys,
@@ -958,10 +948,10 @@ async fn assert_release_idempotent(
     assert_eq!(hits.load(Ordering::SeqCst), want_hits);
     assert_eq!(balance_row(&fx.bp).await?, (deposit, 0, deposit));
     assert_eq!(entries_count(&fx.bp).await?, before_entries);
-    let alice = AccountId("alice".into());
+    let alice = fixtures::account("alice");
     let dup = fx
         .wallet
-        .release(&alice, &RequestId(req_id.into()), &HoldId(token))
+        .release(&alice, &fixtures::request(req_id), &fixtures::hold(token))
         .await;
     assert!(matches!(
         dup,
@@ -1108,8 +1098,8 @@ async fn assert_billing_response(
     let ((), (status, _, received)) = tokio::try_join!(serve, post(fx.addr, CHAT, &header, &body))?;
     assert_eq!(status, 200);
     assert_eq!(received, content.as_bytes());
-    let account = AccountId("alice".into());
-    let request = RequestId(id.into());
+    let account = fixtures::account("alice");
+    let request = fixtures::request(id);
     timeout(LIM, async {
         while fx.active.contains(&account, &request) {
             tokio::time::sleep(Duration::from_millis(10)).await;

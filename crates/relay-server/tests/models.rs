@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
 use std::{error::Error, fmt::Debug, net::SocketAddr, sync::Arc, time::Duration};
 
 use ::identity::ports::KeyLifecycle;
 use billing_postgres::PostgresWallet;
-use kernel::model::{AccountId, ChannelId, Currency, ModelId, UnixMillis};
+use kernel::model::Currency;
 use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
 use relay_server::catalog::{self, ModelListError, Routes};
 use relay_server::chat::{ChatServices, NoLimitReport, StaticPrices, MODELS_PATH};
@@ -91,11 +94,11 @@ async fn fetch_models(addr: SocketAddr, auth: &str, secret: &str) -> Res<Value> 
 
 fn rec(model: &str, status: ListingStatus, updated_at: u64) -> CatalogRecord {
     CatalogRecord {
-        model: ModelId(model.to_owned()),
-        channel: ChannelId(CH.to_owned()),
+        model: fixtures::model(model),
+        channel: fixtures::channel(CH),
         status,
         max_output_tokens: 4096,
-        updated_at: UnixMillis(updated_at),
+        updated_at: fixtures::at(updated_at),
     }
 }
 
@@ -133,7 +136,7 @@ async fn start_fixture(
         let (ks_raw, ct) =
             identity::from_pool_with_customers(ip.clone(), Arc::clone(&wallet)).await?;
         let keys = Arc::new(ks_raw);
-        let alice = AccountId("alice".into());
+        let alice = fixtures::account("alice");
         ok(wallet.open_account(&alice, Currency::Usd).await)?;
         let issued = ok(keys.issue(&alice).await)?;
         let token = issued.plaintext.0;
@@ -150,7 +153,7 @@ async fn start_fixture(
             UpstreamUrl::parse("http://127.0.0.1:9/v1/chat/completions")?,
             UpstreamKey::new(UP_KEY)?,
         );
-        let up = HttpUpstream::from_channels([(ChannelId(CH.into()), ep)], Timeouts::DEFAULT)?;
+        let up = HttpUpstream::from_channels([(fixtures::channel(CH), ep)], Timeouts::DEFAULT)?;
         let svc = ChatServices::new(
             Arc::clone(&keys),
             wallet,
@@ -233,7 +236,7 @@ async fn models_http_endpoint_with_real_postgres() -> Res {
         ] {
             assert_err(fx.addr, bad, unauth, &fx.token).await?;
         }
-        let rev = ok(fx.keys.issue(&AccountId("alice".into())).await)?;
+        let rev = ok(fx.keys.issue(&fixtures::account("alice")).await)?;
         ok(fx.keys.revoke(&rev.key).await)?;
         let rev_hdr = format!("Authorization: Bearer {}\r\n", rev.plaintext.0);
         assert_err(fx.addr, &rev_hdr, unauth, &rev.plaintext.0).await?;
@@ -412,7 +415,7 @@ async fn model_listing_deduplicates_active_channels_and_keeps_other_routes() -> 
     let run: Res = async {
         let mut first = rec("official", ListingStatus::Listed, 5210);
         let mut second = rec("official", ListingStatus::Listed, 1700);
-        second.channel = ChannelId("other".to_string());
+        second.channel = fixtures::channel("other");
         fx.cat.upsert(&first).await?;
         fx.cat.upsert(&second).await?;
         let visible = |created| json!({"object":"list","data":[{"id":"official","object":"model","created":created,"owned_by":"burncloud"}]});

@@ -1,11 +1,13 @@
 //! Restore the original pricing policy and retain receipts on a partial mismatch.
+use crate::fixtures;
+
 use super::{
     assert_ledger, database_url, hold_state, ids, lease_test_url, ok, schema_pool, test_basis, usd,
 };
 use billing::errors::WalletError;
 use billing::ports::Wallet;
 use billing_postgres::PostgresError;
-use kernel::model::{CreditId, Currency, CustomerType};
+use kernel::model::{Currency, CustomerType};
 use relay_server::billing::{ActiveHolds, BillingError, InstanceLock, PersistingWallet};
 
 #[derive(Clone, Copy)]
@@ -29,7 +31,7 @@ async fn restore(url: &str, customer: CustomerType, existing: Existing) {
     let charge = usd(23);
     ok(raw.open_account(&account, Currency::Usd).await);
     ok(raw
-        .credit(&account, &CreditId("fund".into()), usd(200))
+        .credit(&account, &fixtures::credit("fund"), usd(200))
         .await);
     let hold = ok(wallet.hold(&account, &request, &key, None, usd(40)).await);
     let sql = |q| sqlx::query(q).execute(&pool);

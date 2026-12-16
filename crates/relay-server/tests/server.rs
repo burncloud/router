@@ -1,4 +1,7 @@
 #![deny(warnings)]
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
 use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -584,7 +587,7 @@ async fn start_database_child(cfg: &TempFile) -> (Reap, SocketAddr) {
 #[tokio::test]
 async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn std::error::Error>> {
     use billing::ports::Wallet;
-    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+    use kernel::model::Currency;
     use sqlx::{AssertSqlSafe, Connection};
     let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
         let no_ci = std::env::var_os("CI").is_none();
@@ -624,14 +627,11 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let lock = relay_server::billing::InstanceLock::try_acquire(&scoped_b, ttl)
         .await?
         .expect("lock");
-    let clk = billing_memory::ManualClock::new(UnixMillis(1_000));
+    let clk = billing_memory::ManualClock::new(fixtures::at(1_000));
     let wl = lock.connect_wallet_with_clock(clk).await?.wallet();
-    let (acc, key) = (AccountId("b".into()), KeyId("k".into()));
-    let (req, credit) = (RequestId("e".into()), CreditId("c".into()));
-    let amt = Money {
-        currency: Currency::Usd,
-        minor_units: 50,
-    };
+    let (acc, key) = (fixtures::account("b"), fixtures::key("k"));
+    let (req, credit) = (fixtures::request("e"), fixtures::credit("c"));
+    let amt = fixtures::usd(50);
     wl.open_account(&acc, Currency::Usd).await.expect("open");
     wl.credit(&acc, &credit, amt).await.expect("credit");
     let _ = wl.hold(&acc, &req, &key, None, amt).await.expect("hold");
@@ -819,8 +819,8 @@ impl identity::ports::ApiKeys for StubKeys {
                 .iter()
                 .find(|(_, raw)| raw == key)
                 .map(|(acc, _)| identity::model::Principal {
-                    account: kernel::model::AccountId(acc.clone()),
-                    key: kernel::model::KeyId(String::from("k-stub-1")),
+                    account: fixtures::account(acc.clone()),
+                    key: fixtures::key("k-stub-1"),
                 });
         std::future::ready(Ok(found))
     }
@@ -852,7 +852,7 @@ impl identity::ports::KeyLifecycle for StubKeys {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((account.0.clone(), raw.clone()));
         std::future::ready(Ok(identity::model::IssuedKey {
-            key: kernel::model::KeyId(String::from("k-stub-1")),
+            key: fixtures::key("k-stub-1"),
             plaintext: identity::model::KeyPlaintext(raw),
             prefix: identity::model::KeyPrefix(String::from("sk-stub")),
         }))
@@ -886,7 +886,7 @@ impl supply::ports::Catalog for StubCatalog {
         let out = if model.0 == "gpt-4o-mini" {
             Ok(supply::model::ModelRoute {
                 model: model.clone(),
-                channel: kernel::model::ChannelId(String::from("ch-openai")),
+                channel: fixtures::channel("ch-openai"),
                 upstream_model: model.clone(),
             })
         } else {
@@ -959,7 +959,7 @@ impl relay_gateway::Services for StubGateway {
         model: &kernel::model::ModelId,
     ) -> Vec<relay_gateway::CandidateRoute> {
         vec![relay_gateway::CandidateRoute {
-            channel: kernel::model::ChannelId(String::from("ch-openai")),
+            channel: fixtures::channel("ch-openai"),
             upstream_model: model.clone(),
         }]
     }
@@ -980,7 +980,7 @@ fn stub_gateway(
         relay_http::UpstreamUrl::parse(&format!("http://{up_addr}/v1/chat/completions"))?,
         relay_http::UpstreamKey::new("sk-up-stub")?,
     );
-    let ch = kernel::model::ChannelId(String::from("ch-openai"));
+    let ch = fixtures::channel("ch-openai");
     let upstream =
         relay_http::HttpUpstream::from_channels([(ch, ep)], relay_http::Timeouts::DEFAULT)?;
     let config = relay_gateway::GatewayConfig {
