@@ -337,6 +337,7 @@ pub struct HttpUpstream {
     url: UpstreamUrl,
     key: UpstreamKey,
     channels: Option<BTreeMap<String, ChannelEndpoint>>,
+    attempt: Option<HeaderValue>,
     timeouts: Timeouts,
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
 }
@@ -376,6 +377,7 @@ impl HttpUpstream {
             url,
             key,
             channels: None,
+            attempt: None,
             timeouts,
             client,
         }
@@ -414,6 +416,18 @@ impl HttpUpstream {
         let mut upstream = Self::with_tls_config(first.url, first.key, timeouts, tls_config);
         upstream.channels = Some(map);
         Ok(upstream)
+    }
+
+    /// 为单次请求设置服务端生成的跟踪标识，其他并发请求不受影响。
+    ///
+    /// # Errors
+    /// 标识无法编码为 HTTP 头时拒绝调用。
+    pub fn for_attempt(&self, trace: &str) -> Result<Self, http::header::InvalidHeaderValue> {
+        let attempt = Some(HeaderValue::from_str(trace)?);
+        Ok(Self {
+            attempt,
+            ..self.clone()
+        })
     }
 
     /// 返回配置的上游目标 URL。
@@ -495,6 +509,9 @@ impl Upstream for HttpUpstream {
         headers.insert(AUTHORIZATION, key.header.clone());
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT, accept);
+        if let Some(trace) = &self.attempt {
+            headers.insert("x-client-request-id", trace.clone());
+        }
 
         let response = tokio::time::timeout(self.timeouts.first_byte, self.client.request(request))
             .await

@@ -51,6 +51,37 @@ pub struct CandidateRoute {
     pub upstream_model: ModelId,
 }
 
+/// 发送一次上游请求时需要绑定的冻结和定价信息。
+pub struct Dispatch<'a> {
+    /// 客户账户。
+    pub account: &'a AccountId,
+    /// 该账户下的幂等标识。
+    pub request: &'a RequestId,
+    /// 此次冻结的凭证，不传给上游。
+    pub hold: &'a billing::model::HoldId,
+    /// 本次实际尝试的渠道。
+    pub channel: &'a ChannelId,
+    /// 本次尝试的原始计价依据。
+    pub basis: &'a billing::model::PricingBasis,
+    /// 向该渠道发送的模型名称。
+    pub upstream_model: &'a ModelId,
+}
+
+/// 发送前记录失败与上游传输失败必须分开处理。
+#[derive(Debug)]
+pub enum DispatchError<E> {
+    /// 本地记录失败，禁止发送与换渠。
+    Storage,
+    /// 已经尝试发送，按上游规则处理。
+    Upstream(E),
+}
+
+/// 一次请求的实际响应或分类后的调度错误。
+pub type DispatchResult<U> = Result<
+    router::model::UpstreamReply<<U as Upstream>::Body>,
+    DispatchError<<U as Upstream>::Error>,
+>;
+
 /// 编排用到的全部端口。实现方把各个实现放进一个结构体里交给 [`RelayGateway`]。
 pub trait Services: Send + Sync + 'static {
     /// API key 鉴权与限额查询端口类型。
@@ -86,6 +117,54 @@ pub trait Services: Send + Sync + 'static {
     fn prices(&self) -> &Self::Prices;
     /// 返回钱包端口。
     fn wallet(&self) -> &Self::Wallet;
+    /// 已进入需等候费用确认的响应末段时，返回允许暂存的字节上限。无持久化服务默认直接转发。
+    fn response_tail_limit(&self, _meter: &<Self::Adapter as Adapter>::Meter) -> Option<usize> {
+        None
+    }
+
+    /// 返回尚未结束的事件所占的原始字节数和缓冲上限。无事件分帧的适配器直接转发。
+    fn pending_event(&self, _meter: &<Self::Adapter as Adapter>::Meter) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// 使用指定渠道发送一次请求。需要持久化的服务先保存原始价格和关联标识。
+    ///
+    /// # Errors
+    /// 存储失败时停发，上游连接和超时错误由网关分类。
+    fn dispatch(
+        &self,
+        attempt: Dispatch<'_>,
+        body: Vec<u8>,
+        streaming: bool,
+    ) -> impl core::future::Future<Output = DispatchResult<Self::Upstream>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            self.upstream()
+                .call(attempt.channel, body, streaming)
+                .await
+                .map_err(DispatchError::Upstream)
+        }
+    }
+
+    /// 正常结束但缺少用量时，保留实际服务渠道与请求时刻的价格。无持久化能力的嵌入式实现只报告事件。
+    ///
+    /// # Errors
+    /// 不能保存原始计价依据时返回错误，冻结仍保持未结状态。
+    fn suspend_unreadable(
+        &self,
+        _account: &AccountId,
+        _request: &RequestId,
+        _hold: &billing::model::HoldId,
+        _basis: &billing::model::PricingBasis,
+    ) -> impl core::future::Future<Output = Result<(), String>> + Send
+    where
+        Self: Sized,
+    {
+        core::future::ready(Ok(()))
+    }
+
     /// 在返回完整的成功响应前，向持久化服务提交费用和请求时的价格依据。
     /// 无持久化端口的嵌入式实现沿用原来的转发顺序。
     ///

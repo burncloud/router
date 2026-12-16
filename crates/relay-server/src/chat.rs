@@ -642,6 +642,67 @@ where
         report -> Self::Report : &self.0.report;
         config -> GatewayConfig : &self.0.config;
     );
+    fn response_tail_limit(&self, meter: &relay_openai::OpenAiMeter) -> Option<usize> {
+        meter
+            .awaiting_confirmation()
+            .then_some(relay_openai::MAX_BUFFER_BYTES)
+    }
+    fn pending_event(&self, meter: &relay_openai::OpenAiMeter) -> Option<(usize, usize)> {
+        Some((meter.pending_event_bytes(), relay_openai::MAX_BUFFER_BYTES))
+    }
+    async fn dispatch(
+        &self,
+        attempt: relay_gateway::Dispatch<'_>,
+        body: Vec<u8>,
+        streaming: bool,
+    ) -> relay_gateway::DispatchResult<Self::Upstream> {
+        use relay_gateway::DispatchError;
+        use router::ports::Upstream as _;
+        if attempt.channel != &attempt.basis.channel {
+            return Err(DispatchError::Storage);
+        }
+        let client = self
+            .1
+            .dispatch(
+                attempt.account,
+                attempt.request,
+                attempt.hold,
+                attempt.basis,
+                attempt.upstream_model,
+                self.upstream(),
+            )
+            .await
+            .map_err(|_| DispatchError::Storage)?;
+        client
+            .as_ref()
+            .unwrap_or_else(|| self.upstream())
+            .call(attempt.channel, body, streaming)
+            .await
+            .map_err(DispatchError::Upstream)
+    }
+    async fn suspend_unreadable(
+        &self,
+        account: &AccountId,
+        request: &RequestId,
+        hold: &HoldId,
+        basis: &::billing::model::PricingBasis,
+    ) -> Result<(), String> {
+        let deferred = self
+            .1
+            .suspend(account, request, hold, basis)
+            .await
+            .map_err(|_| String::from("unable to save suspended pricing basis"))?;
+        if deferred {
+            self.report().fault(&Fault {
+                request: Some(request.clone()),
+                account: Some(account.clone()),
+                stage: Stage::Settle,
+                attempts: 1,
+                detail: String::from("reason=deferred_suspended_basis"),
+            });
+        }
+        Ok(())
+    }
     async fn confirm_delivery(
         &self,
         account: &AccountId,

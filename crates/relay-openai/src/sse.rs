@@ -6,6 +6,7 @@ pub(crate) struct EventSplitter {
     data: Option<Vec<u8>>,
     limit: usize,
     over_limit: bool,
+    pending_bytes: usize,
 }
 
 impl Default for EventSplitter {
@@ -21,7 +22,12 @@ impl EventSplitter {
             data: None,
             limit,
             over_limit: false,
+            pending_bytes: 0,
         }
+    }
+
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.pending_bytes
     }
 
     pub(crate) fn overflowed(&self) -> bool {
@@ -57,6 +63,7 @@ impl EventSplitter {
             return events;
         }
         for &byte in bytes {
+            self.pending_bytes = self.pending_bytes.saturating_add(1);
             if byte != b'\n' {
                 self.line.push(byte);
                 if Self::content_len(&self.line) > self.limit {
@@ -81,6 +88,7 @@ impl EventSplitter {
 
     fn end_line(&mut self, line: &[u8]) -> Option<Vec<u8>> {
         if line.is_empty() {
+            self.pending_bytes = 0;
             return self.data.take();
         }
         let (field, value) = match line.iter().position(|&byte| byte == b':') {

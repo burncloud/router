@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::error::MeterError;
 use crate::sse::EventSplitter;
-use crate::usage::{check_error, check_service_tier, token_usage};
+use crate::usage::read_usage;
 
 /// `OpenAI` 聊天补全响应的 token 用量计量器，支持流式 SSE 与完整 JSON 两种模式。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +28,26 @@ struct StreamState {
 }
 
 impl OpenAiMeter {
+    /// 读出实际用量或结束事件后保留后续流式数据。非流式 JSON 作为一个完整结果交付。
+    #[must_use]
+    pub fn awaiting_confirmation(&self) -> bool {
+        match &self.mode {
+            Mode::Stream(state) => {
+                state.usage.is_some() || state.done || state.splitter.overflowed()
+            }
+            Mode::Whole(_) => true,
+        }
+    }
+
+    /// 尚未收到事件分隔空行的原始 SSE 字节数，包含行结束符和注释。
+    #[must_use]
+    pub fn pending_event_bytes(&self) -> usize {
+        match &self.mode {
+            Mode::Stream(state) => state.splitter.pending_bytes(),
+            Mode::Whole(_) => 0,
+        }
+    }
+
     pub(crate) fn new(streaming: bool) -> Self {
         let mode = if streaming {
             Mode::Stream(StreamState::default())
@@ -72,16 +92,8 @@ impl StreamState {
         let Ok(Value::Object(chunk)) = serde_json::from_slice::<Value>(data) else {
             return Err(MeterError::InvalidEvent);
         };
-        check_error(&chunk)?;
-        check_service_tier(&chunk)?;
-        match chunk.get("usage") {
-            None | Some(Value::Null) => Ok(()),
-            Some(_) if self.usage.is_some() => Err(MeterError::DuplicateUsage),
-            Some(value) => {
-                self.usage = Some(token_usage(value)?);
-                Ok(())
-            }
-        }
+        self.usage = read_usage(data, &chunk, self.usage)?;
+        Ok(())
     }
 }
 
@@ -92,12 +104,7 @@ fn whole_usage(body: &[u8]) -> Result<TokenUsage, MeterError> {
     let Value::Object(object) = value else {
         return Err(MeterError::InvalidEvent);
     };
-    check_error(&object)?;
-    check_service_tier(&object)?;
-    match object.get("usage") {
-        None | Some(Value::Null) => Err(MeterError::MissingUsage),
-        Some(usage) => token_usage(usage),
-    }
+    read_usage(body, &object, None)?.ok_or(MeterError::MissingUsage)
 }
 
 fn feed_whole(body: &mut Vec<u8>, bytes: &[u8], limit: usize, failure: &mut Option<MeterError>) {
@@ -192,6 +199,31 @@ mod buffer_limit {
         cached_input_tokens: 3,
         output_tokens: 7,
     };
+
+    #[test]
+    fn outgoing_sse_respects_split_frames_and_terminal_events() {
+        let mut stream = OpenAiMeter::new(true);
+        assert!(!stream.awaiting_confirmation());
+        assert_eq!(stream.pending_event_bytes(), 0);
+        stream.feed(b"data: {}\r\n\r\ndata: {").unwrap();
+        assert_eq!(stream.pending_event_bytes(), 7);
+        stream.feed(b"}\n\n").unwrap();
+        assert_eq!(stream.pending_event_bytes(), 0);
+        assert!(!stream.awaiting_confirmation());
+        let line = format!(r#"data: {{"usage":{USAGE}}}"#);
+        stream.feed(line.as_bytes()).unwrap();
+        stream.feed(b"\r\n\r").unwrap();
+        assert_eq!(stream.pending_event_bytes(), line.len() + 3);
+        assert!(!stream.awaiting_confirmation());
+        stream.feed(b"\n").unwrap();
+        assert_eq!(stream.pending_event_bytes(), 0);
+        assert!(stream.awaiting_confirmation());
+        assert_eq!(stream.finish(), Ok(EXPECTED));
+        let mut done = OpenAiMeter::new(true);
+        done.feed(b"data: [DONE]\n\n").unwrap();
+        assert!(done.awaiting_confirmation());
+        assert!(OpenAiMeter::new(false).awaiting_confirmation());
+    }
 
     fn completion() -> Vec<u8> {
         format!(r#"{{"id":"c1","choices":[],"usage":{USAGE}}}"#).into_bytes()

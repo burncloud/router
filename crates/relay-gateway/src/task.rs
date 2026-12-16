@@ -47,12 +47,49 @@ pub(crate) struct Job<S: Services> {
 struct Forward {
     sender: Option<Sender>,
     terminal: Option<Vec<u8>>,
+    broken: bool,
 }
 
 impl Forward {
+    async fn retain(&mut self, bytes: &[u8], limit: usize) {
+        if self.sender.is_none() {
+            return;
+        }
+        let tail = self.terminal.get_or_insert_with(Vec::new);
+        if bytes.len() > limit.saturating_sub(tail.len()) {
+            self.terminal = None;
+            self.send(Message::Broken).await;
+            self.sender = None;
+            return;
+        }
+        tail.extend_from_slice(bytes);
+    }
+
+    async fn event_chunk(&mut self, mut bytes: Vec<u8>, pending: usize, limit: usize) {
+        if self.sender.is_none() {
+            return;
+        }
+        if pending >= bytes.len() {
+            self.retain(&bytes, limit).await;
+            return;
+        }
+        let fragment = bytes.split_off(bytes.len() - pending);
+        if let Some(mut prefix) = self.terminal.take() {
+            prefix.extend_from_slice(&bytes);
+            bytes = prefix;
+        }
+        self.send(Message::Chunk(bytes)).await;
+        if !fragment.is_empty() {
+            self.retain(&fragment, limit).await;
+        }
+    }
+
     async fn complete(mut self) {
         if let Some(bytes) = self.terminal.take() {
             self.send(Message::Chunk(bytes)).await;
+        }
+        if self.broken {
+            self.send(Message::Broken).await;
         }
     }
 
@@ -89,12 +126,18 @@ pub(crate) async fn relay<S: Services>(
     let mut forward = Forward {
         sender: Some(sender),
         terminal: None,
+        broken: false,
     };
     let (reply, selected_prices) = match try_candidates(
         services,
-        &principal,
-        &request,
-        &model,
+        AttemptContext {
+            principal: &principal,
+            request: &request,
+            hold: &hold_id,
+            model: &model,
+            customer,
+            at,
+        },
         &upstream_body,
         streaming,
         candidates,
@@ -129,7 +172,7 @@ pub(crate) async fn relay<S: Services>(
     forward.send(Message::Head(reply.status)).await;
     let mut body = reply.body;
     let (finished, meter_failed) =
-        stream_body(&mut body, &mut meter, &mut forward, success, streaming).await;
+        stream_body(services, &mut body, &mut meter, &mut forward, success).await;
     let Some(prices) = selected_prices.filter(|_| success) else {
         count(services, watch, false, services.clock().now());
         return;
@@ -167,15 +210,30 @@ enum AttemptResult<S: Services> {
     },
 }
 
+struct AttemptContext<'a> {
+    principal: &'a Principal,
+    request: &'a RequestId,
+    hold: &'a HoldId,
+    model: &'a ModelId,
+    customer: CustomerType,
+    at: UnixMillis,
+}
+
 async fn try_candidates<S: Services>(
     services: &S,
-    principal: &Principal,
-    request: &RequestId,
-    model: &ModelId,
+    context: AttemptContext<'_>,
     upstream_body: &[u8],
     streaming: bool,
     candidates: Vec<PricedCandidate<S>>,
 ) -> AttemptResult<S> {
+    let AttemptContext {
+        principal,
+        request,
+        hold,
+        model,
+        customer,
+        at,
+    } = context;
     let mut last_retryable: Option<UpstreamReply<UpstreamBody<S>>> = None;
     let mut no_response_attempts: u32 = 0;
     let mut last_no_response: Option<String> = None;
@@ -191,11 +249,30 @@ async fn try_candidates<S: Services>(
             fault(services, Stage::Upstream, principal, request, 1, &msg);
             continue;
         };
-        match services
-            .upstream()
-            .call(&candidate.channel, rewritten, streaming)
-            .await
-        {
+        let basis = pricing_basis(candidate.prices.version(), customer, at);
+        let attempt = crate::Dispatch {
+            account: &principal.account,
+            request,
+            hold,
+            channel: &candidate.channel,
+            basis: &basis,
+            upstream_model: &candidate.upstream_model,
+        };
+        match services.dispatch(attempt, rewritten, streaming).await {
+            Err(crate::DispatchError::Storage) => {
+                fault(
+                    services,
+                    Stage::Upstream,
+                    principal,
+                    request,
+                    1,
+                    &"dispatch record unavailable",
+                );
+                return AttemptResult::ExhaustedNoResponse {
+                    attempts: no_response_attempts,
+                    detail: last_no_response,
+                };
+            }
             Ok(reply) if reply.status == 429 || (500..600).contains(&reply.status) => {
                 let failure = if reply.status == 429 {
                     ChannelFailure::RateLimited
@@ -216,7 +293,7 @@ async fn try_candidates<S: Services>(
                     prices: candidate.prices,
                 };
             }
-            Err(error) => {
+            Err(crate::DispatchError::Upstream(error)) => {
                 let failure = match services.upstream().no_response(&error) {
                     NoResponse::ConnectFailed => ChannelFailure::ConnectFailed,
                     NoResponse::TimedOut => ChannelFailure::TimedOut,
@@ -242,41 +319,41 @@ async fn try_candidates<S: Services>(
     }
 }
 
-async fn stream_body<B, M>(
+async fn stream_body<S: Services, B: ByteStream>(
+    services: &S,
     body: &mut B,
-    meter: &mut M,
+    meter: &mut Meter<S>,
     forward: &mut Forward,
     meter_body: bool,
-    streaming: bool,
-) -> (bool, bool)
-where
-    B: ByteStream,
-    M: UsageMeter,
-{
+) -> (bool, bool) {
     let mut meter_failed = false;
-    let finished = loop {
+    loop {
         let chunk = match body.next_chunk().await {
             Some(Ok(bytes)) => Some(bytes),
             Some(Err(_)) => None,
-            None => break true,
+            None => return (true, meter_failed),
         };
-        if let Some(previous) = forward.terminal.take() {
-            forward.send(Message::Chunk(previous)).await;
-        }
         let Some(bytes) = chunk else {
-            forward.send(Message::Broken).await;
-            break false;
+            if meter_body {
+                forward.broken = true;
+            } else {
+                forward.send(Message::Broken).await;
+            }
+            return (false, meter_failed);
         };
         if meter_body {
             meter_failed |= meter.feed(&bytes).is_err();
-            if !streaming || meter.ended() {
-                forward.terminal = Some(bytes);
+            if let Some(limit) = services.response_tail_limit(meter) {
+                forward.retain(&bytes, limit).await;
+                continue;
+            }
+            if let Some((pending, limit)) = services.pending_event(meter) {
+                forward.event_chunk(bytes, pending, limit).await;
                 continue;
             }
         }
         forward.send(Message::Chunk(bytes)).await;
-    };
-    (finished, meter_failed)
+    }
 }
 
 struct SuccessOutcome<S: Services> {
@@ -330,7 +407,16 @@ async fn finish_success<S: Services>(
             count(services, watch, false, services.clock().now());
         }
         None if ended => {
-            forward.complete().await;
+            let basis = pricing_basis(prices.version(), customer, at);
+            if let Err(error) = services
+                .suspend_unreadable(&principal.account, request, hold_id, &basis)
+                .await
+            {
+                fault(services, Stage::Settle, principal, request, 1, &error);
+                forward.send(Message::Broken).await;
+            } else {
+                forward.complete().await;
+            }
             let at = services.clock().now();
             services.report().usage_unreadable(&UsageUnreadable {
                 request: request.clone(),
@@ -520,6 +606,68 @@ mod tests {
 
     use super::capped;
     use runtime::events::Shortfall;
+
+    fn ready<F: core::future::Future>(future: F) -> F::Output {
+        use core::task::{Context, Poll, Waker};
+        let mut future = core::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("unexpected back pressure"),
+        }
+    }
+
+    fn pipe() -> (super::Forward, crate::channel::Receiver) {
+        let (sender, receiver) = crate::channel::channel(core::num::NonZeroUsize::MIN);
+        let forward = super::Forward {
+            sender: Some(sender),
+            terminal: None,
+            broken: false,
+        };
+        (forward, receiver)
+    }
+
+    #[test]
+    fn exact_tail_limit_delivers_after_confirmation_and_excess_interrupts() {
+        use super::Message;
+        let (mut forward, mut receiver) = pipe();
+        ready(forward.retain(b"abc", 4));
+        ready(forward.retain(b"d", 4));
+        ready(forward.complete());
+        assert_eq!(
+            ready(receiver.recv()),
+            Some(Message::Chunk(b"abcd".to_vec()))
+        );
+        assert_eq!(ready(receiver.recv()), None);
+        let (mut forward, mut receiver) = pipe();
+        ready(forward.retain(b"abc", 4));
+        ready(forward.retain(b"de", 4));
+        ready(forward.retain(b"f", 4));
+        ready(forward.complete());
+        assert_eq!(ready(receiver.recv()), Some(Message::Broken));
+        assert_eq!(ready(receiver.recv()), None);
+    }
+
+    #[test]
+    fn ordinary_events_flush_in_order_before_a_split_usage_event() {
+        use super::Message;
+        let (mut forward, mut receiver) = pipe();
+        ready(forward.event_chunk(b"first".to_vec(), 5, 20));
+        ready(forward.event_chunk(b" end\n\nusage".to_vec(), 5, 20));
+        assert_eq!(
+            ready(receiver.recv()),
+            Some(Message::Chunk(b"first end\n\n".to_vec()))
+        );
+        ready(forward.retain(b" end", 20));
+        ready(forward.complete());
+        assert_eq!(
+            ready(receiver.recv()),
+            Some(Message::Chunk(b"usage end".to_vec()))
+        );
+        assert_eq!(ready(receiver.recv()), None);
+    }
 
     fn money(currency: Currency, minor_units: u64) -> Money {
         Money {

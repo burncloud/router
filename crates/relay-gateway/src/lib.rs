@@ -12,8 +12,8 @@ mod task;
 pub use channel::{BodyInterrupted, ReplyBody};
 pub use error::GatewayError;
 pub use gateway::{
-    has_zero_selling, CandidateRoute, GatewayConfig, RelayGateway, Services,
-    MAX_IDEMPOTENCY_KEY_LEN,
+    has_zero_selling, CandidateRoute, Dispatch, DispatchError, DispatchResult, GatewayConfig,
+    RelayGateway, Services, MAX_IDEMPOTENCY_KEY_LEN,
 };
 pub use period::since;
 pub use ranker::{DefaultChannelRanker, EMPTY_AVERAGES, EMPTY_METRICS};

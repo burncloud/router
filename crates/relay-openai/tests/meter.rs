@@ -524,3 +524,97 @@ fn usage_integers_beyond_u64_are_invalid() {
         (true, Err(MeterError::InvalidUsage))
     );
 }
+
+fn reject_ambiguous_billing(body: &str) {
+    let bytes = sse(&[body, "[DONE]"], "\r\n\r\n");
+    for (streaming, raw) in [(true, bytes.as_slice()), (false, body.as_bytes())] {
+        let mut parser = meter(streaming);
+        for byte in raw.chunks(1) {
+            let _ = parser.feed(byte);
+        }
+        assert!(parser.ended());
+        assert_eq!(parser.generated_usage(), None);
+        assert_eq!(parser.finish(), Err(MeterError::InvalidUsage), "{body}");
+    }
+}
+
+#[test]
+fn duplicate_billing_fields_never_select_the_last_value() {
+    for shadow in [
+        r#""usage":null,"usage""#,
+        r#""usage":{},"us\u0061ge""#,
+        r#""service_tier":"priority","service_tier":"default","usage""#,
+        r#""error":{"message":"failed"},"error":null,"usage""#,
+    ] {
+        reject_ambiguous_billing(&format!("{{{shadow}:{USAGE}}}"));
+    }
+}
+
+#[test]
+fn duplicate_counters_and_nested_details_cannot_change_cost() {
+    for (field, first) in [
+        ("prompt_tokens", "42"),
+        ("completion_tokens", "6"),
+        ("total_tokens", "900"),
+        ("prompt_tokens_details", "{}"),
+        ("completion_tokens_details", "{}"),
+        ("cached_tokens", "8"),
+        ("audio_tokens", "1"),
+        ("reasoning_tokens", "12"),
+        ("accepted_prediction_tokens", "8"),
+        ("rejected_prediction_tokens", "2"),
+    ] {
+        let key = format!(r#""{field}":"#);
+        let usage = USAGE.replace(&key, &format!("{key}{first},{key}"));
+        reject_ambiguous_billing(&usage_chunk(&usage));
+    }
+}
+
+#[test]
+fn positional_arrays_are_not_token_usage_objects() {
+    for usage in [
+        "[13,7,20,[3,0],[2,0,0,0]]".to_owned(),
+        usage_with(&["prompt_tokens_details"], &json!([3, 0])),
+        usage_with(&["completion_tokens_details"], &json!([2, 0, 0, 0])),
+    ] {
+        reject_ambiguous_billing(&usage_chunk(&usage));
+    }
+}
+
+#[test]
+fn whole_usage_cannot_bill_an_overwritten_audio_counter() {
+    let usage = USAGE.replace(
+        r#""audio_tokens":0"#,
+        r#""audio_tokens":7,"audio_tokens":0"#,
+    );
+    let body = usage_chunk(&usage);
+    assert_eq!(
+        run(false, &[body.as_bytes()]),
+        (true, Err(MeterError::InvalidUsage))
+    );
+}
+
+#[test]
+fn conflicting_tier_without_usage_rejects_later_usage() {
+    let mut parser = meter(true);
+    let bad = sse(
+        &[r#"{"service_tier":"priority","service_tier":"default"}"#],
+        "\n\n",
+    );
+    assert_eq!(parser.feed(&bad), Err(MeterError::InvalidUsage));
+    assert_eq!(
+        parser.feed(&full_stream("\n\n")),
+        Err(MeterError::InvalidUsage)
+    );
+    assert!(parser.ended());
+    assert_eq!(parser.finish(), Err(MeterError::InvalidUsage));
+}
+
+#[test]
+fn single_null_after_usage_is_allowed_but_second_object_is_duplicate() {
+    let usage = usage_chunk(USAGE);
+    let bytes = sse(&[&usage, CONTENT_CHUNK, "[DONE]"], "\n\n");
+    assert_eq!(stream(&bytes), (true, Ok(EXPECTED)));
+    let second = sse(&[&usage, r#"{"usage":{}}"#, "[DONE]"], "\n\n");
+    assert_eq!(stream(&second), (true, Err(MeterError::DuplicateUsage)));
+}
