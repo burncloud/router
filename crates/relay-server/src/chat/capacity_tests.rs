@@ -473,3 +473,95 @@ async fn malformed_complete_text_reply_keeps_money_frozen_but_ends_dispatch() {
     assert_eq!((status.active, status.reserved, status.consumed), (0, 0, 1));
     server.abort();
 }
+
+#[tokio::test]
+async fn loss_of_last_slot_after_selection_skips_only_the_unavailable_route() {
+    let pool = pool("race").await;
+    let control = policy(&pool).await;
+    control.configure(&limits()).await.unwrap();
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = UpstreamUrl::parse(&format!("http://{}/", ln.local_addr().unwrap())).unwrap();
+    let endpoint = ChannelEndpoint::new(url, UpstreamKey::new("local-only").unwrap());
+    let tasks = ActiveTasks::default();
+    let (svc, wallet, key) = setup(&pool, endpoint, tasks.clone()).await;
+    let spare = ChannelId("reserve".into());
+    let registry = ChannelRegistry::new(pool.clone());
+    let registration = registry.get(&id("a").channel).await.unwrap();
+    registry
+        .upsert(&ChannelRegistration {
+            id: spare.clone(),
+            ..registration
+        })
+        .await
+        .unwrap();
+    control
+        .configure(&Limits {
+            channel: spare.clone(),
+            ..limits()
+        })
+        .await
+        .unwrap();
+    supply_postgres::PostgresCatalog::new(pool.clone())
+        .upsert(&CatalogRecord {
+            model: ModelId("m".into()),
+            channel: spare.clone(),
+            status: ListingStatus::Listed,
+            max_output_tokens: 10,
+            updated_at: UnixMillis(1),
+        })
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION reduce_capacity() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN UPDATE supply_channel_limits SET physical=0,revision=2 WHERE channel='bounded';
+         RETURN NEW; END $$;
+         CREATE TRIGGER race_limit AFTER INSERT ON holds FOR EACH ROW EXECUTE FUNCTION reduce_capacity()",
+    ).execute(&pool).await.unwrap();
+    let server = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/",
+            post(|| async { (axum::http::StatusCode::BAD_REQUEST, "bad request") }),
+        );
+        axum::serve(ln, app).await.unwrap();
+    });
+    let gateway = RelayGateway::new(svc.with_capacity(control.clone()));
+    let response = scope_active_hold(gateway.handle(&key, Some("race"), BODY))
+        .await
+        .unwrap();
+    assert_eq!(response.status, 400);
+    tokio::time::timeout(Duration::from_secs(5), tasks.drain())
+        .await
+        .unwrap();
+    let original = control.status(&id("race").channel).await.unwrap();
+    assert_eq!(
+        (
+            original.active,
+            original.reserved,
+            original.consumed,
+            original.blocked
+        ),
+        (0, 0, 0, Some(Blocked::Full))
+    );
+    let assigned = Request {
+        channel: spare,
+        ..id("race")
+    };
+    assert_eq!(control.state(&assigned).await.unwrap(), State::Settled(1));
+    let account = AccountId(id("race").customer);
+    assert_eq!(
+        wallet
+            .balance(&account, Currency::Usd)
+            .await
+            .unwrap()
+            .minor_units,
+        500
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM holds")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    server.abort();
+}
