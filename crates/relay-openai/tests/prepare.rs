@@ -424,3 +424,40 @@ fn rewrite_model_replaces_model_and_preserves_body() {
         Err(PrepareError::InvalidBody)
     );
 }
+
+#[test]
+fn reject_repeated_request_fields_before_normalization() {
+    let api = chat();
+    for raw in [
+        r#"{"model":"gpt-long","model":"gpt-4o-mini","messages":[]}"#,
+        r#"{"model":"gpt-long","max_tokens":999,"max\u005ftokens":1,"messages":[]}"#,
+        r#"{"model":"gpt-long","service_tier":"priority","service_tier":"default","messages":[]}"#,
+        r#"{"model":"gpt-long","messages":[{"role":"user","content":"secret","content":"shown"}]}"#,
+        r#"{"model":"gpt-long","messages":[],"tools":[{"x":{"a":1,"a":2}}]}"#,
+    ] {
+        assert_eq!(
+            api.prepare(raw.as_bytes()).unwrap_err(),
+            PrepareError::InvalidBody
+        );
+    }
+}
+
+#[test]
+fn repeated_names_in_distinct_objects_and_json_in_text_remain_valid() {
+    let raw = br#"{"model":"gpt-long","messages":[{"content":"{\"model\": 1, \"model\": 2}:\\"},{"content":"\u003a"}],"extra":{"x:y":1.2345678901234567891234567}}"#;
+    let result = chat().prepare(raw).unwrap();
+    assert!(String::from_utf8(result.upstream_body)
+        .unwrap()
+        .contains("1.2345678901234567891234567"));
+}
+
+#[test]
+fn whitespace_and_colons_inside_escaped_keys_do_not_mask_duplicate_fields() {
+    let request = br#"  { "model" : "gpt-long", "messages": [], "nested": [{"a\":b": 1}]}  "#;
+    assert!(chat().prepare(request).is_ok());
+    let duplicate = br#" {"model":"gpt-long","messages":[],"nested":[{"a\":b":1,"a\u0022:b":2}]} "#;
+    assert_eq!(
+        chat().prepare(duplicate).unwrap_err(),
+        PrepareError::InvalidBody
+    );
+}

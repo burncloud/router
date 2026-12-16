@@ -204,7 +204,7 @@ impl Pricing for StaticPrices {
         })
     }
 }
-/// 由静态配置表构造的单次请求快照，附带占位的 [`SellingPriceVersion`]。
+/// 单词元静态价格转换为每百万词元报价，计量与持久化恢复使用相同单位。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticSnapshot {
     models: Arc<[ModelConfig]>,
@@ -232,22 +232,35 @@ impl PriceSource for StaticPrices {
         at: UnixMillis,
     ) -> impl Future<Output = Result<StaticSnapshot, Self::Error>> + Send {
         let rate = self.0.iter().find(|m| m.id == model.0);
-        let usd = |minor_units| Money {
-            currency: Currency::Usd,
-            minor_units,
+        let scaled = |minor: u64| {
+            minor
+                .checked_mul(1_000_000)
+                .filter(|v| i64::try_from(*v).is_ok())
+                .map(|minor_units| Money {
+                    currency: Currency::Usd,
+                    minor_units,
+                })
         };
-        let prices = rate.map_or_else(
-            || TokenPrices {
-                input: usd(0),
-                cached_input: usd(0),
-                output: usd(0),
+        let convert = |r: &ModelConfig| {
+            Some(TokenPrices {
+                input: scaled(r.input_minor)?,
+                cached_input: scaled(r.cached_minor)?,
+                output: scaled(r.output_minor)?,
+            })
+        };
+        let zero = Money {
+            currency: Currency::Usd,
+            minor_units: 0,
+        };
+        let prices = match rate.map(convert) {
+            Some(Some(prices)) => prices,
+            Some(None) => return ready(Err("static rate out of range")),
+            None => TokenPrices {
+                input: zero,
+                cached_input: zero,
+                output: zero,
             },
-            |r| TokenPrices {
-                input: usd(r.input_minor),
-                cached_input: usd(r.cached_minor),
-                output: usd(r.output_minor),
-            },
-        );
+        };
         let version = SellingPriceVersion {
             id: SellingPriceVersionId(String::from("static")),
             channel: channel.clone(),
@@ -756,9 +769,25 @@ where
             .map_err(|_| DispatchError::Storage)?;
         let reply = client
             .as_ref()
-            .unwrap_or_else(|| self.upstream())
+            .map_or_else(|| self.upstream(), |(http, _)| http)
             .call(attempt.channel, body, streaming)
             .await;
+        if let (Some((_, trace)), Ok(response)) = (&client, &reply) {
+            if self
+                .1
+                .record_response(&attempt, trace, response.status)
+                .await
+                .is_err()
+            {
+                self.report().fault(&Fault {
+                    stage: Stage::Upstream,
+                    request: Some(attempt.request.clone()),
+                    account: Some(attempt.account.clone()),
+                    attempts: 1,
+                    detail: "reason=attempt_confirmation_failed".to_owned(),
+                });
+            }
+        }
         if let Some(pool) = &self.0.metrics {
             let status = reply.as_ref().ok().map(|reply| reply.status);
             if !matches!(status, Some(200..=299))
@@ -767,24 +796,7 @@ where
                 crate::channel_metrics::rejected(pool, self.report(), attempt.basis, status).await;
             }
         }
-        let reply = reply.map_err(DispatchError::Upstream)?;
-        if (200..300).contains(&reply.status)
-            && self.upstream().usage_enabled(attempt.channel)
-            && self
-                .1
-                .accept_response(attempt.account, attempt.request, attempt.hold)
-                .await
-                .is_err()
-        {
-            self.report().fault(&Fault {
-                stage: Stage::Upstream,
-                request: Some(attempt.request.clone()),
-                account: Some(attempt.account.clone()),
-                attempts: 1,
-                detail: "reason=attempt_confirmation_failed".to_owned(),
-            });
-        }
-        Ok(reply)
+        reply.map_err(DispatchError::Upstream)
     }
     async fn suspend_unreadable(
         &self,
@@ -1455,9 +1467,9 @@ mod tests {
         assert_eq!(snap.version().channel, ch);
         assert_eq!(snap.version().model, model);
         assert_eq!(snap.version().effective_at, UnixMillis(42));
-        assert_eq!(snap.version().selling.input.minor_units, 2);
-        assert_eq!(snap.version().selling.cached_input.minor_units, 1);
-        assert_eq!(snap.version().selling.output.minor_units, 10);
+        assert_eq!(snap.version().selling.input.minor_units, 2_000_000);
+        assert_eq!(snap.version().selling.cached_input.minor_units, 1_000_000);
+        assert_eq!(snap.version().selling.output.minor_units, 10_000_000);
         let usage = ModelUsage {
             model,
             tokens: TokenUsage {
@@ -1467,6 +1479,17 @@ mod tests {
             },
         };
         assert_eq!(snap.price(&usage).unwrap().minor_units, 93);
+        let reference = pricing_postgres::SellingSnapshot::new(snap.version().clone()).unwrap();
+        assert_eq!(
+            reference.price(&usage).unwrap(),
+            snap.price(&usage).unwrap()
+        );
+        let big = raw.replace("input_minor=2", "input_minor=9223372036855");
+        let invalid = StaticPrices::new(&[toml::from_str(&big).unwrap()]);
+        assert!(invalid
+            .snapshot(&ch, &usage.model, UnixMillis(42))
+            .await
+            .is_err());
         let missing = src
             .snapshot(&ch, &ModelId("other".into()), UnixMillis(42))
             .await

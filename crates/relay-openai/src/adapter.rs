@@ -64,6 +64,9 @@ impl Adapter for OpenAiChat {
         let Ok(Value::Object(mut request)) = serde_json::from_slice::<Value>(body) else {
             return Err(PrepareError::InvalidBody);
         };
+        if count_wire_fields(body) != Some(count_object_fields(&request)) {
+            return Err(PrepareError::InvalidBody);
+        }
         let model = model(&request)?;
         let streaming = streaming(&request)?;
         check_service_tier(&request)?;
@@ -158,6 +161,31 @@ fn scan_string(bytes: &[u8], start: usize) -> Option<usize> {
         }
     }
     None
+}
+
+fn count_wire_fields(mut remaining: &[u8]) -> Option<usize> {
+    let mut fields = 0;
+    while let Some((&byte, tail)) = remaining.split_first() {
+        if byte == b'"' {
+            remaining = remaining.get(scan_string(remaining, 0)?..)?;
+        } else {
+            fields += usize::from(byte == b':');
+            remaining = tail;
+        }
+    }
+    Some(fields)
+}
+
+fn count_object_fields(map: &Map<String, Value>) -> usize {
+    map.len() + map.values().map(count_nested_fields).sum::<usize>()
+}
+
+fn count_nested_fields(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => count_object_fields(map),
+        Value::Array(items) => items.iter().map(count_nested_fields).sum(),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Null => 0,
+    }
 }
 
 fn scan_value(bytes: &[u8], start: usize) -> Option<usize> {
