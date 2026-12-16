@@ -25,7 +25,10 @@ use tokio::{
     time::Instant,
 };
 
+mod completion;
+pub(crate) use completion::Binding;
 mod dispatch;
+mod history;
 mod receipt;
 pub(crate) use receipt::OpenStatus;
 mod supplier;
@@ -193,7 +196,7 @@ const FENCE_OWN_SQL: &str = "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat
 const OWN_ALIVE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = $1)";
 const RENEW_LEASE_SQL: &str = "UPDATE relay_instance_lease SET expires_at = clock_timestamp() + make_interval(secs => $2) WHERE id = 1 AND holder = $1 AND expires_at > clock_timestamp() RETURNING holder";
 const RELEASE_LEASE_SQL: &str = "DELETE FROM relay_instance_lease WHERE id = 1 AND holder = $1";
-const FENCE_DDL: [&str; 9] = [
+const FENCE_DDL: [&str; 13] = [
     "CREATE OR REPLACE FUNCTION relay_enforce_instance_lease() RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$ BEGIN IF NOT EXISTS (SELECT 1 FROM relay_instance_lease WHERE id = 1 AND app_name = current_setting('application_name', true) AND expires_at > clock_timestamp() FOR SHARE) THEN RAISE EXCEPTION 'instance lease lost' USING ERRCODE = 'P0001'; END IF; RETURN NULL; END; $$",
     "DROP TRIGGER IF EXISTS relay_lease_holds ON holds",
     "CREATE CONSTRAINT TRIGGER relay_lease_holds AFTER INSERT OR UPDATE OR DELETE ON holds DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
@@ -201,6 +204,10 @@ const FENCE_DDL: [&str; 9] = [
     "CREATE CONSTRAINT TRIGGER relay_lease_balances AFTER INSERT OR UPDATE OR DELETE ON balances DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
     "DROP TRIGGER IF EXISTS relay_lease_entries ON entries",
     "CREATE CONSTRAINT TRIGGER relay_lease_entries AFTER INSERT OR UPDATE OR DELETE ON entries DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
+    "DROP TRIGGER IF EXISTS relay_lease_credits ON credits",
+    "CREATE CONSTRAINT TRIGGER relay_lease_credits AFTER INSERT ON credits DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
+    "DROP TRIGGER IF EXISTS relay_lease_bases ON settlement_bases",
+    "CREATE CONSTRAINT TRIGGER relay_lease_bases AFTER INSERT ON settlement_bases DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
     "DROP TRIGGER IF EXISTS relay_lease_contexts ON hold_settlement_contexts",
     "CREATE CONSTRAINT TRIGGER relay_lease_contexts AFTER INSERT OR UPDATE OR DELETE ON hold_settlement_contexts DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
 ];
@@ -482,11 +489,16 @@ impl InstanceLock {
         let check = |held| lease_ok(held, self.1.load(Ordering::Acquire));
         let mut ok = check(check_holder(&mut tx, holder).await?);
         if ok {
+            sqlx::raw_sql(include_str!("billing/migrations/append_only.sql"))
+                .execute(&mut *tx)
+                .await?;
             for ddl in FENCE_DDL
                 .into_iter()
                 .chain(receipt::SCHEMA)
                 .chain(usage::SCHEMA)
                 .chain(dispatch::SCHEMA)
+                .chain(history::SCHEMA)
+                .chain(completion::SCHEMA)
             {
                 exec_tx(&mut tx, ddl).await?;
             }

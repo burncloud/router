@@ -88,6 +88,37 @@ impl Report for NoLimitReport {
 tokio::task_local! {
     static CURRENT_MODEL: String;
 }
+tokio::task_local! {
+    static RESPONSE_START: std::cell::OnceCell<std::time::Instant>;
+}
+tokio::task_local! {
+    static CURRENT_ATTEMPT: std::cell::RefCell<Option<(String,String)>>;
+}
+
+fn current_attempt() -> Option<(String, String)> {
+    CURRENT_ATTEMPT
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+#[tokio::test]
+async fn attempt_context_restores_the_enclosing_dispatch() {
+    assert_eq!(current_attempt(), None);
+    let item = ("account".to_owned(), "trace".to_owned());
+    CURRENT_ATTEMPT
+        .scope(std::cell::RefCell::new(Some(item.clone())), async {
+            assert_eq!(current_attempt(), Some(item.clone()));
+            CURRENT_ATTEMPT
+                .scope(std::cell::RefCell::new(None), async {
+                    assert_eq!(current_attempt(), None);
+                })
+                .await;
+            assert_eq!(current_attempt(), Some(item));
+        })
+        .await;
+    assert_eq!(current_attempt(), None);
+}
 /// 将网关事件与故障按行写入结构化 `JSON` 日志的 [`Report`] 实现，默认写往标准错误，不含密钥或令牌。
 pub struct JsonReport(Mutex<Box<dyn Write + Send>>);
 impl fmt::Debug for JsonReport {
@@ -158,7 +189,12 @@ impl Report for JsonReport {
     fn channel_failed(&self, e: &ChannelFailed) {
         let model = CURRENT_MODEL.try_with(Clone::clone).ok();
         let reason = failure_reason(e.failure);
-        self.emit(&json!({"event":"gateway_channel_failed","request":e.request.0,"channel":e.channel.0,"model":model,"reason":reason,"error_kind":reason,"at":e.at.0}));
+        let mut event = json!({"event":"gateway_channel_failed","request":e.request.0,"channel":e.channel.0,"model":model,"reason":reason,"error_kind":reason,"at":e.at.0});
+        if let Some((account, trace)) = current_attempt() {
+            event["account"] = json!(account);
+            event["trace"] = json!(trace);
+        }
+        self.emit(&event);
     }
     fn fault(&self, f: &Fault) {
         let (kind, ch, parsed) = fault_fields(&f.detail);
@@ -366,6 +402,8 @@ impl ActiveTasks {
         state.tasks.retain(|task| !task.is_finished());
         state.tasks.push(tokio::spawn(async move {
             let _hold = hold;
+            let task = CURRENT_ATTEMPT.scope(std::cell::RefCell::new(None), task);
+            let task = RESPONSE_START.scope(std::cell::OnceCell::new(), task);
             match model {
                 Some(model) => CURRENT_MODEL.scope(model, task).await,
                 None => task.await,
@@ -723,6 +761,9 @@ where
         report -> Self::Report : &self.0.report;
         config -> GatewayConfig : &self.0.config;
     );
+    fn reject_response(&self, body: &relay_http::ResponseBody) -> bool {
+        body.protocol_failed()
+    }
     fn response_tail_limit(&self, meter: &relay_openai::OpenAiMeter) -> Option<usize> {
         meter
             .awaiting_confirmation()
@@ -754,6 +795,7 @@ where
             body,
             finished,
             output_tokens,
+            current_attempt().map(|(_, trace)| trace),
         )
     }
     async fn dispatch(
@@ -762,35 +804,67 @@ where
         body: Vec<u8>,
         streaming: bool,
     ) -> relay_gateway::DispatchResult<Self::Upstream> {
-        use relay_gateway::DispatchError;
-        use router::ports::Upstream as _;
-        if attempt.channel != &attempt.basis.channel {
-            return Err(DispatchError::Storage);
-        }
-        let client = self
-            .1
-            .dispatch(
-                attempt.account,
-                attempt.request,
-                attempt.hold,
-                attempt.basis,
-                attempt.upstream_model,
-                self.upstream(),
-            )
+        self.dispatch_available(attempt, body, streaming)
             .await
-            .map_err(|_| DispatchError::Storage)?;
-        let reply = client
+            .unwrap_or(Err(relay_gateway::DispatchError::Storage))
+    }
+    async fn dispatch_available(
+        &self,
+        attempt: relay_gateway::Dispatch<'_>,
+        body: Vec<u8>,
+        streaming: bool,
+    ) -> Option<relay_gateway::DispatchResult<Self::Upstream>> {
+        use relay_gateway::DispatchError;
+        if attempt.channel != &attempt.basis.channel {
+            return Some(Err(DispatchError::Storage));
+        }
+
+        let started = RESPONSE_START
+            .try_with(|slot| *slot.get_or_init(std::time::Instant::now))
+            .unwrap_or_else(|_| std::time::Instant::now());
+        if started.elapsed() >= self.upstream().timeouts().response_budget() {
+            return None;
+        }
+        let Ok(client) = self.1.dispatch(&attempt, self.upstream(), false).await else {
+            return Some(Err(DispatchError::Storage));
+        };
+        if !self.1.can_transmit() {
+            return Some(Err(DispatchError::Storage));
+        }
+        let trace = client.as_ref().map(|(_, binding)| binding.trace.clone());
+        let _ = CURRENT_ATTEMPT.try_with(|slot| {
+            slot.replace(
+                trace
+                    .as_ref()
+                    .map(|id| (attempt.account.0.clone(), id.clone())),
+            );
+        });
+        let mut reply = client
             .as_ref()
             .map_or_else(|| self.upstream(), |(http, _)| http)
-            .call(attempt.channel, body, streaming)
+            .within_window(started)
+            .call_model(attempt.channel, &attempt.basis.model, body, streaming)
             .await;
-        if let (Some((_, trace)), Ok(response)) = (&client, &reply) {
+        let observed = match &reply {
+            Ok(response) => Some((response.status, response.body.local_rejection())),
+            Err(
+                relay_http::UpstreamError::UnknownChannel
+                | relay_http::UpstreamError::BeforeSendTimeout,
+            ) => Some((503, true)),
+            Err(_) => None,
+        };
+        if let (Some((_, binding)), Some((status, local))) = (&client, observed) {
             if self
                 .1
-                .record_response(&attempt, trace, response.status)
+                .confirm_response(&attempt, &binding.trace, status, local)
                 .await
                 .is_err()
             {
+                if let Ok(response) = &mut reply {
+                    if (200..300).contains(&response.status) {
+                        response.body.withhold_unconfirmed();
+                    }
+                }
                 self.report().fault(&Fault {
                     stage: Stage::Upstream,
                     request: Some(attempt.request.clone()),
@@ -803,12 +877,23 @@ where
         if let Some(pool) = &self.0.metrics {
             let status = reply.as_ref().ok().map(|reply| reply.status);
             if !matches!(status, Some(200..=299))
-                && !matches!(reply, Err(relay_http::UpstreamError::UnknownChannel))
+                && !matches!(
+                    reply,
+                    Err(relay_http::UpstreamError::UnknownChannel
+                        | relay_http::UpstreamError::BeforeSendTimeout)
+                )
             {
-                crate::channel_metrics::rejected(pool, self.report(), attempt.basis, status).await;
+                crate::channel_metrics::rejected(
+                    pool,
+                    self.report(),
+                    attempt.basis,
+                    status,
+                    trace.as_deref(),
+                )
+                .await;
             }
         }
-        reply.map_err(DispatchError::Upstream)
+        Some(reply.map_err(DispatchError::Upstream))
     }
     async fn suspend_unreadable(
         &self,
