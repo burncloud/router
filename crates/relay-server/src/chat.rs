@@ -1500,6 +1500,17 @@ mod tests {
             reference.price(&usage).unwrap(),
             snap.price(&usage).unwrap()
         );
+        let same = raw.replace("cached_minor=1", "cached_minor=2");
+        let equal = StaticPrices::new(&[toml::from_str(&same).unwrap()]);
+        let equal = equal
+            .snapshot(&ch, &usage.model, UnixMillis(42))
+            .await
+            .unwrap();
+        assert_eq!(
+            equal.version().selling.cached_input,
+            equal.version().selling.input
+        );
+        assert_eq!(equal.price(&usage).unwrap().minor_units, 96);
         let big = raw.replace("input_minor=2", "input_minor=9223372036855");
         let invalid = StaticPrices::new(&[toml::from_str(&big).unwrap()]);
         assert!(invalid
