@@ -92,7 +92,7 @@ dependencies = [
 [[package]]
 name = "billing-domain"
 version = "0.6.0"
-source = "git+https://github.com/burncloud/billing?rev=ea8fbd3f1a25bd53b924175e37a39a165cdef94b#ea8fbd3f1a25bd53b924175e37a39a165cdef94b"
+source = "git+https://github.com/burncloud/billing?rev=5da89dec0d09b173e4501089c07a192a1912b1c8#5da89dec0d09b173e4501089c07a192a1912b1c8"
 dependencies = [
  "billing",
  "kernel",
@@ -101,7 +101,7 @@ dependencies = [
 [[package]]
 name = "billing-memory"
 version = "0.6.0"
-source = "git+https://github.com/burncloud/billing?rev=ea8fbd3f1a25bd53b924175e37a39a165cdef94b#ea8fbd3f1a25bd53b924175e37a39a165cdef94b"
+source = "git+https://github.com/burncloud/billing?rev=5da89dec0d09b173e4501089c07a192a1912b1c8#5da89dec0d09b173e4501089c07a192a1912b1c8"
 dependencies = [
  "billing",
  "billing-domain",
@@ -111,13 +111,14 @@ dependencies = [
 [[package]]
 name = "billing-postgres"
 version = "0.6.0"
-source = "git+https://github.com/burncloud/billing?rev=ea8fbd3f1a25bd53b924175e37a39a165cdef94b#ea8fbd3f1a25bd53b924175e37a39a165cdef94b"
+source = "git+https://github.com/burncloud/billing?rev=5da89dec0d09b173e4501089c07a192a1912b1c8#5da89dec0d09b173e4501089c07a192a1912b1c8"
 dependencies = [
  "billing",
  "billing-domain",
  "kernel",
  "sqlx",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -193,7 +194,7 @@ dependencies = [
 [[package]]
 name = "channel-registry"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/supply?rev=a291a7bc72d6aab2db73311ad75850c801d3765e#a291a7bc72d6aab2db73311ad75850c801d3765e"
+source = "git+https://github.com/burncloud/supply?rev=88d3baeeaeca1261694d51d1cf6e07177f6cf8a0#88d3baeeaeca1261694d51d1cf6e07177f6cf8a0"
 dependencies = [
  "kernel",
  "sqlx",
@@ -1011,7 +1012,7 @@ dependencies = [
 [[package]]
 name = "pricing-fetch"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/pricing?rev=e4b1163f7cd0885a57eb36b7feede5394b10b9dd#e4b1163f7cd0885a57eb36b7feede5394b10b9dd"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
 dependencies = [
  "kernel",
  "thiserror",
@@ -1021,7 +1022,7 @@ dependencies = [
 [[package]]
 name = "pricing-guard"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/pricing?rev=e4b1163f7cd0885a57eb36b7feede5394b10b9dd#e4b1163f7cd0885a57eb36b7feede5394b10b9dd"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
 dependencies = [
  "billing",
  "kernel",
@@ -1029,9 +1030,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pricing-mapping"
+version = "0.2.1"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
+dependencies = [
+ "kernel",
+ "thiserror",
+]
+
+[[package]]
 name = "pricing-openai"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/pricing?rev=e4b1163f7cd0885a57eb36b7feede5394b10b9dd#e4b1163f7cd0885a57eb36b7feede5394b10b9dd"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
 dependencies = [
  "billing",
  "kernel",
@@ -1042,12 +1052,33 @@ dependencies = [
 [[package]]
 name = "pricing-postgres"
 version = "0.3.0"
-source = "git+https://github.com/burncloud/pricing?rev=e4b1163f7cd0885a57eb36b7feede5394b10b9dd#e4b1163f7cd0885a57eb36b7feede5394b10b9dd"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
 dependencies = [
  "billing",
+ "hex",
+ "hmac",
  "kernel",
  "pricing-guard",
+ "pricing-openai",
+ "pricing-qiniu",
+ "serde",
+ "serde_json",
+ "sha2",
  "sqlx",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "pricing-qiniu"
+version = "0.2.0"
+source = "git+https://github.com/burncloud/pricing?rev=84e7ece397bdfe9b40e4cca506159006439458ab#84e7ece397bdfe9b40e4cca506159006439458ab"
+dependencies = [
+ "kernel",
+ "pricing-fetch",
+ "pricing-mapping",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -1711,7 +1742,7 @@ dependencies = [
 [[package]]
 name = "supply-postgres"
 version = "0.1.0"
-source = "git+https://github.com/burncloud/supply?rev=a291a7bc72d6aab2db73311ad75850c801d3765e#a291a7bc72d6aab2db73311ad75850c801d3765e"
+source = "git+https://github.com/burncloud/supply?rev=88d3baeeaeca1261694d51d1cf6e07177f6cf8a0#88d3baeeaeca1261694d51d1cf6e07177f6cf8a0"
 dependencies = [
  "kernel",
  "sqlx",
