@@ -1206,13 +1206,16 @@ dependencies = [
 name = "relay-openai"
 version = "0.7.0"
 dependencies = [
+ "base64",
  "billing",
  "kernel",
  "proptest",
  "router",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
+ "unicode-properties",
 ]
 
 [[package]]

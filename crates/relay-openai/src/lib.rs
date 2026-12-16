@@ -44,7 +44,8 @@ mod manifest {
                 "router",
                 "serde",
                 "serde_json",
-                "thiserror"
+                "thiserror",
+                "unicode-properties"
             ]
         );
         for name in ["sqlx", "tokio", "reqwest", "axum", "hyper", "postgres"] {

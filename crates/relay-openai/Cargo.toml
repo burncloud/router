@@ -15,7 +15,14 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order", "arbitrary_precision"] }
 thiserror = "=2.0.21"
 
+unicode-properties = { version = "=0.1.5", default-features = false, features = ["general-category"] }
+
+[build-dependencies]
+base64 = "=0.22.1"
+sha2 = { version = "=0.11.3", default-features = false }
+
 [dev-dependencies]
+sha2 = { version = "=0.11.3", default-features = false }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 
 [lints]
