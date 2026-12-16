@@ -181,16 +181,20 @@ fn report(snapshot: &channel_registry::capacity::Status) -> Value {
                 "blocked": snapshot.blocked.map(|b|format!("{b:?}"))})
 }
 
+fn authorized_command(enabled: bool, input: impl Read) -> Result<Command, Error> {
+    if !enabled {
+        return Err(Error::Invalid);
+    }
+    parse(input)
+}
+
 fn run() -> Result<(), Error> {
     let mut args = std::env::args_os().skip(1);
     let (Some(path), None) = (args.next(), args.next()) else {
         return Err(Error::Invalid);
     };
     let db = relay_server::migrate::load_database(Path::new(&path)).map_err(|_| Error::Invalid)?;
-    if !db.capacity_control {
-        return Err(Error::Invalid);
-    }
-    let command = parse(std::io::stdin().lock())?;
+    let command = authorized_command(db.capacity_control, std::io::stdin().lock())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -235,5 +239,61 @@ mod tests {
         ] {
             assert!(parse(bad.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn registration_obeys_opt_in_and_exact_byte_limits() {
+        let mut input = serde_json::json!({"action":"register_qiniu","channel":"q","account":"fixture","key_file":"demo.key","updated_at":2});
+        let mut bytes = serde_json::to_vec(&input).unwrap();
+        bytes.resize(8192, b' ');
+        assert!(super::authorized_command(false, bytes.as_slice()).is_err());
+        assert!(super::authorized_command(true, bytes.as_slice()).is_ok());
+        bytes.push(b' ');
+        assert!(parse(bytes.as_slice()).is_err());
+        for (file, ok) in [
+            (format!("{}.key", "a".repeat(124)), true),
+            (format!("{}.key", "a".repeat(125)), false),
+            (format!("{}.key", "a".repeat(126)), false),
+            (".file.key".into(), false),
+            ("bad/path.key".into(), false),
+            ("valid-file_2.key".into(), true),
+        ] {
+            input["key_file"] = serde_json::json!(file);
+            assert_eq!(parse(input.to_string().as_bytes()).is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn availability_subtracts_active_consumed_and_reserved_without_negative_results() {
+        let mut snapshot = channel_registry::capacity::Status {
+            limits: Some(super::Limits {
+                channel: super::ChannelId("test".into()),
+                platform_id: "p".into(),
+                enabled: true,
+                physical: Some(13),
+                committed: Some(9),
+                quota: Some(32),
+                healthy_until_ms: Some(99),
+                revision: 1,
+            }),
+            supplier_id: None,
+            blocked: None,
+            observed_ms: 42,
+            active: 3,
+            reserved: 5,
+            consumed: 8,
+        };
+        let first = super::report(&snapshot);
+        assert_eq!(first["slots_left"], 6);
+        assert_eq!(first["quota_left"], 19);
+        snapshot.active = 15;
+        snapshot.reserved = 31;
+        let blocked = super::report(&snapshot);
+        assert_eq!(blocked["slots_left"], 0);
+        assert_eq!(blocked["quota_left"], 0);
+        snapshot.limits = None;
+        let missing = super::report(&snapshot);
+        assert!(missing["slots_left"].is_null());
+        assert!(missing["quota_left"].is_null());
     }
 }

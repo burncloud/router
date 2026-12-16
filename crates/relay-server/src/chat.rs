@@ -106,6 +106,24 @@ fn current_attempt() -> Option<(String, String)> {
         .ok()
         .flatten()
 }
+
+#[tokio::test]
+async fn attempt_context_restores_the_enclosing_dispatch() {
+    assert_eq!(current_attempt(), None);
+    let item = ("account".to_owned(), "trace".to_owned());
+    CURRENT_ATTEMPT
+        .scope(std::cell::RefCell::new(Some(item.clone())), async {
+            assert_eq!(current_attempt(), Some(item.clone()));
+            CURRENT_ATTEMPT
+                .scope(std::cell::RefCell::new(None), async {
+                    assert_eq!(current_attempt(), None);
+                })
+                .await;
+            assert_eq!(current_attempt(), Some(item));
+        })
+        .await;
+    assert_eq!(current_attempt(), None);
+}
 /// 将网关事件与故障按行写入结构化 `JSON` 日志的 [`Report`] 实现，默认写往标准错误，不含密钥或令牌。
 pub struct JsonReport(Mutex<Box<dyn Write + Send>>);
 impl fmt::Debug for JsonReport {
@@ -1667,6 +1685,17 @@ mod tests {
             reference.price(&usage).unwrap(),
             snap.price(&usage).unwrap()
         );
+        let same = raw.replace("cached_minor=1", "cached_minor=2");
+        let equal = StaticPrices::new(&[toml::from_str(&same).unwrap()]);
+        let equal = equal
+            .snapshot(&ch, &usage.model, UnixMillis(42))
+            .await
+            .unwrap();
+        assert_eq!(
+            equal.version().selling.cached_input,
+            equal.version().selling.input
+        );
+        assert_eq!(equal.price(&usage).unwrap().minor_units, 96);
         let big = raw.replace("input_minor=2", "input_minor=9223372036855");
         let invalid = StaticPrices::new(&[toml::from_str(&big).unwrap()]);
         assert!(invalid
@@ -2725,4 +2754,21 @@ mod task_observation {
         assert!(tasks.begin_hold(&a, &r).unwrap().is_none());
         assert_eq!(tasks.counts(), (0, 0));
     }
+}
+
+#[tokio::test]
+async fn closing_admission_preserves_in_flight_counts_until_drop() {
+    let tasks = ActiveTasks::default();
+    let a = AccountId("a".into());
+    let r = RequestId("r".into());
+    let permit = tasks.begin_hold(&a, &r).unwrap().unwrap();
+    tasks.close();
+    assert_eq!(tasks.counts(), (0, 1));
+    assert!(tasks
+        .begin_hold(&a, &RequestId("later".into()))
+        .unwrap()
+        .is_none());
+    assert!(tasks.try_spawn(async {}).is_err());
+    drop(permit);
+    assert_eq!(tasks.counts(), (0, 0));
 }
