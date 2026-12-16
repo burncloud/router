@@ -25,6 +25,8 @@ use tokio::{
     time::Instant,
 };
 
+mod admission;
+pub(crate) use admission::Probe;
 mod completion;
 pub(crate) use completion::Binding;
 mod dispatch;
@@ -77,6 +79,9 @@ impl ActiveGuard {
         self.3.as_ref().map(|hold| (&self.1, &self.2, hold))
     }
     pub(crate) fn take_permit(&mut self) -> Option<crate::chat::HoldPermit> {
+        if let Some(permit) = &mut self.4 {
+            permit.3 = None;
+        }
         self.4.take()
     }
 }
@@ -112,7 +117,13 @@ impl<W: Wallet<Error: Send> + Send + Sync> ActiveWallet<W> {
     ) -> WRes<HoldId, W::Error> {
         self.1.insert(a.clone(), r.clone());
         let mut g = ActiveGuard(self.1.clone(), a.clone(), r.clone(), None, permit);
-        let id = self.0.hold(a, r, k, cap, amt).await?;
+        let result = self.0.hold(a, r, k, cap, amt).await;
+        if matches!(result, Err(WalletError::Rejected(_))) {
+            if let Some(permit) = &mut g.4 {
+                permit.3 = None;
+            }
+        }
+        let id = result?;
         g.3 = Some(id.clone());
         let _ = PENDING_HOLD.try_with(|s| *s.borrow_mut() = Some(g));
         Ok(id)
@@ -1089,14 +1100,19 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
         amount: Money,
     ) -> PRes<HoldId> {
         self.check()?;
-        let permit = match &self.tasks {
+        let mut permit = match &self.tasks {
             Some(tasks) => {
-                let permit = tasks.begin_hold();
+                let permit = tasks
+                    .begin_hold(a, r)
+                    .map_err(|()| WalletError::Rejected(BillingRejection::DuplicateRequest))?;
                 Self::check_open(permit.is_some())?;
                 permit
             }
             None => None,
         };
+        if let (Some(permit), Some(pool)) = (&mut permit, &self.receipts) {
+            permit.3 = Some(Box::new(Probe::begin(pool, a, r, k, amount).await?));
+        }
         self.active
             .hold_with_permit(a, r, k, cap, amount, permit)
             .await

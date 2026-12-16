@@ -375,6 +375,7 @@ struct Customers {
 }
 /// 管理接口依赖的资金、密钥、可选挂起冻结、可选余额/账本查询、可选目录写入与可选价格审核服务。
 pub struct AdminServices<F, K> {
+    tasks: Option<crate::chat::ActiveTasks>,
     funding: Arc<F>,
     keys: Arc<K>,
     customers: Option<AssertUnwindSafe<Customers>>,
@@ -387,6 +388,7 @@ pub struct AdminServices<F, K> {
 impl<F, K> Clone for AdminServices<F, K> {
     fn clone(&self) -> Self {
         Self {
+            tasks: self.tasks.clone(),
             funding: Arc::clone(&self.funding),
             keys: Arc::clone(&self.keys),
             customers: self
@@ -419,6 +421,7 @@ impl<F, K> AdminServices<F, K> {
         Self {
             funding,
             keys,
+            tasks: None,
             customers: None,
             limits: None,
             holds: None,
@@ -426,6 +429,12 @@ impl<F, K> AdminServices<F, K> {
             catalog: None,
             price_reviews: None,
         }
+    }
+    /// 使用网关的任务集合提供只读任务计数。
+    #[must_use]
+    pub fn with_tasks(mut self, tasks: crate::chat::ActiveTasks) -> Self {
+        self.tasks = Some(tasks);
+        self
     }
     /// 启用密钥限额管理，使用与聊天请求相同的身份库。
     #[must_use]
@@ -503,6 +512,7 @@ where
     F: Funding + Send + Sync + 'static,
     K: KeyLifecycle + Send + Sync + 'static,
 {
+    let tasks = services.tasks.take();
     let customers = services.customers.take().map(|inner| inner.0);
     let limits = services.limits.take().map(|inner| inner.0);
     let holds = services.holds.take().map(|inner| inner.0);
@@ -526,6 +536,21 @@ where
             }),
         )
         .with_state(services);
+    if let Some(tasks) = tasks {
+        router = router.route(
+            "/admin/v1/tasks",
+            post(move |body: Bytes| async move {
+                if decode::<ListHoldsRequest>(&body).is_none() {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                let (active, admitting) = tasks.counts();
+                json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({"active":active,"admitting":admitting}),
+                )
+            }),
+        );
+    }
     if let Some(customers) = customers {
         router = router.merge(
             Router::new()
@@ -1083,6 +1108,7 @@ async fn upsert_catalog(State(catalog): State<Arc<PostgresCatalog>>, body: Bytes
                 updated_at: now.0,
             },
         ),
+        Err(supply_postgres::StoreError::NotFound) => StatusCode::CONFLICT.into_response(),
         Err(_) => error_response(ErrorCode::Storage),
     }
 }

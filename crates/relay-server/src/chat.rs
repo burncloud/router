@@ -350,16 +350,57 @@ pub struct ActiveTasks(Arc<Mutex<TaskState>>);
 struct TaskState {
     closed: bool,
     admitting: usize,
+    keys: std::collections::HashSet<(AccountId, RequestId)>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
-pub(crate) struct HoldPermit(ActiveTasks);
+pub(crate) struct HoldPermit(
+    ActiveTasks,
+    Box<(AccountId, RequestId)>,
+    bool,
+    pub(crate) Option<Box<crate::billing::Probe>>,
+);
 impl Drop for HoldPermit {
     fn drop(&mut self) {
-        let mut state = self.0 .0.lock().unwrap_or_else(PoisonError::into_inner);
-        state.admitting -= 1;
+        if let Some(probe) = self.3.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let tasks = self.0.clone();
+                let key = self.1.clone();
+                drop(handle.spawn(async move {
+                    while probe.resolve(&key.0, &key.1).await.is_err() {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    tasks.transfer_done(&key, true);
+                }));
+            }
+            return;
+        }
+        self.0.transfer_done(&self.1, self.2);
     }
 }
 impl ActiveTasks {
+    fn transfer_done(&self, key: &(AccountId, RequestId), admitting: bool) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.keys.remove(key) && admitting {
+            state.admitting -= 1;
+        }
+    }
+
+    /// 关闭准入，已登记的冻结必须交接或补偿。
+    pub fn close(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+    }
+    /// 读取仍在运行和仍在申请冻结的任务数。
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize) {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let running = state
+            .tasks
+            .iter()
+            .filter(|task| !task.is_finished())
+            .count();
+        (running, state.admitting)
+    }
+
     /// 关闭准入，并中止所有尚未完成的任务。
     pub fn abort_all(&self) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -386,14 +427,22 @@ impl ActiveTasks {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-    pub(crate) fn begin_hold(&self) -> Option<HoldPermit> {
+    pub(crate) fn begin_hold(
+        &self,
+        a: &AccountId,
+        r: &RequestId,
+    ) -> Result<Option<HoldPermit>, ()> {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
-            return None;
+            return Ok(None);
+        }
+        let key = (a.clone(), r.clone());
+        if !state.keys.insert(key.clone()) {
+            return Err(());
         }
         state.admitting += 1;
         drop(state);
-        Some(HoldPermit(self.clone()))
+        Ok(Some(HoldPermit(self.clone(), Box::new(key), true, None)))
     }
     pub(crate) fn try_spawn<F: Future<Output = ()> + Send + 'static>(
         &self,
@@ -405,9 +454,14 @@ impl ActiveTasks {
         if state.closed {
             return Err(hold);
         }
-        let permit = hold.as_mut().and_then(ActiveGuard::take_permit);
+        let mut permit = hold.as_mut().and_then(ActiveGuard::take_permit);
+        if let Some(p) = &mut permit {
+            p.2 = false;
+            state.admitting -= 1;
+        }
         state.tasks.retain(|task| !task.is_finished());
         state.tasks.push(tokio::spawn(async move {
+            let _permit = permit;
             let _hold = hold;
             let task = CURRENT_ATTEMPT.scope(std::cell::RefCell::new(None), task);
             let task = RESPONSE_START.scope(std::cell::OnceCell::new(), task);
@@ -417,7 +471,6 @@ impl ActiveTasks {
             }
         }));
         drop(state);
-        drop(permit);
         Ok(())
     }
     pub(crate) fn track_compensation(&self, handle: tokio::task::JoinHandle<()>) {
@@ -2675,4 +2728,49 @@ mod tracked_compensation_tests {
         assert!(t0.elapsed() >= Duration::from_millis(10));
         assert_eq!(rep.take(), []);
     }
+}
+
+#[cfg(test)]
+mod task_observation {
+    use super::ActiveTasks;
+
+    #[tokio::test]
+    async fn reading_counters_does_not_close_admission() {
+        let tasks = ActiveTasks::default();
+        assert_eq!(tasks.counts(), (0, 0));
+        let a = kernel::model::AccountId("a".into());
+        let r = kernel::model::RequestId("r".into());
+        let permit = tasks.begin_hold(&a, &r).unwrap().unwrap();
+        assert!(tasks.begin_hold(&a, &r).is_err());
+        assert_eq!(tasks.counts(), (0, 1));
+        drop(permit);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        assert!(tasks
+            .try_spawn(async move {
+                let _ = rx.await;
+            })
+            .is_ok());
+        assert_eq!(tasks.counts(), (1, 0));
+        drop(tx);
+        tasks.drain().await;
+        assert!(tasks.begin_hold(&a, &r).unwrap().is_none());
+        assert_eq!(tasks.counts(), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn closing_admission_preserves_in_flight_counts_until_drop() {
+    let tasks = ActiveTasks::default();
+    let a = AccountId("a".into());
+    let r = RequestId("r".into());
+    let permit = tasks.begin_hold(&a, &r).unwrap().unwrap();
+    tasks.close();
+    assert_eq!(tasks.counts(), (0, 1));
+    assert!(tasks
+        .begin_hold(&a, &RequestId("later".into()))
+        .unwrap()
+        .is_none());
+    assert!(tasks.try_spawn(async {}).is_err());
+    drop(permit);
+    assert_eq!(tasks.counts(), (0, 0));
 }
