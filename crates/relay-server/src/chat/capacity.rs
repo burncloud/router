@@ -232,6 +232,17 @@ pub(super) fn finish<R: Report>(
     }
 }
 
+#[cfg(test)]
+pub(crate) async fn with_completed_dispatch<F: Future>(
+    id: Request,
+    binding: Binding,
+    task: F,
+) -> F::Output {
+    COMPLETED
+        .scope(RefCell::new(Some((id, binding))), task)
+        .await
+}
+
 #[tokio::test]
 async fn completed_trace_is_scoped_to_the_exact_dispatch() {
     use ::billing::model::HoldId;
