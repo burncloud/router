@@ -3,6 +3,8 @@
 mod capacity;
 pub(crate) use capacity::completed_trace;
 #[cfg(test)]
+pub(crate) use capacity::with_completed_dispatch;
+#[cfg(test)]
 mod capacity_tests;
 use channel_registry::capacity::Control;
 use std::borrow::Cow;

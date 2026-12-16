@@ -272,6 +272,63 @@ fn quote() -> billing::model::PricingBasis {
 }
 
 #[tokio::test]
+async fn only_confirmed_success_finishes_after_the_body() {
+    use super::capacity::{finish, prepare, scope};
+    use billing::model::HoldId;
+    use kernel::model::RequestId;
+    use relay_gateway::Dispatch;
+    use router::ports::Upstream as _;
+
+    for (label, code, complete, before, after) in [
+        ("success", 299, true, State::Running, State::Settled(1)),
+        ("interrupted", 200, false, State::Running, State::Running),
+        ("redirect", 300, false, State::Settled(1), State::Settled(1)),
+    ] {
+        let pool = pool(label).await;
+        let control = policy(&pool).await;
+        control.configure(&limits()).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url =
+            UpstreamUrl::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let upstream = HttpUpstream::new(url, UpstreamKey::new("local-only").unwrap());
+        let status = axum::http::StatusCode::from_u16(code).unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route("/", post(move || async move { (status, "reply") }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let basis = quote();
+        let request = id(label);
+        let attempt = Dispatch {
+            channel: &basis.channel,
+            account: &AccountId(request.customer.clone()),
+            request: &RequestId(label.into()),
+            basis: &basis,
+            hold: &HoldId("held".into()),
+            upstream_model: &basis.model,
+        };
+        Box::pin(scope(async {
+            let (_, permit) = prepare(
+                Some(&control),
+                &attempt,
+                &NoLimitReport,
+                async { Ok(None) },
+                || true,
+            )
+            .await
+            .unwrap();
+            let response = upstream.call(&basis.channel, BODY.to_vec(), false).await;
+            assert_eq!(response.as_ref().unwrap().status, code);
+            permit.unwrap().response(&response, &NoLimitReport).await;
+            assert_eq!(control.state(&request).await.unwrap(), before);
+            finish(Arc::new(NoLimitReport), &basis.channel, complete).await;
+            assert_eq!(control.state(&request).await.unwrap(), after);
+        }))
+        .await;
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn failed_record_or_recheck_releases_only_unsent_requests() {
     use super::capacity::{prepare, scope};
     use billing::model::HoldId;
