@@ -173,7 +173,8 @@ fn count_wire_fields(mut remaining: &[u8]) -> Option<usize> {
     let mut fields = 0;
     while let Some((&byte, tail)) = remaining.split_first() {
         if byte == b'"' {
-            remaining = remaining.get(scan_string(remaining, 0)?..)?;
+            let consumed = std::num::NonZeroUsize::new(scan_string(remaining, 0)?)?;
+            remaining = remaining.get(consumed.get()..)?;
         } else {
             fields += usize::from(byte == b':');
             remaining = tail;
@@ -394,4 +395,32 @@ fn include_usage(request: &mut Map<String, Value>) -> Result<(), PrepareError> {
     };
     options.insert("include_usage".into(), Value::Bool(true));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{count_wire_fields, scan_string};
+
+    #[test]
+    fn string_end_is_exclusive_and_relative_to_the_entire_input() {
+        let raw = br#""" "a\":b" "\\""#;
+        assert_eq!(scan_string(raw, 0), Some(2));
+        assert_eq!(scan_string(raw, 3), Some(10));
+        assert_eq!(scan_string(raw, 11), Some(raw.len()));
+        assert_eq!(scan_string(raw, 2), None);
+        assert_eq!(scan_string(raw, raw.len()), None);
+    }
+
+    #[test]
+    fn field_scan_skips_complete_strings_and_rejects_truncation() {
+        assert_eq!(
+            count_wire_fields(br#"{"":"a\":b","ab":{"c":"\\"}}"#),
+            Some(3)
+        );
+        for raw in [b"\"".as_slice(), b"\"x\\", b"\"x\\\""] {
+            assert_eq!(scan_string(raw, 0), None);
+            assert_eq!(count_wire_fields(raw), None);
+        }
+        assert_eq!(count_wire_fields(b"\"a\":\"b"), None);
+    }
 }
