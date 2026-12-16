@@ -240,7 +240,6 @@ const fn lease_ok(held: bool, local: bool) -> bool {
     held && local
 }
 fn lease_expiry(start: Instant, ttl: Duration) -> Instant {
-    // 截止时间无法表示时立即到期，禁止在无法确认的租期内继续计费。
     start.checked_add(ttl).unwrap_or(start)
 }
 fn renew_shift(now: Instant, ttl: Duration) -> (Instant, Instant, Duration, Duration, Instant) {
