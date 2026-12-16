@@ -47,6 +47,57 @@ async fn with_wallet(case: &str, check: impl std::ops::AsyncFnOnce(&FencedWallet
 }
 
 #[tokio::test]
+async fn stage_charge_uses_exactly_one_delivery_proof() {
+    use crate::billing::Binding;
+    use channel_registry::capacity::Request;
+
+    with_wallet("delivery", async |wallet| {
+        let q = quote();
+        for (name, verified) in [("local", false), ("supplier", true)] {
+            let p = create_hold(wallet, name).await;
+            let trace = dispatch(wallet, &p, "http://127.0.0.1:8080/", true).await;
+            sqlx::query("UPDATE relay_dispatches SET capacity_bound=TRUE WHERE trace::text=$1")
+                .bind(&trace)
+                .execute(&wallet.3)
+                .await
+                .unwrap();
+            let id = Request {
+                customer: p.account.0.clone(),
+                request: p.request.0.clone(),
+                channel: q.basis.channel.clone(),
+            };
+            let local = if verified {
+                "00000000-0000-0000-0000-000000000000"
+            } else {
+                &trace
+            };
+            let binding = Binding::test_binding(local, &p.hold.0);
+            let key = (p.account, p.request, p.hold);
+            let task = receipt::stage_charge(
+                &wallet.3,
+                &key,
+                q.amount,
+                &q.basis,
+                None,
+                verified.then_some(trace.as_str()),
+            );
+            Box::pin(crate::chat::with_completed_dispatch(id, binding, task))
+                .await
+                .unwrap();
+            let proofs: Vec<(String, i16)> = sqlx::query_as(
+                "SELECT trace::text,used FROM relay_capacity_returns WHERE request=$1",
+            )
+            .bind(name)
+            .fetch_all(&wallet.3)
+            .await
+            .unwrap();
+            assert_eq!(proofs, [(trace, 1)]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn recover_context_transfers_only_the_matching_hold_receipt() {
     with_wallet("transfer", async |wallet| {
         let p = create_hold(wallet, "transfer").await;

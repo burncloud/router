@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod compare;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod windows;
 
 const MAX_ROWS: usize = 4096;
 const GAPS: &str = "SELECT count(*) FROM relay_dispatches d JOIN holds h USING(account,request)
@@ -160,17 +162,13 @@ fn validate(bill: &Bill) -> Result<(), Error> {
 }
 
 fn unhex<const N: usize>(raw: &str) -> Result<[u8; N], Error> {
-    if !raw.is_ascii() || raw.len() != N * 2 {
+    if raw.len() != N * 2 || !raw.bytes().all(|b| b"0123456789abcdef".contains(&b)) {
         return Err(Error::Invalid);
     }
     let mut result = [0_u8; N];
     for (byte, chunk) in result.iter_mut().zip(raw.as_bytes().as_chunks::<2>().0) {
-        let digit = |c: u8| match c {
-            b'0'..=b'9' => Ok(c - b'0'),
-            b'a'..=b'f' => Ok(c - b'a' + 10),
-            _ => Err(Error::Invalid),
-        };
-        *byte = (digit(chunk[0])? << 4) | digit(chunk[1])?;
+        let pair = std::str::from_utf8(chunk).map_err(|_| Error::Invalid)?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| Error::Invalid)?;
     }
     Ok(result)
 }

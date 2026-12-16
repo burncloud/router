@@ -173,6 +173,9 @@ impl Report {
 }
 
 #[cfg(test)]
+mod rows;
+
+#[cfg(test)]
 mod checks {
     use super::*;
     fn current() -> Expected {
