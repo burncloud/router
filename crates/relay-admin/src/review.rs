@@ -53,9 +53,10 @@ pub mod model {
         /// 记账时间（Unix 毫秒时间戳）。
         pub at: u64,
     }
-    impl From<Entry> for LedgerLine {
-        fn from(value: Entry) -> Self {
-            Self {
+    impl TryFrom<Entry> for LedgerLine {
+        type Error = ErrorCode;
+        fn try_from(value: Entry) -> Result<Self, Self::Error> {
+            Ok(Self {
                 reference: match value.reference {
                     EntryRef::Request(id) => EntryRefWire::Request(id.0),
                     EntryRef::Credit(id) => EntryRefWire::Credit(id.0),
@@ -73,9 +74,9 @@ pub mod model {
                     Direction::Debit => LedgerDirection::Debit,
                     Direction::Credit => LedgerDirection::Credit,
                 },
-                amount: value.amount.into(),
+                amount: value.amount.try_into()?,
                 at: value.at.0,
-            }
+            })
         }
     }
     impl TryFrom<LedgerLine> for Entry {

@@ -32,7 +32,7 @@ mod cases {
     }
     const HOLD: &str = r#"{"hold_id":"h","account":"a","request_id":"r","key_id":"k","amount":{"currency":"USD","minor_units":4},"created_at":7}"#;
     #[test]
-    fn paths_and_json() {
+    fn paths_and_json() -> Result<(), ErrorCode> {
         for (route, expected_path) in [
             (REVOKE_KEY, "/admin/v1/keys/revoke"),
             (DISABLE_KEY, "/admin/v1/keys/disable"),
@@ -65,7 +65,7 @@ mod cases {
             r#"{"key_id":"k","currency":"USD","since":5,"account":"a","until":9}"#,
         );
         common::roundtrip(
-            &UsageResponse::from(fixtures::money(Currency::Cny, 2)),
+            &UsageResponse::try_from(fixtures::money(Currency::Cny, 2))?,
             r#"{"amount":{"currency":"CNY","minor_units":2}}"#,
         );
         common::lock::<UsageResponse>(r#"{"amount":{"currency":"CNY","minor_units":2}}"#);
@@ -125,13 +125,15 @@ mod cases {
         common::rejects::<SettleHoldResponse>(
             r#"{"hold_id":"h","amount":{"currency":"USD","minor_units":-1}}"#,
         );
+        Ok(())
     }
     #[test]
-    fn signed_balance_roundtrip() {
+    fn signed_balance_roundtrip() -> Result<(), ErrorCode> {
         common::roundtrip(
-            &BalanceResponse::from(fixtures::signed(Currency::Usd, -5_000_000_000)),
+            &BalanceResponse::try_from(fixtures::signed(Currency::Usd, -5_000_000_000))?,
             r#"{"amount":{"currency":"USD","minor_units":-5000000000}}"#,
         );
+        Ok(())
     }
     #[test]
     fn requests_convert_to_domain_values() {
@@ -162,7 +164,7 @@ mod cases {
         );
     }
     #[test]
-    fn hold_wire_and_pending_hold_roundtrip() {
+    fn hold_wire_and_pending_hold_roundtrip() -> Result<(), ErrorCode> {
         let pending = PendingHold::from(hold());
         assert_eq!(pending.hold, fixtures::hold("h"));
         assert_eq!(pending.account, fixtures::account("a"));
@@ -170,7 +172,8 @@ mod cases {
         assert_eq!(pending.key, fixtures::key("k"));
         assert_eq!(pending.amount, fixtures::usd(4));
         assert_eq!(pending.created_at, fixtures::at(7));
-        assert_eq!(HoldWire::from(pending), hold());
+        assert_eq!(HoldWire::try_from(pending)?, hold());
+        Ok(())
     }
     #[test]
     fn suspended_hold_accessor_returns_inner_hold_for_each_variant() {
@@ -194,7 +197,7 @@ mod cases {
         assert_eq!(r.hold(), &h3);
     }
     #[test]
-    fn suspended_converts_all_variants_to_wire() {
+    fn suspended_converts_all_variants_to_wire() -> Result<(), ErrorCode> {
         let pending = PendingHold::from(hold());
         let prices = fixtures::prices(1, 1, 1);
         let basis = fixtures::stable_basis(
@@ -205,18 +208,18 @@ mod cases {
             fixtures::at(7),
         );
         assert_eq!(
-            SuspendedWire::from(Suspended::UsageUnreadable {
+            SuspendedWire::try_from(Suspended::UsageUnreadable {
                 pending: pending.clone(),
                 basis: basis.clone(),
-            }),
+            })?,
             SuspendedWire::UsageUnreadable(hold())
         );
         assert_eq!(
-            SuspendedWire::from(Suspended::SettleUnfinished {
+            SuspendedWire::try_from(Suspended::SettleUnfinished {
                 pending: pending.clone(),
                 amount: fixtures::usd(2),
                 basis,
-            }),
+            })?,
             SuspendedWire::SettleUnfinished {
                 hold: hold(),
                 amount: MoneyWire {
@@ -226,9 +229,10 @@ mod cases {
             }
         );
         assert_eq!(
-            SuspendedWire::from(Suspended::ReleaseUnfinished(pending)),
+            SuspendedWire::try_from(Suspended::ReleaseUnfinished(pending))?,
             SuspendedWire::ReleaseUnfinished(hold())
         );
+        Ok(())
     }
     #[test]
     fn quote_wire_converts_all_variants_to_reconcile_quote() {
@@ -262,9 +266,10 @@ mod cases {
         );
     }
     #[test]
-    fn balance_response_distinguishes_zero_negative_not_opened_and_storage_failure() {
+    fn balance_response_distinguishes_zero_negative_not_opened_and_storage_failure(
+    ) -> Result<(), ErrorCode> {
         let zero = fixtures::signed(Currency::Usd, 0);
-        let zero_resp = BalanceResponse::from(zero);
+        let zero_resp = BalanceResponse::try_from(zero)?;
         assert_eq!(
             zero_resp,
             BalanceResponse {
@@ -336,6 +341,7 @@ mod cases {
             ),
             Err(ErrorCode::CurrencyMismatch)
         );
+        Ok(())
     }
     #[test]
     fn error_code_status_name_and_json_roundtrip() {

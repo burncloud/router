@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "../../../tests/routing.rs"]
+pub mod routing;
+
 use std::error::Error;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -119,7 +122,7 @@ fn make_upstream(addr: std::net::SocketAddr, path: &str, secret: &str) -> HttpUp
 }
 
 fn ch() -> ChannelId {
-    ChannelId(String::from("ch-default"))
+    routing::channel("ch-default")
 }
 
 #[tokio::test]
@@ -707,7 +710,7 @@ async fn usage_client() -> Result<(TcpListener, HttpUpstream), Box<dyn Error>> {
     let client = HttpUpstream::from_channels(
         [
             (ch(), endpoint.clone().with_usage_lookup()?),
-            (ChannelId("off".into()), endpoint),
+            (routing::channel("off"), endpoint),
         ],
         Timeouts::DEFAULT,
     )?;
@@ -720,8 +723,8 @@ async fn disabled_channels_and_invalid_usage_traces_stay_local() -> Result<(), B
     let invalid_byte = USAGE_TRACE.replace('B', "g");
     let too_long = format!("{USAGE_TRACE}0");
     for (channel, trace) in [
-        (ChannelId("off".into()), USAGE_TRACE),
-        (ChannelId("absent".into()), USAGE_TRACE),
+        (routing::channel("off"), USAGE_TRACE),
+        (routing::channel("absent"), USAGE_TRACE),
         (ch(), &USAGE_TRACE[1..]),
         (ch(), invalid_byte.as_str()),
         (ch(), too_long.as_str()),
@@ -788,18 +791,15 @@ fn from_channels_validates_inputs() {
     let url_a = UpstreamUrl::parse("http://127.0.0.1:8081/v1").unwrap();
     let ep_a = ChannelEndpoint::new(url_a, UpstreamKey::new("sk-a").unwrap());
     assert_eq!(
-        HttpUpstream::from_channels(
-            [(ChannelId(String::new()), ep_a.clone())],
-            Timeouts::DEFAULT
-        )
-        .unwrap_err(),
+        HttpUpstream::from_channels([(routing::channel(""), ep_a.clone())], Timeouts::DEFAULT)
+            .unwrap_err(),
         ConfigError::EmptyChannel
     );
     assert_eq!(
         HttpUpstream::from_channels(
             [
-                (ChannelId(String::from("ch-a")), ep_a.clone()),
-                (ChannelId(String::from("ch-a")), ep_a),
+                (routing::channel("ch-a"), ep_a.clone()),
+                (routing::channel("ch-a"), ep_a),
             ],
             Timeouts::DEFAULT,
         )
@@ -839,23 +839,23 @@ async fn from_channels_routes_each_channel_to_its_url_and_key() {
     let up = HttpUpstream::from_channels(
         [
             (
-                ChannelId(String::from("ch-a")),
+                routing::channel("ch-a"),
                 ChannelEndpoint::new(u_a.clone(), UpstreamKey::new("sk-ch-a").unwrap()),
             ),
             (
-                ChannelId(String::from("ch-b")),
+                routing::channel("ch-b"),
                 ChannelEndpoint::new(u_b.clone(), UpstreamKey::new("sk-ch-b").unwrap()),
             ),
         ],
         Timeouts::DEFAULT,
     )
     .unwrap();
-    assert!(up.has_channel(&ChannelId(String::from("ch-a"))));
-    assert!(up.has_channel(&ChannelId(String::from("ch-b"))));
-    assert!(!up.has_channel(&ChannelId(String::from("ch-missing"))));
-    assert_eq!(up.channel_url(&ChannelId(String::from("ch-a"))), Some(&u_a));
-    assert_eq!(up.channel_url(&ChannelId(String::from("ch-b"))), Some(&u_b));
-    assert_eq!(up.channel_url(&ChannelId(String::from("ch-missing"))), None);
+    assert!(up.has_channel(&routing::channel("ch-a")));
+    assert!(up.has_channel(&routing::channel("ch-b")));
+    assert!(!up.has_channel(&routing::channel("ch-missing")));
+    assert_eq!(up.channel_url(&routing::channel("ch-a")), Some(&u_a));
+    assert_eq!(up.channel_url(&routing::channel("ch-b")), Some(&u_b));
+    assert_eq!(up.channel_url(&routing::channel("ch-missing")), None);
     let dbg = format!("{up:?}");
     assert!(dbg.contains("ChannelEndpoint"));
     assert!(dbg.contains("UpstreamKey(..)"));
@@ -864,7 +864,7 @@ async fn from_channels_routes_each_channel_to_its_url_and_key() {
 
     let mut reply_a = timeout(
         TEST_TIMEOUT,
-        up.call(&ChannelId(String::from("ch-a")), b"{}".to_vec(), false),
+        up.call(&routing::channel("ch-a"), b"{}".to_vec(), false),
     )
     .await
     .unwrap()
@@ -873,7 +873,7 @@ async fn from_channels_routes_each_channel_to_its_url_and_key() {
 
     let mut reply_b = timeout(
         TEST_TIMEOUT,
-        up.call(&ChannelId(String::from("ch-b")), b"{}".to_vec(), false),
+        up.call(&routing::channel("ch-b"), b"{}".to_vec(), false),
     )
     .await
     .unwrap()
@@ -882,11 +882,7 @@ async fn from_channels_routes_each_channel_to_its_url_and_key() {
 
     let err = timeout(
         TEST_TIMEOUT,
-        up.call(
-            &ChannelId(String::from("ch-missing")),
-            b"{}".to_vec(),
-            false,
-        ),
+        up.call(&routing::channel("ch-missing"), b"{}".to_vec(), false),
     )
     .await
     .unwrap()
@@ -911,7 +907,7 @@ fn text_input() -> Vec<u8> {
 }
 
 fn public_model() -> kernel::model::ModelId {
-    kernel::model::ModelId("public".into())
+    routing::model("public")
 }
 
 #[test]
@@ -1011,12 +1007,7 @@ async fn text_protocol_unsupported_inputs_stay_local() {
     ] {
         let mut reply = timeout(
             TEST_TIMEOUT,
-            client.call_model(
-                &ch(),
-                &kernel::model::ModelId(public.into()),
-                data.into_bytes(),
-                streaming,
-            ),
+            client.call_model(&ch(), &routing::model(public), data.into_bytes(), streaming),
         )
         .await
         .unwrap()

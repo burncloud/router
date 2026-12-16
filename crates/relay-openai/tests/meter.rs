@@ -1,5 +1,9 @@
+#[path = "../../../tests/routing.rs"]
+pub mod routing;
+#[path = "../../../tests/usage.rs"]
+pub mod usage;
+
 use billing::model::TokenUsage;
-use kernel::model::ModelId;
 use proptest::prelude::*;
 use relay_openai::{MeterError, ModelLimit, OpenAiChat, OpenAiMeter};
 use router::ports::{Adapter, UsageMeter};
@@ -9,11 +13,7 @@ const CONTENT_CHUNK: &str = r#"{"id":"c1","object":"chat.completion.chunk","mode
 const STOP_CHUNK: &str = r#"{"id":"c1","object":"chat.completion.chunk","model":"gpt-4o-mini-2024-07-18","service_tier":"default","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":null}"#;
 const USAGE: &str = r#"{"prompt_tokens":13,"completion_tokens":7,"total_tokens":20,"prompt_tokens_details":{"cached_tokens":3,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":2,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}"#;
 
-const EXPECTED: TokenUsage = TokenUsage {
-    input_tokens: 10,
-    cached_input_tokens: 3,
-    output_tokens: 7,
-};
+const EXPECTED: TokenUsage = usage::tokens(10, 3, 7);
 
 fn usage_chunk(usage: &str) -> String {
     format!(
@@ -41,7 +41,7 @@ fn full_stream(separator: &str) -> Vec<u8> {
 
 fn meter(streaming: bool) -> OpenAiMeter {
     let chat = OpenAiChat::new([ModelLimit {
-        model: ModelId("gpt-4o-mini".into()),
+        model: routing::model("gpt-4o-mini"),
         max_output_tokens: 100,
     }])
     .unwrap();
@@ -394,14 +394,7 @@ fn cached_equal_to_prompt_leaves_no_uncached_input() {
     let usage = usage_with(&["prompt_tokens_details", "cached_tokens"], &json!(13));
     assert_eq!(
         whole(&completion(&usage)),
-        (
-            true,
-            Ok(TokenUsage {
-                input_tokens: 0,
-                cached_input_tokens: 13,
-                output_tokens: 7,
-            })
-        )
+        (true, Ok(usage::tokens(0, 13, 7)))
     );
 }
 
@@ -431,11 +424,7 @@ fn reasoning_equal_to_completion_is_accepted() {
         },
     })
     .to_string();
-    let expected_zero = TokenUsage {
-        input_tokens: 10,
-        cached_input_tokens: 3,
-        output_tokens: 0,
-    };
+    let expected_zero = usage::tokens(10, 3, 0);
     assert_eq!(
         whole(&completion(&zero_completion)),
         (true, Ok(expected_zero))
@@ -492,11 +481,7 @@ proptest! {
             "prompt_tokens_details": {"cached_tokens": cached, "audio_tokens": 0},
             "completion_tokens_details": {"reasoning_tokens": reasoning, "audio_tokens": 0, "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0},
         }).to_string();
-        let expected = TokenUsage {
-            input_tokens: prompt - cached,
-            cached_input_tokens: cached,
-            output_tokens: completion_tokens,
-        };
+        let expected = usage::tokens(prompt - cached,cached,completion_tokens);
         prop_assert_eq!(whole(&completion(&usage)), (true, Ok(expected)));
         let event = usage_chunk(&usage);
         prop_assert_eq!(stream(&sse(&[&event, "[DONE]"], "\n\n")), (true, Ok(expected)));
@@ -674,14 +659,7 @@ fn generated_usage_joins_utf8_and_delta_boundaries_without_charging_framing() {
     for byte in events.chunks(1) {
         parser.feed(byte).unwrap();
     }
-    assert_eq!(
-        parser.generated_usage(),
-        Some(TokenUsage {
-            input_tokens: 1,
-            cached_input_tokens: 0,
-            output_tokens: 3
-        })
-    );
+    assert_eq!(parser.generated_usage(), Some(usage::tokens(1, 0, 3)));
     assert_eq!(parser.finish(), Err(MeterError::MissingUsage));
 }
 
@@ -743,7 +721,7 @@ fn generated_usage_rejects_unknown_models_tools_or_over_limit_text() {
         ("gpt-4o", Value::Null, 100, "a".repeat(262_145)),
     ] {
         let adapter = OpenAiChat::new([ModelLimit {
-            model: ModelId(model.into()),
+            model: routing::model(model),
             max_output_tokens: max,
         }])
         .unwrap();
@@ -765,14 +743,7 @@ fn generated_whole_response_needs_complete_text_and_missing_usage() {
         .unwrap();
     assert_eq!(parser.generated_usage(), None);
     parser.feed(br#"world"}}]}"#).unwrap();
-    assert_eq!(
-        parser.generated_usage(),
-        Some(TokenUsage {
-            input_tokens: 1,
-            cached_input_tokens: 0,
-            output_tokens: 2
-        })
-    );
+    assert_eq!(parser.generated_usage(), Some(usage::tokens(1, 0, 2)));
     let mut parser = meter(false);
     parser
         .feed(completion(USAGE).to_string().as_bytes())

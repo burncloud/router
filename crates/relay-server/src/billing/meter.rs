@@ -258,35 +258,20 @@ pub(super) async fn restore(pool: &PgPool) -> Result<(), PostgresError> {
         let key = (AccountId(a), RequestId(r), HoldId(h));
         receipt::stage(pool, &key, amount, &basis, Some([input, cached, output]))
             .await
-            .map_err(|e| match e {
-                WalletError::Storage(e) => e,
-                WalletError::Rejected(_) => PostgresError::UnknownEntry,
-            })?;
+            .map_err(super::recovery_error)?;
     }
 }
 
 #[test]
 fn recomputed_amount_requires_nonnegative_counts_and_matching_currency() {
-    use billing::model::{SellingPriceVersionId, TokenPrices};
-    use kernel::model::{ChannelId, CustomerType, ModelId, UnixMillis};
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
-    let rates = TokenPrices {
-        input: usd(2_000_000),
-        cached_input: usd(1_000_000),
-        output: usd(10_000_000),
-    };
-    let b = PricingBasis {
-        channel: ChannelId("c".into()),
-        model: ModelId("m".into()),
-        price: SellingPriceVersionId("v".into()),
-        customer: CustomerType::Stable,
-        at: UnixMillis(1),
-        cost: rates,
-        selling: rates,
-    };
+    use crate::fixtures::{self, usd};
+    let b = fixtures::stable_basis(
+        fixtures::channel("c"),
+        fixtures::model("m"),
+        fixtures::price("v"),
+        fixtures::prices(2_000_000, 1_000_000, 10_000_000),
+        fixtures::at(1),
+    );
     let check = |counts, amount| verify_amount(&b, counts, amount, 200);
     let counts = [10, 3, 7];
     check(counts, usd(93)).unwrap();
@@ -295,12 +280,5 @@ fn recomputed_amount_requires_nonnegative_counts_and_matching_currency() {
         assert!(check(altered, usd(93)).is_err());
     }
     assert!(check(counts, usd(94)).is_err());
-    assert!(check(
-        counts,
-        Money {
-            currency: Currency::Cny,
-            minor_units: 93
-        }
-    )
-    .is_err());
+    assert!(check(counts, fixtures::money(Currency::Cny, 93)).is_err());
 }

@@ -346,13 +346,6 @@ async fn fetch<C>(wallet: &FencedWallet<C>, p: &PendingHold) -> Measured {
         .await
 }
 
-fn store_error(error: WalletError<PostgresError>) -> PostgresError {
-    match error {
-        WalletError::Storage(e) => e,
-        WalletError::Rejected(_) => PostgresError::UnknownEntry,
-    }
-}
-
 pub(super) async fn collect_for<C: Clock + Send + Sync>(
     wallet: &FencedWallet<C>,
     active: &ActiveHolds,
@@ -406,7 +399,7 @@ impl<C: Clock + Send + Sync> FencedWallet<C> {
             .0
             .open_holds_created_before(UnixMillis(i64::MAX.unsigned_abs()))
             .await
-            .map_err(store_error)?;
+            .map_err(super::recovery_error)?;
         let batch = collect_for(&self, &ActiveHolds::default(), &holds, true).await;
         for p in holds {
             match batch.lookup(&p, None).await {
@@ -414,13 +407,13 @@ impl<C: Clock + Send + Sync> FencedWallet<C> {
                     batch
                         .save_charge(&self, &p, &item, report)
                         .await
-                        .map_err(store_error)?;
+                        .map_err(super::recovery_error)?;
                 }
                 Ok(Some(item)) => {
                     batch
                         .save_zero(&self, &p, &item)
                         .await
-                        .map_err(store_error)?;
+                        .map_err(super::recovery_error)?;
                 }
                 Ok(None) => (),
                 Err(_) => emit_fault(

@@ -21,10 +21,10 @@ pricing-fetch = { git = "https://github.com/burncloud/pricing", rev = "84e7ece39
 pricing-guard = { git = "https://github.com/burncloud/pricing", rev = "84e7ece397bdfe9b40e4cca506159006439458ab", version = "=0.1.0" }
 pricing-openai = { git = "https://github.com/burncloud/pricing", rev = "84e7ece397bdfe9b40e4cca506159006439458ab", version = "=0.1.0" }
 pricing-postgres = { git = "https://github.com/burncloud/pricing", rev = "84e7ece397bdfe9b40e4cca506159006439458ab", version = "=0.3.0" }
-relay-admin = { path = "../relay-admin", version = "=0.7.0" }
-relay-gateway = { path = "../relay-gateway", version = "=0.7.0" }
-relay-http = { path = "../relay-http", version = "=0.7.0" }
-relay-openai = { path = "../relay-openai", version = "=0.7.0" }
+relay-admin = { path = "../relay-admin", version = "=0.8.0" }
+relay-gateway = { path = "../relay-gateway", version = "=0.8.0" }
+relay-http = { path = "../relay-http", version = "=0.8.0" }
+relay-openai = { path = "../relay-openai", version = "=0.8.0" }
 ring = "=0.17.14"
 router = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
 runtime = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }

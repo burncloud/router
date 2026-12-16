@@ -115,7 +115,7 @@ mod cases {
     }
 
     #[test]
-    fn entry_converts_to_and_from_ledger_line() {
+    fn entry_converts_to_and_from_ledger_line() -> Result<(), ErrorCode> {
         let cases = [
             (
                 entry(
@@ -201,12 +201,13 @@ mod cases {
             ),
         ];
         for (entry, expected_line, json) in cases {
-            let wire = LedgerLine::from(entry.clone());
+            let wire = LedgerLine::try_from(entry.clone())?;
             assert_eq!(wire, expected_line);
             common::roundtrip(&wire, json);
             let roundtripped = Entry::try_from(wire).expect("valid ledger line");
             assert_eq!(roundtripped, entry);
         }
+        Ok(())
     }
 
     #[test]

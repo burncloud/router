@@ -243,23 +243,13 @@ async fn tracked_gateway_checks_capacity_before_freeze_and_through_delivery() {
 }
 
 fn quote() -> billing::model::PricingBasis {
-    use billing::model::{PricingBasis, TokenPrices};
-    use kernel::model::CustomerType;
-    let cost = fixtures::usd(1);
-    let price = TokenPrices {
-        input: cost,
-        output: cost,
-        cached_input: cost,
-    };
-    PricingBasis {
-        channel: id("a").channel,
-        model: fixtures::model("m"),
-        price: fixtures::price("v"),
-        cost: price,
-        selling: price,
-        customer: CustomerType::Stable,
-        at: fixtures::at(1),
-    }
+    fixtures::stable_basis(
+        id("a").channel,
+        fixtures::model("m"),
+        fixtures::price("v"),
+        fixtures::prices(1, 1, 1),
+        fixtures::at(1),
+    )
 }
 
 #[tokio::test]

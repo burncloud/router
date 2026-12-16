@@ -1,12 +1,15 @@
-use billing::model::TokenUsage;
-use kernel::model::ModelId;
+#[path = "../../../tests/routing.rs"]
+pub mod routing;
+#[path = "../../../tests/usage.rs"]
+pub mod usage;
+
 use relay_openai::{ConfigError, ModelLimit, OpenAiChat, PrepareError};
 use router::ports::Adapter;
 use serde_json::{json, Value};
 
 fn limit(model: &str, max_output_tokens: u64) -> ModelLimit {
     ModelLimit {
-        model: ModelId(model.into()),
+        model: routing::model(model),
         max_output_tokens,
     }
 }
@@ -45,11 +48,11 @@ fn config_rejects_bad_model_lists() {
     );
     assert_eq!(
         OpenAiChat::new([limit("m", 0)]),
-        Err(ConfigError::ZeroMaxOutput(ModelId("m".into())))
+        Err(ConfigError::ZeroMaxOutput(routing::model("m")))
     );
     assert_eq!(
         OpenAiChat::new([limit("m", 1), limit("m", 2)]),
-        Err(ConfigError::DuplicateModel(ModelId("m".into())))
+        Err(ConfigError::DuplicateModel(routing::model("m")))
     );
 }
 
@@ -57,14 +60,10 @@ fn config_rejects_bad_model_lists() {
 fn limit_uses_request_bytes_and_model_maximum() {
     let body = request(&json!({}));
     let prepared = chat().prepare(&body).unwrap();
-    assert_eq!(prepared.limit.model, ModelId("gpt-4o-mini".into()));
+    assert_eq!(prepared.limit.model, routing::model("gpt-4o-mini"));
     assert_eq!(
         prepared.limit.tokens,
-        TokenUsage {
-            input_tokens: u64::try_from(body.len()).unwrap(),
-            cached_input_tokens: 0,
-            output_tokens: 16_384,
-        }
+        usage::tokens(u64::try_from(body.len()).unwrap(), 0, 16_384)
     );
     assert!(!prepared.streaming);
 }
@@ -369,13 +368,13 @@ fn pretty_printed_request_is_rewritten_compact_with_the_same_key_order() {
 fn rewrite_model_replaces_model_and_preserves_body() {
     let body = br#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"seed":18446744073709551616,"service_tier":"default"}"#;
     let first = chat()
-        .rewrite_model(body, &ModelId("qiniu/gpt-4o-mini".to_owned()))
+        .rewrite_model(body, &routing::model("qiniu/gpt-4o-mini"))
         .unwrap();
     let expected_first = br#"{"model":"qiniu/gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"seed":18446744073709551616,"service_tier":"default"}"#;
     assert_eq!(first, expected_first);
 
     let second = chat()
-        .rewrite_model(body, &ModelId("alt\"\\model".to_owned()))
+        .rewrite_model(body, &routing::model("alt\"\\model"))
         .unwrap();
     let expected_second = br#"{"model":"alt\"\\model","messages":[{"role":"user","content":"hi"}],"seed":18446744073709551616,"service_tier":"default"}"#;
     assert_eq!(second, expected_second);
@@ -396,7 +395,7 @@ fn rewrite_model_replaces_model_and_preserves_body() {
     );
     assert_eq!(
         chat()
-            .rewrite_model(raw.as_bytes(), &ModelId("vendor/gpt".to_owned()))
+            .rewrite_model(raw.as_bytes(), &routing::model("vendor/gpt"))
             .unwrap(),
         expected_raw.as_bytes()
     );
@@ -413,14 +412,14 @@ fn rewrite_model_replaces_model_and_preserves_body() {
         b"{\"model\":\"gpt-4o-mini\"",
     ] {
         assert_eq!(
-            chat().rewrite_model(bad, &ModelId("up".to_owned())),
+            chat().rewrite_model(bad, &routing::model("up")),
             Err(PrepareError::InvalidBody),
             "{}",
             String::from_utf8_lossy(bad)
         );
     }
     assert_eq!(
-        chat().rewrite_model(body, &ModelId(String::new())),
+        chat().rewrite_model(body, &routing::model("")),
         Err(PrepareError::InvalidBody)
     );
 }

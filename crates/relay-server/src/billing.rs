@@ -660,6 +660,14 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
     }
 }
 
+fn recovery_error(error: WalletError<PostgresError>) -> PostgresError {
+    if let WalletError::Storage(source) = error {
+        source
+    } else {
+        PostgresError::UnknownEntry
+    }
+}
+
 async fn scan_candidates<C: Clock + Send + Sync>(
     fenced: &FencedWallet<C>,
     now: UnixMillis,
@@ -669,10 +677,7 @@ async fn scan_candidates<C: Clock + Send + Sync>(
         .0
         .open_holds_created_before(cutoff)
         .await
-        .map_err(|e| match e {
-            WalletError::Storage(s) => s,
-            WalletError::Rejected(_) => PostgresError::UnknownEntry,
-        })
+        .map_err(recovery_error)
 }
 
 /// 在单实例租约围栏下执行一轮挂起冻结扫描，本地无已确认金额时先调用 `lookup` 查询外部用量再决定补结或过期释放。
@@ -1425,14 +1430,14 @@ mod tests {
         active.remove(&acc, &req);
         active.remove(&acc, &req);
         assert!(!active.contains(&acc, &req));
-        let ph = PendingHold {
-            hold: fixtures::hold("h-1"),
-            account: acc,
-            request: req,
-            key: fixtures::key("k-1"),
-            amount: usd(10),
-            created_at: fixtures::at(1),
-        };
+        let ph = fixtures::pending(
+            fixtures::hold("h-1"),
+            acc,
+            req,
+            fixtures::key("k-1"),
+            usd(10),
+            fixtures::at(1),
+        );
         assert!(!is_overdue_24h(EXPIRE_AGE_MILLIS) && is_overdue_24h(EXPIRE_AGE_MILLIS + 1));
         let (st, mk, amt, rej) = (Stage::Settle, || ph.clone(), usd(5), WalletError::Rejected);
         let (mut rep, sink) = (ScanReport::default(), Sink::default());

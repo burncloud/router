@@ -398,9 +398,10 @@ macro_rules! outcome_response {
             /// 本次操作的结果状态。
             pub outcome: $enum_name,
         }
-        impl From<$src> for $resp {
-            fn from(value: $src) -> Self {
-                Self { outcome: match value { $($src::$var => $enum_name::$var,)+ } }
+        impl TryFrom<$src> for $resp {
+            type Error = ErrorCode;
+            fn try_from(value: $src) -> Result<Self, Self::Error> {
+                Ok(Self { outcome: match value { $($src::$var => $enum_name::$var,)+ } })
             }
         }
     };
