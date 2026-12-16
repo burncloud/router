@@ -64,7 +64,7 @@ impl Adapter for OpenAiChat {
         let Ok(Value::Object(mut request)) = serde_json::from_slice::<Value>(body) else {
             return Err(PrepareError::InvalidBody);
         };
-        if count_wire_fields(body) != Some(count_object_fields(&request)) {
+        if !unique_fields(body, &request) {
             return Err(PrepareError::InvalidBody);
         }
         let model = model(&request)?;
@@ -93,6 +93,8 @@ impl Adapter for OpenAiChat {
             include_usage(&mut request)?;
         }
         request.insert("service_tier".into(), Value::from("default"));
+        let mut meter = OpenAiMeter::new(streaming);
+        meter.generated = crate::generated::Generated::prepare(&request, output_tokens);
         Ok(Prepared {
             limit: ModelUsage {
                 model: ModelId(model),
@@ -104,7 +106,7 @@ impl Adapter for OpenAiChat {
             },
             upstream_body: Value::Object(request).to_string().into_bytes(),
             streaming,
-            meter: OpenAiMeter::new(streaming),
+            meter,
         })
     }
 
@@ -161,6 +163,10 @@ fn scan_string(bytes: &[u8], start: usize) -> Option<usize> {
         }
     }
     None
+}
+
+pub(crate) fn unique_fields(raw: &[u8], object: &Map<String, Value>) -> bool {
+    count_wire_fields(raw) == Some(count_object_fields(object))
 }
 
 fn count_wire_fields(mut remaining: &[u8]) -> Option<usize> {

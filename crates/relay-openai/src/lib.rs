@@ -2,7 +2,9 @@
 //! `OpenAI` chat completions 协议的纯逻辑：校验并改写请求、估算冻结上限、从响应体读用量。没有 IO。
 
 mod adapter;
+mod bpe;
 mod error;
+mod generated;
 mod meter;
 mod sse;
 mod usage;

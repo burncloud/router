@@ -54,6 +54,14 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 - 用量字段集合固定：`prompt_tokens`、`completion_tokens`、`total_tokens`、`prompt_tokens_details.{cached_tokens,audio_tokens}`、`completion_tokens_details.{reasoning_tokens,audio_tokens,accepted_prediction_tokens,rejected_prediction_tokens}`。缺字段、多字段、不是 u64、`total_tokens` 不等于两项之和、缓存数大于输入、推理数大于输出、audio 或 prediction 不为 0，都返回错误，不按 0 处理。
 - 换算：`input_tokens = prompt_tokens - cached_tokens`，`cached_input_tokens = cached_tokens`，`output_tokens = completion_tokens`。
 
+### 断开后的文本用量估算
+
+上游的合法用量优先。仅当下游响应接收端已关闭且上游没有返回用量时，才允许用 [o200k_base](crates/relay-openai/data/README.md) 补计。词表随程序编译，构建时核对原始 SHA-256。沿用请求时的卖价快照。客户端仍连接时不估算。无有效输出且上游异常中断时释放冻结。正常结束缺量且不能估算时挂起。
+
+仅支持 `gpt-4o`、`gpt-4o-mini` 和代码中精确列出的日期版本。按每条消息的正文分别分词，消息内各 text 部分拼接。输出将完整 SSE 事件中唯一选项的文本按顺序拼接后分词，也可按完整非流式响应的唯一消息正文分词。缓存记零。角色名、协议字段、隐藏提示与不可见推理不参与估算。仅统计已收到的文本，分词计数可能与供应商账单不同。
+
+未知模型、工具及复杂内容、重复字段、无效用量、协议错误、超出最大输出数均禁用回退。估算最多保留 1,024 条消息，输入和输出各 256 KiB，单个预分词片段最多 64 KiB。超过边界停用估算，继续接收实际用量。数据库 `relay_bpe_estimates` 按上游尝试标识记录估算来源及数量，不保存原文。估算记录本身不能触发恢复扣款，账务结果须核对实际结算分录。
+
 IO 依赖由 `crates/relay-openai/bans.toml` 禁止，`cargo test` 会核对清单。
 
 ## relay-gateway
@@ -69,9 +77,10 @@ IO 依赖由 `crates/relay-openai/bans.toml` 禁止，`cargo test` 会核对清�
 
 冻结成功后，「调用上游、读完、结算」整段交给 `Spawn`，字节经有界通道交给 `Reply::body`。结局只有一个：
 
-- 读到用量（包括上游没正常结束但已经给了用量）：按同一份快照计价，用这笔 `HoldId` `settle`。实际额超过冻结额或计价溢出时按冻结额结算，并报 `SettlementCapped`。
-- 上游正常结束（`ByteStream` 读完且 `UsageMeter::ended` 为真）但读不出用量：不结算也不释放，冻结挂起等对账，报 `UsageUnreadable`。
-- 上游没正常结束且没有用量、响应头之前失败、非 2xx：用这笔 `HoldId` `release`，不扣费。其中 meter 已在 `feed` 中报错过的，释放前记一条 `MeterFailed`。非 2xx 的响应体照常转发。
+- 读到用量（包括上游没正常结束但已经给了用量）：按同一份快照计价，用这笔 `HoldId` `settle`。可表示的实际金额按实结算。计价溢出或币种不符时沿用冻结额并报 `SettlementCapped`。
+- 客户端断开、上游 2xx、没有返回用量且已有可核实的非空文本时，按下述离线 BPE 估算。记录失败、计价失败、币种不符或估算成本超过冻结额时挂起。估算结果不计入上游实测速率。
+- 上游正常结束（`ByteStream` 读完且 `UsageMeter::ended` 为真）但读不出用量且不能估算：不结算也不释放，冻结挂起等对账，报 `UsageUnreadable`。
+- 上游没正常结束且没有用量和可用估算、响应头之前失败、非 2xx：用这笔 `HoldId` `release`，不扣费。其中 meter 已在 `feed` 中报错过的，释放前记一条 `MeterFailed`。非 2xx 的响应体照常转发。
 
 客户端丢弃 `Reply::body` 后停止转发，但继续读完上游并按上面的规则结算。`settle` 和 `release` 遇到存储失败按 `GatewayConfig::settle_attempts` 重试，用完仍失败就把冻结留给对账并报故障。重试时拿到 `AlreadySettled`（`settle`）或 `AlreadyReleased`（`release`）说明前一次其实已成功，按成功处理，不报故障。已经调过上游后不会因为内部错误去 `release`。`HoldMismatch` 和其它没有映射成 `Rejection` 的计费拒绝一样：报 `Stage::Settle` 或 `Stage::Release` 后返回，不扣费，也不改这笔冻结。
 

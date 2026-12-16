@@ -3,6 +3,7 @@ use router::ports::UsageMeter;
 use serde_json::Value;
 
 use crate::error::MeterError;
+use crate::generated::Generated;
 use crate::sse::EventSplitter;
 use crate::usage::read_usage;
 
@@ -10,6 +11,7 @@ use crate::usage::read_usage;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiMeter {
     mode: Mode,
+    pub(crate) generated: Option<Generated>,
     failure: Option<MeterError>,
     limit: usize,
 }
@@ -63,6 +65,7 @@ impl OpenAiMeter {
         };
         Self {
             mode,
+            generated: None,
             failure: None,
             limit: crate::MAX_BUFFER_BYTES,
         }
@@ -97,12 +100,17 @@ fn has_delta(choice: &Value) -> bool {
 }
 
 impl StreamState {
-    fn feed(&mut self, bytes: &[u8], failure: &mut Option<MeterError>) {
+    fn feed(
+        &mut self,
+        bytes: &[u8],
+        failure: &mut Option<MeterError>,
+        generated: &mut Option<Generated>,
+    ) {
         if matches!(*failure, Some(MeterError::BufferLimitExceeded)) {
             return;
         }
         for event in self.splitter.push(bytes) {
-            let outcome = self.event(&event, failure.is_some());
+            let outcome = self.event(&event, failure.is_some(), generated);
             if let (Err(error), None) = (outcome, *failure) {
                 *failure = Some(error);
             }
@@ -112,7 +120,12 @@ impl StreamState {
         }
     }
 
-    fn event(&mut self, data: &[u8], failed: bool) -> Result<(), MeterError> {
+    fn event(
+        &mut self,
+        data: &[u8],
+        failed: bool,
+        generated: &mut Option<Generated>,
+    ) -> Result<(), MeterError> {
         if self.done {
             return Err(MeterError::DataAfterDone);
         }
@@ -127,6 +140,13 @@ impl StreamState {
             return Err(MeterError::InvalidEvent);
         };
         self.usage = read_usage(data, &chunk, self.usage)?;
+        if self.usage.is_some()
+            || generated
+                .as_mut()
+                .is_some_and(|g| g.observe(data, &chunk, true).is_none())
+        {
+            *generated = None;
+        }
         if !self.emitted {
             self.emitted = chunk
                 .get("choices")
@@ -164,7 +184,7 @@ impl UsageMeter for OpenAiMeter {
 
     fn feed(&mut self, bytes: &[u8]) -> Result<(), MeterError> {
         match &mut self.mode {
-            Mode::Stream(state) => state.feed(bytes, &mut self.failure),
+            Mode::Stream(state) => state.feed(bytes, &mut self.failure, &mut self.generated),
             Mode::Whole(body) => feed_whole(body, bytes, self.limit, &mut self.failure),
         }
         self.failure.map_or(Ok(()), Err)
@@ -182,7 +202,25 @@ impl UsageMeter for OpenAiMeter {
     }
 
     fn generated_usage(&self) -> Option<TokenUsage> {
-        None
+        if self.failure.is_some() {
+            return None;
+        }
+        let generated = self.generated.as_ref()?;
+        match &self.mode {
+            Mode::Stream(state) if state.usage.is_none() => generated.usage(),
+            Mode::Stream(_) => None,
+            Mode::Whole(body) => {
+                let Value::Object(object) = serde_json::from_slice(body).ok()? else {
+                    return None;
+                };
+                if read_usage(body, &object, None).ok()?.is_some() {
+                    return None;
+                }
+                let mut estimate = generated.clone();
+                estimate.observe(body, &object, false)?;
+                estimate.usage()
+            }
+        }
     }
 
     fn finish(self) -> Result<TokenUsage, MeterError> {
@@ -209,6 +247,7 @@ impl OpenAiMeter {
         };
         Self {
             mode,
+            generated: None,
             failure: None,
             limit,
         }
@@ -408,5 +447,23 @@ mod buffer_limit {
         assert_eq!(meter.feed(&bytes), Err(MeterError::InvalidEvent));
         assert!(meter.ended());
         assert_eq!(meter.finish(), Err(MeterError::InvalidEvent));
+    }
+
+    #[test]
+    fn upstream_reading_takes_precedence_even_with_a_cached_estimate() {
+        let request =
+            serde_json::json!({"model":"gpt-4o","messages":[{"role":"user","content":"Hello"}]});
+        let mut meter = OpenAiMeter::new(true);
+        meter.generated = super::Generated::prepare(request.as_object().unwrap(), 10);
+        meter
+            .feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n")
+            .unwrap();
+        assert_eq!(meter.generated_usage().unwrap().output_tokens, 1);
+        let cached = meter.generated.clone();
+        meter.feed(&usage_and_done()).unwrap();
+        assert!(meter.generated.is_none());
+        meter.generated = cached;
+        assert!(meter.generated_usage().is_none());
+        assert_eq!(meter.finish().unwrap(), EXPECTED);
     }
 }
