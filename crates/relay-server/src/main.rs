@@ -1005,7 +1005,6 @@ mod tests {
             let sep = if url.contains('?') { '&' } else { '?' };
             let scoped = format!("{url}{sep}options=-c%20search_path%3D{sc}");
             let pool = sqlx::PgPool::connect(&scoped).await.unwrap();
-            // 首次建表可能等待迁移锁。先建好空库，再开始测试短租约。
             billing_postgres::PostgresWallet::<relay_server::billing::SystemClock>::migrate(&pool)
                 .await
                 .unwrap();
@@ -1526,7 +1525,6 @@ mod tests {
         let (out, wallet) = (TestSink::default(), lazy_wallet("rec-r1", 50));
         let _resume = ResumeGuard(out.clone());
         let sink = LogSink::spawn(out.clone(), LOG_QUEUE_CAPACITY).unwrap();
-        // 在计时前确认阻塞执行器和日志线程均已启动。保留后续 50 ms 的超时断言。
         let (mut writer, ready) = (sink.normal_writer(), out.clone());
         tokio::task::spawn_blocking(move || {
             let marker = b"rec-ready\n";
