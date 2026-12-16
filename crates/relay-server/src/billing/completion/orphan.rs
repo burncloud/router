@@ -100,7 +100,7 @@ fn decode(row: &sqlx::postgres::PgRow) -> Result<Check, sqlx::Error> {
     })
 }
 
-pub(super) async fn collect<C>(
+pub(in crate::billing) async fn collect<C>(
     wallet: &FencedWallet<C>,
     active: &ActiveHolds,
     startup: bool,
