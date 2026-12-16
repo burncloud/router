@@ -6,13 +6,15 @@ use relay_http::HttpUpstream;
 use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 
-pub(super) const SCHEMA: [&str; 3] = [
+pub(super) const SCHEMA: [&str; 5] = [
     "CREATE TABLE IF NOT EXISTS relay_dispatches (
         account TEXT NOT NULL, request TEXT NOT NULL, hold_token TEXT NOT NULL,
         trace UUID UNIQUE NOT NULL DEFAULT gen_random_uuid(), channel TEXT NOT NULL,
         upstream_model TEXT NOT NULL, endpoint_hash BYTEA NOT NULL, quote TEXT NOT NULL,
         unreadable BOOLEAN NOT NULL DEFAULT FALSE,
         PRIMARY KEY(account, request), FOREIGN KEY(account, request) REFERENCES holds(account, request))",
+    "ALTER TABLE relay_dispatches ADD COLUMN IF NOT EXISTS lookup_required BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE relay_dispatches ADD COLUMN IF NOT EXISTS accepted BOOLEAN NOT NULL DEFAULT FALSE",
     "DROP TRIGGER IF EXISTS relay_lease_dispatch ON relay_dispatches",
     "CREATE CONSTRAINT TRIGGER relay_lease_dispatch AFTER INSERT OR UPDATE OR DELETE
         ON relay_dispatches DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
@@ -26,6 +28,7 @@ struct Attempt<'a> {
     basis: &'a PricingBasis,
     upstream_model: &'a ModelId,
     endpoint: &'a str,
+    lookup: bool,
 }
 
 async fn record(pool: &PgPool, attempt: Attempt<'_>) -> PRes<String> {
@@ -34,11 +37,12 @@ async fn record(pool: &PgPool, attempt: Attempt<'_>) -> PRes<String> {
     let mut tx = receipt::lock_open(pool, a, r, h).await?;
     let trace = sqlx::query_scalar(
         "INSERT INTO relay_dispatches AS d
-        (account,request,hold_token,channel,upstream_model,endpoint_hash,quote)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)
+        (account,request,hold_token,channel,upstream_model,endpoint_hash,quote,lookup_required)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
         ON CONFLICT (account,request) DO UPDATE SET
             trace=excluded.trace, channel=excluded.channel, upstream_model=excluded.upstream_model,
-            endpoint_hash=excluded.endpoint_hash, quote=excluded.quote
+            endpoint_hash=excluded.endpoint_hash, quote=excluded.quote,
+            lookup_required=excluded.lookup_required, accepted=FALSE
         WHERE d.hold_token=excluded.hold_token AND NOT d.unreadable RETURNING trace::text",
     )
     .bind(a)
@@ -48,6 +52,7 @@ async fn record(pool: &PgPool, attempt: Attempt<'_>) -> PRes<String> {
     .bind(&attempt.upstream_model.0)
     .bind(Sha256::digest(attempt.endpoint.as_bytes()).to_vec())
     .bind(payload)
+    .bind(attempt.lookup)
     .fetch_one(&mut *tx)
     .await
     .map_err(receipt::storage)?;
@@ -81,6 +86,7 @@ impl<C> PersistingWallet<C> {
             basis,
             upstream_model,
             endpoint,
+            lookup: upstream.usage_enabled(&basis.channel),
         };
         let trace = record(pool, attempt).await.map_err(|_| failed())?;
         self.check().map_err(|_| failed())?;
@@ -89,6 +95,32 @@ impl<C> PersistingWallet<C> {
 }
 
 impl<C> PersistingWallet<C> {
+    pub(crate) async fn accept_response(
+        &self,
+        a: &AccountId,
+        r: &RequestId,
+        h: &HoldId,
+    ) -> PRes<()> {
+        if let Some(pool) = &self.receipts {
+            let row = sqlx::query(
+                "UPDATE relay_dispatches SET accepted=TRUE
+                WHERE account=$1 AND request=$2 AND hold_token=$3 AND lookup_required",
+            )
+            .bind(&a.0)
+            .bind(&r.0)
+            .bind(&h.0)
+            .execute(pool)
+            .await
+            .map_err(receipt::storage)?;
+            if row.rows_affected() != 1 {
+                return Err(super::WalletError::Storage(
+                    super::PostgresError::UnknownEntry,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn suspend(
         &self,
         account: &AccountId,

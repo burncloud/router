@@ -87,6 +87,8 @@ pub struct ChannelUpstreamConfig {
     channel: String,
     url: String,
     key: String,
+    #[serde(default)]
+    usage_lookup: bool,
 }
 impl fmt::Debug for ChannelUpstreamConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -106,10 +108,13 @@ impl ChannelUpstreamConfig {
     pub fn endpoint(&self) -> Result<(ChannelId, ChannelEndpoint), relay_http::ConfigError> {
         let url = UpstreamUrl::parse(&self.url)?;
         let key = UpstreamKey::new(&self.key)?;
-        Ok((
-            ChannelId(self.channel.clone()),
-            ChannelEndpoint::new(url, key),
-        ))
+        let endpoint = ChannelEndpoint::new(url, key);
+        let endpoint = if self.usage_lookup {
+            endpoint.with_usage_lookup()?
+        } else {
+            endpoint
+        };
+        Ok((ChannelId(self.channel.clone()), endpoint))
     }
 }
 impl UpstreamConfig {

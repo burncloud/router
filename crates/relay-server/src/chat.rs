@@ -698,12 +698,29 @@ where
             )
             .await
             .map_err(|_| DispatchError::Storage)?;
-        client
+        let reply = client
             .as_ref()
             .unwrap_or_else(|| self.upstream())
             .call(attempt.channel, body, streaming)
             .await
-            .map_err(DispatchError::Upstream)
+            .map_err(DispatchError::Upstream)?;
+        if (200..300).contains(&reply.status)
+            && self.upstream().usage_enabled(attempt.channel)
+            && self
+                .1
+                .accept_response(attempt.account, attempt.request, attempt.hold)
+                .await
+                .is_err()
+        {
+            self.report().fault(&Fault {
+                stage: Stage::Upstream,
+                request: Some(attempt.request.clone()),
+                account: Some(attempt.account.clone()),
+                attempts: 1,
+                detail: "reason=attempt_confirmation_failed".to_owned(),
+            });
+        }
+        Ok(reply)
     }
     async fn suspend_unreadable(
         &self,
@@ -1805,6 +1822,178 @@ mod tracked_compensation_tests {
             Duration::from_millis(10),
         );
         (act, gated, sp)
+    }
+
+    async fn dispatch_upstream() -> (relay_http::HttpUpstream, tokio::task::JoinHandle<()>) {
+        use axum::{http::StatusCode, routing::post, Router};
+        use kernel::model::ChannelId;
+        use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = |path: &str| {
+            let url = UpstreamUrl::parse(&format!("http://{addr}/{path}")).unwrap();
+            ChannelEndpoint::new(url, UpstreamKey::new("test").unwrap())
+        };
+        let channels = [
+            (
+                ChannelId("lookup".into()),
+                endpoint("ok").with_usage_lookup().unwrap(),
+            ),
+            (
+                ChannelId("rejected".into()),
+                endpoint("reject").with_usage_lookup().unwrap(),
+            ),
+            (ChannelId("plain".into()), endpoint("ok")),
+        ];
+        let upstream = HttpUpstream::from_channels(channels, Timeouts::DEFAULT).unwrap();
+        let app = Router::new()
+            .route("/ok", post(|| async { StatusCode::OK }))
+            .route(
+                "/reject",
+                post(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (upstream, server)
+    }
+
+    fn dispatch_basis(channel: &str) -> PricingBasis {
+        use ::billing::model::{SellingPriceVersionId, TokenPrices};
+        use kernel::model::{ChannelId, CustomerType, ModelId};
+        let prices = TokenPrices {
+            input: usd(2),
+            cached_input: usd(1),
+            output: usd(10),
+        };
+        PricingBasis {
+            channel: ChannelId(channel.into()),
+            model: ModelId("gpt".into()),
+            price: SellingPriceVersionId("v1".into()),
+            cost: prices,
+            selling: prices,
+            customer: CustomerType::Stable,
+            at: UnixMillis(10),
+        }
+    }
+
+    async fn confirmation_store(
+        env: &TestEnv,
+    ) -> (crate::billing::InstanceLock, crate::billing::FencedWallet) {
+        use crate::billing::InstanceLock;
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let scoped = format!("{url}{sep}options=-c%20search_path%3D{}", env.0);
+        let lease = InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
+            .await
+            .unwrap()
+            .unwrap();
+        let fenced = lease.connect_wallet().await.unwrap();
+        exec_sql(
+            &env.2,
+            "CREATE FUNCTION skip_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RETURN NULL; END; $$",
+        )
+        .await;
+        exec_sql(&env.2, "CREATE TRIGGER skip_confirmation BEFORE UPDATE OF accepted ON relay_dispatches
+            FOR EACH ROW WHEN (OLD.request='missing' AND NEW.accepted) EXECUTE FUNCTION skip_confirmation()").await;
+
+        (lease, fenced)
+    }
+
+    #[tokio::test]
+    async fn dispatch_confirms_success_and_reports_a_missing_update() {
+        use super::{ChatServices, StaticPrices};
+        use crate::identity::{KeyService, WalletAccounts};
+        use identity_postgres::{PostgresKeys, SystemClock};
+        use relay_gateway::{Dispatch, Services};
+        use relay_openai::OpenAiChat;
+
+        let account = AccountId("dispatch".into());
+        let Some(env) = TestEnv::open("confirm", &account, 200).await else {
+            return;
+        };
+        let (lease, fenced) = confirmation_store(&env).await;
+        let raw = fenced.wallet();
+        let keys = KeyService::new(
+            PostgresKeys::new(env.2.clone()),
+            SystemClock,
+            WalletAccounts::new(Arc::clone(&raw)),
+        );
+        let wallet = PersistingWallet::fenced(&fenced, ActiveHolds::default());
+        let (upstream, server) = dispatch_upstream().await;
+        let model = crate::ModelConfig {
+            id: "gpt".into(),
+            max_output_tokens: 128,
+            input_minor: 2,
+            cached_minor: 1,
+            output_minor: 10,
+        };
+        let service = ChatServices::new(
+            Arc::new(keys),
+            Arc::clone(&raw),
+            OpenAiChat::new([model.limit()]).unwrap(),
+            upstream,
+            StaticPrices::new(&[model]),
+            NoLimitReport,
+            CaptureReport::default(),
+        )
+        .with_persisting(wallet, ActiveTasks::default());
+
+        for (name, channel, status, accepted) in [
+            ("accepted", "lookup", 200, Some(true)),
+            ("rejected", "rejected", 503, Some(false)),
+            ("no-lookup", "plain", 200, None),
+            ("missing", "lookup", 200, Some(false)),
+        ] {
+            let request = RequestId(name.into());
+            let key = KeyId("dispatch-key".into());
+            let hold = raw
+                .hold(&account, &request, &key, None, usd(10))
+                .await
+                .unwrap();
+            let basis = dispatch_basis(channel);
+            let attempt = Dispatch {
+                account: &account,
+                request: &request,
+                hold: &hold,
+                channel: &basis.channel,
+                basis: &basis,
+                upstream_model: &basis.model,
+            };
+            let reply = service
+                .dispatch(attempt, b"{}".to_vec(), false)
+                .await
+                .unwrap();
+            assert_eq!(reply.status, status);
+            let row: (bool, bool) = sqlx::query_as(
+                "SELECT lookup_required, accepted FROM relay_dispatches
+                 WHERE account=$1 AND request=$2 AND hold_token=$3",
+            )
+            .bind(&account.0)
+            .bind(&request.0)
+            .bind(&hold.0)
+            .fetch_one(&env.2)
+            .await
+            .unwrap();
+            assert_eq!(row.0, accepted.is_some(), "{name}");
+            if let Some(expected) = accepted {
+                assert_eq!(row.1, expected, "{name}");
+            }
+            let faults = service.report().take();
+            if name == "missing" {
+                assert_eq!(faults.len(), 1);
+                assert_eq!(faults[0].stage, Stage::Upstream);
+                assert_eq!(faults[0].request.as_ref(), Some(&request));
+                assert_eq!(faults[0].account.as_ref(), Some(&account));
+                assert_eq!(faults[0].attempts, 1);
+                assert_eq!(faults[0].detail, "reason=attempt_confirmation_failed");
+            } else {
+                assert_eq!(faults, [], "{name}");
+            }
+        }
+        server.abort();
+        lease.release().await;
+        env.close().await;
     }
 
     async fn install_release_gate(pool: &sqlx::PgPool) {

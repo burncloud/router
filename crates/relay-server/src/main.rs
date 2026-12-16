@@ -420,8 +420,12 @@ where
             OpenAiChat::new(lim).map_err(ie)?,
             up.channels_client(config.channels()).map_err(ie)?,
         );
-        let wallet = billing::PersistingWallet::fenced(&fenced, active.clone());
         let report = JsonReport::new(logs.normal_writer());
+        let fenced = fenced
+            .with_usage_source(uc.clone(), pr.clone(), &report)
+            .await
+            .map_err(ie)?;
+        let wallet = billing::PersistingWallet::fenced(&fenced, active.clone());
         let svc = ChatServices::with_postgres_limits(ks, wl, ad, uc, pr, limits, report)
             .with_listings(list)
             .with_customer_types(ct)
