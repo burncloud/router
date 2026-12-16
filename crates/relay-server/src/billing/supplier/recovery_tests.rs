@@ -1,10 +1,13 @@
-use super::ResolvedHoldUsage;
-use crate::billing::{FencedWallet, InstanceLock};
+use super::{key, Batch, ResolvedHoldUsage, TokenUsage};
+use crate::billing::{scan_holds_once, ActiveHolds, FencedWallet, InstanceLock, PersistingWallet};
+use crate::chat::NoLimitReport;
 use billing::model::{PendingHold, PricingBasis, SellingPriceVersionId, TokenPrices};
 use billing::ports::Wallet;
 use kernel::model::{
-    AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
+    AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
+    UnixMillis,
 };
+use sqlx::{Connection, PgConnection};
 
 mod verification;
 
@@ -53,4 +56,162 @@ async fn create_hold(wallet: &FencedWallet, id: &str) -> PendingHold {
         hold,
         created_at: UnixMillis(1),
     }
+}
+
+async fn rows(wallet: &FencedWallet) -> (i64, i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT
+         (SELECT COUNT(*) FROM relay_pending_charges),
+         (SELECT COUNT(*) FROM relay_console_usage WHERE input_tokens=10 AND cached_input_tokens=3 AND output_tokens=7),
+         (SELECT COUNT(*) FROM hold_settlement_contexts WHERE resolved_amount=93),
+         (SELECT COUNT(*) FROM entries WHERE account_kind='revenue' AND amount=93)"
+    ).fetch_one(&wallet.3).await.unwrap()
+}
+
+async fn fail_first_receipts(wallet: &FencedWallet) {
+    let active = ActiveHolds::default();
+    let live = PersistingWallet::fenced(wallet, active.clone());
+    let p = create_hold(wallet, "live").await;
+    let supplier = create_hold(wallet, "supplier").await;
+    let quote = quote();
+    let (amount, basis) = (quote.amount, &quote.basis);
+    sqlx::query("ALTER TABLE relay_console_usage ADD CONSTRAINT test_meter_failure CHECK(false)")
+        .execute(&wallet.3)
+        .await
+        .unwrap();
+    let result = live
+        .confirm_delivery(
+            &p.account,
+            &p.request,
+            &p.hold,
+            amount,
+            basis,
+            Some([10, 3, 7]),
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(live
+        .settle(&p.account, &p.request, &p.hold, amount, basis)
+        .await
+        .is_err());
+    assert!(active.contains(&p.account, &p.request));
+    assert_eq!(live.pending().len(), 1);
+    let result = batch(&supplier)
+        .save_charge(wallet, &supplier, &quote, &NoLimitReport)
+        .await;
+    assert!(result.is_err());
+    assert_eq!(rows(wallet).await, (0, 0, 0, 0));
+    sqlx::query("ALTER TABLE relay_console_usage DROP CONSTRAINT test_meter_failure")
+        .execute(&wallet.3)
+        .await
+        .unwrap();
+    live.retry(&NoLimitReport).await;
+    assert!(!active.contains(&p.account, &p.request));
+    assert!(live.pending().is_empty());
+    assert_eq!(rows(wallet).await, (0, 1, 1, 1));
+    fail_context_transfer(wallet, &supplier).await;
+}
+
+fn batch(p: &PendingHold) -> Batch {
+    let tokens = TokenUsage {
+        input_tokens: 10,
+        cached_input_tokens: 3,
+        output_tokens: 7,
+    };
+    let mut result = Batch::default();
+    result.0.insert(key(p), Ok(Some((quote(), tokens))));
+    result
+}
+
+async fn fail_context_transfer(wallet: &FencedWallet, p: &PendingHold) {
+    let sql=match p.request.0.as_str(){
+        "supplier"=>"ALTER TABLE hold_settlement_contexts ADD CONSTRAINT test_context_failure CHECK(request<>'supplier')",
+        "restart"=>"ALTER TABLE hold_settlement_contexts ADD CONSTRAINT test_context_failure CHECK(request<>'restart')",
+        _=>panic!("unexpected request"),
+    };
+    sqlx::query(sql).execute(&wallet.3).await.unwrap();
+    let result = batch(p)
+        .save_charge(wallet, p, &quote(), &NoLimitReport)
+        .await;
+    assert!(result.is_err());
+    assert!(wallet
+        .0
+        .release(&p.account, &p.request, &p.hold)
+        .await
+        .is_err());
+    sqlx::query("ALTER TABLE hold_settlement_contexts DROP CONSTRAINT test_context_failure")
+        .execute(&wallet.3)
+        .await
+        .unwrap();
+}
+
+async fn drain(wallet: &FencedWallet) {
+    let report = scan_holds_once(
+        wallet,
+        &ActiveHolds::default(),
+        UnixMillis(i64::MAX.unsigned_abs()),
+        &NoLimitReport,
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.settled, report.kept_pending), (1, 0));
+}
+
+#[tokio::test]
+async fn meter_failures_rollback_and_recovery_retains_counts_across_scan_and_takeover() {
+    let url = std::env::var("DATABASE_URL").expect("meter recovery requires PostgreSQL");
+    let schema = format!("usage_case_{}", std::process::id());
+    let mut db = PgConnection::connect(&url).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{url}{sep}options=-c%20search_path%3D{schema}");
+    let lease = async || {
+        InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let lock = lease().await;
+    let wallet = lock.connect_wallet().await.unwrap();
+    let account = AccountId("meter".into());
+    wallet
+        .0
+        .open_account(&account, Currency::Usd)
+        .await
+        .unwrap();
+    wallet
+        .0
+        .credit(&account, &CreditId("fund".into()), usd(1000))
+        .await
+        .unwrap();
+    fail_first_receipts(&wallet).await;
+    assert_eq!(rows(&wallet).await, (1, 2, 1, 1));
+    drain(&wallet).await;
+    assert_eq!(rows(&wallet).await, (0, 2, 2, 2));
+    let last = create_hold(&wallet, "restart").await;
+    fail_context_transfer(&wallet, &last).await;
+    assert_eq!(rows(&wallet).await, (1, 3, 2, 2));
+    lock.release().await;
+    let next = lease().await;
+    let wallet = next.connect_wallet().await.unwrap();
+    assert_eq!(rows(&wallet).await, (0, 3, 3, 2));
+    drain(&wallet).await;
+    assert_eq!(rows(&wallet).await, (0, 3, 3, 3));
+    assert_eq!(
+        wallet
+            .0
+            .balance(&account, Currency::Usd)
+            .await
+            .unwrap()
+            .minor_units,
+        721
+    );
+    next.release().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut db)
+        .await
+        .unwrap();
 }

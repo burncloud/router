@@ -1,9 +1,15 @@
-use super::{create_hold, quote, usd, FencedWallet, InstanceLock};
-use crate::billing::{receipt, ActiveHolds, PersistingWallet};
+use super::{create_hold, quote, rows, usd, FencedWallet, InstanceLock, NoLimitReport};
+use crate::billing::{receipt, supplier::collect_for, ActiveHolds, PersistingWallet};
+use axum::{extract::Path, routing::get, Router};
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::{PendingHold, SellingPriceVersionId};
+use billing::model::{
+    DiscountVersionId, OfficialPriceVersionId, PendingHold, SellingPriceVersion,
+    SellingPriceVersionId,
+};
 use billing_postgres::{PostgresError, ResolvedHoldUsage};
 use kernel::model::{AccountId, CreditId, Currency};
+use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
+use sha2::{Digest as _, Sha256};
 use sqlx::{Connection, PgConnection};
 
 async fn with_wallet(case: &str, check: impl std::ops::AsyncFnOnce(&FencedWallet)) {
@@ -135,18 +141,32 @@ async fn check_pending_receipts(wallet: &FencedWallet) {
         let mut wrong = p.hold.clone();
         wrong.0.push('x');
         let refused = live
-            .confirm_delivery(&p.account, &p.request, &wrong, q.amount, &q.basis)
+            .confirm_delivery(
+                &p.account,
+                &p.request,
+                &wrong,
+                q.amount,
+                &q.basis,
+                Some([10, 3, 7]),
+            )
             .await;
         assert!(matches!(
             refused,
             Err(WalletError::Rejected(BillingRejection::HoldMismatch))
         ));
         assert!(live.pending().is_empty());
-        live.confirm_delivery(&p.account, &p.request, &p.hold, q.amount, &q.basis)
+        live.confirm_delivery(&p.account, &p.request, &p.hold, q.amount, &q.basis, None)
             .await
             .unwrap();
         let conflict = live
-            .confirm_delivery(&p.account, &p.request, &p.hold, other.amount, &other.basis)
+            .confirm_delivery(
+                &p.account,
+                &p.request,
+                &p.hold,
+                other.amount,
+                &other.basis,
+                None,
+            )
             .await;
         assert!(matches!(
             conflict,
@@ -174,4 +194,171 @@ async fn check_pending_receipts(wallet: &FencedWallet) {
             (Some(q.amount), q.basis.clone())
         );
     }
+}
+
+async fn dispatch(wallet: &FencedWallet, p: &PendingHold, url: &str, accepted: bool) -> String {
+    let basis = quote().basis;
+    sqlx::query_scalar(
+        "INSERT INTO relay_dispatches
+         (account, request, hold_token, channel, upstream_model, endpoint_hash, quote, lookup_required, accepted)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,TRUE,$8) RETURNING trace::text",
+    )
+    .bind(&p.account.0)
+    .bind(&p.request.0)
+    .bind(&p.hold.0)
+    .bind(&basis.channel.0)
+    .bind(&basis.model.0)
+    .bind(Sha256::digest(url.as_bytes()).to_vec())
+    .bind(receipt::encode(None, &basis).unwrap())
+    .bind(accepted)
+    .fetch_one(&wallet.3)
+    .await
+    .unwrap()
+}
+
+async fn usage_source(wallet: &FencedWallet, url: &str) -> FencedWallet {
+    let basis = quote().basis;
+    let prices = crate::pricing::from_pool(wallet.3.clone()).await.unwrap();
+    prices
+        .store()
+        .insert_selling(SellingPriceVersion {
+            id: basis.price,
+            model: basis.model,
+            channel: basis.channel.clone(),
+            cost: basis.cost,
+            selling: basis.selling,
+            effective_at: basis.at,
+            official: OfficialPriceVersionId("official".into()),
+            discount: DiscountVersionId("discount".into()),
+        })
+        .await
+        .unwrap();
+    let endpoint = ChannelEndpoint::new(
+        UpstreamUrl::parse(url).unwrap(),
+        UpstreamKey::new("local-test").unwrap(),
+    )
+    .with_usage_lookup()
+    .unwrap();
+    let client =
+        HttpUpstream::from_channels([(basis.channel, endpoint)], Timeouts::DEFAULT).unwrap();
+    wallet
+        .clone()
+        .with_usage_source(client, prices, &NoLimitReport)
+        .await
+        .unwrap()
+}
+
+async fn check_conflicts(wallet: &FencedWallet, url: &str) {
+    for (id, other) in ["amount", "price"].into_iter().zip(conflicts()) {
+        let p = create_hold(wallet, id).await;
+        dispatch(wallet, &p, url, true).await;
+        let batch = collect_for(
+            wallet,
+            &ActiveHolds::default(),
+            std::slice::from_ref(&p),
+            false,
+        )
+        .await;
+        assert_eq!(batch.verified(&p, None).unwrap(), Some(quote()));
+        let unverified = batch.save_charge(wallet, &p, &other, &NoLimitReport).await;
+        assert!(matches!(
+            unverified,
+            Err(WalletError::Storage(PostgresError::UnknownEntry))
+        ));
+        assert!(wallet
+            .0
+            .hold_settlement_context(&p.account, &p.request)
+            .await
+            .unwrap()
+            .is_none());
+        confirm_other(wallet, &p, &other).await;
+        let conflict = batch
+            .save_charge(wallet, &p, &quote(), &NoLimitReport)
+            .await;
+        assert!(matches!(
+            conflict,
+            Err(WalletError::Storage(PostgresError::UnknownEntry))
+        ));
+        let retained = wallet
+            .0
+            .hold_settlement_context(&p.account, &p.request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.resolved_amount, Some(other.amount));
+        assert_eq!(retained.basis, other.basis);
+    }
+}
+
+fn supplier_response(trace: &str, failed: bool) -> String {
+    let (outcome, [input, cached, output]) = if failed {
+        ("failed", [0, 0, 0])
+    } else {
+        ("usage", [10, 3, 7])
+    };
+    serde_json::json!({
+        "trace": trace,
+        "channel": "test",
+        "model": "gpt",
+        "outcome": outcome,
+        "input_tokens": input,
+        "cached_input_tokens": cached,
+        "output_tokens": output
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn startup_separates_charges_from_zero_and_rechecks_each_supplier_field() {
+    with_wallet("startup", async |wallet| {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let paid = create_hold(wallet, "paid").await;
+        dispatch(wallet, &paid, &url, true).await;
+        let free = create_hold(wallet, "free").await;
+        let failed = dispatch(wallet, &free, &url, false).await;
+        let app = Router::new().route(
+            "/v1/burncloud/usage/{trace}",
+            get(move |Path(trace): Path<String>| {
+                std::future::ready(supplier_response(&trace, trace == failed))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = usage_source(wallet, &url).await;
+        let charged = source
+            .0
+            .hold_settlement_context(&paid.account, &paid.request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(charged.resolved_amount, Some(usd(93)));
+        assert_eq!(charged.basis, quote().basis);
+        assert_eq!(
+            source
+                .pending_release(&paid.account, &paid.request)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            source
+                .pending_release(&free.account, &free.request)
+                .await
+                .unwrap(),
+            Some((free.hold, true))
+        );
+        assert!(source
+            .0
+            .hold_settlement_context(&free.account, &free.request)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(rows(&source).await, (0, 1, 1, 0));
+        check_conflicts(&source, &url).await;
+        server.abort();
+    })
+    .await;
 }

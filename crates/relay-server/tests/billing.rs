@@ -534,6 +534,14 @@ async fn hold_scanner_settles_new_work_after_a_successful_cycle() {
         assert_eq!(hold_state(&pool, &account, request).await, "settled");
     };
     prepare(&first, 35).await;
+    let pending = RequestId("no-receipt".into());
+    let hold = ok(wallet.hold(&account, &pending, &key, None, usd(10)).await);
+    let mut gate = ok(pool.begin().await);
+    ok(
+        sqlx::query("LOCK TABLE relay_dispatches IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *gate)
+            .await,
+    );
     let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
     let scanner = spawn_hold_scanner(
         fenced,
@@ -544,6 +552,9 @@ async fn hold_scanner_settles_new_work_after_a_successful_cycle() {
         shutdown,
     );
     wait_settled(&first).await;
+    assert_eq!(hold_state(&pool, &account, &pending).await, "open");
+    ok(gate.rollback().await);
+    ok(wallet.release(&account, &pending, &hold).await);
     assert_eq!(revenue(&pool).await, 35);
     let second = RequestId("second-cycle".into());
     prepare(&second, 45).await;

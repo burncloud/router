@@ -403,7 +403,11 @@ impl RequestIds for AtomicRequestIds {
 }
 
 /// 包装 [`KeyService`]。数据库网关使用 [`KeyLimits`] 读取实际策略。
-pub struct ChatKeys(Arc<KeyService<SystemClock>>, Option<KeyLimits>);
+pub struct ChatKeys(
+    Arc<KeyService<SystemClock>>,
+    Option<KeyLimits>,
+    Option<sqlx::PgPool>,
+);
 impl fmt::Debug for ChatKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ChatKeys(..)")
@@ -412,7 +416,20 @@ impl fmt::Debug for ChatKeys {
 impl ApiKeys for ChatKeys {
     type Error = <KeyService<SystemClock> as ApiKeys>::Error;
     async fn authenticate(&self, key: &str) -> Result<Option<Principal>, Self::Error> {
-        self.0.authenticate(key).await
+        let principal = self.0.authenticate(key).await?;
+        if let (Some(pool), Some(user)) = (&self.2, &principal) {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM router_disabled_accounts WHERE account = $1)",
+            )
+            .bind(&user.account.0)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| identity_postgres::StoreError::Database(Box::new(error)))?;
+            if blocked {
+                return Ok(None);
+            }
+        }
+        Ok(principal)
     }
     async fn limit(&self, key: &KeyId) -> Result<Option<KeyLimit>, Self::Error> {
         if let Some(store) = &self.1 {
@@ -482,7 +499,7 @@ impl<L, P, R> ChatServices<L, P, R> {
             retry_delay: Duration::from_millis(50),
             unreadable_threshold: relay_gateway::UnreadableThreshold::DEFAULT,
         };
-        let (keys, ids) = (ChatKeys(keys, None), AtomicRequestIds::new());
+        let (keys, ids) = (ChatKeys(keys, None, None), AtomicRequestIds::new());
         let wallet = ActiveWallet(wallet, ActiveHolds::default());
         Self {
             keys,
@@ -503,6 +520,12 @@ impl<L, P, R> ChatServices<L, P, R> {
     #[must_use]
     pub fn with_listings(mut self, listings: PostgresCatalog) -> Self {
         self.listings = Some(listings);
+        self
+    }
+    /// 在验证密钥时同步检查运营停用状态。查询失败时拒绝继续转发。
+    #[must_use]
+    pub fn with_account_access(mut self, pool: sqlx::PgPool) -> Self {
+        self.keys.2 = Some(pool);
         self
     }
     /// 从已迁移的价格数据库读取滚动一小时渠道指标。
@@ -795,7 +818,31 @@ where
         basis: &::billing::model::PricingBasis,
     ) -> Result<(), String> {
         self.1
-            .confirm_delivery(account, request, hold, amount, basis)
+            .confirm_delivery(account, request, hold, amount, basis, None)
+            .await
+            .map_err(|_| String::from("charge receipt unavailable"))
+    }
+    async fn confirm_metered_delivery(
+        &self,
+        account: &AccountId,
+        request: &RequestId,
+        hold: &HoldId,
+        amount: Money,
+        basis: &::billing::model::PricingBasis,
+        tokens: ::billing::model::TokenUsage,
+    ) -> Result<(), String> {
+        let counts = crate::billing::usage_counts(tokens);
+        if counts.is_none() {
+            self.report().fault(&Fault {
+                request: Some(request.clone()),
+                account: Some(account.clone()),
+                stage: Stage::Settle,
+                attempts: 1,
+                detail: String::from("reason=meter_count_overflow"),
+            });
+        }
+        self.1
+            .confirm_delivery(account, request, hold, amount, basis, counts)
             .await
             .map_err(|_| String::from("charge receipt unavailable"))
     }

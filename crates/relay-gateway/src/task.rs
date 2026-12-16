@@ -403,7 +403,14 @@ async fn finish_success<S: Services>(
             let basis = pricing_basis(prices.version(), customer, at);
             let amount = billable_amount(services, principal, request, held, actual);
             match services
-                .confirm_delivery(&principal.account, request, hold_id, amount, &basis)
+                .confirm_metered_delivery(
+                    &principal.account,
+                    request,
+                    hold_id,
+                    amount,
+                    &basis,
+                    tokens,
+                )
                 .await
             {
                 Ok(()) => forward.complete().await,

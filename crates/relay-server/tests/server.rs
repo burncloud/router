@@ -725,7 +725,7 @@ async fn start_fake_chat_upstream() -> Result<(SocketAddr, UpstreamTask), Box<dy
                 }
             }
         }
-        let body = r#"{"id":"chatcmpl-adm","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}}"#;
+        let body = r#"{"id":"chatcmpl-adm","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":3,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}}"#;
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -1122,7 +1122,7 @@ async fn verify_mounted_admin_models_and_chat(
          input_minor, cached_input_currency, cached_input_minor, output_currency, \
          output_minor, effective_at, official, discount, cost_currency, cost_input_minor, \
          cost_cached_input_minor, cost_output_minor) VALUES ('sp-1', 'ch-openai', \
-         'gpt-4o-mini', 'USD', 2, 'USD', 1, 'USD', 10, 1, 'off-1', 'pricing:no-discount', \
+         'gpt-4o-mini', 'USD', 2000000, 'USD', 1000000, 'USD', 10000000, 1, 'off-1', 'pricing:no-discount', \
          'USD', 2, 1, 10)"
     );
     sqlx::query(AssertSqlSafe(pr_sql)).execute(&mut *c).await?;
@@ -1144,9 +1144,37 @@ async fn verify_mounted_admin_models_and_chat(
     );
     verify_mounted_billing_queries(addr, &adm, &cust).await?;
     verify_sample(sb, c).await?;
+    verify_readings(sb, c).await?;
     verify_mounted_price_reviews(addr, &adm, &cust, sb, c).await?;
     Ok(())
 }
+#[cfg(unix)]
+async fn verify_readings(sb: &str, connection: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    let query = format!(
+        "SELECT u.input_tokens,u.cached_input_tokens,u.output_tokens,e.amount
+         FROM {sb}.relay_console_usage u JOIN {sb}.holds h USING(account,request)
+         JOIN {sb}.entries e ON e.reference=u.request AND e.reference_kind='request'
+         WHERE u.account='alice' AND h.state='settled'
+         AND e.account_kind='revenue' AND e.direction='credit'
+         AND EXISTS (SELECT 1 FROM {sb}.entries d WHERE d.basis_id=e.basis_id
+            AND d.account_id=u.account AND d.reference=e.reference AND d.entry_key=h.hold_key)"
+    );
+    let rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .fetch_all(&mut *connection)
+        .await?;
+    assert_eq!(rows, [(7, 3, 5, 67)]);
+    for stmt in [
+        format!("UPDATE {sb}.relay_console_usage SET input_tokens=123"),
+        format!("DELETE FROM {sb}.relay_console_usage"),
+    ] {
+        assert!(sqlx::query(sqlx::AssertSqlSafe(stmt))
+            .execute(&mut *connection)
+            .await
+            .is_err());
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn verify_sample(
     sb: &str,
@@ -1547,6 +1575,27 @@ impl LeaseProcessFixture {
         tx
     }
 
+    async fn lease_listener_ready(&self, addr: SocketAddr) -> bool {
+        let table = format!("{}.relay_instance_lease", self.billing);
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1::text) IS NOT NULL")
+            .bind(&table)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        if !exists {
+            return false;
+        }
+        let live: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM {table} WHERE id = 1 AND expires_at > clock_timestamp())"
+        )))
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        live && TcpStream::connect(addr)
+            .await
+            .is_ok_and(|socket| socket.local_addr().is_ok_and(|local| local != addr))
+    }
+
     async fn expires_in(&self) -> f64 {
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXTRACT(EPOCH FROM (expires_at - clock_timestamp()))::float8 FROM {}.relay_instance_lease WHERE id = 1",
@@ -1755,6 +1804,7 @@ async fn blocked_stdout_does_not_prevent_startup_lease_loss_exit() {
     };
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = reservation.local_addr().unwrap();
+    assert!(!fixture.lease_listener_ready(addr).await);
     let cfg = fixture.config(addr);
     let (reader, mut writer) = UnixStream::pair().unwrap();
     writer.set_nonblocking(true).unwrap();
@@ -1776,7 +1826,7 @@ async fn blocked_stdout_does_not_prevent_startup_lease_loss_exit() {
     let mut child = Reap(Some(cmd.spawn().unwrap()));
     tokio::time::timeout(LIMIT, async {
         loop {
-            if TcpStream::connect(addr).await.is_ok() {
+            if fixture.lease_listener_ready(addr).await {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1785,13 +1835,14 @@ async fn blocked_stdout_does_not_prevent_startup_lease_loss_exit() {
     .await
     .expect("startup did not bind the listener");
     assert!(child.0.as_mut().unwrap().try_wait().unwrap().is_none());
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {}.relay_instance_lease SET expires_at = clock_timestamp() - interval '1 second'",
         fixture.billing
     )))
     .execute(&fixture.pool)
     .await
     .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
     let successor = InstanceLock::try_acquire(&fixture.scoped, InstanceLock::DEFAULT_TTL)
         .await
         .unwrap()

@@ -206,6 +206,7 @@ pub(super) async fn stage(
     key: &PendingKey,
     amount: Money,
     basis: &PricingBasis,
+    counts: Option<[i64; 3]>,
 ) -> PRes<()> {
     let payload = encode(Some(amount), basis)?;
     let (a, r, h) = (&key.0 .0, &key.1 .0, &key.2 .0);
@@ -236,6 +237,11 @@ pub(super) async fn stage(
     .map_err(storage)?;
     if inserted.rows_affected() != 1 {
         return Err(WalletError::Storage(PostgresError::UnknownEntry));
+    }
+    if let Some(values) = counts {
+        super::usage::append(&mut tx, a, r, values)
+            .await
+            .map_err(storage)?;
     }
     tx.commit().await.map_err(storage)
 }
