@@ -628,31 +628,23 @@ fn valid_idempotency_key(key: &str) -> bool {
 fn hold_failure<S: Services>(
     rejection: &WalletError<<S::Wallet as Wallet>::Error>,
 ) -> Option<Failure<S>> {
-    match rejection {
-        WalletError::Rejected(BillingRejection::InsufficientBalance) => {
-            Some(Rejection::InsufficientBalance.into())
-        }
-        WalletError::Rejected(BillingRejection::LimitExceeded) => {
-            Some(Rejection::LimitExceeded.into())
-        }
-        WalletError::Rejected(BillingRejection::DuplicateRequest) => {
-            Some(Rejection::DuplicateRequest.into())
-        }
-        WalletError::Rejected(BillingRejection::CurrencyMismatch) => {
-            Some(Rejection::CurrencyMismatch.into())
-        }
-        WalletError::Rejected(
-            reason @ (BillingRejection::HoldNotFound
-            | BillingRejection::OverdraftLimitExceeded
-            | BillingRejection::AlreadySettled
-            | BillingRejection::AlreadyReleased
-            | BillingRejection::Unbalanced
-            | BillingRejection::Overflow
-            | BillingRejection::HoldMismatch
-            | BillingRejection::UnsupportedCurrency),
-        ) => Some(GatewayError::Billing(*reason)),
-        WalletError::Storage(_) => None,
-    }
+    let WalletError::Rejected(reason) = rejection else {
+        return None;
+    };
+    Some(match reason {
+        BillingRejection::InsufficientBalance => Rejection::InsufficientBalance.into(),
+        BillingRejection::LimitExceeded => Rejection::LimitExceeded.into(),
+        BillingRejection::DuplicateRequest => Rejection::DuplicateRequest.into(),
+        BillingRejection::CurrencyMismatch => Rejection::CurrencyMismatch.into(),
+        BillingRejection::HoldNotFound
+        | BillingRejection::OverdraftLimitExceeded
+        | BillingRejection::AlreadySettled
+        | BillingRejection::AlreadyReleased
+        | BillingRejection::Unbalanced
+        | BillingRejection::Overflow
+        | BillingRejection::HoldMismatch
+        | BillingRejection::UnsupportedCurrency => GatewayError::Billing(*reason),
+    })
 }
 
 impl<S: Services> Gateway for RelayGateway<S> {

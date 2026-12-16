@@ -67,14 +67,9 @@ async fn listed_model_routes_to_its_channel() {
         ("qwen-max", Listing::Listed("ch-qwen")),
     ]));
     let route = routes.resolve(&model("gpt-4o-mini")).await.unwrap();
-    assert_eq!(
-        route,
-        ModelRoute {
-            model: model("gpt-4o-mini"),
-            channel: fixtures::channel("ch-openai"),
-            upstream_model: model("gpt-4o-mini"),
-        }
-    );
+    assert_eq!(route.model, model("gpt-4o-mini"));
+    assert_eq!(route.channel, fixtures::channel("ch-openai"));
+    assert_eq!(route.upstream_model, model("gpt-4o-mini"));
     let other = routes.resolve(&model("qwen-max")).await.unwrap();
     assert_eq!(other.channel, fixtures::channel("ch-qwen"));
 }

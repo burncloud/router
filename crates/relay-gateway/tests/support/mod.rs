@@ -188,10 +188,7 @@ impl Keys {
         lock(&keys.entries).insert(
             KEY.to_owned(),
             (
-                Principal {
-                    account: fixtures::account(ACCOUNT),
-                    key: fixtures::key(KEY_ID),
-                },
+                fixtures::principal(fixtures::account(ACCOUNT), fixtures::key(KEY_ID)),
                 limit,
             ),
         );
@@ -347,10 +344,10 @@ impl Adapter for ScriptAdapter {
         let mut upstream_body = b"up:".to_vec();
         upstream_body.extend_from_slice(body);
         Ok(Prepared {
-            limit: ModelUsage {
-                model: fixtures::model(model),
-                tokens: fixtures::tokens(body.len() as u64, 0, MAX_OUTPUT),
-            },
+            limit: fixtures::usage(
+                fixtures::model(model),
+                fixtures::tokens(body.len() as u64, 0, MAX_OUTPUT),
+            ),
             upstream_body,
             streaming: self.streaming.load(Ordering::SeqCst),
             meter: ScriptMeter {
@@ -1190,14 +1187,14 @@ impl Wallet for LedgerWallet {
             let books = lock(&self.books);
             for ((account, request), (key, hold_id, hold, created_at)) in &books.holds {
                 if hold.state == HoldState::Open && *created_at < cutoff {
-                    open.push(PendingHold {
-                        hold: hold_id.clone(),
-                        account: account.clone(),
-                        request: request.clone(),
-                        key: key.clone(),
-                        amount: hold.amount,
-                        created_at: *created_at,
-                    });
+                    open.push(fixtures::pending(
+                        hold_id.clone(),
+                        account.clone(),
+                        request.clone(),
+                        key.clone(),
+                        hold.amount,
+                        *created_at,
+                    ));
                 }
             }
         }

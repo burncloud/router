@@ -103,14 +103,7 @@ async fn open_hold(wallet: &FencedWallet, basis: &PricingBasis, url: &str) -> Pe
         .bind(Sha256::digest(url.as_bytes()).to_vec())
         .bind(receipt::encode(None,basis).unwrap())
         .execute(&wallet.3).await.unwrap();
-    PendingHold {
-        account,
-        request,
-        key,
-        amount,
-        hold,
-        created_at: basis.at,
-    }
+    fixtures::pending(hold, account, request, key, amount, basis.at)
 }
 
 async fn verify_receipts(

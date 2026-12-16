@@ -284,10 +284,7 @@ pub(super) async fn restore<C>(
         wallet
             .save_hold_basis(&AccountId(a), &RequestId(r), &HoldId(h), &basis)
             .await
-            .map_err(|e| match e {
-                super::WalletError::Storage(err) => err,
-                super::WalletError::Rejected(_) => PostgresError::UnknownEntry,
-            })?;
+            .map_err(super::recovery_error)?;
     }
 }
 

@@ -1580,7 +1580,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ::billing::errors::BillingRejection as B;
-    use ::billing::model::{ModelUsage, TokenUsage};
+    use ::billing::model::ModelUsage;
     use ::billing::ports::{Pricing, Quoted};
     use ::identity::ports::RateLimiter;
     use axum::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
@@ -1759,13 +1759,11 @@ mod tests {
         assert_ne!(ids.next_id(), ids.next_id());
         let raw = "id='m'\nmax_output_tokens=8\ninput_minor=2\ncached_minor=1\noutput_minor=10";
         let p = StaticPrices::new(&[toml::from_str(raw)?]);
-        let mk = |s: &str, input_tokens, cached_input_tokens, output_tokens| ModelUsage {
-            model: fixtures::model(s),
-            tokens: TokenUsage {
-                input_tokens,
-                cached_input_tokens,
-                output_tokens,
-            },
+        let mk = |s: &str, input_tokens, cached_input_tokens, output_tokens| {
+            fixtures::usage(
+                fixtures::model(s),
+                fixtures::tokens(input_tokens, cached_input_tokens, output_tokens),
+            )
         };
         let got = p
             .price(&mk("m", 10, 3, 7))

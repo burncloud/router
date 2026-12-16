@@ -1165,7 +1165,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relay-admin"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "billing",
  "identity",
@@ -1178,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "relay-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "billing",
  "billing-domain",
@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "relay-gateway"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "billing",
  "identity",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "relay-http"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "burncloud-adapters",
  "bytes",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "relay-openai"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64",
  "billing",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "relay-server"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "billing",

@@ -19,6 +19,7 @@ pub use limits::KeyLimits;
 
 /// 查询账户是否可发 key 时的失败。
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum AccountCheckError {
     /// 查询计费存储失败。
     #[error("billing storage failed while checking account: {0}")]

@@ -357,10 +357,7 @@ async fn transfer<C>(
     let saved = wallet
         .record_hold_settlement(&key.0, &key.1, &key.2, amount, &basis)
         .await
-        .map_err(|error| match error {
-            WalletError::Storage(inner) => inner,
-            WalletError::Rejected(_) => PostgresError::UnknownEntry,
-        })?;
+        .map_err(super::recovery_error)?;
     if saved.resolved_amount != Some(amount) || saved.basis != basis {
         return Err(PostgresError::UnknownEntry);
     }

@@ -7,7 +7,7 @@ pub mod fixtures;
 use fixtures::usd;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use billing::model::{ModelUsage, SellingPriceVersion};
+use billing::model::SellingPriceVersion;
 use billing::ports::{Pricing, Quoted};
 use pricing_postgres::SnapshotError;
 use relay_gateway::PriceSource;
@@ -157,10 +157,7 @@ async fn postgres_prices_snapshots_effective_version_and_ignores_candidates() ->
         .await
         .map_err(|err| format!("{err:?}"))?;
 
-    let usage = ModelUsage {
-        model: model.clone(),
-        tokens: fixtures::tokens(10, 2, 5),
-    };
+    let usage = fixtures::usage(model.clone(), fixtures::tokens(10, 2, 5));
     assert_eq!(snap1.price(&usage)?, usd(22));
 
     let snap2 = prices.snapshot(&ch, &model, fixtures::at(200)).await?;

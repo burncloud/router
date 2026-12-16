@@ -1,5 +1,5 @@
 //! 账户客户类型的查询和设置。
-use crate::{AccountWire, Route};
+use crate::{AccountWire, ErrorCode, Route};
 use kernel::model::CustomerType;
 use serde::{Deserialize, Serialize};
 
@@ -26,13 +26,14 @@ pub enum CustomerTypeWire {
     Quality,
 }
 
-impl From<CustomerType> for CustomerTypeWire {
-    fn from(customer: CustomerType) -> Self {
-        match customer {
+impl TryFrom<CustomerType> for CustomerTypeWire {
+    type Error = ErrorCode;
+    fn try_from(customer: CustomerType) -> Result<Self, Self::Error> {
+        Ok(match customer {
             CustomerType::Cheapest => Self::Cheapest,
             CustomerType::Stable => Self::Stable,
             CustomerType::Quality => Self::Quality,
-        }
+        })
     }
 }
 

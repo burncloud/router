@@ -814,14 +814,9 @@ impl identity::ports::ApiKeys for StubKeys {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let found =
-            guard
-                .iter()
-                .find(|(_, raw)| raw == key)
-                .map(|(acc, _)| identity::model::Principal {
-                    account: fixtures::account(acc.clone()),
-                    key: fixtures::key("k-stub-1"),
-                });
+        let found = guard.iter().find(|(_, raw)| raw == key).map(|(acc, _)| {
+            fixtures::principal(fixtures::account(acc.clone()), fixtures::key("k-stub-1"))
+        });
         std::future::ready(Ok(found))
     }
     fn limit(
@@ -829,10 +824,7 @@ impl identity::ports::ApiKeys for StubKeys {
         _key: &kernel::model::KeyId,
     ) -> impl std::future::Future<Output = Result<Option<identity::model::KeyLimit>, Self::Error>> + Send
     {
-        std::future::ready(Ok(Some(identity::model::KeyLimit {
-            spend: None,
-            requests_per_minute: None,
-        })))
+        std::future::ready(Ok(Some(fixtures::unlimited())))
     }
 }
 impl identity::ports::KeyLifecycle for StubKeys {

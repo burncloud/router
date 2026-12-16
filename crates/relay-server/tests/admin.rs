@@ -27,7 +27,7 @@ use billing::ports::{Funding, Wallet};
 use billing_domain::{check_ledger, AccountFunds, CurrencyFunds, InvariantViolation};
 use billing_postgres::PostgresWallet;
 use identity::errors::KeyLifecycleError;
-use identity::model::{IssuedKey, Principal};
+use identity::model::IssuedKey;
 use identity::ports::{ApiKeys, KeyLifecycle};
 use kernel::model::{
     AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis,
@@ -585,13 +585,7 @@ async fn check_open_and_credit(
         .balance(&alice, Currency::Usd)
         .await
         .map_err(|err| format!("{err:?}"))?;
-    assert_eq!(
-        balance,
-        SignedMoney {
-            currency: Currency::Usd,
-            minor_units: 500_000_000,
-        }
-    );
+    assert_eq!(balance, fixtures::signed(Currency::Usd, 500_000_000));
     Ok(())
 }
 
@@ -608,10 +602,10 @@ async fn check_issue_and_auth(
     let principal = keys.authenticate(&issued.plaintext).await?;
     assert_eq!(
         principal,
-        Some(Principal {
-            account: fixtures::account("alice"),
-            key: fixtures::key(issued.key_id),
-        })
+        Some(fixtures::principal(
+            fixtures::account("alice"),
+            fixtures::key(issued.key_id)
+        ))
     );
 
     let ghost = r#"{"account":"ghost"}"#;
@@ -1494,10 +1488,7 @@ async fn check_admin_overdraft_limit(
             .balance(&overdraft_account, Currency::Usd)
             .await
             .map_err(|error| format!("{error:?}"))?,
-        SignedMoney {
-            currency: Currency::Usd,
-            minor_units: 0,
-        }
+        fixtures::signed(Currency::Usd, 0)
     );
     let body = client.ok(LIST_HOLDS.path, "{}").await?;
     let overdraft_pending: ListHoldsResponse = serde_json::from_str(&body)?;
@@ -2457,10 +2448,7 @@ async fn key_limit_policy_is_explicit_scoped_and_durable() -> TestResult {
     let body = client.ok(ISSUE_KEY.path, r#"{"account":"alice"}"#).await?;
     let issued: IssuedBody = serde_json::from_str(&body)?;
     let key = fixtures::key(issued.key_id);
-    let blank = ::identity::model::KeyLimit {
-        spend: None,
-        requests_per_minute: None,
-    };
+    let blank = fixtures::unlimited();
     assert_eq!(limits.get(&key).await?, Some(blank));
     assert_eq!(limits.get(&fixtures::key("ghost")).await?, None);
     let payload = json!({"account":"alice","key_id":key.0,"requests_per_minute":0,"spend":{"period":"daily","amount":{"currency":"USD","minor_units":0}}});
@@ -2482,10 +2470,10 @@ async fn key_limit_policy_is_explicit_scoped_and_durable() -> TestResult {
     assert_eq!(saved.requests_per_minute, Some(fixtures::rpm(0)));
     assert_eq!(
         saved.spend,
-        Some(::identity::model::SpendLimit {
-            period: ::identity::model::LimitPeriod::Daily,
-            amount: fixtures::usd(0)
-        })
+        Some(fixtures::spending(
+            fixtures::usd(0),
+            ::identity::model::LimitPeriod::Daily
+        ))
     );
     for (code, period, amount) in [
         ("monthly", ::identity::model::LimitPeriod::Monthly, 31),
@@ -2501,10 +2489,7 @@ async fn key_limit_policy_is_explicit_scoped_and_durable() -> TestResult {
             .ok_or("missing")?;
         assert_eq!(
             current.spend,
-            Some(::identity::model::SpendLimit {
-                period,
-                amount: fixtures::usd(amount),
-            })
+            Some(fixtures::spending(fixtures::usd(amount), period))
         );
     }
     keys.revoke(&key).await.map_err(|_| "revoke")?;

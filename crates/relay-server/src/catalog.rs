@@ -10,6 +10,7 @@ use supply_postgres::{PostgresCatalog, StoreError};
 
 /// 目录拒绝了这个模型，或读不出目录。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum RouteError<E> {
     /// 目录中不存在该模型或该模型已下架。
     #[error("unknown model")]

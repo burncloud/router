@@ -74,7 +74,7 @@ mod cases {
         assert_eq!(seen.len(), 18);
     }
     #[test]
-    fn paths_and_json_roundtrip() {
+    fn paths_and_json_roundtrip() -> Result<(), ErrorCode> {
         common::lock::<OpenAccountRequest>(r#"{"account":"a","currency":"USD"}"#);
         common::lock::<OpenAccountRequest>(r#"{"account":"a","currency":"CNY"}"#);
         common::lock::<CreditRequest>(
@@ -99,14 +99,14 @@ mod cases {
             (Opened::Created, r#"{"outcome":"created"}"#),
             (Opened::AlreadyOpen, r#"{"outcome":"already_open"}"#),
         ] {
-            common::roundtrip(&OpenAccountResponse::from(opened), json);
+            common::roundtrip(&OpenAccountResponse::try_from(opened)?, json);
             common::reject_extra::<OpenAccountResponse>(json);
         }
         for (credited, json) in [
             (Credited::Applied, r#"{"outcome":"applied"}"#),
             (Credited::AlreadyApplied, r#"{"outcome":"already_applied"}"#),
         ] {
-            common::roundtrip(&CreditResponse::from(credited), json);
+            common::roundtrip(&CreditResponse::try_from(credited)?, json);
             common::reject_extra::<CreditResponse>(json);
         }
         let issued = IssueKeyResponse::from(fixtures::issued(fixtures::key("k"), "k", "p"));
@@ -124,16 +124,18 @@ mod cases {
         ] {
             common::rejects::<MoneyWire>(json);
         }
+        Ok(())
     }
     #[test]
-    fn money_wire_preserves_nano_units() {
+    fn money_wire_preserves_nano_units() -> Result<(), ErrorCode> {
         let one_usd = fixtures::usd(MINOR_UNITS_PER_MAJOR);
-        let wire_usd = MoneyWire::from(one_usd);
+        let wire_usd = MoneyWire::try_from(one_usd)?;
         assert_eq!(wire_usd, usd(1_000_000_000));
         assert_eq!(Money::from(wire_usd), one_usd);
         common::roundtrip(&wire_usd, r#"{"currency":"USD","minor_units":1000000000}"#);
         let one_cny = fixtures::money(Currency::Cny, MINOR_UNITS_PER_MAJOR);
-        assert_eq!(Money::from(MoneyWire::from(one_cny)), one_cny);
+        assert_eq!(Money::from(MoneyWire::try_from(one_cny)?), one_cny);
+        Ok(())
     }
     #[test]
     fn key_lifecycle_error_maps_to_error_code() {
@@ -233,5 +235,31 @@ mod cases {
             ErrorCode::from(FundingError::<&str>::Storage("x")),
             ErrorCode::Storage
         );
+    }
+
+    #[test]
+    fn known_customers_and_currency_extremes_are_lossless() -> Result<(), ErrorCode> {
+        use kernel::model::{CustomerType, SignedMoney};
+        use relay_admin::{customer::CustomerTypeWire, SignedMoneyWire};
+        for (value, wire) in [
+            (CustomerType::Cheapest, CustomerTypeWire::Cheapest),
+            (CustomerType::Stable, CustomerTypeWire::Stable),
+            (CustomerType::Quality, CustomerTypeWire::Quality),
+        ] {
+            assert_eq!(CustomerTypeWire::try_from(value)?, wire);
+            assert_eq!(CustomerType::from(wire), value);
+        }
+        for currency in [Currency::Usd, Currency::Cny] {
+            let amount = fixtures::money(currency, u64::MAX);
+            assert_eq!(Money::from(MoneyWire::try_from(amount)?), amount);
+            for units in [i64::MIN, 0, i64::MAX] {
+                let signed = fixtures::signed(currency, units);
+                assert_eq!(
+                    SignedMoney::from(SignedMoneyWire::try_from(signed)?),
+                    signed
+                );
+            }
+        }
+        Ok(())
     }
 }

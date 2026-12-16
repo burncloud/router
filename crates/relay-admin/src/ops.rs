@@ -6,28 +6,31 @@ pub mod model {
     use runtime::errors::ReconcileError;
     use runtime::model::{ReconcileQuote, Suspended};
     use serde::{Deserialize, Serialize};
-    impl From<Currency> for CurrencyCode {
-        fn from(currency: Currency) -> Self {
-            match currency {
+    impl TryFrom<Currency> for CurrencyCode {
+        type Error = ErrorCode;
+        fn try_from(currency: Currency) -> Result<Self, Self::Error> {
+            Ok(match currency {
                 Currency::Usd => Self::Usd,
                 Currency::Cny => Self::Cny,
-            }
+            })
         }
     }
-    impl From<Money> for MoneyWire {
-        fn from(value: Money) -> Self {
-            Self {
-                currency: value.currency.into(),
+    impl TryFrom<Money> for MoneyWire {
+        type Error = ErrorCode;
+        fn try_from(value: Money) -> Result<Self, Self::Error> {
+            Ok(Self {
+                currency: value.currency.try_into()?,
                 minor_units: value.minor_units,
-            }
+            })
         }
     }
-    impl From<SignedMoney> for SignedMoneyWire {
-        fn from(value: SignedMoney) -> Self {
-            Self {
-                currency: value.currency.into(),
+    impl TryFrom<SignedMoney> for SignedMoneyWire {
+        type Error = ErrorCode;
+        fn try_from(value: SignedMoney) -> Result<Self, Self::Error> {
+            Ok(Self {
+                currency: value.currency.try_into()?,
                 minor_units: value.minor_units,
-            }
+            })
         }
     }
     impl From<AccountId> for AccountWire {
@@ -135,7 +138,7 @@ pub mod model {
             result: Result<Option<SignedMoney>, WalletError<E>>,
         ) -> Result<Self, ErrorCode> {
             match result {
-                Ok(Some(amount)) => Ok(Self::from(amount)),
+                Ok(Some(amount)) => Self::try_from(amount),
                 Ok(None) => Err(ErrorCode::NotOpened),
                 Err(error) => Err(ErrorCode::from(error)),
             }
@@ -158,11 +161,12 @@ pub mod model {
             Self::from_lookup(lookup)
         }
     }
-    impl From<SignedMoney> for BalanceResponse {
-        fn from(amount: SignedMoney) -> Self {
-            Self {
-                amount: amount.into(),
-            }
+    impl TryFrom<SignedMoney> for BalanceResponse {
+        type Error = ErrorCode;
+        fn try_from(amount: SignedMoney) -> Result<Self, Self::Error> {
+            Ok(Self {
+                amount: amount.try_into()?,
+            })
         }
     }
     /// 查用量。对齐 `Wallet::spent` 的 key、币种和 `since`。
@@ -202,11 +206,12 @@ pub mod model {
         /// 统计区间内的用量合计金额。
         pub amount: MoneyWire,
     }
-    impl From<Money> for UsageResponse {
-        fn from(amount: Money) -> Self {
-            Self {
-                amount: amount.into(),
-            }
+    impl TryFrom<Money> for UsageResponse {
+        type Error = ErrorCode;
+        fn try_from(amount: Money) -> Result<Self, Self::Error> {
+            Ok(Self {
+                amount: amount.try_into()?,
+            })
         }
     }
     /// 一笔挂起冻结。`hold_id` 是 `Wallet::hold` 返回的 `HoldId`。
@@ -226,16 +231,17 @@ pub mod model {
         /// 冻结创建时间（Unix 毫秒时间戳）。
         pub created_at: u64,
     }
-    impl From<PendingHold> for HoldWire {
-        fn from(value: PendingHold) -> Self {
-            Self {
+    impl TryFrom<PendingHold> for HoldWire {
+        type Error = ErrorCode;
+        fn try_from(value: PendingHold) -> Result<Self, Self::Error> {
+            Ok(Self {
                 hold_id: value.hold.0,
                 account: value.account.into(),
                 request_id: value.request.0,
                 key_id: value.key.into(),
-                amount: value.amount.into(),
+                amount: value.amount.try_into()?,
                 created_at: value.created_at.0,
-            }
+            })
         }
     }
     impl From<HoldWire> for PendingHold {
@@ -277,18 +283,21 @@ pub mod model {
             }
         }
     }
-    impl From<Suspended> for SuspendedWire {
-        fn from(value: Suspended) -> Self {
-            match value {
-                Suspended::UsageUnreadable { pending, .. } => Self::UsageUnreadable(pending.into()),
+    impl TryFrom<Suspended> for SuspendedWire {
+        type Error = ErrorCode;
+        fn try_from(value: Suspended) -> Result<Self, Self::Error> {
+            Ok(match value {
+                Suspended::UsageUnreadable { pending, .. } => {
+                    Self::UsageUnreadable(pending.try_into()?)
+                }
                 Suspended::SettleUnfinished {
                     pending, amount, ..
                 } => Self::SettleUnfinished {
-                    hold: pending.into(),
-                    amount: amount.into(),
+                    hold: pending.try_into()?,
+                    amount: amount.try_into()?,
                 },
-                Suspended::ReleaseUnfinished(hold) => Self::ReleaseUnfinished(hold.into()),
-            }
+                Suspended::ReleaseUnfinished(hold) => Self::ReleaseUnfinished(hold.try_into()?),
+            })
         }
     }
     /// 显式结算的报价。缺少价格或单价为 0 时拒绝结算。金额用整数表示，单位为 `10^-9` 美元。

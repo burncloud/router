@@ -1,4 +1,4 @@
-use super::{key, Batch, ResolvedHoldUsage, TokenUsage};
+use super::{key, Batch, ResolvedHoldUsage};
 use crate::billing::{scan_holds_once, ActiveHolds, FencedWallet, InstanceLock, PersistingWallet};
 use crate::chat::NoLimitReport;
 use crate::fixtures::{self, usd};
@@ -33,14 +33,7 @@ async fn create_hold(wallet: &FencedWallet, id: &str) -> PendingHold {
         .hold(&account, &request, &key, None, amount)
         .await
         .unwrap();
-    PendingHold {
-        account,
-        request,
-        key,
-        amount,
-        hold,
-        created_at: fixtures::at(1),
-    }
+    fixtures::pending(hold, account, request, key, amount, fixtures::at(1))
 }
 
 async fn rows(wallet: &FencedWallet) -> (i64, i64, i64, i64) {
@@ -232,11 +225,7 @@ fn batch(p: &PendingHold, trace: String, usage: ResolvedHoldUsage) -> Batch {
     } else {
         (10, 3, 7)
     };
-    let tokens = TokenUsage {
-        input_tokens,
-        cached_input_tokens,
-        output_tokens,
-    };
+    let tokens = fixtures::tokens(input_tokens, cached_input_tokens, output_tokens);
     let mut result = Batch::default();
     result.0.insert(
         key(p),

@@ -1,12 +1,18 @@
 //! 构建中转测试共用的契约值。时间以毫秒为单位。
 
+mod routing;
+mod usage;
+pub use routing::{channel, model};
+pub use usage::tokens;
+
 use billing::model::{
-    Direction, DiscountVersionId, Entry, EntryRef, HoldId, LedgerAccount, OfficialPriceVersionId,
-    PricingBasis, SellingPriceVersion, SellingPriceVersionId, TokenPrices, TokenUsage,
-    VersionOrigin,
+    Direction, DiscountVersionId, Entry, EntryRef, HoldId, LedgerAccount, ModelUsage,
+    OfficialPriceVersionId, PendingHold, PricingBasis, SellingPriceVersion, SellingPriceVersionId,
+    TokenPrices, TokenUsage, VersionOrigin,
 };
 use identity::model::{
-    IssuedKey, KeyLimit, KeyPlaintext, KeyPrefix, LimitPeriod, RequestsPerMinute, SpendLimit,
+    IssuedKey, KeyLimit, KeyPlaintext, KeyPrefix, LimitPeriod, Principal, RequestsPerMinute,
+    SpendLimit,
 };
 use kernel::model::{
     AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, PlatformId,
@@ -24,18 +30,8 @@ pub fn account(value: impl Into<String>) -> AccountId {
 }
 
 #[must_use]
-pub fn channel(value: impl Into<String>) -> ChannelId {
-    ChannelId(value.into())
-}
-
-#[must_use]
 pub fn key(value: impl Into<String>) -> KeyId {
     KeyId(value.into())
-}
-
-#[must_use]
-pub fn model(value: impl Into<String>) -> ModelId {
-    ModelId(value.into())
 }
 
 #[must_use]
@@ -168,15 +164,6 @@ pub const fn stable_basis(
 }
 
 #[must_use]
-pub const fn tokens(input_tokens: u64, cached_input_tokens: u64, output_tokens: u64) -> TokenUsage {
-    TokenUsage {
-        input_tokens,
-        cached_input_tokens,
-        output_tokens,
-    }
-}
-
-#[must_use]
 pub fn issued(key: KeyId, plaintext: impl Into<String>, prefix: impl Into<String>) -> IssuedKey {
     IssuedKey {
         key,
@@ -233,4 +220,33 @@ pub fn sale_at_cost(
         official,
         discount,
     }
+}
+
+#[must_use]
+pub const fn principal(account: AccountId, key: KeyId) -> Principal {
+    Principal { account, key }
+}
+
+#[must_use]
+pub const fn pending(
+    hold: HoldId,
+    account: AccountId,
+    request: RequestId,
+    key: KeyId,
+    amount: Money,
+    created_at: UnixMillis,
+) -> PendingHold {
+    PendingHold {
+        hold,
+        account,
+        request,
+        key,
+        amount,
+        created_at,
+    }
+}
+
+#[must_use]
+pub const fn usage(model: ModelId, tokens: TokenUsage) -> ModelUsage {
+    ModelUsage { model, tokens }
 }

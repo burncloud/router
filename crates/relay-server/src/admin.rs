@@ -6,12 +6,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ::billing::errors::{BillingRejection, FundingError, FundingRejection, WalletError};
-use ::billing::model::{
-    Credited, HoldId, Opened, PendingHold, PricingBasis, SellingPriceVersionId, TokenPrices,
-};
+use ::billing::errors::{BillingRejection, WalletError};
+use ::billing::model::{HoldId, PendingHold, PricingBasis, SellingPriceVersionId, TokenPrices};
 use ::billing::ports::{Funding, Wallet};
-use ::identity::errors::KeyLifecycleError;
 use ::identity::ports::{CustomerTypes, KeyLifecycle};
 use billing_postgres::ReleaseIfUnreadable;
 use identity_postgres::{Accounts, PostgresKeys};
@@ -28,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use kernel::model::{
-    AccountId, ChannelId, CreditId, Currency, CustomerType, ModelId, Money, RequestId, UnixMillis,
+    AccountId, ChannelId, Currency, CustomerType, ModelId, Money, RequestId, UnixMillis,
 };
 use kernel::ports::Clock;
 use relay_admin::{
@@ -149,6 +146,13 @@ trait HoldOps: Send + Sync {
     ) -> BoxFuture<'a, Result<(), ErrorCode>>;
     fn release<'a>(&'a self, hold: &'a HoldWire) -> BoxFuture<'a, Result<(), ErrorCode>>;
 }
+fn hold_identity(hold: &HoldWire) -> (AccountId, RequestId, HoldId) {
+    (
+        hold.account.clone().into(),
+        RequestId(hold.request_id.clone()),
+        HoldId(hold.hold_id.clone()),
+    )
+}
 fn exceeds_held(amount: Money, held: Money) -> bool {
     amount.currency == held.currency && amount.minor_units > held.minor_units
 }
@@ -163,11 +167,11 @@ where
                 .0
                 .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
                 .await
-                .map_err(|error| map_wallet_error(&error))?;
-            Ok(pending
+                .map_err(ErrorCode::from)?;
+            pending
                 .into_iter()
-                .map(|item| SuspendedWire::UsageUnreadable(map_pending_hold(item)))
-                .collect())
+                .map(|item| HoldWire::try_from(item).map(SuspendedWire::UsageUnreadable))
+                .collect()
         })
     }
     fn settle<'a>(
@@ -179,20 +183,18 @@ where
             if amount.minor_units == 0 {
                 return Err(ErrorCode::ZeroPrice);
             }
-            let account = AccountId(hold.account.0.clone());
-            let target = RequestId(hold.request_id.clone());
-            let id = HoldId(hold.hold_id.clone());
+            let (account, target, id) = hold_identity(hold);
             let over_limit = match self.0.held(&account, &target).await {
                 Ok(limit) => exceeds_held(amount, limit),
                 Err(WalletError::Rejected(BillingRejection::HoldNotFound)) => false,
-                Err(error) => return Err(map_wallet_error(&error)),
+                Err(error) => return Err(ErrorCode::from(error)),
             };
             if over_limit {
                 let mismatch = self
                     .0
                     .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
                     .await
-                    .map_err(|error| map_wallet_error(&error))?
+                    .map_err(ErrorCode::from)?
                     .into_iter()
                     .any(|h| h.account == account && h.request == target && h.hold != id);
                 return Err(if mismatch {
@@ -205,18 +207,16 @@ where
             self.0
                 .settle(&account, &target, &id, amount, &basis)
                 .await
-                .map_err(|error| map_wallet_error(&error))
+                .map_err(ErrorCode::from)
         })
     }
     fn release<'a>(&'a self, hold: &'a HoldWire) -> BoxFuture<'a, Result<(), ErrorCode>> {
         Box::pin(async move {
-            let account = AccountId(hold.account.0.clone());
-            let target = RequestId(hold.request_id.clone());
-            let id = HoldId(hold.hold_id.clone());
+            let (account, target, id) = hold_identity(hold);
             self.0
                 .release(&account, &target, &id)
                 .await
-                .map_err(|error| map_wallet_error(&error))
+                .map_err(ErrorCode::from)
         })
     }
 }
@@ -226,20 +226,14 @@ impl<C> FencedWallet<C> {
         item: PendingHold,
     ) -> Result<Option<SuspendedWire>, ErrorCode> {
         use crate::billing::OpenStatus;
-        let state = self
-            .open_status(&item)
-            .await
-            .map_err(|error| map_wallet_error(&error))?;
-        let hold = map_pending_hold(item);
+        let state = self.open_status(&item).await.map_err(ErrorCode::from)?;
+        let hold = HoldWire::try_from(item)?;
         Ok(match state {
             OpenStatus::Closed => None,
             OpenStatus::Release => Some(SuspendedWire::ReleaseUnfinished(hold)),
             OpenStatus::Charge(amount) => Some(SuspendedWire::SettleUnfinished {
                 hold,
-                amount: MoneyWire {
-                    currency: map_currency_code(amount.currency),
-                    minor_units: amount.minor_units,
-                },
+                amount: amount.try_into()?,
             }),
             OpenStatus::Unreadable => Some(SuspendedWire::UsageUnreadable(hold)),
         })
@@ -262,7 +256,7 @@ where
             let pending = wallet
                 .open_holds_created_before(ALL_OPEN_HOLDS_CUTOFF)
                 .await
-                .map_err(|error| map_wallet_error(&error))?;
+                .map_err(ErrorCode::from)?;
             let mut holds = Vec::with_capacity(pending.len());
             for item in pending {
                 if active.contains(&item.account, &item.request) {
@@ -284,9 +278,7 @@ where
         let wallet = fenced.wallet();
         let active = self.active.clone();
         Box::pin(async move {
-            let account = AccountId(hold.account.0.clone());
-            let target = RequestId(hold.request_id.clone());
-            let id = HoldId(hold.hold_id.clone());
+            let (account, target, id) = hold_identity(hold);
             if active.contains(&account, &target) {
                 return Err(ErrorCode::NotSuspended);
             }
@@ -294,7 +286,7 @@ where
             fenced
                 .validate_open_hold(&account, &target, &id)
                 .await
-                .map_err(|error| map_wallet_error(&error))?;
+                .map_err(ErrorCode::from)?;
             if let Some((token, _)) = fenced
                 .pending_release(&account, &target)
                 .await
@@ -328,37 +320,35 @@ where
             let saved = wallet
                 .record_hold_settlement(&account, &target, &id, amount, &context.basis)
                 .await
-                .map_err(|error| map_wallet_error(&error))?;
+                .map_err(ErrorCode::from)?;
             if saved.resolved_amount != Some(amount) {
                 return Err(ErrorCode::AmountChanged);
             }
             wallet
                 .settle(&account, &target, &id, amount, &saved.basis)
                 .await
-                .map_err(|error| map_wallet_error(&error))
+                .map_err(ErrorCode::from)
         })
     }
     fn release<'a>(&'a self, hold: &'a HoldWire) -> BoxFuture<'a, Result<(), ErrorCode>> {
         let wallet = self.fenced.wallet();
         let active = self.active.clone();
         Box::pin(async move {
-            let account = AccountId(hold.account.0.clone());
-            let target = RequestId(hold.request_id.clone());
-            let id = HoldId(hold.hold_id.clone());
+            let (account, target, id) = hold_identity(hold);
             if active.contains(&account, &target) {
                 return Err(ErrorCode::NotSuspended);
             }
             match wallet
                 .release_if_unreadable(&account, &target, &id)
                 .await
-                .map_err(|error| map_wallet_error(&error))?
+                .map_err(ErrorCode::from)?
             {
                 ReleaseIfUnreadable::Released => Ok(()),
                 ReleaseIfUnreadable::AlreadyResolved => Err(ErrorCode::WrongAction),
                 ReleaseIfUnreadable::AlreadyFinalized => wallet
                     .release(&account, &target, &id)
                     .await
-                    .map_err(|error| map_wallet_error(&error)),
+                    .map_err(ErrorCode::from),
             }
         })
     }
@@ -606,18 +596,16 @@ where
     let Some(request) = decode::<OpenAccountRequest>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let account = AccountId(request.account.0);
-    let currency = map_currency(request.currency);
-    match services.funding.open_account(&account, currency).await {
-        Ok(opened) => {
-            let outcome = match opened {
-                Opened::Created => relay_admin::OpenedOutcome::Created,
-                Opened::AlreadyOpen => relay_admin::OpenedOutcome::AlreadyOpen,
-            };
-            let body = OpenAccountResponse { outcome };
-            json_response(StatusCode::OK, &body)
-        }
-        Err(error) => error_response(map_funding_error(&error)),
+    let (account, currency) = request.into_parts();
+    match services
+        .funding
+        .open_account(&account, currency)
+        .await
+        .map_err(ErrorCode::from)
+        .and_then(OpenAccountResponse::try_from)
+    {
+        Ok(response) => json_response(StatusCode::OK, &response),
+        Err(code) => error_response(code),
     }
 }
 async fn credit<F, K>(State(services): State<AdminServices<F, K>>, body: Bytes) -> Response
@@ -628,28 +616,19 @@ where
     let Some(request) = decode::<CreditRequest>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let credit_id = match request.credit_id.to_credit() {
-        Ok(id) => CreditId(id.0),
+    let (account, credit_id, amount) = match request.into_parts() {
+        Ok(parts) => parts,
         Err(code) => return error_response(code),
     };
-    if request.amount.minor_units == 0 {
-        return error_response(ErrorCode::ZeroAmount);
-    }
-    let account = AccountId(request.account.0);
-    let amount = Money {
-        currency: map_currency(request.amount.currency),
-        minor_units: request.amount.minor_units,
-    };
-    match services.funding.credit(&account, &credit_id, amount).await {
-        Ok(credited) => {
-            let outcome = match credited {
-                Credited::Applied => relay_admin::CreditedOutcome::Applied,
-                Credited::AlreadyApplied => relay_admin::CreditedOutcome::AlreadyApplied,
-            };
-            let body = CreditResponse { outcome };
-            json_response(StatusCode::OK, &body)
-        }
-        Err(error) => error_response(map_funding_error(&error)),
+    match services
+        .funding
+        .credit(&account, &credit_id, amount)
+        .await
+        .map_err(ErrorCode::from)
+        .and_then(CreditResponse::try_from)
+    {
+        Ok(response) => json_response(StatusCode::OK, &response),
+        Err(code) => error_response(code),
     }
 }
 fn valid_identifier(value: &str) -> bool {
@@ -693,15 +672,18 @@ async fn customer_type(
             .map(|()| value),
         None => customers.keys.customer_type(&account).await,
     };
-    match result {
+    match result
+        .map_err(|_| ErrorCode::Storage)
+        .and_then(relay_admin::customer::CustomerTypeWire::try_from)
+    {
         Ok(value) => json_response(
             StatusCode::OK,
             &CustomerSetting {
                 account: account.into(),
-                customer_type: value.into(),
+                customer_type: value,
             },
         ),
-        Err(_) => error_response(ErrorCode::Storage),
+        Err(code) => error_response(code),
     }
 }
 async fn set_key_limits(State(limits): State<crate::identity::KeyLimits>, body: Bytes) -> Response {
@@ -769,8 +751,7 @@ where
             let body = IssueKeyResponse::from(issued);
             json_response(StatusCode::OK, &body)
         }
-        Err(KeyLifecycleError::Rejected(reason)) => error_response(ErrorCode::from_issue(reason)),
-        Err(KeyLifecycleError::Storage(_)) => error_response(ErrorCode::Storage),
+        Err(error) => error_response(ErrorCode::from(error)),
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -839,13 +820,9 @@ async fn settle_hold(State(holds): State<HoldEndpoints>, body: Bytes) -> Respons
             return error_response(code);
         }
     };
-    let amount = Money {
-        currency: map_currency(amount_wire.currency),
-        minor_units: amount_wire.minor_units,
-    };
-    let result = match amount.currency {
-        Currency::Usd => holds.ops.settle(&request.hold, amount).await,
-        Currency::Cny => Err(ErrorCode::CurrencyMismatch),
+    let result = match amount_wire.currency {
+        CurrencyCode::Usd => holds.ops.settle(&request.hold, amount_wire.into()).await,
+        CurrencyCode::Cny => Err(ErrorCode::CurrencyMismatch),
     };
     let outcome = match result {
         Ok(()) => HoldActionOutcome::Ok,
@@ -893,44 +870,6 @@ const fn resolve_quote(quote: QuoteWire) -> Result<MoneyWire, ErrorCode> {
         QuoteWire::Missing => Err(ErrorCode::MissingPrice),
         QuoteWire::Zero => Err(ErrorCode::ZeroPrice),
         QuoteWire::Priced(money) => Ok(money),
-    }
-}
-fn map_pending_hold(pending: PendingHold) -> HoldWire {
-    HoldWire {
-        hold_id: pending.hold.0,
-        account: AccountWire(pending.account.0),
-        request_id: pending.request.0,
-        key_id: KeyIdWire(pending.key.0),
-        amount: MoneyWire {
-            currency: map_currency_code(pending.amount.currency),
-            minor_units: pending.amount.minor_units,
-        },
-        created_at: pending.created_at.0,
-    }
-}
-const fn map_currency_code(currency: Currency) -> CurrencyCode {
-    match currency {
-        Currency::Usd => CurrencyCode::Usd,
-        Currency::Cny => CurrencyCode::Cny,
-    }
-}
-const fn map_wallet_error<E>(error: &WalletError<E>) -> ErrorCode {
-    match error {
-        WalletError::Rejected(rejection) => match rejection {
-            BillingRejection::InsufficientBalance => ErrorCode::InsufficientBalance,
-            BillingRejection::DuplicateRequest => ErrorCode::DuplicateRequest,
-            BillingRejection::LimitExceeded => ErrorCode::LimitExceeded,
-            BillingRejection::CurrencyMismatch => ErrorCode::CurrencyMismatch,
-            BillingRejection::HoldNotFound => ErrorCode::HoldNotFound,
-            BillingRejection::OverdraftLimitExceeded => ErrorCode::OverdraftLimitExceeded,
-            BillingRejection::AlreadySettled => ErrorCode::AlreadySettled,
-            BillingRejection::AlreadyReleased => ErrorCode::AlreadyReleased,
-            BillingRejection::Unbalanced => ErrorCode::Unbalanced,
-            BillingRejection::Overflow => ErrorCode::Overflow,
-            BillingRejection::HoldMismatch => ErrorCode::HoldMismatch,
-            BillingRejection::UnsupportedCurrency => ErrorCode::UnsupportedCurrency,
-        },
-        WalletError::Storage(_) => ErrorCode::Storage,
     }
 }
 fn admin_settle_basis(hold: &HoldWire) -> PricingBasis {
@@ -1115,25 +1054,6 @@ async fn upsert_catalog(State(catalog): State<Arc<PostgresCatalog>>, body: Bytes
 pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
     serde_json::from_slice(body).ok()
 }
-const fn map_currency(currency: CurrencyCode) -> Currency {
-    match currency {
-        CurrencyCode::Usd => Currency::Usd,
-        CurrencyCode::Cny => Currency::Cny,
-    }
-}
-const fn map_funding_error<E>(error: &FundingError<E>) -> ErrorCode {
-    match error {
-        FundingError::Rejected(rejection) => match rejection {
-            FundingRejection::UnsupportedCurrency => ErrorCode::UnsupportedCurrency,
-            FundingRejection::EmptyCreditId => ErrorCode::EmptyCreditId,
-            FundingRejection::ZeroAmount => ErrorCode::ZeroAmount,
-            FundingRejection::NotOpened => ErrorCode::NotOpened,
-            FundingRejection::ConflictingCredit => ErrorCode::ConflictingCredit,
-            FundingRejection::Overflow => ErrorCode::Overflow,
-        },
-        FundingError::Storage(_) => ErrorCode::Storage,
-    }
-}
 pub(crate) fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response {
     match serde_json::to_string(body) {
         Ok(payload) => (status, [(CONTENT_TYPE, "application/json")], payload).into_response(),
@@ -1159,12 +1079,11 @@ mod tests {
     use ::billing::model::PendingHold;
 
     use kernel::model::Currency;
-    use relay_admin::{AccountWire, CurrencyCode, ErrorCode as C, KeyIdWire, MoneyWire, QuoteWire};
-
-    use super::{
-        admin_settle_basis, bearer, exceeds_held, map_currency_code, map_pending_hold,
-        map_wallet_error, resolve_quote, AdminCredential,
+    use relay_admin::{
+        AccountWire, CurrencyCode, ErrorCode as C, HoldWire, KeyIdWire, MoneyWire, QuoteWire,
     };
+
+    use super::{admin_settle_basis, bearer, exceeds_held, resolve_quote, AdminCredential};
 
     struct TempHash(PathBuf);
 
@@ -1190,7 +1109,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_wallet_errors_quotes_and_holds() {
+    fn maps_wallet_errors_quotes_and_holds() -> Result<(), C> {
         for (rej, code) in [
             (R::InsufficientBalance, C::InsufficientBalance),
             (R::DuplicateRequest, C::DuplicateRequest),
@@ -1206,11 +1125,11 @@ mod tests {
             (R::UnsupportedCurrency, C::UnsupportedCurrency),
         ] {
             let err: WalletError<()> = WalletError::Rejected(rej);
-            assert_eq!(map_wallet_error(&err), code);
+            assert_eq!(C::from(err), code);
         }
-        assert_eq!(map_wallet_error(&WalletError::Storage(())), C::Storage);
-        assert_eq!(map_currency_code(Currency::Usd), CurrencyCode::Usd);
-        assert_eq!(map_currency_code(Currency::Cny), CurrencyCode::Cny);
+        assert_eq!(C::from(WalletError::Storage(())), C::Storage);
+        assert_eq!(CurrencyCode::try_from(Currency::Usd)?, CurrencyCode::Usd);
+        assert_eq!(CurrencyCode::try_from(Currency::Cny)?, CurrencyCode::Cny);
         assert_eq!(resolve_quote(QuoteWire::Missing), Err(C::MissingPrice));
         assert_eq!(resolve_quote(QuoteWire::Zero), Err(C::ZeroPrice));
         let zero = MoneyWire {
@@ -1231,7 +1150,15 @@ mod tests {
             amount: fixtures::money(Currency::Cny, 99),
             created_at: fixtures::at(1234),
         };
-        let mapped = map_pending_hold(pending);
+        let mapped = HoldWire::try_from(pending)?;
+        assert_eq!(
+            super::hold_identity(&mapped),
+            (
+                fixtures::account("alice"),
+                fixtures::request("req-1"),
+                fixtures::hold("h-1")
+            )
+        );
         assert_eq!(mapped.hold_id, "h-1");
         assert_eq!(mapped.account, AccountWire("alice".to_owned()));
         assert_eq!(mapped.request_id, "req-1");
@@ -1245,6 +1172,7 @@ mod tests {
         assert_eq!(basis.price.0, "admin");
         assert_eq!(basis.at, fixtures::at(1234));
         assert_eq!(basis.selling.input.currency, Currency::Usd);
+        Ok(())
     }
 
     #[test]
