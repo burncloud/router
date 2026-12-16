@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod compare;
 #[cfg(test)]
+mod snapshots;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod windows;
