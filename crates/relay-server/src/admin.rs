@@ -288,6 +288,7 @@ where
             if active.contains(&account, &target) {
                 return Err(ErrorCode::NotSuspended);
             }
+            let _guard = fenced.settlement_lock().await;
             fenced
                 .validate_open_hold(&account, &target, &id)
                 .await
@@ -303,8 +304,8 @@ where
                     ErrorCode::HoldMismatch
                 });
             }
-            let context = wallet
-                .hold_settlement_context(&account, &target)
+            let context = fenced
+                .recover_context(&account, &target, &id)
                 .await
                 .map_err(|_| ErrorCode::Storage)?;
             if active.contains(&account, &target) {
