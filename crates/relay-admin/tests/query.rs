@@ -1,12 +1,13 @@
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
 mod common;
 mod cases {
     use super::common;
+    use crate::fixtures;
     use billing::errors::{BillingRejection, WalletError};
-    use billing::model::{HoldId, PendingHold, PricingBasis, SellingPriceVersionId, TokenPrices};
-    use kernel::model::{
-        AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
-        SignedMoney, UnixMillis,
-    };
+    use billing::model::PendingHold;
+    use kernel::model::Currency;
     use relay_admin::{
         AccountWire, BalanceRequest, BalanceResponse, CurrencyCode, ErrorBody, ErrorCode, HoldWire,
         KeyIdWire, KeyStateRequest, KeyStateResponse, ListHoldsRequest, ListHoldsResponse,
@@ -52,7 +53,7 @@ mod cases {
         common::lock::<KeyStateRequest>(r#"{"key_id":"k"}"#);
         common::roundtrip(
             &KeyStateResponse {
-                key_id: KeyIdWire::from(KeyId("k".to_owned())),
+                key_id: KeyIdWire::from(fixtures::key("k")),
             },
             r#"{"key_id":"k"}"#,
         );
@@ -64,10 +65,7 @@ mod cases {
             r#"{"key_id":"k","currency":"USD","since":5,"account":"a","until":9}"#,
         );
         common::roundtrip(
-            &UsageResponse::from(Money {
-                currency: Currency::Cny,
-                minor_units: 2,
-            }),
+            &UsageResponse::from(fixtures::money(Currency::Cny, 2)),
             r#"{"amount":{"currency":"CNY","minor_units":2}}"#,
         );
         common::lock::<UsageResponse>(r#"{"amount":{"currency":"CNY","minor_units":2}}"#);
@@ -131,10 +129,7 @@ mod cases {
     #[test]
     fn signed_balance_roundtrip() {
         common::roundtrip(
-            &BalanceResponse::from(SignedMoney {
-                currency: Currency::Usd,
-                minor_units: -5_000_000_000,
-            }),
+            &BalanceResponse::from(fixtures::signed(Currency::Usd, -5_000_000_000)),
             r#"{"amount":{"currency":"USD","minor_units":-5000000000}}"#,
         );
     }
@@ -145,10 +140,7 @@ mod cases {
             currency: CurrencyCode::Cny,
         }
         .to_query();
-        assert_eq!(
-            (account, currency),
-            (AccountId("a".to_owned()), Currency::Cny)
-        );
+        assert_eq!((account, currency), (fixtures::account("a"), Currency::Cny));
         let (key, currency, since) = UsageRequest {
             key_id: KeyIdWire("k".to_owned()),
             currency: CurrencyCode::Usd,
@@ -159,31 +151,25 @@ mod cases {
         .to_spent();
         assert_eq!(
             (key, currency, since),
-            (KeyId("k".to_owned()), Currency::Usd, UnixMillis(5))
+            (fixtures::key("k"), Currency::Usd, fixtures::at(5))
         );
         assert_eq!(
             KeyStateRequest {
                 key_id: KeyIdWire("k".to_owned())
             }
             .to_key(),
-            KeyId("k".to_owned())
+            fixtures::key("k")
         );
     }
     #[test]
     fn hold_wire_and_pending_hold_roundtrip() {
         let pending = PendingHold::from(hold());
-        assert_eq!(pending.hold, HoldId("h".to_owned()));
-        assert_eq!(pending.account, AccountId("a".to_owned()));
-        assert_eq!(pending.request, RequestId("r".to_owned()));
-        assert_eq!(pending.key, KeyId("k".to_owned()));
-        assert_eq!(
-            pending.amount,
-            Money {
-                currency: Currency::Usd,
-                minor_units: 4,
-            }
-        );
-        assert_eq!(pending.created_at, UnixMillis(7));
+        assert_eq!(pending.hold, fixtures::hold("h"));
+        assert_eq!(pending.account, fixtures::account("a"));
+        assert_eq!(pending.request, fixtures::request("r"));
+        assert_eq!(pending.key, fixtures::key("k"));
+        assert_eq!(pending.amount, fixtures::usd(4));
+        assert_eq!(pending.created_at, fixtures::at(7));
         assert_eq!(HoldWire::from(pending), hold());
     }
     #[test]
@@ -210,24 +196,14 @@ mod cases {
     #[test]
     fn suspended_converts_all_variants_to_wire() {
         let pending = PendingHold::from(hold());
-        let usd = Money {
-            currency: Currency::Usd,
-            minor_units: 1,
-        };
-        let prices = TokenPrices {
-            input: usd,
-            cached_input: usd,
-            output: usd,
-        };
-        let basis = PricingBasis {
-            channel: ChannelId("ch".to_owned()),
-            model: ModelId("m".to_owned()),
-            price: SellingPriceVersionId("v1".to_owned()),
-            cost: prices,
-            selling: prices,
-            customer: CustomerType::Stable,
-            at: UnixMillis(7),
-        };
+        let prices = fixtures::prices(1, 1, 1);
+        let basis = fixtures::stable_basis(
+            fixtures::channel("ch"),
+            fixtures::model("m"),
+            fixtures::price("v1"),
+            prices,
+            fixtures::at(7),
+        );
         assert_eq!(
             SuspendedWire::from(Suspended::UsageUnreadable {
                 pending: pending.clone(),
@@ -238,10 +214,7 @@ mod cases {
         assert_eq!(
             SuspendedWire::from(Suspended::SettleUnfinished {
                 pending: pending.clone(),
-                amount: Money {
-                    currency: Currency::Usd,
-                    minor_units: 2,
-                },
+                amount: fixtures::usd(2),
                 basis,
             }),
             SuspendedWire::SettleUnfinished {
@@ -269,10 +242,7 @@ mod cases {
                 currency: CurrencyCode::Usd,
                 minor_units: 3
             })),
-            ReconcileQuote::Priced(Money {
-                currency: Currency::Usd,
-                minor_units: 3
-            })
+            ReconcileQuote::Priced(fixtures::usd(3))
         );
     }
     #[test]
@@ -284,19 +254,16 @@ mod cases {
         .to_settle();
         assert_eq!(
             (pending.hold, quote),
-            (HoldId("h".to_owned()), ReconcileQuote::Missing)
+            (fixtures::hold("h"), ReconcileQuote::Missing)
         );
         assert_eq!(
             ReleaseHoldRequest { hold: hold() }.to_release().key,
-            KeyId("k".to_owned())
+            fixtures::key("k")
         );
     }
     #[test]
     fn balance_response_distinguishes_zero_negative_not_opened_and_storage_failure() {
-        let zero = SignedMoney {
-            currency: Currency::Usd,
-            minor_units: 0,
-        };
+        let zero = fixtures::signed(Currency::Usd, 0);
         let zero_resp = BalanceResponse::from(zero);
         assert_eq!(
             zero_resp,
@@ -311,10 +278,7 @@ mod cases {
             BalanceResponse::from_lookup::<&str>(Ok(Some(zero))),
             Ok(zero_resp)
         );
-        let negative = SignedMoney {
-            currency: Currency::Usd,
-            minor_units: -1_500_000_000,
-        };
+        let negative = fixtures::signed(Currency::Usd, -1_500_000_000);
         assert_eq!(
             BalanceResponse::from_lookup::<&str>(Ok(Some(negative))),
             Ok(BalanceResponse {
@@ -324,10 +288,7 @@ mod cases {
                 },
             })
         );
-        let cny = SignedMoney {
-            currency: Currency::Cny,
-            minor_units: 1_000_000_000,
-        };
+        let cny = fixtures::signed(Currency::Cny, 1_000_000_000);
         assert_eq!(
             BalanceResponse::from_lookup::<&str>(Ok(Some(cny))),
             Ok(BalanceResponse {

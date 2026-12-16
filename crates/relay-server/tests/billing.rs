@@ -19,7 +19,7 @@ use billing::ports::Wallet;
 use billing_domain::{check_ledger, AccountFunds, CurrencyFunds, InvariantViolation};
 use billing_memory::ManualClock;
 use billing_postgres::{HoldUsageLookup, PostgresError, PostgresWallet, ResolvedHoldUsage};
-use kernel::model::{AccountId, Currency, CustomerType, KeyId, Money, RequestId};
+use kernel::model::{AccountId, Currency, CustomerType, KeyId, RequestId};
 use relay_server::billing::{
     scan_holds_once, scan_holds_once_with_lookup as scan_lu, spawn_hold_scanner, ActiveHolds,
     InstanceLock,
@@ -298,31 +298,28 @@ fn entry(row: &sqlx::postgres::PgRow) -> Entry {
         other => panic!("unexpected direction {other:?}"),
     };
     let at: i64 = row.get("at");
-    Entry {
+    fixtures::entry_without_basis(
         reference,
         account,
-        key: row.get::<Option<String>, _>("entry_key").map(fixtures::key),
+        row.get::<Option<String>, _>("entry_key").map(fixtures::key),
         direction,
-        amount: Money {
-            currency: currency(&row.get::<String, _>("currency")),
-            minor_units: unsigned(row, "amount"),
-        },
-        at: fixtures::at(u64::try_from(at).expect("entry time")),
-        basis: None,
-    }
+        fixtures::money(
+            currency(&row.get::<String, _>("currency")),
+            unsigned(row, "amount"),
+        ),
+        fixtures::at(u64::try_from(at).expect("entry time")),
+    )
 }
 
 fn test_basis() -> PricingBasis {
     let prices = fixtures::prices(2, 1, 10);
-    PricingBasis {
-        channel: fixtures::channel("ch-1"),
-        model: fixtures::model("gpt"),
-        price: fixtures::price("sv-1"),
-        cost: prices,
-        selling: prices,
-        customer: CustomerType::Stable,
-        at: fixtures::at(10),
-    }
+    fixtures::stable_basis(
+        fixtures::channel("ch-1"),
+        fixtures::model("gpt"),
+        fixtures::price("sv-1"),
+        prices,
+        fixtures::at(10),
+    )
 }
 
 async fn assert_ledger(pool: &PgPool) {
@@ -966,10 +963,7 @@ async fn check_invalid_permanent_rejections(
     pool: &sqlx::PgPool,
 ) {
     let pending = wallet.pending();
-    let cny = Money {
-        currency: Currency::Cny,
-        minor_units: 10,
-    };
+    let cny = fixtures::money(Currency::Cny, 10);
     let req_cur = fixtures::request("perm-cur");
     let hold_cur = ok(wallet.hold(account, &req_cur, key, None, usd(20)).await);
     let err = wallet

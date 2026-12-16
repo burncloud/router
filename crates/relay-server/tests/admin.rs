@@ -30,7 +30,7 @@ use identity::errors::KeyLifecycleError;
 use identity::model::{IssuedKey, Principal};
 use identity::ports::{ApiKeys, KeyLifecycle};
 use kernel::model::{
-    AccountId, CreditId, Currency, CustomerType, KeyId, Money, RequestId, SignedMoney, UnixMillis,
+    AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis,
 };
 use kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
 use kernel::ports::Clock;
@@ -773,18 +773,17 @@ fn decode_entry(row: &PgRow) -> TestResult<Entry> {
         "credit" => Direction::Credit,
         other => return Err(format!("unexpected direction {other:?}").into()),
     };
-    Ok(Entry {
+    Ok(fixtures::entry_without_basis(
         reference,
         account,
-        key: row.get::<Option<String>, _>("entry_key").map(fixtures::key),
+        row.get::<Option<String>, _>("entry_key").map(fixtures::key),
         direction,
-        amount: Money {
-            currency: parse_currency(&row.get::<String, _>("currency"))?,
-            minor_units: unsigned_col(row, "amount")?,
-        },
-        at: fixtures::at(unsigned_col(row, "at")?),
-        basis: None,
-    })
+        fixtures::money(
+            parse_currency(&row.get::<String, _>("currency"))?,
+            unsigned_col(row, "amount")?,
+        ),
+        fixtures::at(unsigned_col(row, "at")?),
+    ))
 }
 
 async fn assert_ledger(pool: &PgPool) -> TestResult {
@@ -1229,15 +1228,13 @@ async fn check_missing_basis(client: &Client, pool: &PgPool, hold: &HoldWire) ->
 
 fn original_basis(now: &AtomicU64) -> PricingBasis {
     let prices = fixtures::prices(11, 5, 29);
-    PricingBasis {
-        channel: fixtures::channel("channel-real"),
-        model: fixtures::model("model-real"),
-        price: fixtures::price("price-real"),
-        cost: prices,
-        selling: prices,
-        customer: CustomerType::Stable,
-        at: fixtures::at(now.load(Ordering::SeqCst)),
-    }
+    fixtures::stable_basis(
+        fixtures::channel("channel-real"),
+        fixtures::model("model-real"),
+        fixtures::price("price-real"),
+        prices,
+        fixtures::at(now.load(Ordering::SeqCst)),
+    )
 }
 
 async fn check_confirmed_admin_hold(

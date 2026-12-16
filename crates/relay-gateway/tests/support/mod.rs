@@ -3,6 +3,7 @@
     reason = "each test binary uses a different part of the support code"
 )]
 
+use crate::fixtures::{self, usd};
 use std::collections::{HashMap, VecDeque};
 use std::future::{ready, Future};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -15,9 +16,8 @@ use std::time::Duration;
 
 use billing::errors::{BillingRejection, WalletError};
 use billing::model::{
-    Direction, DiscountVersionId, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, ModelUsage,
-    OfficialPriceVersionId, PendingHold, PricingBasis, SellingPriceVersion, SellingPriceVersionId,
-    TokenPrices, TokenUsage,
+    Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, ModelUsage, PendingHold,
+    PricingBasis, SellingPriceVersion, TokenPrices, TokenUsage,
 };
 use billing::ports::{Pricing, Quoted, Wallet};
 use identity::model::{Admission, KeyLimit, Principal, RequestsPerMinute};
@@ -189,8 +189,8 @@ impl Keys {
             KEY.to_owned(),
             (
                 Principal {
-                    account: AccountId(ACCOUNT.to_owned()),
-                    key: KeyId(KEY_ID.to_owned()),
+                    account: fixtures::account(ACCOUNT),
+                    key: fixtures::key(KEY_ID),
                 },
                 limit,
             ),
@@ -280,11 +280,7 @@ fn parse_usage(text: &str) -> Option<TokenUsage> {
     else {
         return None;
     };
-    Some(TokenUsage {
-        input_tokens: input,
-        cached_input_tokens: cached,
-        output_tokens: output,
-    })
+    Some(fixtures::tokens(input, cached, output))
 }
 
 impl UsageMeter for ScriptMeter {
@@ -352,12 +348,8 @@ impl Adapter for ScriptAdapter {
         upstream_body.extend_from_slice(body);
         Ok(Prepared {
             limit: ModelUsage {
-                model: ModelId(model),
-                tokens: TokenUsage {
-                    input_tokens: body.len() as u64,
-                    cached_input_tokens: 0,
-                    output_tokens: MAX_OUTPUT,
-                },
+                model: fixtures::model(model),
+                tokens: fixtures::tokens(body.len() as u64, 0, MAX_OUTPUT),
             },
             upstream_body,
             streaming: self.streaming.load(Ordering::SeqCst),
@@ -516,37 +508,28 @@ pub fn sample_version(
     at: UnixMillis,
 ) -> SellingPriceVersion {
     let prices = TokenPrices {
-        input: Money {
-            currency: rate.currency,
-            minor_units: rate.input,
-        },
-        cached_input: Money {
-            currency: rate.currency,
-            minor_units: rate.cached,
-        },
-        output: Money {
-            currency: rate.currency,
-            minor_units: rate.output,
-        },
+        input: fixtures::money(rate.currency, rate.input),
+        cached_input: fixtures::money(rate.currency, rate.cached),
+        output: fixtures::money(rate.currency, rate.output),
     };
     SellingPriceVersion {
-        id: SellingPriceVersionId(format!("sv-{}-{}", channel.0, model.0)),
+        id: fixtures::price(format!("sv-{}-{}", channel.0, model.0)),
         channel: channel.clone(),
         model: model.clone(),
         cost: prices,
         selling: prices,
         effective_at: at,
-        official: OfficialPriceVersionId(String::from("ov-1")),
-        discount: DiscountVersionId(String::from("dv-1")),
+        official: fixtures::official("ov-1"),
+        discount: fixtures::discount("dv-1"),
     }
 }
 
 pub fn sample_basis() -> PricingBasis {
     let version = sample_version(
-        &ChannelId(String::from("default")),
-        &ModelId(String::from("gpt")),
+        &fixtures::channel("default"),
+        &fixtures::model("gpt"),
         GPT,
-        UnixMillis(NOW),
+        fixtures::at(NOW),
     );
     PricingBasis {
         channel: version.channel,
@@ -555,7 +538,7 @@ pub fn sample_basis() -> PricingBasis {
         cost: version.cost,
         selling: version.selling,
         customer: CustomerType::Stable,
-        at: UnixMillis(NOW),
+        at: fixtures::at(NOW),
     }
 }
 
@@ -593,10 +576,7 @@ impl Pricing for PriceTable {
             .zip(tokens.output_tokens.checked_mul(rate.output))
             .and_then(|((input, cached), output)| input.checked_add(cached)?.checked_add(output))
             .ok_or(PriceError::Overflow)?;
-        Ok(Money {
-            currency: rate.currency,
-            minor_units,
-        })
+        Ok(fixtures::money(rate.currency, minor_units))
     }
 }
 
@@ -654,16 +634,16 @@ impl Default for Prices {
             ),
         ]
         .into_iter()
-        .map(|(model, rate)| (ModelId(model.to_owned()), rate))
+        .map(|(model, rate)| (fixtures::model(model), rate))
         .collect();
         Self {
             table: PriceTable {
                 rates,
                 version: sample_version(
-                    &ChannelId(String::from("default")),
-                    &ModelId(String::from("gpt")),
+                    &fixtures::channel("default"),
+                    &fixtures::model("gpt"),
                     GPT,
-                    UnixMillis(NOW),
+                    fixtures::at(NOW),
                 ),
             },
             per_channel: Mutex::new(HashMap::new()),
@@ -759,13 +739,6 @@ pub struct LedgerWallet {
     pub clock: AtomicU64,
 }
 
-fn usd(minor_units: u64) -> Money {
-    Money {
-        currency: Currency::Usd,
-        minor_units,
-    }
-}
-
 fn take_fault(counter: &AtomicU32) -> bool {
     counter
         .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -779,7 +752,7 @@ impl LedgerWallet {
         let mut books = lock(&self.books);
         *books
             .available
-            .entry(AccountId(account.to_owned()))
+            .entry(fixtures::account(account))
             .or_insert(0) += minor_units;
         books.deposits += minor_units;
     }
@@ -787,7 +760,7 @@ impl LedgerWallet {
     pub fn available(&self, account: &str) -> u64 {
         lock(&self.books)
             .available
-            .get(&AccountId(account.to_owned()))
+            .get(&fixtures::account(account))
             .copied()
             .unwrap_or(0)
     }
@@ -853,15 +826,14 @@ impl LedgerWallet {
         amount: u64,
         at: u64,
     ) {
-        books.entries.push(Entry {
-            reference: EntryRef::Request(request.clone()),
+        books.entries.push(fixtures::entry_without_basis(
+            EntryRef::Request(request.clone()),
             account,
-            key: Some(key.clone()),
+            Some(key.clone()),
             direction,
-            amount: usd(amount),
-            at: UnixMillis(at),
-            basis: None,
-        });
+            usd(amount),
+            fixtures::at(at),
+        ));
     }
 
     fn entry_with_basis(
@@ -879,7 +851,7 @@ impl LedgerWallet {
             key: Some(key.clone()),
             direction,
             amount: usd(amount),
-            at: UnixMillis(at),
+            at: fixtures::at(at),
             basis: Some(basis),
         });
     }
@@ -906,10 +878,7 @@ impl Wallet for LedgerWallet {
             .get(account)
             .copied()
             .and_then(|v| i64::try_from(v).ok())
-            .map(|minor_units| SignedMoney {
-                currency: Currency::Usd,
-                minor_units,
-            });
+            .map(|minor_units| fixtures::signed(Currency::Usd, minor_units));
         ready(available.ok_or(WalletError::Storage(StoreDown)))
     }
 
@@ -965,9 +934,9 @@ impl Wallet for LedgerWallet {
                 return Err(WalletError::Rejected(BillingRejection::InsufficientBalance));
             }
             let serial = self.next_hold.fetch_add(1, Ordering::SeqCst) + 1;
-            let id = HoldId(serial.to_string());
+            let id = fixtures::hold(serial.to_string());
             let stored = if self.foreign_hold_id.load(Ordering::SeqCst) {
-                HoldId(format!("other-{serial}"))
+                fixtures::hold(format!("other-{serial}"))
             } else {
                 id.clone()
             };
@@ -983,7 +952,7 @@ impl Wallet for LedgerWallet {
                         amount,
                         state: HoldState::Open,
                     },
-                    UnixMillis(at),
+                    fixtures::at(at),
                 ),
             );
             Self::entry(
@@ -1250,7 +1219,7 @@ pub struct FixedClock(pub AtomicU64);
 
 impl Clock for FixedClock {
     fn now(&self) -> UnixMillis {
-        UnixMillis(self.0.load(Ordering::SeqCst))
+        fixtures::at(self.0.load(Ordering::SeqCst))
     }
 }
 
@@ -1260,7 +1229,7 @@ pub struct Counter(AtomicUsize);
 impl RequestIds for Counter {
     fn next_id(&self) -> RequestId {
         let next = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-        RequestId(format!("gen-{next}"))
+        fixtures::request(format!("gen-{next}"))
     }
 }
 
@@ -1368,7 +1337,7 @@ impl Services for Stack {
     fn candidate_routes(&self, model: &ModelId) -> Vec<CandidateRoute> {
         lock(&self.routes).clone().unwrap_or_else(|| {
             vec![CandidateRoute {
-                channel: ChannelId(String::from("default")),
+                channel: fixtures::channel("default"),
                 upstream_model: model.clone(),
             }]
         })
@@ -1461,11 +1430,5 @@ pub fn stack_with(limit: Option<KeyLimit>, settings: GatewayConfig) -> RelayGate
 }
 
 pub fn stack() -> RelayGateway<Stack> {
-    stack_with(
-        Some(KeyLimit {
-            spend: None,
-            requests_per_minute: None,
-        }),
-        config(3),
-    )
+    stack_with(Some(fixtures::unlimited()), config(3))
 }

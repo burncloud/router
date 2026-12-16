@@ -1,8 +1,12 @@
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
 mod common;
 mod cases {
     use super::common;
+    use crate::fixtures;
     use billing::model::{Direction, Entry, EntryRef, LedgerAccount};
-    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+    use kernel::model::{Currency, KeyId};
     use relay_admin::{
         AccountWire, CurrencyCode, DifferenceItem, EntryRefWire, ErrorCode, ExportFormat,
         ExportLedgerRequest, ExportLedgerResponse, KeyIdWire, LedgerAccountWire, LedgerDirection,
@@ -100,18 +104,14 @@ mod cases {
         minor_units: u64,
         at: u64,
     ) -> Entry {
-        Entry {
+        fixtures::entry_without_basis(
             reference,
             account,
             key,
             direction,
-            amount: Money {
-                currency,
-                minor_units,
-            },
-            at: UnixMillis(at),
-            basis: None,
-        }
+            fixtures::money(currency, minor_units),
+            fixtures::at(at),
+        )
     }
 
     #[test]
@@ -119,8 +119,8 @@ mod cases {
         let cases = [
             (
                 entry(
-                    EntryRef::Credit(CreditId("c".to_owned())),
-                    LedgerAccount::Available(AccountId("a".to_owned())),
+                    EntryRef::Credit(fixtures::credit("c")),
+                    LedgerAccount::Available(fixtures::account("a")),
                     None,
                     Direction::Credit,
                     Currency::Cny,
@@ -132,9 +132,9 @@ mod cases {
             ),
             (
                 entry(
-                    EntryRef::Request(RequestId("r".to_owned())),
-                    LedgerAccount::Held(AccountId("a".to_owned())),
-                    Some(KeyId("k".to_owned())),
+                    EntryRef::Request(fixtures::request("r")),
+                    LedgerAccount::Held(fixtures::account("a")),
+                    Some(fixtures::key("k")),
                     Direction::Debit,
                     Currency::Usd,
                     5,
@@ -155,7 +155,7 @@ mod cases {
             ),
             (
                 entry(
-                    EntryRef::Request(RequestId("r2".to_owned())),
+                    EntryRef::Request(fixtures::request("r2")),
                     LedgerAccount::Revenue,
                     None,
                     Direction::Credit,
@@ -178,7 +178,7 @@ mod cases {
             ),
             (
                 entry(
-                    EntryRef::Credit(CreditId("c2".to_owned())),
+                    EntryRef::Credit(fixtures::credit("c2")),
                     LedgerAccount::Funding,
                     None,
                     Direction::Debit,

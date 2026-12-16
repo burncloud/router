@@ -1,11 +1,15 @@
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
 mod common;
 mod cases {
     use super::common;
+    use crate::fixtures;
     use billing::errors::{FundingError, FundingRejection};
     use billing::model::{Credited, Opened};
     use identity::errors::{KeyLifecycleError, KeyLifecycleRejection};
-    use identity::model::{IssuedKey, KeyPlaintext, KeyPrefix};
-    use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, MINOR_UNITS_PER_MAJOR};
+
+    use kernel::model::{AccountId, Currency, Money, MINOR_UNITS_PER_MAJOR};
     use relay_admin::{
         AccountWire, CreditIdWire, CreditRequest, CreditResponse, CurrencyCode, ErrorBody,
         ErrorCode, IssueKeyRequest, IssueKeyResponse, MoneyWire, OpenAccountRequest,
@@ -105,11 +109,7 @@ mod cases {
             common::roundtrip(&CreditResponse::from(credited), json);
             common::reject_extra::<CreditResponse>(json);
         }
-        let issued = IssueKeyResponse::from(IssuedKey {
-            key: KeyId("k".to_owned()),
-            plaintext: KeyPlaintext("k".to_owned()),
-            prefix: KeyPrefix("p".to_owned()),
-        });
+        let issued = IssueKeyResponse::from(fixtures::issued(fixtures::key("k"), "k", "p"));
         common::roundtrip(&issued, r#"{"key_id":"k","plaintext":"k","prefix":"p"}"#);
         common::reject_extra::<IssueKeyResponse>(r#"{"key_id":"k","plaintext":"k","prefix":"p"}"#);
         common::reject_extra::<ErrorBody>(r#"{"code":"storage"}"#);
@@ -127,18 +127,12 @@ mod cases {
     }
     #[test]
     fn money_wire_preserves_nano_units() {
-        let one_usd = Money {
-            currency: Currency::Usd,
-            minor_units: MINOR_UNITS_PER_MAJOR,
-        };
+        let one_usd = fixtures::usd(MINOR_UNITS_PER_MAJOR);
         let wire_usd = MoneyWire::from(one_usd);
         assert_eq!(wire_usd, usd(1_000_000_000));
         assert_eq!(Money::from(wire_usd), one_usd);
         common::roundtrip(&wire_usd, r#"{"currency":"USD","minor_units":1000000000}"#);
-        let one_cny = Money {
-            currency: Currency::Cny,
-            minor_units: MINOR_UNITS_PER_MAJOR,
-        };
+        let one_cny = fixtures::money(Currency::Cny, MINOR_UNITS_PER_MAJOR);
         assert_eq!(Money::from(MoneyWire::from(one_cny)), one_cny);
     }
     #[test]
@@ -172,7 +166,7 @@ mod cases {
             currency: CurrencyCode::Cny,
         }
         .into_parts();
-        assert_eq!(account_id, AccountId("a".to_owned()));
+        assert_eq!(account_id, fixtures::account("a"));
         assert_eq!(currency, Currency::Cny);
         assert_eq!(
             CreditIdWire(String::new()).to_credit(),
@@ -180,11 +174,11 @@ mod cases {
         );
         assert_eq!(
             CreditIdWire("c".to_owned()).to_credit(),
-            Ok(CreditId("c".to_owned()))
+            Ok(fixtures::credit("c"))
         );
         let (account_id, credit_id, amount) = credit("c", 9).into_parts().expect("credit");
-        assert_eq!(account_id, AccountId("a".to_owned()));
-        assert_eq!(credit_id, CreditId("c".to_owned()));
+        assert_eq!(account_id, fixtures::account("a"));
+        assert_eq!(credit_id, fixtures::credit("c"));
         assert_eq!(amount.currency, Currency::Usd);
         assert_eq!(amount.minor_units, 9);
         assert_eq!(
@@ -197,7 +191,7 @@ mod cases {
         );
         assert_eq!(
             AccountId::from(IssueKeyRequest { account: acc("a") }),
-            AccountId("a".to_owned())
+            fixtures::account("a")
         );
         let rows = [
             (ErrorCode::UnsupportedCurrency, 422, "unsupported_currency"),

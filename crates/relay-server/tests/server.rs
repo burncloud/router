@@ -851,11 +851,11 @@ impl identity::ports::KeyLifecycle for StubKeys {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((account.0.clone(), raw.clone()));
-        std::future::ready(Ok(identity::model::IssuedKey {
-            key: fixtures::key("k-stub-1"),
-            plaintext: identity::model::KeyPlaintext(raw),
-            prefix: identity::model::KeyPrefix(String::from("sk-stub")),
-        }))
+        std::future::ready(Ok(fixtures::issued(
+            fixtures::key("k-stub-1"),
+            raw,
+            "sk-stub",
+        )))
     }
     fn revoke(
         &self,

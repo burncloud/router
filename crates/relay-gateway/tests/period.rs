@@ -1,5 +1,7 @@
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
 use identity::model::LimitPeriod;
-use kernel::model::UnixMillis;
 use proptest::prelude::*;
 use relay_gateway::since;
 
@@ -17,12 +19,12 @@ fn known_dates() {
         (1_795_000_000_000, 1_794_960_000_000, 1_793_491_200_000),
     ];
     for (now, day, month) in cases {
-        let now = UnixMillis(now);
-        assert_eq!(since(LimitPeriod::Lifetime, now), UnixMillis(0));
-        assert_eq!(since(LimitPeriod::Daily, now), UnixMillis(day), "{now:?}");
+        let now = fixtures::at(now);
+        assert_eq!(since(LimitPeriod::Lifetime, now), fixtures::at(0));
+        assert_eq!(since(LimitPeriod::Daily, now), fixtures::at(day), "{now:?}");
         assert_eq!(
             since(LimitPeriod::Monthly, now),
-            UnixMillis(month),
+            fixtures::at(month),
             "{now:?}"
         );
     }
@@ -31,16 +33,16 @@ fn known_dates() {
 proptest! {
     #[test]
     fn month_start_is_the_first_midnight_of_the_month(now in 0_u64..10_000_000_000_000) {
-        let start = since(LimitPeriod::Monthly, UnixMillis(now)).0;
-        let day = since(LimitPeriod::Daily, UnixMillis(now)).0;
+        let start = since(LimitPeriod::Monthly, fixtures::at(now)).0;
+        let day = since(LimitPeriod::Daily, fixtures::at(now)).0;
         prop_assert!(start <= day && day <= now);
         prop_assert_eq!(start % DAY, 0);
         prop_assert!(now - start < 31 * DAY);
         if start >= DAY {
-            let previous = since(LimitPeriod::Monthly, UnixMillis(start - 1)).0;
+            let previous = since(LimitPeriod::Monthly, fixtures::at(start - 1)).0;
             prop_assert!(start - previous >= 28 * DAY);
             prop_assert!(start - previous <= 31 * DAY);
         }
-        prop_assert_eq!(since(LimitPeriod::Monthly, UnixMillis(start)).0, start);
+        prop_assert_eq!(since(LimitPeriod::Monthly, fixtures::at(start)).0, start);
     }
 }
