@@ -369,6 +369,65 @@ async fn meter_failures_rollback_and_recovery_retains_counts_across_scan_and_tak
         .unwrap();
 }
 
+#[tokio::test]
+async fn capacity_requires_both_registered_origin_and_file_reference() {
+    use crate::{ChannelUpstreamConfig, Config, DatabaseConfig, UpstreamConfig};
+    use channel_registry::capacity::Error;
+    use channel_registry::{Account, ChannelKind, ChannelRegistration, ChannelRegistry, KeyRef};
+    let (lease, wallet, db, schema) = isolated("binding").await;
+    let registry = ChannelRegistry::new(wallet.3.clone());
+    registry.migrate().await.unwrap();
+    let entry = ChannelRegistration {
+        id: ChannelId("channel".into()),
+        kind: ChannelKind::Qiniu,
+        account: Account("provider".into()),
+        key_ref: KeyRef("channel.key".into()),
+        updated_at: UnixMillis(1),
+    };
+    registry.upsert(&entry).await.unwrap();
+    let mut ch: ChannelUpstreamConfig =
+        toml::from_str("channel='channel'\nurl='https://unused.invalid'").unwrap();
+    ch.url = format!("{}/chat/completions", entry.endpoint());
+    ch.resolved_file = Some(entry.key_ref.0.clone());
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        admin: None,
+        database: Some(DatabaseConfig {
+            url: "one".into(),
+            identity_url: "two".into(),
+            capacity_control: true,
+            capacity_loopback: false,
+        }),
+        upstream: Some(UpstreamConfig {
+            require_key_files: true,
+            ..UpstreamConfig::default()
+        }),
+        channels: vec![ch],
+        models: vec![],
+        pricing: None,
+    };
+    config.check_capacity_bindings(&wallet.3).await.unwrap();
+    for case in ["disabled", "optional", "inline", "url", "other", "path"] {
+        let mut original = config.clone();
+        let up = original.upstream.as_mut().unwrap();
+        match case {
+            "disabled" => original.database.as_mut().unwrap().capacity_control = false,
+            "optional" => up.require_key_files = false,
+            "inline" => up.key = Some("test".into()),
+            "url" => up.url = Some("https://unused.invalid".into()),
+            "other" => original.channels[0].resolved_file = Some("different.key".into()),
+            _ => original.channels[0].url.push_str("/different"),
+        }
+        let check = original.check_capacity_bindings(&wallet.3).await;
+        if matches!(case, "other" | "path") {
+            assert!(matches!(check, Err(Error::Conflict)));
+        } else {
+            assert!(matches!(check, Err(Error::Invalid)));
+        }
+    }
+    cleanup(lease, db, &schema).await;
+}
+
 async fn isolated(case: &str) -> (InstanceLock, FencedWallet, PgConnection, String) {
     let url = std::env::var("DATABASE_URL").expect("supplier recovery requires PostgreSQL");
     let schema = format!("receipt_{case}_{}", std::process::id());
@@ -856,5 +915,40 @@ async fn missing_dispatch_pointer_is_not_proof_of_no_inference() {
             p.amount
         );
     }
+    cleanup(lease, db, &schema).await;
+}
+
+#[tokio::test]
+async fn interrupted_admission_releases_only_the_matching_unsent_hold_once() {
+    use crate::billing::Probe;
+    let (lease, wallet, db, schema) = isolated("interrupted").await;
+    let a = AccountId("meter".into());
+    let key = KeyId("key".into());
+    let request = RequestId("interrupted".into());
+    let good = Probe::begin(&wallet.3, &a, &request, &key, usd(200))
+        .await
+        .unwrap();
+    let wrong = Probe::begin(&wallet.3, &a, &request, &key, usd(201))
+        .await
+        .unwrap();
+    good.resolve(&a, &request).await.unwrap();
+    let p = create_hold(&wallet, &request.0).await;
+    assert!(Probe::begin(&wallet.3, &a, &request, &key, usd(200))
+        .await
+        .is_err());
+    assert!(wrong.resolve(&a, &request).await.is_err());
+    let state = async || {
+        sqlx::query_scalar::<_, String>("SELECT state FROM holds WHERE request='interrupted'")
+            .fetch_one(&wallet.3)
+            .await
+            .unwrap()
+    };
+    assert_eq!(state().await, "open");
+    good.resolve(&a, &request).await.unwrap();
+    assert_eq!(state().await, "released");
+    good.resolve(&a, &request).await.unwrap();
+    assert_eq!(state().await, "released");
+    let balance = wallet.0.balance(&p.account, Currency::Usd).await.unwrap();
+    assert_eq!(balance.minor_units, 1000);
     cleanup(lease, db, &schema).await;
 }
