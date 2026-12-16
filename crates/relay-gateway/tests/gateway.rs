@@ -368,6 +368,31 @@ fn hold_storage_fault() -> Fault {
 }
 
 #[test]
+fn hold_preserves_billing_rejections_without_reporting_storage_faults() {
+    for reason in [
+        BillingRejection::HoldNotFound,
+        BillingRejection::OverdraftLimitExceeded,
+        BillingRejection::AlreadySettled,
+        BillingRejection::AlreadyReleased,
+        BillingRejection::Unbalanced,
+        BillingRejection::Overflow,
+        BillingRejection::HoldMismatch,
+        BillingRejection::UnsupportedCurrency,
+    ] {
+        let gateway = stack();
+        let services = gateway.services();
+        *lock(&services.wallet.hold_rejection) = Some(reason);
+        assert_eq!(
+            rejected(&gateway, KEY, None, "gpt"),
+            GatewayError::Billing(reason)
+        );
+        assert_eq!(services.report.events(), []);
+        assert_eq!(services.wallet.entries(), []);
+        services.wallet.check_books();
+    }
+}
+
+#[test]
 fn hold_lost_ack_stays_open_without_release() {
     let gateway = stack();
     gateway
