@@ -437,6 +437,38 @@ async fn connect_prices(url: &str) -> Result<(pricing::PostgresPrices, sqlx::PgP
     Ok((prices, pool))
 }
 
+async fn load_capacity(
+    config: &Config,
+    db: &DatabaseConfig,
+    pool: &sqlx::PgPool,
+) -> Result<Option<channel_registry::capacity::Control>, MainError> {
+    if !db.capacity_control {
+        return Ok(None);
+    }
+    config
+        .check_capacity_bindings(pool)
+        .await
+        .map(Some)
+        .map_err(ie)
+}
+
+async fn chat_protocol(
+    config: &Config,
+) -> Result<(OpenAiChat, relay_http::HttpUpstream), MainError> {
+    let lim = config.models().iter().map(ModelConfig::limit);
+    let up = config.upstream().cloned().unwrap_or_default();
+    let ad = OpenAiChat::new(lim).map_err(ie)?;
+    let uc = up.channels_client(config.channels()).map_err(ie)?;
+    for channel in config.channels() {
+        if !channel.ready_for_registration(&uc).await {
+            return Err(ie(io::Error::other(
+                "local engine not ready for configured model",
+            )));
+        }
+    }
+    Ok((ad, uc))
+}
+
 async fn listen_database<F>(
     config: &Config,
     db: &DatabaseConfig,
@@ -463,9 +495,11 @@ where
         let (cat, list, cat_pool) = catalog::connect_pair_with_pool(db.url())
             .await
             .map_err(ie)?;
-        let rt =
-            catalog::Routes::new(config.catalog_reader(cat)).with_models_pool(cat_pool.clone());
+        let rt = catalog::Routes::new(config.catalog_reader(cat))
+            .with_local_models(config.local_models())
+            .with_priced_models_pool(cat_pool.clone());
         let (pr, pr_pool) = connect_prices(db.url()).await?;
+        let capacity = load_capacity(config, db, &cat_pool).await?;
         let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
             .with_tasks(tasks.clone())
             .with_key_limits(limits.clone())
@@ -474,12 +508,7 @@ where
             .with_billing_queries(wl_pool)
             .with_catalog(supply_postgres::PostgresCatalog::new(cat_pool))
             .with_price_reviews(pr_pool.clone());
-        let lim = config.models().iter().map(ModelConfig::limit);
-        let up = config.upstream().cloned().unwrap_or_default();
-        let (ad, uc) = (
-            OpenAiChat::new(lim).map_err(ie)?,
-            up.channels_client(config.channels()).map_err(ie)?,
-        );
+        let (ad, uc) = chat_protocol(config).await?;
         let report = JsonReport::new(logs.normal_writer());
         let fenced = fenced
             .with_usage_source(uc.clone(), pr.clone(), &report)
@@ -492,6 +521,10 @@ where
             .with_listings(config.catalog_reader(list))
             .with_customer_types(ct)
             .with_persisting(wallet.clone(), tasks.clone());
+        let svc = match capacity {
+            Some(control) => svc.with_capacity(control),
+            None => svc,
+        };
         lock.ensure_live().await.map_err(ie)?;
         let bound = bind_database(config.listen()).await?;
         lock.ensure_live().await.map_err(ie)?;
