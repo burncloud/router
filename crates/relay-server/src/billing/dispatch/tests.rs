@@ -76,7 +76,9 @@ async fn stale_rejection_cannot_replace_a_retry_or_an_accepted_response() {
     ] {
         exercise_attempt(&live, &fenced.3, &account, name, status).await;
     }
+    assert!(live.can_transmit());
     lease.release().await;
+    assert!(!live.can_transmit());
     let successor = acquire().await;
     let fenced = successor.connect_wallet().await.unwrap();
     let ids: Vec<String> = sqlx::query_scalar("SELECT request FROM relay_pending_releases")
@@ -149,6 +151,10 @@ async fn exercise_attempt(
         upstream_model: &basis.model,
     };
     let first = start().await.unwrap();
+    check_capacity_proof(pool, &first).await;
+    if name == "in_flight" {
+        check_retry_budget(live, &dispatch, &first).await;
+    }
     if name == "accepted" {
         sqlx::query(
             "ALTER TABLE relay_attempt_responses ADD CONSTRAINT unavailable CHECK(FALSE) NOT VALID",
@@ -224,4 +230,39 @@ async fn verify_history(pool: &sqlx::PgPool, name: &str, first: &str, next: &str
         history,
         [(first.to_owned(), Some(503)), (next.to_owned(), None)]
     );
+}
+
+async fn check_capacity_proof(pool: &sqlx::PgPool, trace: &str) {
+    use crate::billing::completion::rejected;
+    for (local, expected) in [(true, 0_i16), (false, 1)] {
+        let mut tx = pool.begin().await.unwrap();
+        assert!(rejected(&mut tx, trace, local).await.is_err());
+        sqlx::query("UPDATE relay_dispatches SET capacity_bound=TRUE WHERE trace=$1::text::uuid")
+            .bind(trace)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            rejected(&mut tx, trace, local).await.unwrap();
+        }
+        assert!(rejected(&mut tx, trace, !local).await.is_err());
+        let used: i16 = sqlx::query_scalar(
+            "SELECT used FROM relay_capacity_returns WHERE trace=$1::text::uuid",
+        )
+        .bind(trace)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(used, expected);
+        tx.rollback().await.unwrap();
+    }
+}
+
+async fn check_retry_budget(live: &PersistingWallet, dispatch: &Dispatch<'_>, trace: &str) {
+    let begin = std::time::Instant::now();
+    assert!(live
+        .confirm_response(dispatch, trace, 600, false)
+        .await
+        .is_err());
+    assert!(begin.elapsed() >= std::time::Duration::from_millis(125));
 }

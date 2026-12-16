@@ -46,6 +46,65 @@ async fn with_wallet(case: &str, check: impl std::ops::AsyncFnOnce(&FencedWallet
         .unwrap();
 }
 
+#[tokio::test]
+async fn recover_context_transfers_only_the_matching_hold_receipt() {
+    with_wallet("transfer", async |wallet| {
+        let p = create_hold(wallet, "transfer").await;
+        let q = quote();
+        let stale = format!("{}x", p.hold.0);
+        sqlx::query(
+            "INSERT INTO relay_pending_charges(account,request,hold_token,payload)
+             VALUES ($1,$2,$3,$4)",
+        )
+        .bind(&p.account.0)
+        .bind(&p.request.0)
+        .bind(&stale)
+        .bind(receipt::encode(Some(q.amount), &q.basis).unwrap())
+        .execute(&wallet.3)
+        .await
+        .unwrap();
+
+        let recover = async || {
+            wallet
+                .recover_context(&p.account, &p.request, &p.hold)
+                .await
+        };
+        assert!(matches!(recover().await, Err(PostgresError::UnknownEntry)));
+        assert!(wallet
+            .0
+            .hold_settlement_context(&p.account, &p.request)
+            .await
+            .unwrap()
+            .is_none());
+
+        let repaired = sqlx::query(
+            "UPDATE relay_pending_charges SET hold_token=$1
+             WHERE account=$2 AND request=$3 AND hold_token=$4",
+        )
+        .bind(&p.hold.0)
+        .bind(&p.account.0)
+        .bind(&p.request.0)
+        .bind(&stale)
+        .execute(&wallet.3)
+        .await
+        .unwrap();
+        assert_eq!(repaired.rows_affected(), 1);
+
+        for _ in 0..2 {
+            let saved = recover().await.unwrap().unwrap();
+            assert_eq!(saved.resolved_amount, Some(q.amount));
+            assert_eq!(saved.basis, q.basis);
+            let pending: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM relay_pending_charges)")
+                    .fetch_one(&wallet.3)
+                    .await
+                    .unwrap();
+            assert!(!pending);
+        }
+    })
+    .await;
+}
+
 fn conflicts() -> [ResolvedHoldUsage; 2] {
     let mut price = quote();
     price.basis.price = SellingPriceVersionId("other".into());
@@ -300,6 +359,91 @@ async fn startup_separates_charges_from_zero_and_rechecks_each_supplier_field() 
         assert_eq!(rows(&source).await, (0, 1, 1, 0));
         check_conflicts(&source, &url).await;
         server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn orphan_lookup_skips_active_requests_and_requires_final_matching_usage() {
+    use crate::billing::completion::orphan::collect;
+    use billing::ports::Wallet;
+
+    with_wallet("orphan", async |wallet| {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/chat/completions",listener.local_addr().unwrap());
+        let source = usage_source(wallet,&url).await;
+        let active = ActiveHolds::default();
+        let mut traces = Vec::new();
+        for name in ["billed", "failed", "moved", "accepted", "unknown"] {
+            let p=create_hold(wallet,name).await;
+            let trace=dispatch(wallet,&p,&url,name=="accepted").await;
+            sqlx::query("INSERT INTO relay_capacity_lookups
+                (trace,account,request,hold_token,channel,upstream_model,endpoint_hash)
+                SELECT trace,account,request,hold_token,channel,upstream_model,
+                 CASE WHEN request='moved' THEN 'different'::bytea ELSE endpoint_hash END
+                 FROM relay_dispatches WHERE trace=$1::text::uuid")
+                .bind(&trace).execute(&wallet.3).await.unwrap();
+            wallet.0.release(&p.account,&p.request,&p.hold).await.unwrap();
+            if name=="billed" { active.insert(p.account,p.request); }
+            traces.push(trace);
+        }
+        let app=Router::new().route("/v1/burncloud/usage/{trace}",get(move |Path(trace):Path<String>| {
+            let mut body=supplier_response(&trace, trace==traces[1] || trace==traces[3]);
+            if trace==traces[4] {body.clear();}
+            std::future::ready(body)
+        }));
+        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        let returns=async || sqlx::query_scalar::<_, String>("SELECT request FROM relay_capacity_returns ORDER BY request")
+            .fetch_all(&wallet.3).await.unwrap();
+        collect(&source,&active,false).await.unwrap();
+        assert_eq!(returns().await,["failed"]);
+        collect(&source,&ActiveHolds::default(),false).await.unwrap();
+        assert_eq!(returns().await,["billed","failed"]);
+        let checked:Vec<String>=sqlx::query_scalar("SELECT request FROM relay_capacity_lookups WHERE last_check IS NOT NULL ORDER BY request")
+            .fetch_all(&wallet.3).await.unwrap();
+        assert_eq!(checked,["accepted","moved","unknown"]);
+        server.abort();
+    }).await;
+}
+
+#[tokio::test]
+async fn mismatched_claim_never_consumes_the_original_return_proof() {
+    use crate::billing::Binding;
+    use channel_registry::capacity::{Error, Request};
+
+    with_wallet("proof", async |wallet| {
+        let p = create_hold(wallet, "bound").await;
+        let trace = dispatch(
+            wallet,
+            &p,
+            "http://127.0.0.1:8080/v1/chat/completions",
+            false,
+        )
+        .await;
+        sqlx::query("UPDATE relay_dispatches SET capacity_bound=TRUE")
+            .execute(&wallet.3)
+            .await
+            .unwrap();
+        let binding = Binding {
+            trace,
+            hold: p.hold.0,
+            pool: wallet.3.clone(),
+        };
+        let wrong = Request {
+            channel: quote().basis.channel,
+            customer: p.account.0,
+            request: "unrelated".into(),
+        };
+        assert!(matches!(
+            binding.finish(&wrong, 1).await,
+            Err(Error::Conflict)
+        ));
+        let proof: (String, i16) =
+            sqlx::query_as("SELECT request,used FROM relay_capacity_returns")
+                .fetch_one(&wallet.3)
+                .await
+                .unwrap();
+        assert_eq!(proof, (p.request.0, 1));
     })
     .await;
 }

@@ -1,6 +1,8 @@
 //! `OpenAI` `POST /v1/chat/completions` 与 `GET /v1/models` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
 mod capacity;
+#[cfg(test)]
+mod capacity_tests;
 use channel_registry::capacity::Control;
 use std::borrow::Cow;
 use std::future::{ready, Future};
@@ -102,6 +104,24 @@ fn current_attempt() -> Option<(String, String)> {
         .try_with(|slot| slot.borrow().clone())
         .ok()
         .flatten()
+}
+
+#[tokio::test]
+async fn attempt_context_restores_the_enclosing_dispatch() {
+    assert_eq!(current_attempt(), None);
+    let item = ("account".to_owned(), "trace".to_owned());
+    CURRENT_ATTEMPT
+        .scope(std::cell::RefCell::new(Some(item.clone())), async {
+            assert_eq!(current_attempt(), Some(item.clone()));
+            CURRENT_ATTEMPT
+                .scope(std::cell::RefCell::new(None), async {
+                    assert_eq!(current_attempt(), None);
+                })
+                .await;
+            assert_eq!(current_attempt(), Some(item));
+        })
+        .await;
+    assert_eq!(current_attempt(), None);
 }
 /// 将网关事件与故障按行写入结构化 `JSON` 日志的 [`Report`] 实现，默认写往标准错误，不含密钥或令牌。
 pub struct JsonReport(Mutex<Box<dyn Write + Send>>);
@@ -1601,6 +1621,17 @@ mod tests {
             reference.price(&usage).unwrap(),
             snap.price(&usage).unwrap()
         );
+        let same = raw.replace("cached_minor=1", "cached_minor=2");
+        let equal = StaticPrices::new(&[toml::from_str(&same).unwrap()]);
+        let equal = equal
+            .snapshot(&ch, &usage.model, UnixMillis(42))
+            .await
+            .unwrap();
+        assert_eq!(
+            equal.version().selling.cached_input,
+            equal.version().selling.input
+        );
+        assert_eq!(equal.price(&usage).unwrap().minor_units, 96);
         let big = raw.replace("input_minor=2", "input_minor=9223372036855");
         let invalid = StaticPrices::new(&[toml::from_str(&big).unwrap()]);
         assert!(invalid
