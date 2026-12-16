@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
+use fixtures::usd;
 #[path = "admin/receipts.rs"]
 mod receipts;
 
@@ -16,9 +20,8 @@ use std::time::Duration;
 
 use billing::errors::{BillingRejection, FundingError, WalletError};
 use billing::model::{
-    Credited, Direction, DiscountVersionId, Entry, EntryRef, HoldId, KeyCap, LedgerAccount,
-    OfficialPriceVersionId, Opened, PendingHold, PricingBasis, SellingPriceVersion,
-    SellingPriceVersionId, TokenPrices,
+    Credited, Direction, Entry, EntryRef, HoldId, KeyCap, LedgerAccount, Opened, PendingHold,
+    PricingBasis, SellingPriceVersion, TokenPrices,
 };
 use billing::ports::{Funding, Wallet};
 use billing_domain::{check_ledger, AccountFunds, CurrencyFunds, InvariantViolation};
@@ -27,8 +30,7 @@ use identity::errors::KeyLifecycleError;
 use identity::model::{IssuedKey, Principal};
 use identity::ports::{ApiKeys, KeyLifecycle};
 use kernel::model::{
-    AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
-    SignedMoney, UnixMillis,
+    AccountId, CreditId, Currency, CustomerType, KeyId, Money, RequestId, SignedMoney, UnixMillis,
 };
 use kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
 use kernel::ports::Clock;
@@ -578,7 +580,7 @@ async fn check_open_and_credit(
     let code = ErrorCode::NotOpened;
     client.err(CREDIT.path, &unopened, code).await?;
 
-    let alice = AccountId("alice".to_owned());
+    let alice = fixtures::account("alice");
     let balance = wallet
         .balance(&alice, Currency::Usd)
         .await
@@ -607,8 +609,8 @@ async fn check_issue_and_auth(
     assert_eq!(
         principal,
         Some(Principal {
-            account: IdentityAccountId("alice".to_owned()),
-            key: IdentityKeyId(issued.key_id),
+            account: fixtures::account("alice"),
+            key: fixtures::key(issued.key_id),
         })
     );
 
@@ -628,7 +630,7 @@ async fn check_issue_and_auth(
             client.unauth(path, bad, req).await?;
         }
     }
-    let alice = AccountId("alice".to_owned());
+    let alice = fixtures::account("alice");
     let after = wallet
         .balance(&alice, Currency::Usd)
         .await
@@ -682,7 +684,7 @@ async fn open_credit_idempotency_and_issue_key_over_http() -> TestResult {
 struct TestClock(Arc<AtomicU64>);
 impl Clock for TestClock {
     fn now(&self) -> UnixMillis {
-        UnixMillis(self.0.load(Ordering::SeqCst))
+        fixtures::at(self.0.load(Ordering::SeqCst))
     }
 }
 
@@ -755,15 +757,15 @@ fn decode_entry(row: &PgRow) -> TestResult<Entry> {
         row.get::<String, _>("account_kind").as_str(),
         row.get::<Option<String>, _>("account_id"),
     ) {
-        ("available", Some(id)) => LedgerAccount::Available(AccountId(id)),
-        ("held", Some(id)) => LedgerAccount::Held(AccountId(id)),
+        ("available", Some(id)) => LedgerAccount::Available(fixtures::account(id)),
+        ("held", Some(id)) => LedgerAccount::Held(fixtures::account(id)),
         ("revenue", None) => LedgerAccount::Revenue,
         ("funding", None) => LedgerAccount::Funding,
         (other, id) => return Err(format!("unexpected account {other:?} {id:?}").into()),
     };
     let reference = match row.get::<String, _>("reference_kind").as_str() {
-        "request" => EntryRef::Request(RequestId(row.get("reference"))),
-        "credit" => EntryRef::Credit(CreditId(row.get("reference"))),
+        "request" => EntryRef::Request(fixtures::request(row.get::<String, _>("reference"))),
+        "credit" => EntryRef::Credit(fixtures::credit(row.get::<String, _>("reference"))),
         other => return Err(format!("unexpected reference kind {other:?}").into()),
     };
     let direction = match row.get::<String, _>("direction").as_str() {
@@ -774,13 +776,13 @@ fn decode_entry(row: &PgRow) -> TestResult<Entry> {
     Ok(Entry {
         reference,
         account,
-        key: row.get::<Option<String>, _>("entry_key").map(KeyId),
+        key: row.get::<Option<String>, _>("entry_key").map(fixtures::key),
         direction,
         amount: Money {
             currency: parse_currency(&row.get::<String, _>("currency"))?,
             minor_units: unsigned_col(row, "amount")?,
         },
-        at: UnixMillis(unsigned_col(row, "at")?),
+        at: fixtures::at(unsigned_col(row, "at")?),
         basis: None,
     })
 }
@@ -806,7 +808,7 @@ async fn assert_ledger(pool: &PgPool) -> TestResult {
         .iter()
         .map(|r| {
             Ok(AccountFunds {
-                account: AccountId(r.get("account")),
+                account: fixtures::account(r.get::<String, _>("account")),
                 currency: parse_currency(&r.get::<String, _>("currency"))?,
                 available: r.get::<i64, _>("available"),
                 held: unsigned_col(r, "held")?,
@@ -917,7 +919,7 @@ async fn check_hold_settle_and_release(
     assert_eq!(settled.hold_id, hold_1.hold_id);
     assert_eq!(settled.amount, usd_wire(60));
     assert_eq!(list_holds(client).await?, vec![hold_2.clone()]);
-    let alice = AccountId("alice".to_owned());
+    let alice = fixtures::account("alice");
     let bal = wallet
         .balance(&alice, Currency::Usd)
         .await
@@ -1013,19 +1015,15 @@ async fn run_holds_flow(
     let issued: IssuedBody = serde_json::from_str(&issued_body)?;
     assert_eq!(list_holds(client).await?, Vec::<HoldWire>::new());
 
-    let alice = AccountId("alice".to_owned());
-    let key = KeyId(issued.key_id.clone());
-    let usd = |n| Money {
-        currency: Currency::Usd,
-        minor_units: n,
-    };
-    let req_1 = RequestId("req-1".to_owned());
+    let alice = fixtures::account("alice");
+    let key = fixtures::key(issued.key_id.clone());
+    let req_1 = fixtures::request("req-1");
     let h1_id = wallet
         .hold(&alice, &req_1, &key, None, usd(100))
         .await
         .map_err(|err| format!("{err:?}"))?;
     now.store(1_700_000_000_001, Ordering::SeqCst);
-    let req_2 = RequestId("req-2".to_owned());
+    let req_2 = fixtures::request("req-2");
     let h2_id = wallet
         .hold(&alice, &req_2, &key, None, usd(80))
         .await
@@ -1091,22 +1089,18 @@ async fn list_settle_and_release_holds_over_http_with_ledger_conservation() -> T
 }
 
 async fn seed_admin_hold_accounts(wallet: &PostgresWallet<TestClock>) -> TestResult {
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
     for (name, amount) in [
         ("active", 500),
         ("context", 500),
         ("negative", 100),
         ("overdraft", 100),
     ] {
-        let account = AccountId(name.to_owned());
+        let account = fixtures::account(name);
         wallet
             .open_account(&account, Currency::Usd)
             .await
             .map_err(|error| format!("{error:?}"))?;
-        let credit = CreditId(format!("seed-{name}"));
+        let credit = fixtures::credit(format!("seed-{name}"));
         wallet
             .credit(&account, &credit, usd(amount))
             .await
@@ -1122,13 +1116,9 @@ async fn check_active_admin_hold(
     now: &AtomicU64,
     pool: &PgPool,
 ) -> TestResult {
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
-    let active_account = AccountId("active".into());
-    let active_request = RequestId("active-request".into());
-    let active_key = KeyId("active-key".into());
+    let active_account = fixtures::account("active");
+    let active_request = fixtures::request("active-request");
+    let active_key = fixtures::key("active-key");
     let active_id = wallet
         .hold(
             &active_account,
@@ -1238,23 +1228,15 @@ async fn check_missing_basis(client: &Client, pool: &PgPool, hold: &HoldWire) ->
 }
 
 fn original_basis(now: &AtomicU64) -> PricingBasis {
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
-    let prices = TokenPrices {
-        input: usd(11),
-        cached_input: usd(5),
-        output: usd(29),
-    };
+    let prices = fixtures::prices(11, 5, 29);
     PricingBasis {
-        channel: ChannelId("channel-real".into()),
-        model: ModelId("model-real".into()),
-        price: SellingPriceVersionId("price-real".into()),
+        channel: fixtures::channel("channel-real"),
+        model: fixtures::model("model-real"),
+        price: fixtures::price("price-real"),
         cost: prices,
         selling: prices,
         customer: CustomerType::Stable,
-        at: UnixMillis(now.load(Ordering::SeqCst)),
+        at: fixtures::at(now.load(Ordering::SeqCst)),
     }
 }
 
@@ -1264,13 +1246,9 @@ async fn check_confirmed_admin_hold(
     pool: &PgPool,
     now: &AtomicU64,
 ) -> TestResult {
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
-    let context_account = AccountId("context".into());
-    let context_request = RequestId("context-request".into());
-    let context_key = KeyId("context-key".into());
+    let context_account = fixtures::account("context");
+    let context_request = fixtures::request("context-request");
+    let context_key = fixtures::key("context-key");
     let context_id = wallet
         .hold(
             &context_account,
@@ -1333,13 +1311,9 @@ async fn check_zero_charge(
     pool: &PgPool,
     basis: &PricingBasis,
 ) -> TestResult {
-    let account = AccountId("context".into());
-    let key = KeyId("context-key".into());
-    let request = RequestId("confirmed-zero".into());
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
+    let account = fixtures::account("context");
+    let key = fixtures::key("context-key");
+    let request = fixtures::request("confirmed-zero");
     let id = wallet
         .hold(&account, &request, &key, None, usd(100))
         .await
@@ -1409,13 +1383,9 @@ async fn check_negative_admin_balance(
     client: &Client,
     now: &AtomicU64,
 ) -> TestResult {
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
-    let negative_account = AccountId("negative".into());
-    let negative_request = RequestId("negative-request".into());
-    let negative_key = KeyId("negative-key".into());
+    let negative_account = fixtures::account("negative");
+    let negative_request = fixtures::request("negative-request");
+    let negative_key = fixtures::key("negative-key");
     let negative_id = wallet
         .hold(
             &negative_account,
@@ -1461,8 +1431,8 @@ async fn check_negative_admin_balance(
         wallet
             .hold(
                 &negative_account,
-                &RequestId("negative-new-hold".into()),
-                &KeyId("negative-new-key".into()),
+                &fixtures::request("negative-new-hold"),
+                &fixtures::key("negative-new-key"),
                 None,
                 usd(1),
             )
@@ -1477,13 +1447,9 @@ async fn check_admin_overdraft_limit(
     client: &Client,
     now: &AtomicU64,
 ) -> TestResult {
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
-    let overdraft_account = AccountId("overdraft".into());
-    let overdraft_request = RequestId("overdraft-request".into());
-    let overdraft_key = KeyId("overdraft-key".into());
+    let overdraft_account = fixtures::account("overdraft");
+    let overdraft_request = fixtures::request("overdraft-request");
+    let overdraft_key = fixtures::key("overdraft-key");
     let overdraft_id = wallet
         .hold(
             &overdraft_account,
@@ -1601,26 +1567,18 @@ async fn admin_postgres_hold_context_guards_and_overdraft_are_consistent() -> Te
 
 const PR_CH: &str = "ch-qiniu";
 fn pr_prices(inp: u64, out: u64) -> TokenPrices {
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
-    TokenPrices {
-        input: usd(inp),
-        cached_input: usd(0),
-        output: usd(out),
-    }
+    fixtures::prices(inp, 0, out)
 }
 fn pr_selling(id: &str, model: &str, p: TokenPrices, at: u64) -> SellingPriceVersion {
     SellingPriceVersion {
-        id: SellingPriceVersionId(id.to_owned()),
-        channel: ChannelId(PR_CH.to_owned()),
-        model: ModelId(model.to_owned()),
+        id: fixtures::price(id),
+        channel: fixtures::channel(PR_CH),
+        model: fixtures::model(model),
         cost: p,
         selling: p,
-        effective_at: UnixMillis(at),
-        official: OfficialPriceVersionId(format!("off-{id}")),
-        discount: DiscountVersionId(NO_DISCOUNT_VERSION_ID.to_owned()),
+        effective_at: fixtures::at(at),
+        official: fixtures::official(format!("off-{id}")),
+        discount: fixtures::discount(NO_DISCOUNT_VERSION_ID),
     }
 }
 async fn pr_run(
@@ -1631,8 +1589,8 @@ async fn pr_run(
     fm: (FetchStatus, MappingStatus),
     thr: ChangeThreshold,
 ) -> TestResult<ReviewOutcome> {
-    let (ch, mid) = (ChannelId(PR_CH.into()), ModelId(m.into()));
-    let chk = CandidateCheck::new(id.into(), ch, mid, UnixMillis(at), fm.0, fm.1, thr);
+    let (ch, mid) = (fixtures::channel(PR_CH), fixtures::model(m));
+    let chk = CandidateCheck::new(id.into(), ch, mid, fixtures::at(at), fm.0, fm.1, thr);
     let res = store
         .review_candidate(&chk, &WriteAlertSink::new(Vec::new()))
         .await;
@@ -1762,8 +1720,8 @@ async fn pr_sell(
     m: &str,
     at: u64,
 ) -> TestResult<SellingPriceVersion> {
-    let (ch, mid) = (ChannelId(PR_CH.into()), ModelId(m.into()));
-    let res = store.selling_at(&ch, &mid, UnixMillis(at)).await;
+    let (ch, mid) = (fixtures::channel(PR_CH), fixtures::model(m));
+    let res = store.selling_at(&ch, &mid, fixtures::at(at)).await;
     res.map_err(|e| format!("{e:?}").into())
 }
 async fn pr_counts(pool: &PgPool) -> TestResult<(i64, i64)> {
@@ -1782,7 +1740,7 @@ async fn pr_check_confirm_reject(
     assert_eq!(pr_sell(store, "m-a", 200).await?.selling, old);
     pr_ok(client, cf, "p-a", ReviewState::Confirmed).await?;
     let after_a = pr_sell(store, "m-a", 200).await?;
-    let want = (spike, UnixMillis(200));
+    let want = (spike, fixtures::at(200));
     assert_eq!((after_a.selling, after_a.effective_at), want);
     let (d1, s1) = pr_counts(pool).await?;
     assert_eq!(d1, 1);
@@ -1868,7 +1826,7 @@ async fn price_reviews_migration_is_idempotent_and_insert_only() -> TestResult {
         let err = sqlx::query(sqlx::AssertSqlSafe(cross_sql)).execute(&mut *tx).await.unwrap_err();
         assert!(err.to_string().contains("selling_price_versions rejects rejected pending candidate"));
         tx.rollback().await?;
-        assert_eq!(pr_sell(&store, "m-trig", 200).await?.effective_at, UnixMillis(100));
+        assert_eq!(pr_sell(&store, "m-trig", 200).await?.effective_at, fixtures::at(100));
         let later = pr_selling("later-trig", "m-trig", pr_prices(5_000, 20_000), 201);
         store.insert_selling(later).await.map_err(|e| format!("{e:?}"))?;
         assert_eq!(pr_count(&pool, "router_price_review_decisions").await?, 1);
@@ -2238,7 +2196,7 @@ async fn price_reviews_confirm_succeeds_with_single_connection_pool() -> TestRes
     let run: TestResult = async {
         pr_ok(&client, cf, "p-one", ReviewState::Confirmed).await?;
         let eff = pr_sell(&store, "m-one", 200).await?;
-        let want = (pr_prices(6_000, 24_000), UnixMillis(200));
+        let want = (pr_prices(6_000, 24_000), fixtures::at(200));
         assert_eq!((eff.selling, eff.effective_at), want);
         assert_eq!(pr_decision(&setup_pool, "p-one").await?, "confirmed");
         Ok(())
@@ -2284,7 +2242,7 @@ async fn admin_price_reviews_end_to_end_with_real_postgres() -> TestResult {
         assert!(re.is_err());
         assert_eq!(
             pr_sell(&store, "m-rej", 250).await?.effective_at,
-            UnixMillis(100)
+            fixtures::at(100)
         );
         let left = vec!["p-early", "p-b", "p-zero", "p-miss"];
         assert_eq!(pr_list(&client, "{}").await?, left);
@@ -2303,10 +2261,10 @@ async fn pr_check_crash_and_races(
     pool: &PgPool,
 ) -> TestResult {
     let (cf, rj) = (CONFIRM_PRICE_REVIEW.path, REJECT_PRICE_REVIEW.path);
-    let (ch, m_cr) = (ChannelId(PR_CH.into()), ModelId("m-crash".into()));
+    let (ch, m_cr) = (fixtures::channel(PR_CH), fixtures::model("m-crash"));
     pr_queue_spike(store, "p-crash", "m-crash", 260, 1_000, 5_000).await?;
     let res = store
-        .confirm_candidate(&ch, &m_cr, UnixMillis(260), UnixMillis(260))
+        .confirm_candidate(&ch, &m_cr, fixtures::at(260), fixtures::at(260))
         .await;
     assert!(res.is_ok());
     let (d0, s0) = pr_counts(pool).await?;
@@ -2332,14 +2290,17 @@ async fn pr_check_crash_and_races(
         match (cs, rs) {
             (200, 409) => {
                 assert_eq!(code(&rb)?, ErrorCode::WrongAction);
-                assert_eq!((dec.as_str(), eff), ("confirmed", UnixMillis(at)));
+                assert_eq!((dec.as_str(), eff), ("confirmed", fixtures::at(at)));
             }
             (409, 200) => {
                 assert_eq!(code(&cb)?, ErrorCode::WrongAction);
-                assert_eq!((dec.as_str(), eff), ("rejected", UnixMillis(100)));
+                assert_eq!((dec.as_str(), eff), ("rejected", fixtures::at(100)));
                 let re = pr_recheck(store, &format!("re-{pid}"), &m, at, wide).await;
                 assert!(re.is_err());
-                assert_eq!(pr_sell(store, &m, at).await?.effective_at, UnixMillis(100));
+                assert_eq!(
+                    pr_sell(store, &m, at).await?.effective_at,
+                    fixtures::at(100)
+                );
             }
             other => return Err(format!("unexpected race statuses {other:?}: {cb} / {rb}").into()),
         }
@@ -2377,7 +2338,7 @@ async fn key_lifecycle_requires_admin_and_stops_authentication() -> TestResult {
     ] {
         let body = client.ok(ISSUE_KEY.path, r#"{"account":"alice"}"#).await?;
         let issued: IssuedBody = serde_json::from_str(&body)?;
-        let key = KeyId(issued.key_id);
+        let key = fixtures::key(issued.key_id);
         let payload = serde_json::json!({"key_id": key.0}).to_string();
         client.unauth(action.path, None, &payload).await?;
         let user = format!("Bearer {}", issued.plaintext);
@@ -2420,10 +2381,8 @@ async fn key_lifecycle_requires_admin_and_stops_authentication() -> TestResult {
 
 #[tokio::test]
 async fn postgres_rpm_slides_counts_only_allowed_and_isolates_keys() -> TestResult {
-    use identity::model::{
-        Admission::{Allowed, Throttled},
-        RequestsPerMinute as Rpm,
-    };
+    use fixtures::{at, rpm};
+    use identity::model::Admission::{Allowed, Throttled};
     use identity::ports::RateLimiter;
     use relay_server::identity::KeyLimits;
     let url = std::env::var("DATABASE_URL")?;
@@ -2432,7 +2391,7 @@ async fn postgres_rpm_slides_counts_only_allowed_and_isolates_keys() -> TestResu
     PostgresWallet::<SystemClock>::migrate(&bp).await?;
     let wallet = Arc::new(PostgresWallet::new(bp, SystemClock));
     let keys = from_pool(ip.clone(), Arc::clone(&wallet)).await?;
-    let owner = AccountId("rpm-owner".into());
+    let owner = fixtures::account("rpm-owner");
     wallet
         .open_account(&owner, Currency::Usd)
         .await
@@ -2440,69 +2399,36 @@ async fn postgres_rpm_slides_counts_only_allowed_and_isolates_keys() -> TestResu
     let a = keys.issue(&owner).await.map_err(|_| "issue")?.key;
     let b = keys.issue(&owner).await.map_err(|_| "issue")?.key;
     let limiter = KeyLimits::new(ip.clone());
-    assert_eq!(limiter.admit(&a, Rpm(2), UnixMillis(0)).await?, Allowed);
-    assert_eq!(limiter.admit(&a, Rpm(2), UnixMillis(1)).await?, Allowed);
-    assert_eq!(
-        limiter.admit(&a, Rpm(2), UnixMillis(59_999)).await?,
-        Throttled
-    );
-    assert_eq!(
-        limiter.admit(&b, Rpm(0), UnixMillis(59_999)).await?,
-        Throttled
-    );
-    assert_eq!(
-        limiter.admit(&b, Rpm(1), UnixMillis(59_999)).await?,
-        Allowed
-    );
-    assert_eq!(
-        limiter.admit(&a, Rpm(2), UnixMillis(60_000)).await?,
-        Allowed
-    );
-    assert_eq!(
-        limiter.admit(&a, Rpm(2), UnixMillis(60_000)).await?,
-        Throttled
-    );
-    assert_eq!(
-        limiter.admit(&a, Rpm(2), UnixMillis(60_001)).await?,
-        Allowed
-    );
+    assert_eq!(limiter.admit(&a, rpm(2), at(0)).await?, Allowed);
+    assert_eq!(limiter.admit(&a, rpm(2), at(1)).await?, Allowed);
+    assert_eq!(limiter.admit(&a, rpm(2), at(59_999)).await?, Throttled);
+    assert_eq!(limiter.admit(&b, rpm(0), at(59_999)).await?, Throttled);
+    assert_eq!(limiter.admit(&b, rpm(1), at(59_999)).await?, Allowed);
+    assert_eq!(limiter.admit(&a, rpm(2), at(60_000)).await?, Allowed);
+    assert_eq!(limiter.admit(&a, rpm(2), at(60_000)).await?, Throttled);
+    assert_eq!(limiter.admit(&a, rpm(2), at(60_001)).await?, Allowed);
     let mut group = tokio::task::JoinSet::new();
     for _ in 0..24 {
         let independent = KeyLimits::new(ip.clone());
         let id = a.clone();
-        group.spawn(async move { independent.admit(&id, Rpm(4), UnixMillis(120_001)).await });
+        group.spawn(async move { independent.admit(&id, rpm(4), at(120_001)).await });
     }
     let mut count = 0;
     while let Some(result) = timeout(LIMIT, group.join_next()).await? {
         count += usize::from(result?? == Allowed);
     }
     assert_eq!(count, 4);
-    assert_eq!(
-        limiter.admit(&a, Rpm(4), UnixMillis(180_000)).await?,
-        Throttled
-    );
-    assert_eq!(
-        limiter.admit(&a, Rpm(4), UnixMillis(180_001)).await?,
-        Allowed
-    );
+    assert_eq!(limiter.admit(&a, rpm(4), at(180_000)).await?, Throttled);
+    assert_eq!(limiter.admit(&a, rpm(4), at(180_001)).await?, Allowed);
+    assert!(limiter.admit(&a, rpm(4), at(u64::MAX)).await.is_err());
     assert!(limiter
-        .admit(&a, Rpm(4), UnixMillis(u64::MAX))
-        .await
-        .is_err());
-    assert!(limiter
-        .admit(&KeyId("missing".into()), Rpm(1), UnixMillis(1))
+        .admit(&fixtures::key("missing"), rpm(1), at(1))
         .await
         .is_err());
     keys.disable(&a).await.map_err(|_| "disable")?;
-    assert!(limiter
-        .admit(&a, Rpm(4), UnixMillis(180_002))
-        .await
-        .is_err());
+    assert!(limiter.admit(&a, rpm(4), at(180_002)).await.is_err());
     ip.close().await;
-    assert!(limiter
-        .admit(&b, Rpm(4), UnixMillis(180_002))
-        .await
-        .is_err());
+    assert!(limiter.admit(&b, rpm(4), at(180_002)).await.is_err());
     ig.cleanup().await?;
     bg.cleanup().await
 }
@@ -2534,13 +2460,13 @@ async fn key_limit_policy_is_explicit_scoped_and_durable() -> TestResult {
         .await?;
     let body = client.ok(ISSUE_KEY.path, r#"{"account":"alice"}"#).await?;
     let issued: IssuedBody = serde_json::from_str(&body)?;
-    let key = KeyId(issued.key_id);
+    let key = fixtures::key(issued.key_id);
     let blank = ::identity::model::KeyLimit {
         spend: None,
         requests_per_minute: None,
     };
     assert_eq!(limits.get(&key).await?, Some(blank));
-    assert_eq!(limits.get(&KeyId("ghost".into())).await?, None);
+    assert_eq!(limits.get(&fixtures::key("ghost")).await?, None);
     let payload = json!({"account":"alice","key_id":key.0,"requests_per_minute":0,"spend":{"period":"daily","amount":{"currency":"USD","minor_units":0}}});
     client.unauth(path, None, &payload.to_string()).await?;
     let token = format!("Bearer {}", issued.plaintext);
@@ -2557,18 +2483,12 @@ async fn key_limit_policy_is_explicit_scoped_and_durable() -> TestResult {
         .get(&key)
         .await?
         .ok_or("missing")?;
-    assert_eq!(
-        saved.requests_per_minute,
-        Some(::identity::model::RequestsPerMinute(0))
-    );
+    assert_eq!(saved.requests_per_minute, Some(fixtures::rpm(0)));
     assert_eq!(
         saved.spend,
         Some(::identity::model::SpendLimit {
             period: ::identity::model::LimitPeriod::Daily,
-            amount: Money {
-                currency: Currency::Usd,
-                minor_units: 0
-            }
+            amount: fixtures::usd(0)
         })
     );
     for (code, period, amount) in [
@@ -2587,10 +2507,7 @@ async fn key_limit_policy_is_explicit_scoped_and_durable() -> TestResult {
             current.spend,
             Some(::identity::model::SpendLimit {
                 period,
-                amount: Money {
-                    currency: Currency::Usd,
-                    minor_units: amount,
-                },
+                amount: fixtures::usd(amount),
             })
         );
     }

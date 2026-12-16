@@ -1,5 +1,9 @@
 #![deny(warnings)]
 
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
+use fixtures::usd;
 #[path = "billing/receipts.rs"]
 mod receipts;
 
@@ -10,16 +14,12 @@ use std::time::Duration;
 use billing::errors::{BillingRejection, FundingError, FundingRejection, WalletError};
 use billing::model::{
     Credited, Direction, Entry, EntryRef, LedgerAccount, Opened, PendingHold, PricingBasis,
-    SellingPriceVersionId, TokenPrices,
 };
 use billing::ports::Wallet;
 use billing_domain::{check_ledger, AccountFunds, CurrencyFunds, InvariantViolation};
 use billing_memory::ManualClock;
 use billing_postgres::{HoldUsageLookup, PostgresError, PostgresWallet, ResolvedHoldUsage};
-use kernel::model::{
-    AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
-    UnixMillis,
-};
+use kernel::model::{AccountId, Currency, CustomerType, KeyId, Money, RequestId};
 use relay_server::billing::{
     scan_holds_once, scan_holds_once_with_lookup as scan_lu, spawn_hold_scanner, ActiveHolds,
     InstanceLock,
@@ -187,23 +187,16 @@ async fn schema_pool(url: &str) -> (SchemaGuard, PgPool) {
 async fn store(url: &str, now: u64) -> (SchemaGuard, PostgresWallet<ManualClock>, PgPool) {
     let (guard, pool) = schema_pool(url).await;
     ok(PostgresWallet::<ManualClock>::migrate(&pool).await);
-    let wallet = PostgresWallet::new(pool.clone(), ManualClock::new(UnixMillis(now)));
+    let wallet = PostgresWallet::new(pool.clone(), ManualClock::new(fixtures::at(now)));
     (guard, wallet, pool)
 }
 
 fn ids(name: &str) -> (AccountId, KeyId, RequestId) {
     (
-        AccountId(String::from(name)),
-        KeyId(format!("{name}-key")),
-        RequestId(format!("{name}-request")),
+        fixtures::account(String::from(name)),
+        fixtures::key(format!("{name}-key")),
+        fixtures::request(format!("{name}-request")),
     )
-}
-
-const fn usd(minor_units: u64) -> Money {
-    Money {
-        currency: Currency::Usd,
-        minor_units,
-    }
 }
 
 fn currency(code: &str) -> Currency {
@@ -267,7 +260,7 @@ async fn accounts(pool: &PgPool) -> Vec<AccountFunds> {
 
 fn account_funds(row: &sqlx::postgres::PgRow) -> AccountFunds {
     AccountFunds {
-        account: AccountId(row.get("account")),
+        account: fixtures::account(row.get::<String, _>("account")),
         currency: currency(&row.get::<String, _>("currency")),
         available: row.get::<i64, _>("available"),
         held: unsigned(row, "held"),
@@ -288,15 +281,15 @@ fn entry(row: &sqlx::postgres::PgRow) -> Entry {
         row.get::<String, _>("account_kind").as_str(),
         row.get::<Option<String>, _>("account_id"),
     ) {
-        ("available", Some(id)) => LedgerAccount::Available(AccountId(id)),
-        ("held", Some(id)) => LedgerAccount::Held(AccountId(id)),
+        ("available", Some(id)) => LedgerAccount::Available(fixtures::account(id)),
+        ("held", Some(id)) => LedgerAccount::Held(fixtures::account(id)),
         ("revenue", None) => LedgerAccount::Revenue,
         ("funding", None) => LedgerAccount::Funding,
         (kind, id) => panic!("unexpected ledger account {kind:?} {id:?}"),
     };
     let reference = match row.get::<String, _>("reference_kind").as_str() {
-        "request" => EntryRef::Request(RequestId(row.get("reference"))),
-        "credit" => EntryRef::Credit(CreditId(row.get("reference"))),
+        "request" => EntryRef::Request(fixtures::request(row.get::<String, _>("reference"))),
+        "credit" => EntryRef::Credit(fixtures::credit(row.get::<String, _>("reference"))),
         other => panic!("unexpected reference kind {other:?}"),
     };
     let direction = match row.get::<String, _>("direction").as_str() {
@@ -308,31 +301,27 @@ fn entry(row: &sqlx::postgres::PgRow) -> Entry {
     Entry {
         reference,
         account,
-        key: row.get::<Option<String>, _>("entry_key").map(KeyId),
+        key: row.get::<Option<String>, _>("entry_key").map(fixtures::key),
         direction,
         amount: Money {
             currency: currency(&row.get::<String, _>("currency")),
             minor_units: unsigned(row, "amount"),
         },
-        at: UnixMillis(u64::try_from(at).expect("entry time")),
+        at: fixtures::at(u64::try_from(at).expect("entry time")),
         basis: None,
     }
 }
 
 fn test_basis() -> PricingBasis {
-    let prices = TokenPrices {
-        input: usd(2),
-        cached_input: usd(1),
-        output: usd(10),
-    };
+    let prices = fixtures::prices(2, 1, 10);
     PricingBasis {
-        channel: ChannelId(String::from("ch-1")),
-        model: ModelId(String::from("gpt")),
-        price: SellingPriceVersionId(String::from("sv-1")),
+        channel: fixtures::channel("ch-1"),
+        model: fixtures::model("gpt"),
+        price: fixtures::price("sv-1"),
         cost: prices,
         selling: prices,
         customer: CustomerType::Stable,
-        at: UnixMillis(10),
+        at: fixtures::at(10),
     }
 }
 
@@ -353,7 +342,7 @@ async fn a_settled_hold_is_written_to_postgres() {
     let (account, key, request) = ids("settle");
     ok(wallet.open_account(&account, Currency::Usd).await);
     ok(wallet
-        .credit(&account, &CreditId(String::from("settle-credit")), usd(100))
+        .credit(&account, &fixtures::credit("settle-credit"), usd(100))
         .await);
     let hold = ok(wallet.hold(&account, &request, &key, None, usd(30)).await);
     ok(wallet
@@ -376,11 +365,7 @@ async fn a_released_hold_is_written_to_postgres() {
     let (account, key, request) = ids("release");
     ok(wallet.open_account(&account, Currency::Usd).await);
     ok(wallet
-        .credit(
-            &account,
-            &CreditId(String::from("release-credit")),
-            usd(100),
-        )
+        .credit(&account, &fixtures::credit("release-credit"), usd(100))
         .await);
     let hold = ok(wallet.hold(&account, &request, &key, None, usd(30)).await);
     ok(wallet.release(&account, &request, &hold).await);
@@ -398,7 +383,7 @@ async fn a_released_hold_is_written_to_postgres() {
 async fn opening_an_account_and_crediting_it_lands_in_postgres() {
     let Some(url) = database_url() else { return };
     let (schema, wallet, pool) = store(&url, 30).await;
-    let account = AccountId(String::from("funding"));
+    let account = fixtures::account("funding");
     assert_eq!(
         ok(wallet.open_account(&account, Currency::Usd).await),
         Opened::Created
@@ -411,7 +396,7 @@ async fn opening_an_account_and_crediting_it_lands_in_postgres() {
         ok(wallet.balance(&account, Currency::Usd).await).minor_units,
         0
     );
-    let credit = CreditId(String::from("funding-credit"));
+    let credit = fixtures::credit("funding-credit");
     assert_eq!(
         ok(wallet.credit(&account, &credit, usd(50)).await),
         Credited::Applied
@@ -427,7 +412,7 @@ async fn opening_an_account_and_crediting_it_lands_in_postgres() {
     assert_eq!(entry_count(&pool).await, 2);
     assert!(matches!(
         wallet
-            .open_account(&AccountId(String::from("cny")), Currency::Cny)
+            .open_account(&fixtures::account("cny"), Currency::Cny)
             .await,
         Err(FundingError::Rejected(
             FundingRejection::UnsupportedCurrency
@@ -443,14 +428,16 @@ async fn the_service_connects_and_migrates_postgres() {
     let wallet = ok(relay_server::billing::connect(&url).await);
     assert!(matches!(
         wallet
-            .balance(&AccountId(String::from("missing")), Currency::Usd)
+            .balance(&fixtures::account("missing"), Currency::Usd)
             .await,
         Err(WalletError::Storage(PostgresError::MissingBalance))
     ));
     let (w, pool) = ok(relay_server::billing::connect_with_pool(&url).await);
     let one: i32 = ok(sqlx::query_scalar("SELECT 1").fetch_one(&pool).await);
     assert_eq!(one, 1);
-    let r = w.balance(&AccountId("missing".into()), Currency::Usd).await;
+    let r = w
+        .balance(&fixtures::account("missing"), Currency::Usd)
+        .await;
     let is_miss = matches!(r, Err(WalletError::Storage(PostgresError::MissingBalance)));
     assert!(is_miss);
     pool.close().await;
@@ -508,13 +495,13 @@ async fn hold_scanner_settles_new_work_after_a_successful_cycle() {
     let lock = ok(InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL).await)
         .expect("exclusive lease");
     let fenced = ok(lock
-        .connect_wallet_with_clock(ManualClock::new(UnixMillis(10)))
+        .connect_wallet_with_clock(ManualClock::new(fixtures::at(10)))
         .await);
     let wallet = fenced.wallet();
     let (account, key, first) = ids("repeat");
     ok(wallet.open_account(&account, Currency::Usd).await);
     ok(wallet
-        .credit(&account, &CreditId("repeat-credit".into()), usd(100))
+        .credit(&account, &fixtures::credit("repeat-credit"), usd(100))
         .await);
     let prepare = async |request: &RequestId, amount| {
         let hold = ok(wallet.hold(&account, request, &key, None, usd(40)).await);
@@ -534,7 +521,7 @@ async fn hold_scanner_settles_new_work_after_a_successful_cycle() {
         assert_eq!(hold_state(&pool, &account, request).await, "settled");
     };
     prepare(&first, 35).await;
-    let pending = RequestId("no-receipt".into());
+    let pending = fixtures::request("no-receipt");
     let hold = ok(wallet.hold(&account, &pending, &key, None, usd(10)).await);
     let mut gate = ok(pool.begin().await);
     ok(
@@ -546,7 +533,7 @@ async fn hold_scanner_settles_new_work_after_a_successful_cycle() {
     let scanner = spawn_hold_scanner(
         fenced,
         ActiveHolds::default(),
-        ManualClock::new(UnixMillis(3_600_011)),
+        ManualClock::new(fixtures::at(3_600_011)),
         NoLimitReport,
         Duration::from_millis(10),
         shutdown,
@@ -556,7 +543,7 @@ async fn hold_scanner_settles_new_work_after_a_successful_cycle() {
     ok(gate.rollback().await);
     ok(wallet.release(&account, &pending, &hold).await);
     assert_eq!(revenue(&pool).await, 35);
-    let second = RequestId("second-cycle".into());
+    let second = fixtures::request("second-cycle");
     prepare(&second, 45).await;
     wait_settled(&second).await;
     ok(stop.send(()));
@@ -654,22 +641,22 @@ async fn fenced_wallet_survives_a_blocked_renewal_and_the_next_lease_deadline() 
     let sname = &schema.schema.as_ref().expect("schema").0;
     let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock");
     assert!(ok(InstanceLock::try_acquire(&scoped, ttl).await).is_none());
-    let c0 = || ManualClock::new(UnixMillis(1_000));
+    let c0 = || ManualClock::new(fixtures::at(1_000));
     let fenced = ok(lock.connect_wallet_with_clock(c0()).await);
     assert_eq!(format!("{:?}", fenced.clone()), "FencedWallet(..)");
     let (wallet, rogue) = (fenced.wallet(), PostgresWallet::new(pool.clone(), c0()));
     let recovered_exp = verify_transient_lease_block_and_recovery(&pool, sname, ttl).await;
-    let acct = AccountId("renewal".into());
+    let acct = fixtures::account("renewal");
     ok(wallet.open_account(&acct, Currency::Usd).await);
     assert!(rogue
-        .credit(&acct, &CreditId("rg".into()), usd(1))
+        .credit(&acct, &fixtures::credit("rg"), usd(1))
         .await
         .is_err());
     wait_db_past_us(&pool, recovered_exp, ttl + Duration::from_secs(2)).await;
     assert!(lease_expires_at_us(&pool).await > recovered_exp);
     ok(lock.ensure_live().await);
     ok(wallet
-        .credit(&acct, &CreditId("renewed".into()), usd(800))
+        .credit(&acct, &fixtures::credit("renewed"), usd(800))
         .await);
     assert_eq!(
         ok(wallet.balance(&acct, Currency::Usd).await).minor_units,
@@ -688,14 +675,14 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let (schema, pool) = schema_pool(&url).await;
     let scoped = lease_test_url(&url, &schema);
     let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lock");
-    let c0 = || ManualClock::new(UnixMillis(t0));
+    let c0 = || ManualClock::new(fixtures::at(t0));
     let fenced = ok(lock.connect_wallet_with_clock(c0()).await);
     let wallet = fenced.wallet();
-    let (acct, key) = (AccountId("scan".into()), KeyId("ks".into()));
-    let (cid, big) = (|s: &str| CreditId(s.into()), usd(6_000_000_000));
+    let (acct, key) = (fixtures::account("scan"), fixtures::key("ks"));
+    let (cid, big) = (|s: &str| fixtures::credit(s), usd(6_000_000_000));
     ok(wallet.open_account(&acct, Currency::Usd).await);
     ok(wallet.credit(&acct, &cid("sc-1"), usd(800)).await);
-    let reqs = ["act", "act-res", "exp", "od", "ext", "zero", "err"].map(|s| RequestId(s.into()));
+    let reqs = ["act", "act-res", "exp", "od", "ext", "zero", "err"].map(fixtures::request);
     let (mut hs, basis) = (Vec::new(), test_basis());
     for rq in &reqs {
         hs.push(ok(wallet.hold(&acct, rq, &key, None, usd(100)).await));
@@ -707,7 +694,7 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     active.insert(acct.clone(), reqs[1].clone());
     let od = wallet.settle(&acct, ro, &hs[3], big, &basis).await;
     assert!(matches!(od, Err(WalletError::Rejected(Ode))), "{od:?}");
-    let r2 = ok(scan_holds_once(&fenced, &active, UnixMillis(t0 + 2 * hour), &Nr).await);
+    let r2 = ok(scan_holds_once(&fenced, &active, fixtures::at(t0 + 2 * hour), &Nr).await);
     assert_eq!((r2.scanned, r2.settled, r2.released_expired), (7, 0, 0));
     assert_eq!(r2.kept_pending, 5);
     assert!(matches!(
@@ -718,7 +705,10 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
             overdue_24h: false,
         }] if pending.request == reqs[3] && *amount == big
     ));
-    let (lk, t25) = (TestLookup(basis.clone(), None), UnixMillis(t0 + 25 * hour));
+    let (lk, t25) = (
+        TestLookup(basis.clone(), None),
+        fixtures::at(t0 + 25 * hour),
+    );
     let r25 = ok(scan_lu(&fenced, &active, &lk, t25, &Nr).await);
     assert_eq!((r25.scanned, r25.settled, r25.kept_pending), (7, 1, 2));
     assert_eq!((r25.released_zero_usage, r25.released_expired), (1, 1));
@@ -727,7 +717,7 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
         assert_eq!(hold_state(&pool, &acct, rq).await, want);
     }
     assert_eq!(r25.alerts.len(), 3);
-    let (d5, r_ov) = (Duration::from_secs(5), RequestId("ov".into()));
+    let (d5, r_ov) = (Duration::from_secs(5), fixtures::request("ov"));
     let _ = ok(wallet.hold(&acct, &r_ov, &key, None, usd(100)).await);
     let f2 = ok(lock.connect_wallet_with_clock(c0()).await);
     let (en, rl) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -743,7 +733,7 @@ async fn hold_scanner_settles_overdraft_releases_expired_and_skips_active() {
     let _ = ok(ok(ok(timeout(d5, s2).await)));
     assert_eq!(hold_state(&pool, &acct, &r_ov).await, "settled");
     ok(wallet.credit(&acct, &cid("sc-2"), big).await);
-    let cm = || ManualClock::new(UnixMillis(t25.0 + hour));
+    let cm = || ManualClock::new(fixtures::at(t25.0 + hour));
     let (f0, a0) = (fenced.clone(), active.clone());
     let s0 = spawn_hold_scanner(f0, a0, cm(), Nr, Duration::ZERO, std::future::ready(()));
     assert!(ok(timeout(d5, s0).await).is_ok() && hold_state(&pool, &acct, ro).await == "open");
@@ -825,7 +815,7 @@ async fn pending_settlement_recovers_after_storage_failure() {
     let wallet = PersistingWallet::fenced(&fenced, active.clone());
     let (pending, (account, key, request)) = (wallet.pending(), ids("pending"));
     ok(raw.open_account(&account, Currency::Usd).await);
-    let fid = CreditId("fund".into());
+    let fid = fixtures::credit("fund");
     ok(raw.credit(&account, &fid, usd(100)).await);
     let hold = ok(wallet.hold(&account, &request, &key, None, usd(40)).await);
     let ex = |q| sqlx::query(q).execute(&pool);
@@ -883,13 +873,13 @@ async fn check_pending_rejections(
 ) {
     let pending = wallet.pending();
     for (label, released) in [("released", true), ("mismatch", false)] {
-        let req = RequestId(label.into());
+        let req = fixtures::request(label);
         let id = ok(wallet.hold(account, &req, key, None, usd(10)).await);
         let bad = if released {
             ok(raw.release(account, &req, &id).await);
             id.clone()
         } else {
-            billing::model::HoldId("invalid".into())
+            fixtures::hold("invalid")
         };
         let err = wallet.settle(account, &req, &bad, usd(5), basis).await;
         assert!(matches!(
@@ -926,14 +916,14 @@ async fn settle_cancelled_waiting_for_lock_stays_pending_and_recovers_on_retry()
     let (d5, t0) = (Duration::from_secs(5), 1_000_u64);
     let lock = ok(InstanceLock::try_acquire(&scoped, Duration::from_secs(30)).await).expect("lock");
     let fenced = ok(lock
-        .connect_wallet_with_clock(ManualClock::new(UnixMillis(t0)))
+        .connect_wallet_with_clock(ManualClock::new(fixtures::at(t0)))
         .await);
     let (raw, active, basis) = (fenced.wallet(), ActiveHolds::default(), test_basis());
     let wallet = PersistingWallet::fenced(&fenced, active.clone());
-    let (acct, key) = (AccountId("lk-a".into()), KeyId("lk-k".into()));
-    let (r_blk, r_can) = (RequestId("ov".into()), RequestId("zz-can".into()));
+    let (acct, key) = (fixtures::account("lk-a"), fixtures::key("lk-k"));
+    let (r_blk, r_can) = (fixtures::request("ov"), fixtures::request("zz-can"));
     ok(raw.open_account(&acct, Currency::Usd).await);
-    ok(raw.credit(&acct, &CreditId("lk-c".into()), usd(200)).await);
+    ok(raw.credit(&acct, &fixtures::credit("lk-c"), usd(200)).await);
     let _ = ok(raw.hold(&acct, &r_blk, &key, None, usd(50)).await);
     let hold = ok(wallet.hold(&acct, &r_can, &key, None, usd(40)).await);
     active.insert(acct.clone(), r_can.clone());
@@ -942,7 +932,7 @@ async fn settle_cancelled_waiting_for_lock_stays_pending_and_recovers_on_retry()
     let (f1, a1, t25) = (
         fenced.clone(),
         active.clone(),
-        UnixMillis(t0 + 25 * 3_600_000),
+        fixtures::at(t0 + 25 * 3_600_000),
     );
     let scan = tokio::spawn(async move { scan_lu(&f1, &a1, &gt, t25, &Nr).await });
     ok(timeout(d5, en.notified()).await);
@@ -980,7 +970,7 @@ async fn check_invalid_permanent_rejections(
         currency: Currency::Cny,
         minor_units: 10,
     };
-    let req_cur = RequestId("perm-cur".into());
+    let req_cur = fixtures::request("perm-cur");
     let hold_cur = ok(wallet.hold(account, &req_cur, key, None, usd(20)).await);
     let err = wallet
         .settle(account, &req_cur, &hold_cur, cny, basis)
@@ -996,7 +986,7 @@ async fn check_invalid_permanent_rejections(
         .await);
     assert_eq!(hold_state(pool, account, &req_cur).await, "settled");
     assert!(pending.is_empty() && !active.contains(account, &req_cur));
-    let req_ovf = RequestId("perm-ovf".into());
+    let req_ovf = fixtures::request("perm-ovf");
     let hold_ovf = ok(wallet.hold(account, &req_ovf, key, None, usd(20)).await);
     let err = wallet
         .settle(account, &req_ovf, &hold_ovf, usd(u64::MAX), basis)
@@ -1008,7 +998,7 @@ async fn check_invalid_permanent_rejections(
     wallet.retry(report).await;
     assert!(pending.is_empty() && !active.contains(account, &req_ovf));
     ok(wallet.release(account, &req_ovf, &hold_ovf).await);
-    let req_unsup = RequestId("perm-unsup".into());
+    let req_unsup = fixtures::request("perm-unsup");
     let hold_unsup = ok(wallet.hold(account, &req_unsup, key, None, usd(20)).await);
     let mut bad_basis = basis.clone();
     bad_basis.selling.input = cny;
@@ -1022,8 +1012,8 @@ async fn check_invalid_permanent_rejections(
     wallet.retry(report).await;
     assert!(pending.is_empty() && !active.contains(account, &req_unsup));
     ok(wallet.release(account, &req_unsup, &hold_unsup).await);
-    let req_missing = RequestId("perm-missing".into());
-    let missing_hold = billing::model::HoldId("no-such-hold".into());
+    let req_missing = fixtures::request("perm-missing");
+    let missing_hold = fixtures::hold("no-such-hold");
     let err = wallet
         .settle(account, &req_missing, &missing_hold, usd(5), basis)
         .await;
@@ -1049,7 +1039,7 @@ async fn permanent_rejections_clear_pending_and_active_while_overdraft_remains()
     let (pending, (account, key, _)) = (wallet.pending(), ids("perm"));
     ok(raw.open_account(&account, Currency::Usd).await);
     ok(raw
-        .credit(&account, &CreditId("perm-fund".into()), usd(100))
+        .credit(&account, &fixtures::credit("perm-fund"), usd(100))
         .await);
     let output = Arc::new(Mutex::new(Vec::new()));
     let report = JsonReport::new(PendingReportWriter(Arc::clone(&output)));
@@ -1064,7 +1054,7 @@ async fn permanent_rejections_clear_pending_and_active_while_overdraft_remains()
     ] {
         assert!(logs.contains(variant), "{logs}");
     }
-    let req_od = RequestId("perm-od".into());
+    let req_od = fixtures::request("perm-od");
     let hold_od = ok(wallet.hold(&account, &req_od, &key, None, usd(20)).await);
     let big = usd(6_000_000_000);
     let err = wallet
@@ -1081,7 +1071,7 @@ async fn permanent_rejections_clear_pending_and_active_while_overdraft_remains()
     assert!(output.lock().unwrap().is_empty());
     assert_eq!(hold_state(&pool, &account, &req_od).await, "open");
     ok(raw
-        .credit(&account, &CreditId("perm-topup".into()), big)
+        .credit(&account, &fixtures::credit("perm-topup"), big)
         .await);
     wallet.retry(&report).await;
     assert!(pending.is_empty() && !active.contains(&account, &req_od));
@@ -1113,7 +1103,7 @@ async fn restart_recovers_confirmed_charge_when_context_write_failed() {
     basis.selling.input = usd(207);
     basis.selling.output = usd(304);
     ok(raw.open_account(&a, Currency::Usd).await);
-    ok(raw.credit(&a, &CreditId("initial".into()), usd(200)).await);
+    ok(raw.credit(&a, &fixtures::credit("initial"), usd(200)).await);
     let hold = ok(wallet.hold(&a, &r, &k, None, usd(40)).await);
     let sql = |q| sqlx::query(q).execute(&pool);
     ok(sql("CREATE FUNCTION refuse_context() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'context unavailable'; END; $$").await);
@@ -1149,17 +1139,17 @@ async fn scanner_retries_verified_zero_release_without_another_lookup() {
     let fenced = ok(lock.connect_wallet().await);
     let wallet = fenced.wallet();
     let (account, key, _) = ids("retry");
-    let request = RequestId("zero".into());
+    let request = fixtures::request("zero");
     ok(wallet.open_account(&account, Currency::Usd).await);
     ok(wallet
-        .credit(&account, &CreditId("fund".into()), usd(30))
+        .credit(&account, &fixtures::credit("fund"), usd(30))
         .await);
     let _ = ok(wallet.hold(&account, &request, &key, None, usd(30)).await);
     let sql = |q| sqlx::query(q).execute(&pool);
     ok(sql("CREATE FUNCTION refuse_close() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'update failed'; END; $$").await);
     ok(sql("CREATE TRIGGER refuse_close BEFORE UPDATE ON holds FOR EACH ROW EXECUTE FUNCTION refuse_close()").await);
     let active = ActiveHolds::default();
-    let now = UnixMillis(i64::MAX.unsigned_abs());
+    let now = fixtures::at(i64::MAX.unsigned_abs());
     let lookup = TestLookup(test_basis(), None);
     let first = ok(scan_lu(&fenced, &active, &lookup, now, &NoLimitReport).await);
     assert_eq!(first.kept_pending, 1);
@@ -1185,7 +1175,7 @@ async fn interrupted_release_blocks_charges_and_accepts_only_original_token() {
     let wallet = PersistingWallet::fenced(&fenced, ActiveHolds::default());
     let (a, k, r) = ids("release");
     ok(raw.open_account(&a, Currency::Usd).await);
-    ok(raw.credit(&a, &CreditId("fund".into()), usd(300)).await);
+    ok(raw.credit(&a, &fixtures::credit("fund"), usd(300)).await);
     let hold = ok(wallet.hold(&a, &r, &k, None, usd(110)).await);
     let sql = |q| sqlx::query(q).execute(&pool);
     ok(sql("CREATE FUNCTION refuse_close() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'update failed'; END; $$").await);
@@ -1211,7 +1201,7 @@ async fn interrupted_release_blocks_charges_and_accepts_only_original_token() {
     assert!(raw.settle(&a, &r, &hold, usd(37), &basis).await.is_err());
     assert_eq!(ok(raw.held(&a, &r).await), usd(110));
     let wallet = PersistingWallet::fenced(&fenced, ActiveHolds::default());
-    let wrong = billing::model::HoldId("wrong".into());
+    let wrong = fixtures::hold("wrong");
     assert!(matches!(
         wallet.release(&a, &r, &wrong).await,
         Err(WalletError::Rejected(BillingRejection::HoldMismatch))
@@ -1242,7 +1232,7 @@ async fn a_confirmed_charge_survives_release_and_conflicting_settlement_after_re
     let basis = test_basis();
     let charge = usd(6_000_000_000);
     ok(raw.open_account(&a, Currency::Usd).await);
-    ok(raw.credit(&a, &CreditId("fund".into()), usd(200)).await);
+    ok(raw.credit(&a, &fixtures::credit("fund"), usd(200)).await);
     let hold = ok(wallet.hold(&a, &r, &k, None, usd(40)).await);
     let failed = wallet.settle(&a, &r, &hold, charge, &basis).await;
     assert!(matches!(
@@ -1265,7 +1255,7 @@ async fn a_confirmed_charge_survives_release_and_conflicting_settlement_after_re
         "amount conflict pinned active hold"
     );
     let mut wrong_price = basis.clone();
-    wrong_price.price = SellingPriceVersionId("different".into());
+    wrong_price.price = fixtures::price("different");
     assert!(wallet
         .settle(&a, &r, &hold, charge, &wrong_price)
         .await
@@ -1290,7 +1280,7 @@ async fn a_confirmed_charge_survives_release_and_conflicting_settlement_after_re
         (Some(charge), &basis)
     );
     assert_eq!(ok(raw.held(&a, &r).await), usd(40));
-    ok(raw.credit(&a, &CreditId("repay".into()), charge).await);
+    ok(raw.credit(&a, &fixtures::credit("repay"), charge).await);
     ok(raw.settle(&a, &r, &hold, charge, &basis).await);
     assert_eq!(ok(raw.balance(&a, Currency::Usd).await).minor_units, 200);
     assert_ledger(&pool).await;

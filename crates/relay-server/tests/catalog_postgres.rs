@@ -1,8 +1,11 @@
 #![deny(warnings)]
 
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kernel::model::{ChannelId, ModelId, UnixMillis};
+use fixtures::model;
 use relay_server::catalog::{connect, from_pool, CatalogConnectError, RouteError, Routes};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
@@ -23,17 +26,13 @@ fn database_url() -> Option<String> {
     }
 }
 
-fn model(name: &str) -> ModelId {
-    ModelId(name.to_owned())
-}
-
 fn record(name: &str, channel: &str, status: ListingStatus) -> CatalogRecord {
     CatalogRecord {
         model: model(name),
-        channel: ChannelId(channel.to_owned()),
+        channel: fixtures::channel(channel),
         status,
         max_output_tokens: 4096,
-        updated_at: UnixMillis(1),
+        updated_at: fixtures::at(1),
     }
 }
 
@@ -93,7 +92,7 @@ async fn postgres_catalog_routes_listed_and_rejects_the_rest() -> TestResult {
     let routes = Routes::new(catalog);
     let route = routes.resolve(&model("gpt-4o-mini")).await?;
     assert_eq!(route.model, model("gpt-4o-mini"));
-    assert_eq!(route.channel, ChannelId(String::from("ch-openai")));
+    assert_eq!(route.channel, fixtures::channel("ch-openai"));
     for name in ["qwen-old", "GPT-4o-mini", "gpt-4o", ""] {
         assert!(
             matches!(

@@ -3,6 +3,11 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+use fixtures::prices as tp;
+
+use fixtures::usd;
 use std::future::{ready, Future};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -14,7 +19,7 @@ use std::{
 };
 
 use billing::model as bm;
-use kernel::model::{ChannelId, Currency, ModelId, Money, PlatformId, UnixMillis};
+use kernel::model::UnixMillis;
 use kernel::ports::Clock;
 use pricing_fetch::{
     stop_channel, FetchInterval, ScheduleError::ClockOverflow, StopController, Timer,
@@ -63,7 +68,7 @@ impl Drop for Tmp {
 struct FakeTimer(AtomicU64, u64, StopController);
 impl Clock for FakeTimer {
     fn now(&self) -> UnixMillis {
-        UnixMillis(self.0.load(Ordering::Relaxed))
+        fixtures::at(self.0.load(Ordering::Relaxed))
     }
 }
 impl Timer for FakeTimer {
@@ -164,15 +169,15 @@ fn assert_dedup_ev(ev: &[Value], ch: &str, mdl: &str, at: u64, cat: u64) {
     assert_dedup_evs(ev, ch, mdl, &[(at, cat)]);
 }
 async fn put_coef(st: &Store, id: &str, chan: &str, num: u64, at: u64) -> Res {
-    let (ch, orig) = (ChannelId(chan.into()), bm::VersionOrigin("ops".into()));
-    let cv = pp::SaleCoefficientVersion::new(id.into(), ch, ratio(num, 10), UnixMillis(at), orig);
+    let (ch, orig) = (fixtures::channel(chan), fixtures::origin("ops"));
+    let cv = pp::SaleCoefficientVersion::new(id.into(), ch, ratio(num, 10), fixtures::at(at), orig);
     st.insert_sale_coefficient(cv)
         .await
         .map_err(|err| format!("{err:?}").into())
 }
 async fn coef_at(st: &Store, chan: &str, at: u64) -> Res<pp::SaleCoefficientVersion> {
-    let ch = ChannelId(chan.into());
-    st.sale_coefficient_at(&ch, UnixMillis(at))
+    let ch = fixtures::channel(chan);
+    st.sale_coefficient_at(&ch, fixtures::at(at))
         .await
         .map_err(|err| format!("{err:?}").into())
 }
@@ -196,27 +201,14 @@ fn mk_selling(
     official: &str,
 ) -> bm::SellingPriceVersion {
     bm::SellingPriceVersion {
-        id: bm::SellingPriceVersionId(id.into()),
-        channel: ChannelId(chan.into()),
-        model: ModelId("gpt-4o".into()),
+        id: fixtures::price(id),
+        channel: fixtures::channel(chan),
+        model: fixtures::model("gpt-4o"),
         cost: prices,
         selling: prices,
-        effective_at: UnixMillis(at),
-        official: bm::OfficialPriceVersionId(official.into()),
-        discount: bm::DiscountVersionId(pp::NO_DISCOUNT_VERSION_ID.into()),
-    }
-}
-const fn usd(minor_units: u64) -> Money {
-    Money {
-        currency: Currency::Usd,
-        minor_units,
-    }
-}
-const fn tp(inp: u64, cached: u64, out: u64) -> bm::TokenPrices {
-    bm::TokenPrices {
-        input: usd(inp),
-        cached_input: usd(cached),
-        output: usd(out),
+        effective_at: fixtures::at(at),
+        official: fixtures::official(official),
+        discount: fixtures::discount(pp::NO_DISCOUNT_VERSION_ID),
     }
 }
 const fn ratio(numerator: u64, denominator: u64) -> bm::DiscountRatio {
@@ -226,16 +218,16 @@ const fn ratio(numerator: u64, denominator: u64) -> bm::DiscountRatio {
     }
 }
 async fn snap(st: &Store, ch: &str, mdl: &str, at: u64) -> Res<bm::SellingPriceVersion> {
-    let (ch, mid) = (ChannelId(ch.to_owned()), ModelId(mdl.to_owned()));
+    let (ch, mid) = (fixtures::channel(ch), fixtures::model(mdl));
     let p = rp::PostgresPrices::new(st.clone());
-    let got = p.snapshot(&ch, &mid, UnixMillis(at)).await?;
+    let got = p.snapshot(&ch, &mid, fixtures::at(at)).await?;
     Ok(got.version().clone())
 }
 async fn seed_cand(st: &Store, chan: &str, promote: bool) -> Res {
-    let plat = PlatformId(po::OPENAI_PLATFORM_ID.into());
-    let at = UnixMillis(10_000);
-    let (ch, mid) = (ChannelId(chan.into()), ModelId("gpt-4o".into()));
-    let cid = bm::SellingPriceVersionId(format!("cand-{chan}"));
+    let plat = fixtures::platform(po::OPENAI_PLATFORM_ID);
+    let at = fixtures::at(10_000);
+    let (ch, mid) = (fixtures::channel(chan), fixtures::model("gpt-4o"));
+    let cid = fixtures::price(format!("cand-{chan}"));
     let fut = st.propose_selling(&ch, &plat, &mid, ratio(1, 1), at, cid);
     fut.await?;
     if promote {
@@ -518,7 +510,7 @@ async fn fetcher_dedupes_pending_same_price_and_enqueues_on_price_change() -> Re
     assert_dedup_ev(&ev_same, "qiniu", "gpt-4o", 130_000, 70_000);
     let queued = pending_list(&store).await?;
     assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].candidate_at, Some(UnixMillis(70_000)));
+    assert_eq!(queued[0].candidate_at, Some(fixtures::at(70_000)));
     let raw_exact = ticks(&store, "qiniu", 70_000, &[Ok(&spike_a)], (1, 0, 1, 0)).await?;
     let ev_exact = logs(&raw_exact);
     assert_eq!(
@@ -550,7 +542,7 @@ async fn fetcher_dedupes_pending_same_price_and_enqueues_on_price_change() -> Re
     );
     let queued_chg = pending_list(&store).await?;
     assert_eq!(queued_chg.len(), 3);
-    assert_eq!(queued_chg[2].candidate_at, Some(UnixMillis(430_000)));
+    assert_eq!(queued_chg[2].candidate_at, Some(fixtures::at(430_000)));
     assert_eq!(snap(&store, "qiniu", "gpt-4o", 550_000).await?.selling, P4O);
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
@@ -576,14 +568,24 @@ async fn fetcher_pending_dedupe_respects_approval_channel_and_floor() -> Res {
     seed_cand(&store, "other", false).await?;
     ticks(&store, "other", 70_000, &two_spike, (2, 1, 1, 0)).await?;
     assert_eq!(pending_list(&store).await?.len(), 2);
-    let (qiniu_ch, gpt4o) = (ChannelId("qiniu".into()), ModelId("gpt-4o".into()));
+    let (qiniu_ch, gpt4o) = (fixtures::channel("qiniu"), fixtures::model("gpt-4o"));
     store
-        .confirm_candidate(&qiniu_ch, &gpt4o, UnixMillis(10_000), UnixMillis(100_000))
+        .confirm_candidate(
+            &qiniu_ch,
+            &gpt4o,
+            fixtures::at(10_000),
+            fixtures::at(100_000),
+        )
         .await?;
     ticks(&store, "qiniu", 130_000, &[Ok(&one_spike)], (1, 0, 1, 0)).await?;
     ticks(&store, "qiniu", 190_000, &[Ok(&one_base)], (1, 1, 0, 0)).await?;
     store
-        .confirm_candidate(&qiniu_ch, &gpt4o, UnixMillis(190_000), UnixMillis(220_000))
+        .confirm_candidate(
+            &qiniu_ch,
+            &gpt4o,
+            fixtures::at(190_000),
+            fixtures::at(220_000),
+        )
         .await?;
     let raw_re = ticks(&store, "qiniu", 250_000, &two_spike, (2, 1, 1, 0)).await?;
     let ev_re = logs(&raw_re);
@@ -600,7 +602,7 @@ async fn fetcher_pending_dedupe_respects_approval_channel_and_floor() -> Res {
     assert_eq!(pending_list(&store).await?.len(), 4);
     let ver = snap(&store, "qiniu", "gpt-4o", 400_000).await?;
     assert_eq!(ver.selling, P4O);
-    assert_eq!(ver.effective_at, UnixMillis(370_000));
+    assert_eq!(ver.effective_at, fixtures::at(370_000));
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
 #[tokio::test]
@@ -609,12 +611,12 @@ async fn fetcher_writes_missing_selling_and_enforces_full_price_coefficient() ->
         return Ok(());
     };
     let ver = bm::OfficialPriceVersion {
-        id: bm::OfficialPriceVersionId(String::from("ov-pre-4o")),
-        platform: PlatformId(po::OPENAI_PLATFORM_ID.to_owned()),
-        model: ModelId(String::from("gpt-4o")),
+        id: fixtures::official("ov-pre-4o"),
+        platform: fixtures::platform(po::OPENAI_PLATFORM_ID),
+        model: fixtures::model("gpt-4o"),
         prices: P4O,
-        effective_at: UnixMillis(10_000),
-        origin: bm::VersionOrigin(String::from("seed")),
+        effective_at: fixtures::at(10_000),
+        origin: fixtures::origin("seed"),
     };
     let pv = |err| format!("{err:?}");
     store.insert_official(ver).await.map_err(pv)?;
@@ -673,10 +675,10 @@ async fn fetcher_resets_coefficient_when_official_matches_selling() -> Res {
     assert_eq!(count_ev(&ev, "event", "pricing_confirmation_pending"), 0);
     let coef = coef_at(&store, "al", 130_000).await?;
     assert_eq!(coef.coefficient, ratio(1, 1));
-    assert_eq!(coef.effective_at, UnixMillis(70_000));
+    assert_eq!(coef.effective_at, fixtures::at(70_000));
     let ver = snap(&store, "al", "gpt-4o", 130_000).await?;
     assert_eq!(ver.selling, P4O);
-    assert_eq!(ver.effective_at, UnixMillis(10_000));
+    assert_eq!(ver.effective_at, fixtures::at(10_000));
     put_coef(&store, "coef-al-same", "al", 9, 190_000).await?;
     let raw_same = ticks(&store, "al", 190_000, &two, (2, 1, 0, 1)).await?;
     let ev_same = logs(&raw_same);
@@ -767,7 +769,7 @@ async fn fetcher_requeues_after_drop_back_to_live_price_and_aba() -> Res {
     let fb_cats: Vec<_> = fb_rows.iter().map(|entry| entry.candidate_at).collect();
     assert_eq!(
         fb_cats,
-        [Some(UnixMillis(70_000)), Some(UnixMillis(190_000))]
+        [Some(fixtures::at(70_000)), Some(fixtures::at(190_000))]
     );
     assert_eq!(snap(&store, "fb", "gpt-4o", 200_000).await?.selling, P4O);
     ticks(&store, "c1", 310_000, &[Ok(&one_base)], (1, 1, 0, 0)).await?;
@@ -778,7 +780,7 @@ async fn fetcher_requeues_after_drop_back_to_live_price_and_aba() -> Res {
     ticks(&store, "c2", 440_000, &[Ok(&one_base)], (1, 0, 1, 0)).await?;
     assert_eq!(
         snap(&store, "c2", "gpt-4o", 450_000).await?.effective_at,
-        UnixMillis(320_000)
+        fixtures::at(320_000)
     );
     ticks(&store, "c1", 490_000, &[Ok(&one_a)], (1, 1, 0, 0)).await?;
     let raw_c2 = ticks(&store, "c2", 500_000, &[Ok(&one_a)], (1, 1, 0, 0)).await?;
@@ -790,7 +792,7 @@ async fn fetcher_requeues_after_drop_back_to_live_price_and_aba() -> Res {
     let c2_cats: Vec<_> = c2_rows.iter().map(|entry| entry.candidate_at).collect();
     assert_eq!(
         c2_cats,
-        [Some(UnixMillis(380_000)), Some(UnixMillis(500_000))]
+        [Some(fixtures::at(380_000)), Some(fixtures::at(500_000))]
     );
     let aba_seq = [
         Ok(one_base.as_str()),
@@ -814,9 +816,9 @@ async fn fetcher_requeues_after_drop_back_to_live_price_and_aba() -> Res {
     assert_eq!(
         aba_cats,
         [
-            Some(UnixMillis(670_000)),
-            Some(UnixMillis(730_000)),
-            Some(UnixMillis(790_000)),
+            Some(fixtures::at(670_000)),
+            Some(fixtures::at(730_000)),
+            Some(fixtures::at(790_000)),
         ]
     );
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
@@ -852,9 +854,14 @@ async fn fetcher_logs_deduped_when_non_full_coef_and_aligned_selling_with_pendin
     );
     assert_eq!(pending_for(&store, "aln").await?.len(), 1);
     ticks(&store, "cfm", 310_000, &init, (2, 2, 0, 0)).await?;
-    let (cfm_ch, gpt4o) = (ChannelId("cfm".into()), ModelId("gpt-4o".into()));
+    let (cfm_ch, gpt4o) = (fixtures::channel("cfm"), fixtures::model("gpt-4o"));
     store
-        .confirm_candidate(&cfm_ch, &gpt4o, UnixMillis(370_000), UnixMillis(370_000))
+        .confirm_candidate(
+            &cfm_ch,
+            &gpt4o,
+            fixtures::at(370_000),
+            fixtures::at(370_000),
+        )
         .await?;
     put_coef(&store, "coef-cfm-1", "cfm", 8, 400_000).await?;
     let raw_cfm = ticks(&store, "cfm", 430_000, &[Ok(&one_a)], (1, 1, 0, 0)).await?;
@@ -883,7 +890,7 @@ async fn fetcher_logs_deduped_when_non_full_coef_and_aligned_selling_with_pendin
     let flr_cats: Vec<_> = flr_rows.iter().map(|entry| entry.candidate_at).collect();
     assert_eq!(
         flr_cats,
-        [Some(UnixMillis(610_000)), Some(UnixMillis(670_000))]
+        [Some(fixtures::at(610_000)), Some(fixtures::at(670_000))]
     );
     exec(&base, format!("DROP SCHEMA IF EXISTS {sc} CASCADE")).await
 }
@@ -929,9 +936,9 @@ async fn fetcher_expires_pending_after_ttl_and_suppresses_repeated_dedupe_logs()
     assert_eq!(
         cats,
         [
-            Some(UnixMillis(70_000)),
-            Some(UnixMillis(250_000)),
-            Some(UnixMillis(500_000)),
+            Some(fixtures::at(70_000)),
+            Some(fixtures::at(250_000)),
+            Some(fixtures::at(500_000)),
         ]
     );
     assert_eq!(snap(&store, "ttl", "gpt-4o", 550_000).await?.selling, P4O);
@@ -1023,7 +1030,7 @@ async fn fetcher_pending_dedupe_avoids_full_table_scan() -> Res {
 #[tokio::test]
 async fn binaries_cli_help_exit_codes_and_local_http_fetch() -> Res {
     let t0 = rf::TokioTimer.now().0;
-    rf::TokioTimer.sleep_until(UnixMillis(t0 + 30)).await;
+    rf::TokioTimer.sleep_until(fixtures::at(t0 + 30)).await;
     assert!(t0 > 1_000_000_000_000 && rf::TokioTimer.now().0 >= t0 + 25);
     let bad = Tmp::new("bb", "bad = true\n");
     let bad_s = bad.0.to_str().unwrap();
