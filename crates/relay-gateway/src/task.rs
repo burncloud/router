@@ -48,9 +48,19 @@ struct Forward {
     sender: Option<Sender>,
     terminal: Option<Vec<u8>>,
     broken: bool,
+    disconnected: bool,
 }
 
 impl Forward {
+    fn new(sender: Sender) -> Self {
+        Self {
+            sender: Some(sender),
+            terminal: None,
+            broken: false,
+            disconnected: false,
+        }
+    }
+
     async fn retain(&mut self, bytes: &[u8], limit: usize) {
         if self.sender.is_none() {
             return;
@@ -96,6 +106,7 @@ impl Forward {
     async fn send(&mut self, message: Message) {
         if let Some(sender) = &mut self.sender {
             if sender.send(message).await.is_err() {
+                self.disconnected = true;
                 self.sender = None;
             }
         }
@@ -108,8 +119,7 @@ pub(crate) async fn relay<S: Services>(
     job: Job<S>,
     sender: Sender,
 ) {
-    let services = &*services;
-    let watch = &*watch;
+    let (services, watch) = (&*services, &*watch);
     let Job {
         principal,
         request,
@@ -123,12 +133,8 @@ pub(crate) async fn relay<S: Services>(
         mut meter,
         candidates,
     } = job;
-    let mut forward = Forward {
-        sender: Some(sender),
-        terminal: None,
-        broken: false,
-    };
-    let (reply, selected_prices) = match try_candidates(
+    let mut forward = Forward::new(sender);
+    let (mut reply, selected_prices) = match try_candidates(
         services,
         AttemptContext {
             principal: &principal,
@@ -169,23 +175,24 @@ pub(crate) async fn relay<S: Services>(
     if !success {
         release(services, &principal, &request, &hold_id).await;
     }
-    forward.send(Message::Head(reply.status)).await;
-    let mut body = reply.body;
-    let (finished, meter_failed) =
-        stream_body(services, &mut body, &mut meter, &mut forward, success).await;
+    let (rejected, finished, meter_failed) =
+        stream_reply(services, &mut reply, &mut meter, &mut forward, success).await;
     let Some(prices) = selected_prices.filter(|_| success) else {
         count(services, watch, false, services.clock().now());
         return;
     };
-    let ended = finished && meter.ended();
-    let tokens = meter.finish().ok();
-    let sample = services.observe_response(
-        prices.version(),
-        &body,
+    let (tokens, ended, estimated) = finish_reading(
+        services,
+        &principal,
+        &request,
+        &mut forward,
+        meter,
         finished,
-        tokens.map(|t| t.output_tokens),
+        rejected,
     );
-    drop(body);
+    let output = tokens.filter(|_| !estimated).map(|t| t.output_tokens);
+    let sample = services.observe_response(prices.version(), &reply.body, finished, output);
+    drop(reply);
     finish_success(
         services,
         watch,
@@ -200,12 +207,72 @@ pub(crate) async fn relay<S: Services>(
             at,
             prices,
             tokens,
+            estimated,
             ended,
             meter_failed,
         },
     )
     .await;
     sample.await;
+}
+
+async fn stream_reply<S: Services>(
+    services: &S,
+    reply: &mut UpstreamReply<UpstreamBody<S>>,
+    meter: &mut Meter<S>,
+    forward: &mut Forward,
+    success: bool,
+) -> (bool, bool, bool) {
+    if success && services.reject_response(&reply.body) {
+        forward.send(Message::Failed).await;
+        return (true, false, true);
+    }
+    forward.send(Message::Head(reply.status)).await;
+    let (finished, failed) = stream_body(services, &mut reply.body, meter, forward, success).await;
+    if success && services.reject_response(&reply.body) {
+        forward.terminal = None;
+        forward.broken = true;
+        return (true, finished, true);
+    }
+    (false, finished, failed)
+}
+
+fn finish_reading<S: Services>(
+    services: &S,
+    principal: &Principal,
+    request: &RequestId,
+    forward: &mut Forward,
+    meter: Meter<S>,
+    finished: bool,
+    rejected: bool,
+) -> (Option<TokenUsage>, bool, bool) {
+    if rejected {
+        return (None, true, false);
+    }
+    let ended = finished && meter.ended();
+    let disconnected =
+        forward.disconnected || forward.sender.as_ref().is_some_and(Sender::is_closed);
+    let fallback = disconnected
+        .then(|| meter.generated_usage())
+        .flatten()
+        .filter(|t| t.cached_input_tokens == 0 && t.output_tokens > 0);
+    let measured = meter.finish().ok();
+    let estimated = measured.is_none() && fallback.is_some();
+    let tokens = measured.or(fallback);
+    if tokens.is_some_and(|values| !services.accepts_readings(values)) {
+        fault(
+            services,
+            Stage::Settle,
+            principal,
+            request,
+            1,
+            &"reason=meter_count_overflow",
+        );
+        forward.terminal = None;
+        forward.broken = true;
+        return (None, true, false);
+    }
+    (tokens, ended, estimated)
 }
 
 enum AttemptResult<S: Services> {
@@ -268,7 +335,13 @@ async fn try_candidates<S: Services>(
             basis: &basis,
             upstream_model: &candidate.upstream_model,
         };
-        match services.dispatch(attempt, rewritten, streaming).await {
+        let Some(result) = services
+            .dispatch_available(attempt, rewritten, streaming)
+            .await
+        else {
+            continue;
+        };
+        match result {
             Err(crate::DispatchError::Storage) => {
                 fault(
                     services,
@@ -374,6 +447,7 @@ struct SuccessOutcome<S: Services> {
     at: UnixMillis,
     prices: Prices<S>,
     tokens: Option<TokenUsage>,
+    estimated: bool,
     ended: bool,
     meter_failed: bool,
 }
@@ -394,13 +468,34 @@ async fn finish_success<S: Services>(
         at,
         prices,
         tokens,
+        estimated,
         ended,
         meter_failed,
     } = outcome;
-    match tokens {
+    let basis = pricing_basis(prices.version(), customer, at);
+    let actual = tokens.and_then(|tokens| prices.price(&ModelUsage { model, tokens }).ok());
+    let mut settled_tokens = tokens;
+    if let Some(reading) = tokens.filter(|_| estimated) {
+        if !actual.is_some_and(|cost| {
+            cost.currency == held.currency && cost.minor_units <= held.minor_units
+        }) || services
+            .record_estimate(&principal.account, request, hold_id, &basis, reading)
+            .await
+            .is_err()
+        {
+            fault(
+                services,
+                Stage::Settle,
+                principal,
+                request,
+                1,
+                &"reason=unverified_estimate",
+            );
+            settled_tokens = None;
+        }
+    }
+    match settled_tokens {
         Some(tokens) => {
-            let actual = prices.price(&ModelUsage { model, tokens }).ok();
-            let basis = pricing_basis(prices.version(), customer, at);
             let amount = billable_amount(services, principal, request, held, actual);
             match services
                 .confirm_metered_delivery(
@@ -423,8 +518,7 @@ async fn finish_success<S: Services>(
             settle(services, principal, request, hold_id, amount, &basis).await;
             count(services, watch, false, services.clock().now());
         }
-        None if ended => {
-            let basis = pricing_basis(prices.version(), customer, at);
+        None if ended || estimated => {
             if let Err(error) = services
                 .suspend_unreadable(&principal.account, request, hold_id, &basis)
                 .await
@@ -638,11 +732,7 @@ mod tests {
 
     fn pipe() -> (super::Forward, crate::channel::Receiver) {
         let (sender, receiver) = crate::channel::channel(core::num::NonZeroUsize::MIN);
-        let forward = super::Forward {
-            sender: Some(sender),
-            terminal: None,
-            broken: false,
-        };
+        let forward = super::Forward::new(sender);
         (forward, receiver)
     }
 

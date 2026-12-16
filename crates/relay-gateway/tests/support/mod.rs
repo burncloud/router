@@ -266,6 +266,7 @@ pub enum MeterFault {
 
 #[derive(Debug, Default)]
 pub struct ScriptMeter {
+    generated: Option<TokenUsage>,
     usage: Option<TokenUsage>,
     done: bool,
     failure: Option<MeterFault>,
@@ -295,6 +296,8 @@ impl UsageMeter for ScriptMeter {
             self.done = true;
         } else if text == "garbled" {
             self.failure.get_or_insert(MeterFault::Garbled);
+        } else if let Some(values) = text.strip_prefix("generated:") {
+            self.generated = parse_usage(values);
         } else if let Some(usage) = text.strip_prefix("usage:") {
             match (self.usage, parse_usage(usage)) {
                 (None, Some(parsed)) => self.usage = Some(parsed),
@@ -315,7 +318,7 @@ impl UsageMeter for ScriptMeter {
     }
 
     fn generated_usage(&self) -> Option<TokenUsage> {
-        None
+        self.generated
     }
 
     fn finish(self) -> Result<TokenUsage, MeterFault> {
@@ -406,7 +409,7 @@ pub enum Unreachable {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reset;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ScriptBody {
     steps: VecDeque<Step>,
     read: Arc<AtomicUsize>,
@@ -1276,6 +1279,9 @@ pub struct Stack {
     pub config: GatewayConfig,
     pub routes: Mutex<Option<Vec<CandidateRoute>>>,
     pub routes_err: Mutex<Option<String>>,
+    pub reject_success: AtomicBool,
+    pub reject_estimate: AtomicBool,
+    pub observed_output: Mutex<Vec<Option<u64>>>,
     pub routes_missing: AtomicBool,
     pub not_found_err: AtomicBool,
     pub customer: Mutex<Result<CustomerType, String>>,
@@ -1304,6 +1310,33 @@ impl Services for Stack {
     }
     fn adapter(&self) -> &ScriptAdapter {
         &self.adapter
+    }
+    fn observe_response(
+        &self,
+        _: &SellingPriceVersion,
+        _: &ScriptBody,
+        _: bool,
+        output: Option<u64>,
+    ) -> impl Future<Output = ()> + Send + 'static + use<> {
+        lock(&self.observed_output).push(output);
+        ready(())
+    }
+    fn record_estimate(
+        &self,
+        _: &AccountId,
+        _: &RequestId,
+        _: &HoldId,
+        _: &PricingBasis,
+        _: TokenUsage,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        ready(if self.reject_estimate.load(Ordering::SeqCst) {
+            Err("estimate not recorded".into())
+        } else {
+            Ok(())
+        })
+    }
+    fn reject_response(&self, _: &ScriptBody) -> bool {
+        self.reject_success.load(Ordering::SeqCst)
     }
     fn upstream(&self) -> &ScriptUpstream {
         &self.upstream
@@ -1415,6 +1448,9 @@ pub fn stack_with(limit: Option<KeyLimit>, settings: GatewayConfig) -> RelayGate
         config: settings,
         routes: Mutex::new(None),
         routes_err: Mutex::new(None),
+        reject_success: AtomicBool::new(false),
+        reject_estimate: AtomicBool::new(false),
+        observed_output: Mutex::default(),
         routes_missing: AtomicBool::new(false),
         not_found_err: AtomicBool::new(false),
         customer: Mutex::new(Ok(CustomerType::Stable)),

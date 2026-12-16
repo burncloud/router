@@ -117,6 +117,12 @@ pub trait Services: Send + Sync + 'static {
     fn prices(&self) -> &Self::Prices;
     /// 返回钱包端口。
     fn wallet(&self) -> &Self::Wallet;
+    /// 在下发响应头之前识别已收到 2xx 但无法核实的完整协议结果。
+    /// 请求不能重发，不透传供应商原文，保留冻结等待核对。
+    fn reject_response(&self, _body: &<Self::Upstream as Upstream>::Body) -> bool {
+        false
+    }
+
     /// 已进入需等候费用确认的响应末段时，返回允许暂存的字节上限。无持久化服务默认直接转发。
     fn response_tail_limit(&self, _meter: &<Self::Adapter as Adapter>::Meter) -> Option<usize> {
         None
@@ -170,6 +176,20 @@ pub trait Services: Send + Sync + 'static {
         }
     }
 
+    /// 仅当渠道在派发记录写入前确定失去可用容量且尚未发送时，返回 `None` 跳过该候选。
+    /// 其余情况保留 [`Self::dispatch`] 的完整结果，包括所有存储故障。
+    fn dispatch_available(
+        &self,
+        attempt: Dispatch<'_>,
+        body: Vec<u8>,
+        streaming: bool,
+    ) -> impl core::future::Future<Output = Option<DispatchResult<Self::Upstream>>> + Send
+    where
+        Self: Sized,
+    {
+        async move { Some(self.dispatch(attempt, body, streaming).await) }
+    }
+
     /// 正常结束但缺少用量时，保留实际服务渠道与请求时刻的价格。无持久化能力的嵌入式实现只报告事件。
     ///
     /// # Errors
@@ -205,6 +225,29 @@ pub trait Services: Send + Sync + 'static {
     {
         core::future::ready(Ok(()))
     }
+    /// 检查计量值是否可由所选持久化端口无损保存。拒绝时保留冻结并中断交付。
+    fn accepts_readings(&self, _tokens: billing::model::TokenUsage) -> bool {
+        true
+    }
+
+    /// 原始计量缺失时，在确认费用前记录估算来源。嵌入式内存服务默认不持久化。
+    ///
+    /// # Errors
+    /// 缺少原始派发凭证或记录失败时保留冻结，不按估算扣费。
+    fn record_estimate(
+        &self,
+        _account: &AccountId,
+        _request: &RequestId,
+        _hold: &billing::model::HoldId,
+        _basis: &billing::model::PricingBasis,
+        _tokens: billing::model::TokenUsage,
+    ) -> impl core::future::Future<Output = Result<(), String>> + Send
+    where
+        Self: Sized,
+    {
+        core::future::ready(Ok(()))
+    }
+
     /// 交付前一并保存实际用量。未实现明细存储的服务仍按原路径确认费用。
     ///
     /// # Errors
@@ -641,6 +684,23 @@ impl<S: Services> RelayGateway<S> {
         body: &[u8],
         preflight: impl core::future::Future<Output = Result<(), E>> + Send,
     ) -> Result<Reply<ReplyBody>, E> {
+        self.handle_with_adapter(key, idempotency_key, body, async {
+            preflight.await.map(|()| None)
+        })
+        .await
+    }
+
+    /// Use a request-scoped adapter from the authorized catalog after admission.
+    ///
+    /// # Errors
+    /// Rejects the same failures as [`Self::handle_checked`] before any dispatch.
+    pub async fn handle_with_adapter<E: From<Failure<S>> + Send>(
+        &self,
+        key: &str,
+        idempotency_key: Result<Option<&str>, E>,
+        body: &[u8],
+        preflight: impl core::future::Future<Output = Result<Option<S::Adapter>, E>> + Send,
+    ) -> Result<Reply<ReplyBody>, E> {
         let (principal, spend) = self.admit(key).await?;
         let request = self.request_id(idempotency_key?)?;
         let at = self.services.clock().now();
@@ -655,8 +715,13 @@ impl<S: Services> RelayGateway<S> {
                 return Err(E::from(GatewayError::Identity));
             }
         };
-        preflight.await?;
-        self.forward(principal, cap, request, at, customer, body)
+        let prepared = preflight
+            .await?
+            .as_ref()
+            .unwrap_or_else(|| self.services.adapter())
+            .prepare(body)
+            .map_err(|err| E::from(GatewayError::Prepare(err)))?;
+        self.forward(principal, cap, request, at, customer, prepared)
             .await
             .map_err(E::from)
     }
@@ -668,13 +733,9 @@ impl<S: Services> RelayGateway<S> {
         request: RequestId,
         at: UnixMillis,
         customer: CustomerType,
-        body: &[u8],
+        prepared: router::model::Prepared<<S::Adapter as Adapter>::Meter>,
     ) -> Result<Reply<ReplyBody>, Failure<S>> {
         let services = &*self.services;
-        let prepared = services
-            .adapter()
-            .prepare(body)
-            .map_err(GatewayError::Prepare)?;
         let (held, candidates) = self
             .select_candidates(&principal, &prepared.limit, customer, at)
             .await?;
