@@ -239,10 +239,13 @@ fn short_hex(s: &str) -> String {
 const fn lease_ok(held: bool, local: bool) -> bool {
     held && local
 }
+fn lease_expiry(start: Instant, ttl: Duration) -> Instant {
+    start + ttl
+}
 fn renew_shift(now: Instant, ttl: Duration) -> (Instant, Instant, Duration, Duration, Instant) {
     let (period, op) = (ttl / 3, (ttl / 5).min(Duration::from_secs(5)));
     (
-        now + ttl - op,
+        lease_expiry(now, ttl) - op,
         now + period,
         period,
         op,
@@ -555,7 +558,7 @@ fn spawn_renew_loop(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let (_, mut next, _, op_limit, _) = renew_shift(acquired_at, ttl);
-        let mut deadline = acquired_at + ttl;
+        let mut deadline = lease_expiry(acquired_at, ttl);
         let lost = loop {
             let result = tokio::select! {
                 biased;
@@ -1340,6 +1343,19 @@ mod tests {
         fn hold_expired_released(&self, e: &HoldExpiredReleased) {
             self.0.lock().unwrap().push(e.clone());
         }
+    }
+    #[test]
+    fn initial_lease_gets_the_full_ttl_and_renewal_reserves_one_operation() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let ttl = ms(600);
+        assert_eq!(lease_expiry(start, ttl), start + ms(600));
+        let renewed = start + ms(200);
+        let (deadline, next, _, limit, retry) = renew_shift(renewed, ttl);
+        assert_eq!(deadline, start + ms(680));
+        assert_eq!(next, start + ms(400));
+        assert_eq!(limit, ms(120));
+        assert_eq!(retry, start + ms(260));
     }
     #[tokio::test]
     async fn instance_lock_and_active_wallet_work() {
