@@ -1268,6 +1268,83 @@ async fn check_confirmed_admin_hold(
     .fetch_one(pool)
     .await?;
     assert_eq!(price_version, "price-real");
+    check_zero_charge(wallet, client, pool, &basis).await
+}
+
+async fn check_zero_charge(
+    wallet: &PostgresWallet<TestClock>,
+    client: &Client,
+    pool: &PgPool,
+    basis: &PricingBasis,
+) -> TestResult {
+    let account = AccountId("context".into());
+    let key = KeyId("context-key".into());
+    let request = RequestId("confirmed-zero".into());
+    let usd = |minor_units| Money {
+        currency: Currency::Usd,
+        minor_units,
+    };
+    let id = wallet
+        .hold(&account, &request, &key, None, usd(100))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let wire = HoldWire {
+        hold_id: id.0.clone(),
+        account: AccountWire(account.0.clone()),
+        request_id: request.0.clone(),
+        key_id: KeyIdWire(key.0.clone()),
+        amount: usd_wire(100),
+        created_at: basis.at.0,
+    };
+    let zero = || QuoteWire::Priced(usd_wire(0));
+    settle_err(client, &wire, zero(), ErrorCode::ZeroPrice).await?;
+    wallet
+        .save_hold_basis(&account, &request, &id, basis)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    settle_err(client, &wire, zero(), ErrorCode::ZeroPrice).await?;
+    assert_eq!(
+        wallet
+            .hold_settlement_context(&account, &request)
+            .await?
+            .ok_or("missing basis")?
+            .resolved_amount,
+        None
+    );
+    wallet
+        .record_hold_settlement(&account, &request, &id, usd(0), basis)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    release_err(client, &wire, ErrorCode::WrongAction).await?;
+    settle_err(client, &wire, QuoteWire::Zero, ErrorCode::ZeroPrice).await?;
+    settle_err(client, &wire, QuoteWire::Missing, ErrorCode::MissingPrice).await?;
+    settle_err(
+        client,
+        &wire,
+        QuoteWire::Priced(usd_wire(1)),
+        ErrorCode::AmountChanged,
+    )
+    .await?;
+    let mut wrong = wire.clone();
+    wrong.hold_id.push('x');
+    settle_err(client, &wrong, zero(), ErrorCode::HoldMismatch).await?;
+    let body = settle_body(wire.clone(), zero())?;
+    let response: SettleHoldResponse =
+        serde_json::from_str(&client.ok(SETTLE_HOLD.path, &body).await?)?;
+    assert_eq!(response.amount, usd_wire(0));
+    let state: (String, i64, i64) = sqlx::query_as(
+        "SELECT h.state, b.available, b.held FROM holds h JOIN balances b USING(account, currency) \
+         WHERE h.account = 'context' AND h.request = 'confirmed-zero'",
+    ).fetch_one(pool).await?;
+    assert_eq!(state, (String::from("settled"), 420, 0));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM entries")
+        .fetch_one(pool)
+        .await?;
+    settle_err(client, &wire, zero(), ErrorCode::AlreadySettled).await?;
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM entries")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(count, after);
     Ok(())
 }
 

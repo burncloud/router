@@ -1479,14 +1479,17 @@ fn client_disconnect_before_headers_still_settles() {
 }
 
 #[test]
-fn cost_above_the_hold_is_capped() {
+fn unrepresentable_cost_is_capped_with_exact_shortfall() {
     let gateway = stack();
     run(
         &gateway,
-        Script::Reply(200, vec![chunk("usage:5,1,2000"), chunk("done")]),
+        Script::Reply(
+            200,
+            vec![chunk("usage:0,9223372036854775808,0"), chunk("done")],
+        ),
     );
     settled(&gateway, HELD);
-    let actual = gpt_price(5, 1, 2_000);
+    let actual = 1_u64 << 63;
     let (request, account, key) = principal_fields();
     assert_eq!(
         gateway.services().report.events(),
@@ -1502,6 +1505,37 @@ fn cost_above_the_hold_is_capped() {
             Shortfall::Minor(actual - HELD),
         )]
     );
+}
+
+#[test]
+fn over_hold_wallet_rejection_preserves_hold_and_reports_fault() {
+    for usage in [
+        "usage:3,1,1000",
+        "usage:5,1,2000",
+        "usage:0,9223372036854775807,0",
+    ] {
+        let gateway = stack();
+        run(
+            &gateway,
+            Script::Reply(200, vec![chunk(usage), chunk("done")]),
+        );
+        one_hold(&gateway, HoldState::Open);
+        assert_eq!(calls(&gateway), (1, 0));
+        assert_eq!(gateway.services().wallet.available(ACCOUNT), BALANCE - HELD);
+        assert_eq!(gateway.services().wallet.revenue(), 0);
+        gateway.services().wallet.check_books();
+        let (request, account, _) = principal_fields();
+        assert_eq!(
+            gateway.services().report.events(),
+            [Event::Fault(Fault {
+                stage: Stage::Settle,
+                request: Some(request),
+                account: Some(account),
+                attempts: 1,
+                detail: "OverdraftLimitExceeded".into(),
+            })]
+        );
+    }
 }
 
 #[test]

@@ -777,3 +777,53 @@ async fn upstream_failure_release_and_replay_do_not_double_credit_over_http() ->
     run?;
     clean
 }
+
+#[tokio::test]
+async fn actual_cost_above_hold_posts_once_and_blocks_new_requests_in_debt() -> Res {
+    let url = std::env::var("DATABASE_URL")?;
+    let mut admin = PgConnection::connect(&url).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fx = start_gateway(
+        &mut admin,
+        &url,
+        ("over_b", "over_i"),
+        2_000,
+        listener.local_addr()?,
+    )
+    .await?;
+    let upstream = tokio::spawn(async move {
+        let (mut socket, _) = timeout(LIM, listener.accept()).await??;
+        let _ = read_req(&mut socket).await?;
+        let mut usage: Value = serde_json::from_str(USAGE)?;
+        usage["completion_tokens"] = 200.into();
+        usage["total_tokens"] = 213.into();
+        let payload = serde_json::json!({"choices":[],"usage":usage}).to_string();
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+        socket.write_all(response.as_bytes()).await?;
+        Ok::<(), Box<dyn Error + Send + Sync>>(())
+    });
+    let run: Res = async {
+        let body = format!(r#"{{"model":"{MODEL}","max_tokens":100,"messages":[{{"role":"user","content":"hi"}}]}}"#);
+        let header = format!("{}Idempotency-Key: over\r\n", fx.auth);
+        assert_eq!(post(fx.addr, CHAT, &header, &body).await?.0, 200);
+        timeout(LIM, upstream).await???;
+        settled_bal(&fx.bp, &fx.wallet, 1, -23).await?;
+        assert_eq!(balance_row(&fx.bp).await?, (-23, 0, 2_000));
+        let row: (i64, i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*) FILTER (WHERE account_kind='revenue'), \
+             SUM(amount) FILTER (WHERE account_kind='revenue')::bigint, \
+             SUM(CASE WHEN direction='debit' THEN amount ELSE -amount END)::bigint \
+             FROM entries WHERE reference_kind='request' AND reference='over'",
+        ).fetch_one(&fx.bp).await?;
+        assert_eq!(row, (1, 2_023, 0));
+        let before = entries_count(&fx.bp).await?;
+        err_eq(fx.addr, &fx.auth, &body, 402, "insufficient_quota", "insufficient_balance").await?;
+        assert_eq!(entries_count(&fx.bp).await?, before);
+        assert_eq!(balance_row(&fx.bp).await?, (-23, 0, 2_000));
+        Ok(())
+    }.await;
+    let clean = teardown_gateway(fx, &mut admin).await;
+    admin.close().await?;
+    run?;
+    clean
+}

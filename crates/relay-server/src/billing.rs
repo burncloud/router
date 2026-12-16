@@ -942,12 +942,15 @@ pub fn spawn_hold_scanner<
                 _ = tick.tick() => {}
             }
             let scan = scan_holds_once(&wallet, &active, clock.now(), &report);
-            let msg = |err| format!("hold_scanner_failed:{err:?}");
             tokio::select! {
                 biased;
                 _ = &mut stop => break,
-                Err(err) = scan => emit_fault(&report, Stage::Settle, None, msg(err)),
-                else => {}
+                result = scan => {
+                    if let Err(err) = result {
+                        let detail = format!("hold_scanner_failed:{err:?}");
+                        emit_fault(&report, Stage::Settle, None, detail);
+                    }
+                }
             }
         }
     })
