@@ -3,10 +3,10 @@ use super::{
 };
 use crate::billing::InstanceLock;
 use crate::chat::NoLimitReport;
+use crate::fixtures;
 use axum::{extract::Path, routing::get, Router};
-use billing::model::{DiscountVersionId, OfficialPriceVersionId, SellingPriceVersion};
 use billing::ports::Wallet;
-use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId};
+use kernel::model::Currency;
 use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
 use sha2::{Digest as _, Sha256};
 use sqlx::{Connection, PgConnection};
@@ -58,16 +58,7 @@ async fn prepare_source(wallet: FencedWallet, url: &str, basis: &PricingBasis) -
     .unwrap();
     prices
         .store()
-        .insert_selling(SellingPriceVersion {
-            id: basis.price.clone(),
-            model: basis.model.clone(),
-            channel: basis.channel.clone(),
-            cost: basis.cost,
-            selling: basis.selling,
-            effective_at: basis.at,
-            official: OfficialPriceVersionId("official".into()),
-            discount: DiscountVersionId("discount".into()),
-        })
+        .insert_selling(fixtures::sale_from_basis(basis, basis.at))
         .await
         .unwrap();
     let endpoint = ChannelEndpoint::new(
@@ -86,13 +77,10 @@ async fn prepare_source(wallet: FencedWallet, url: &str, basis: &PricingBasis) -
 }
 
 async fn open_hold(wallet: &FencedWallet, basis: &PricingBasis, url: &str) -> PendingHold {
-    let account = AccountId("customer".into());
-    let request = RequestId("pending".into());
-    let key = KeyId("key".into());
-    let amount = Money {
-        currency: Currency::Usd,
-        minor_units: 200,
-    };
+    let account = fixtures::account("customer");
+    let request = fixtures::request("pending");
+    let key = fixtures::key("key");
+    let amount = fixtures::usd(200);
     wallet
         .0
         .open_account(&account, Currency::Usd)
@@ -100,7 +88,7 @@ async fn open_hold(wallet: &FencedWallet, basis: &PricingBasis, url: &str) -> Pe
         .unwrap();
     wallet
         .0
-        .credit(&account, &CreditId("fund".into()), amount)
+        .credit(&account, &fixtures::credit("fund"), amount)
         .await
         .unwrap();
     let hold = wallet
@@ -135,13 +123,7 @@ async fn verify_receipts(
     let lookup = || collect_for(wallet, &active, std::slice::from_ref(hold), false);
     let batch = lookup().await;
     let resolved = batch.verified(hold, Some(basis)).unwrap().unwrap();
-    assert_eq!(
-        resolved.amount,
-        Money {
-            minor_units: 93,
-            currency: Currency::Usd
-        }
-    );
+    assert_eq!(resolved.amount, fixtures::usd(93));
     assert_eq!(resolved.basis, *basis);
     let mut changed = basis.clone();
     changed.price.0.push('x');

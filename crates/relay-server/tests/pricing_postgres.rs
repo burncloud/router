@@ -40,16 +40,15 @@ fn selling(
     output: u64,
 ) -> SellingPriceVersion {
     let prices = fixtures::prices(input, cached, output);
-    SellingPriceVersion {
-        id: fixtures::price(id),
-        channel: fixtures::channel(channel),
-        model: fixtures::model(model),
-        cost: prices,
-        selling: prices,
-        effective_at: fixtures::at(effective_at),
-        official: fixtures::official("ov-1"),
-        discount: fixtures::discount("dv-1"),
-    }
+    fixtures::sale_at_cost(
+        fixtures::price(id),
+        fixtures::channel(channel),
+        fixtures::model(model),
+        prices,
+        fixtures::at(effective_at),
+        fixtures::official("ov-1"),
+        fixtures::discount("dv-1"),
+    )
 }
 
 async fn schema_pool(url: &str) -> TestResult<(String, PgPool)> {

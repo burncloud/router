@@ -1,8 +1,9 @@
-//! 构建中转集成测试共用的契约值。时间以毫秒为单位。
+//! 构建中转测试共用的契约值。时间以毫秒为单位。
 
 use billing::model::{
     Direction, DiscountVersionId, Entry, EntryRef, HoldId, LedgerAccount, OfficialPriceVersionId,
-    PricingBasis, SellingPriceVersionId, TokenPrices, TokenUsage, VersionOrigin,
+    PricingBasis, SellingPriceVersion, SellingPriceVersionId, TokenPrices, TokenUsage,
+    VersionOrigin,
 };
 use identity::model::{
     IssuedKey, KeyLimit, KeyPlaintext, KeyPrefix, LimitPeriod, RequestsPerMinute, SpendLimit,
@@ -181,5 +182,55 @@ pub fn issued(key: KeyId, plaintext: impl Into<String>, prefix: impl Into<String
         key,
         plaintext: KeyPlaintext(plaintext.into()),
         prefix: KeyPrefix(prefix.into()),
+    }
+}
+
+/// 服务、钱包和收据测试共同使用的冻结结算依据。
+#[must_use]
+pub fn hold_basis() -> PricingBasis {
+    stable_basis(
+        channel("ch-1"),
+        model("gpt"),
+        price("sv-1"),
+        prices(2, 1, 10),
+        at(10),
+    )
+}
+
+/// 为供应商收据校验重建对应的价格版本，生效时间可早于请求时间。
+#[must_use]
+pub fn sale_from_basis(basis: &PricingBasis, effective_at: UnixMillis) -> SellingPriceVersion {
+    SellingPriceVersion {
+        id: basis.price.clone(),
+        model: basis.model.clone(),
+        channel: basis.channel.clone(),
+        cost: basis.cost,
+        selling: basis.selling,
+        effective_at,
+        official: official("official"),
+        discount: discount("discount"),
+    }
+}
+
+/// 构造无加价的测试版本，同时保留官网价和折扣来源。
+#[must_use]
+pub fn sale_at_cost(
+    id: SellingPriceVersionId,
+    channel: ChannelId,
+    model: ModelId,
+    prices: TokenPrices,
+    effective_at: UnixMillis,
+    official: OfficialPriceVersionId,
+    discount: DiscountVersionId,
+) -> SellingPriceVersion {
+    SellingPriceVersion {
+        id,
+        channel,
+        model,
+        cost: prices,
+        selling: prices,
+        effective_at,
+        official,
+        discount,
     }
 }

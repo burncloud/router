@@ -1151,13 +1151,14 @@ pub(crate) fn error_response(code: ErrorCode) -> Response {
 }
 #[cfg(test)]
 mod tests {
+    use crate::fixtures;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use ::billing::errors::{BillingRejection as R, WalletError};
-    use ::billing::model::{HoldId, PendingHold};
+    use ::billing::model::PendingHold;
 
-    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, UnixMillis};
+    use kernel::model::Currency;
     use relay_admin::{AccountWire, CurrencyCode, ErrorCode as C, KeyIdWire, MoneyWire, QuoteWire};
 
     use super::{
@@ -1223,15 +1224,12 @@ mod tests {
         };
         assert_eq!(resolve_quote(QuoteWire::Priced(priced)), Ok(priced));
         let pending = PendingHold {
-            hold: HoldId("h-1".to_owned()),
-            account: AccountId("alice".to_owned()),
-            request: RequestId("req-1".to_owned()),
-            key: KeyId("key-1".to_owned()),
-            amount: Money {
-                currency: Currency::Cny,
-                minor_units: 99,
-            },
-            created_at: UnixMillis(1234),
+            hold: fixtures::hold("h-1"),
+            account: fixtures::account("alice"),
+            request: fixtures::request("req-1"),
+            key: fixtures::key("key-1"),
+            amount: fixtures::money(Currency::Cny, 99),
+            created_at: fixtures::at(1234),
         };
         let mapped = map_pending_hold(pending);
         assert_eq!(mapped.hold_id, "h-1");
@@ -1245,7 +1243,7 @@ mod tests {
         assert_eq!(basis.channel.0, "admin");
         assert_eq!(basis.model.0, "admin");
         assert_eq!(basis.price.0, "admin");
-        assert_eq!(basis.at, UnixMillis(1234));
+        assert_eq!(basis.at, fixtures::at(1234));
         assert_eq!(basis.selling.input.currency, Currency::Usd);
     }
 
@@ -1296,14 +1294,8 @@ mod tests {
 
     #[test]
     fn exceeds_held_requires_same_currency_and_strictly_greater_amount() {
-        let usd = |minor_units| Money {
-            currency: Currency::Usd,
-            minor_units,
-        };
-        let cny = |minor_units| Money {
-            currency: Currency::Cny,
-            minor_units,
-        };
+        use crate::fixtures::usd;
+        let cny = |minor_units| fixtures::money(Currency::Cny, minor_units);
         assert!(!exceeds_held(usd(100), usd(100)));
         assert!(exceeds_held(usd(101), usd(100)));
         assert!(!exceeds_held(cny(101), usd(100)));
@@ -1385,7 +1377,7 @@ mod tests {
         };
         let max_ok = i64::MAX.cast_unsigned();
         let Some(rec) =
-            build_catalog_record(&req("gpt-4o", "qiniu", S::Listed, max_ok), UnixMillis(99))
+            build_catalog_record(&req("gpt-4o", "qiniu", S::Listed, max_ok), fixtures::at(99))
         else {
             panic!("listed");
         };
@@ -1395,14 +1387,15 @@ mod tests {
         );
         assert_eq!(
             (rec.status, rec.max_output_tokens, rec.updated_at),
-            (L::Listed, max_ok, UnixMillis(99))
+            (L::Listed, max_ok, fixtures::at(99))
         );
-        let Some(del) = build_catalog_record(&req("m", "c", S::Delisted, 1), UnixMillis(5)) else {
+        let Some(del) = build_catalog_record(&req("m", "c", S::Delisted, 1), fixtures::at(5))
+        else {
             panic!("delisted");
         };
         assert_eq!(
             (del.status, del.max_output_tokens, del.updated_at),
-            (L::Delisted, 1, UnixMillis(5))
+            (L::Delisted, 1, fixtures::at(5))
         );
         for bad in [
             req("", "c", S::Listed, 1),
@@ -1412,7 +1405,7 @@ mod tests {
             req("m", "c", S::Listed, 0),
             req("m", "c", S::Listed, max_ok + 1),
         ] {
-            assert_eq!(build_catalog_record(&bad, UnixMillis(1)), None);
+            assert_eq!(build_catalog_record(&bad, fixtures::at(1)), None);
         }
     }
 }

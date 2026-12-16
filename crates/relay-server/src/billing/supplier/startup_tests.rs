@@ -1,10 +1,10 @@
 use super::{receipt, FencedWallet, PostgresError, PostgresPrices, PricingBasis};
 use crate::billing::InstanceLock;
 use crate::chat::NoLimitReport;
+use crate::fixtures;
 use axum::{extract::Path, routing::get, Router};
-use billing::model::{DiscountVersionId, OfficialPriceVersionId, SellingPriceVersion};
 use billing::ports::Wallet;
-use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::model::Currency;
 use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
 use sha2::{Digest as _, Sha256};
 use sqlx::{Connection, PgConnection};
@@ -30,16 +30,7 @@ async fn startup_checks_four_parallel_receipts_and_rejects_competing_settlements
     let prices = crate::pricing::from_pool(wallet.3.clone()).await.unwrap();
     prices
         .store()
-        .insert_selling(SellingPriceVersion {
-            id: basis.price.clone(),
-            model: basis.model.clone(),
-            channel: basis.channel.clone(),
-            cost: basis.cost,
-            selling: basis.selling,
-            effective_at: UnixMillis(1),
-            official: OfficialPriceVersionId("official".into()),
-            discount: DiscountVersionId("discount".into()),
-        })
+        .insert_selling(fixtures::sale_from_basis(&basis, fixtures::at(1)))
         .await
         .unwrap();
     for cases in [
@@ -62,17 +53,14 @@ async fn dispatch(
     url: &str,
     name: &str,
 ) -> (String, billing::model::HoldId) {
-    let account = AccountId(name.into());
-    let request = RequestId("pending".into());
-    let key = KeyId("key".into());
-    let amount = Money {
-        currency: Currency::Usd,
-        minor_units: 200,
-    };
+    let account = fixtures::account(name);
+    let request = fixtures::request("pending");
+    let key = fixtures::key("key");
+    let amount = fixtures::usd(200);
     let store = &wallet.0;
     store.open_account(&account, Currency::Usd).await.unwrap();
     store
-        .credit(&account, &CreditId("fund".into()), amount)
+        .credit(&account, &fixtures::credit("fund"), amount)
         .await
         .unwrap();
     let hold = store
@@ -120,10 +108,7 @@ async fn check_startup(
                 barrier.wait().await;
                 let account = name.as_str();
                 if matches!(account, "amount" | "basis") {
-                    let mut amount = Money {
-                        currency: Currency::Usd,
-                        minor_units: 93,
-                    };
+                    let mut amount = fixtures::usd(93);
                     if account == "amount" {
                         amount.minor_units += 1;
                     } else {
@@ -131,8 +116,8 @@ async fn check_startup(
                     }
                     store
                         .record_hold_settlement(
-                            &AccountId(name.clone()),
-                            &RequestId("pending".into()),
+                            &fixtures::account(name.clone()),
+                            &fixtures::request("pending"),
                             &hold,
                             amount,
                             &saved,
@@ -176,7 +161,7 @@ async fn check_startup(
     for &name in accounts {
         let saved = wallet
             .0
-            .hold_settlement_context(&AccountId(name.into()), &RequestId("pending".into()))
+            .hold_settlement_context(&fixtures::account(name), &fixtures::request("pending"))
             .await
             .unwrap();
         if name == "zero" {

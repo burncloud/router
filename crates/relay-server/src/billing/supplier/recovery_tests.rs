@@ -1,47 +1,32 @@
 use super::{key, Batch, ResolvedHoldUsage, TokenUsage};
 use crate::billing::{scan_holds_once, ActiveHolds, FencedWallet, InstanceLock, PersistingWallet};
 use crate::chat::NoLimitReport;
-use billing::model::{PendingHold, PricingBasis, SellingPriceVersionId, TokenPrices};
+use crate::fixtures::{self, usd};
+use billing::model::PendingHold;
 use billing::ports::Wallet;
-use kernel::model::{
-    AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
-    UnixMillis,
-};
+use kernel::model::{Currency, Money};
 use sqlx::{Connection, PgConnection};
 
 mod verification;
 
-fn usd(minor_units: u64) -> Money {
-    Money {
-        minor_units,
-        currency: Currency::Usd,
-    }
-}
-
 fn quote() -> ResolvedHoldUsage {
-    let prices = TokenPrices {
-        input: usd(2_000_000),
-        cached_input: usd(1_000_000),
-        output: usd(10_000_000),
-    };
+    let prices = fixtures::prices(2_000_000, 1_000_000, 10_000_000);
     ResolvedHoldUsage {
         amount: usd(93),
-        basis: PricingBasis {
-            channel: ChannelId("test".into()),
-            model: ModelId("gpt".into()),
-            customer: CustomerType::Stable,
-            at: UnixMillis(1),
-            cost: prices,
-            selling: prices,
-            price: SellingPriceVersionId("v1".into()),
-        },
+        basis: fixtures::stable_basis(
+            fixtures::channel("test"),
+            fixtures::model("gpt"),
+            fixtures::price("v1"),
+            prices,
+            fixtures::at(1),
+        ),
     }
 }
 
 async fn create_hold(wallet: &FencedWallet, id: &str) -> PendingHold {
-    let account = AccountId("meter".into());
-    let request = RequestId(id.into());
-    let key = KeyId("key".into());
+    let account = fixtures::account("meter");
+    let request = fixtures::request(id);
+    let key = fixtures::key("key");
     let amount = usd(200);
     let hold = wallet
         .0
@@ -54,7 +39,7 @@ async fn create_hold(wallet: &FencedWallet, id: &str) -> PendingHold {
         key,
         amount,
         hold,
-        created_at: UnixMillis(1),
+        created_at: fixtures::at(1),
     }
 }
 
@@ -161,7 +146,7 @@ async fn suspension_rejects_stale_receipts_and_disagreement_with_confirmed_charg
         .unwrap()
         .unwrap();
     let wallet = lease.connect_wallet().await.unwrap();
-    let account = AccountId("meter".into());
+    let account = fixtures::account("meter");
     wallet
         .0
         .open_account(&account, Currency::Usd)
@@ -169,7 +154,7 @@ async fn suspension_rejects_stale_receipts_and_disagreement_with_confirmed_charg
         .unwrap();
     wallet
         .0
-        .credit(&account, &CreditId("fund".into()), usd(1000))
+        .credit(&account, &fixtures::credit("fund"), usd(1000))
         .await
         .unwrap();
     check_pending_release(&wallet).await;
@@ -301,7 +286,7 @@ async fn drain(wallet: &FencedWallet) {
     let report = scan_holds_once(
         wallet,
         &ActiveHolds::default(),
-        UnixMillis(i64::MAX.unsigned_abs()),
+        fixtures::at(i64::MAX.unsigned_abs()),
         &NoLimitReport,
     )
     .await
@@ -328,7 +313,7 @@ async fn meter_failures_rollback_and_recovery_retains_counts_across_scan_and_tak
     };
     let lock = lease().await;
     let wallet = lock.connect_wallet().await.unwrap();
-    let account = AccountId("meter".into());
+    let account = fixtures::account("meter");
     wallet
         .0
         .open_account(&account, Currency::Usd)
@@ -336,7 +321,7 @@ async fn meter_failures_rollback_and_recovery_retains_counts_across_scan_and_tak
         .unwrap();
     wallet
         .0
-        .credit(&account, &CreditId("fund".into()), usd(1000))
+        .credit(&account, &fixtures::credit("fund"), usd(1000))
         .await
         .unwrap();
     fail_first_receipts(&wallet).await;
@@ -378,11 +363,11 @@ async fn capacity_requires_both_registered_origin_and_file_reference() {
     let registry = ChannelRegistry::new(wallet.3.clone());
     registry.migrate().await.unwrap();
     let entry = ChannelRegistration {
-        id: ChannelId("channel".into()),
+        id: fixtures::channel("channel"),
         kind: ChannelKind::Qiniu,
         account: Account("provider".into()),
         key_ref: KeyRef("channel.key".into()),
-        updated_at: UnixMillis(1),
+        updated_at: fixtures::at(1),
     };
     registry.upsert(&entry).await.unwrap();
     let mut ch: ChannelUpstreamConfig =
@@ -443,7 +428,7 @@ async fn isolated(case: &str) -> (InstanceLock, FencedWallet, PgConnection, Stri
         .unwrap()
         .unwrap();
     let wallet = lease.connect_wallet().await.unwrap();
-    let account = AccountId("meter".into());
+    let account = fixtures::account("meter");
     wallet
         .0
         .open_account(&account, Currency::Usd)
@@ -451,7 +436,7 @@ async fn isolated(case: &str) -> (InstanceLock, FencedWallet, PgConnection, Stri
         .unwrap();
     wallet
         .0
-        .credit(&account, &CreditId("fund".into()), usd(1000))
+        .credit(&account, &fixtures::credit("fund"), usd(1000))
         .await
         .unwrap();
     (lease, wallet, db, schema)
@@ -611,7 +596,7 @@ async fn unavailable_after_24h_retains_required_lookup_but_expires_undispatched_
         .with_usage_source(client, prices, &NoLimitReport)
         .await
         .unwrap();
-    let now = UnixMillis(i64::MAX.unsigned_abs());
+    let now = fixtures::at(i64::MAX.unsigned_abs());
     for expired in [1, 0] {
         let report = scan_holds_once(&wallet, &ActiveHolds::default(), now, &NoLimitReport)
             .await
@@ -697,7 +682,7 @@ async fn stale_supplier_charge_or_zero_cannot_finalize_replacement_attempt() {
         .await
         .is_err());
     let mut other = quote();
-    other.basis.price = SellingPriceVersionId("changed".into());
+    other.basis.price = fixtures::price("changed");
     assert!(batch(&p, current.clone(), other.clone())
         .save_charge(&wallet, &p, &other, &NoLimitReport)
         .await
@@ -767,7 +752,7 @@ async fn headers_without_lookup_do_not_prove_completion_at_expiry() {
         .await
         .unwrap();
     let active = ActiveHolds::default();
-    let now = UnixMillis(i64::MAX.unsigned_abs());
+    let now = fixtures::at(i64::MAX.unsigned_abs());
     let held = scan_holds_once(&wallet, &active, now, &NoLimitReport)
         .await
         .unwrap();
@@ -842,7 +827,7 @@ async fn legacy_lookup_cannot_override_a_registered_attempt_after_crash() {
     let client = upstream("http://127.0.0.1:1234/v1/chat/completions");
     let trace = attempt(&wallet, &p, &client).await;
     accepted(&live, &p, &trace).await.unwrap();
-    let now = UnixMillis(i64::MAX.unsigned_abs());
+    let now = fixtures::at(i64::MAX.unsigned_abs());
     let mut none = Batch::default();
     none.0.insert(key(&p), Ok(None));
     let mut zero = quote();
@@ -897,7 +882,7 @@ async fn missing_dispatch_pointer_is_not_proof_of_no_inference() {
         .unwrap();
     assert_eq!(removed.rows_affected(), 1);
     let active = ActiveHolds::default();
-    let now = UnixMillis(i64::MAX.unsigned_abs());
+    let now = fixtures::at(i64::MAX.unsigned_abs());
     for _ in 0..2 {
         let scan = scan_holds_once(&wallet, &active, now, &NoLimitReport)
             .await
@@ -922,9 +907,9 @@ async fn missing_dispatch_pointer_is_not_proof_of_no_inference() {
 async fn interrupted_admission_releases_only_the_matching_unsent_hold_once() {
     use crate::billing::Probe;
     let (lease, wallet, db, schema) = isolated("interrupted").await;
-    let a = AccountId("meter".into());
-    let key = KeyId("key".into());
-    let request = RequestId("interrupted".into());
+    let a = fixtures::account("meter");
+    let key = fixtures::key("key");
+    let request = fixtures::request("interrupted");
     let good = Probe::begin(&wallet.3, &a, &request, &key, usd(200))
         .await
         .unwrap();

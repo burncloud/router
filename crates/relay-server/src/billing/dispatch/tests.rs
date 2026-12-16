@@ -1,33 +1,20 @@
 use super::{record, Attempt, PersistingWallet};
 use crate::billing::{ActiveHolds, InstanceLock};
-use billing::model::{PricingBasis, SellingPriceVersionId, TokenPrices};
+use crate::fixtures::{self, usd};
+use billing::model::PricingBasis;
 use billing::ports::Wallet;
-use kernel::model::{
-    AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
-    UnixMillis,
-};
+use kernel::model::{AccountId, Currency, CustomerType};
 use relay_gateway::Dispatch;
 use sqlx::{Connection, PgConnection};
 
-fn usd(minor_units: u64) -> Money {
-    Money {
-        currency: Currency::Usd,
-        minor_units,
-    }
-}
-
 fn basis() -> PricingBasis {
-    let prices = TokenPrices {
-        input: usd(1),
-        cached_input: usd(0),
-        output: usd(2),
-    };
+    let prices = fixtures::prices(1, 0, 2);
     PricingBasis {
-        channel: ChannelId("local".into()),
-        model: ModelId("test".into()),
-        price: SellingPriceVersionId("v1".into()),
+        channel: fixtures::channel("local"),
+        model: fixtures::model("test"),
+        price: fixtures::price("v1"),
         customer: CustomerType::Cheapest,
-        at: UnixMillis(1),
+        at: fixtures::at(1),
         selling: prices,
         cost: prices,
     }
@@ -58,7 +45,7 @@ async fn stale_rejection_cannot_replace_a_retry_or_an_accepted_response() {
     let lease = acquire().await;
     let fenced = lease.connect_wallet().await.unwrap();
     let live = PersistingWallet::fenced(&fenced, ActiveHolds::default());
-    let account = AccountId("test".into());
+    let account = fixtures::account("test");
     fenced
         .0
         .open_account(&account, Currency::Usd)
@@ -66,7 +53,7 @@ async fn stale_rejection_cannot_replace_a_retry_or_an_accepted_response() {
         .unwrap();
     fenced
         .0
-        .credit(&account, &CreditId("fund".into()), usd(100))
+        .credit(&account, &fixtures::credit("fund"), usd(100))
         .await
         .unwrap();
     for (name, status) in [
@@ -121,8 +108,8 @@ async fn exercise_attempt(
     status: Option<u16>,
 ) {
     let basis = basis();
-    let key = KeyId("key".into());
-    let request = RequestId(name.into());
+    let key = fixtures::key("key");
+    let request = fixtures::request(name);
     let hold = live
         .hold(account, &request, &key, None, usd(10))
         .await

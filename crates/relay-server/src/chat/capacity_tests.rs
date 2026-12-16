@@ -2,12 +2,13 @@ use super::{
     scope_active_hold, ActiveHolds, ActiveTasks, ChatServices, ModelConfig, NoLimitReport,
     PersistingWallet, StaticPrices, SystemClock, TrackedChatServices,
 };
+use crate::fixtures;
 use axum::{routing::post, Router};
 use billing::ports::Wallet;
 use billing_postgres::PostgresWallet;
 use channel_registry::capacity::{Blocked, Control, Limits, Platform, Request, State, Supplier};
 use channel_registry::{Account, ChannelKind, ChannelRegistration, ChannelRegistry, KeyRef};
-use kernel::model::{AccountId, ChannelId, CreditId, Currency, ModelId, Money, UnixMillis};
+use kernel::model::Currency;
 use relay_gateway::{GatewayError, RelayGateway, Services};
 use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
 use runtime::ports::Gateway;
@@ -21,7 +22,7 @@ const BODY: &[u8] = br#"{"model":"m","messages":[{"role":"user","content":"hello
 
 fn id(request: &str) -> Request {
     Request {
-        channel: ChannelId("bounded".into()),
+        channel: fixtures::channel("bounded"),
         customer: "client".into(),
         request: request.into(),
     }
@@ -54,7 +55,7 @@ async fn policy(pool: &PgPool) -> Control {
             kind: ChannelKind::Qiniu,
             account: Account("upstream".into()),
             key_ref: KeyRef("reference".into()),
-            updated_at: UnixMillis(1),
+            updated_at: fixtures::at(1),
         })
         .await
         .unwrap();
@@ -105,27 +106,20 @@ async fn setup(
 ) -> (Service, Raw, String) {
     PostgresWallet::<SystemClock>::migrate(pool).await.unwrap();
     let wallet = Arc::new(PostgresWallet::new(pool.clone(), SystemClock));
-    let a = AccountId(id("a").customer);
+    let a = fixtures::account(id("a").customer);
     wallet.open_account(&a, Currency::Usd).await.unwrap();
     wallet
-        .credit(
-            &a,
-            &CreditId("fund".into()),
-            Money {
-                currency: Currency::Usd,
-                minor_units: 500,
-            },
-        )
+        .credit(&a, &fixtures::credit("fund"), fixtures::usd(500))
         .await
         .unwrap();
     let (catalog, listings) = crate::catalog::from_pool_pair(pool.clone()).await.unwrap();
     catalog
         .upsert(&CatalogRecord {
-            model: ModelId("m".into()),
+            model: fixtures::model("m"),
             channel: id("a").channel,
             status: ListingStatus::Listed,
             max_output_tokens: 10,
-            updated_at: UnixMillis(1),
+            updated_at: fixtures::at(1),
         })
         .await
         .unwrap();
@@ -146,7 +140,7 @@ async fn setup(
     let upstream = HttpUpstream::from_channels(
         [
             (id("a").channel, endpoint.clone()),
-            (ChannelId("reserve".into()), endpoint),
+            (fixtures::channel("reserve"), endpoint),
         ],
         Timeouts::DEFAULT,
     )
@@ -176,7 +170,7 @@ async fn tracked_gateway_checks_capacity_before_freeze_and_through_delivery() {
     let tasks = ActiveTasks::default();
     let endpoint = ChannelEndpoint::new(url, UpstreamKey::new("local-only").unwrap());
     let (svc, wallet, key) = setup(&pool, endpoint, tasks.clone()).await;
-    let model = ModelId("m".into());
+    let model = fixtures::model("m");
     assert_eq!(svc.resolve_routes(&model).await.unwrap().unwrap().len(), 1);
     let svc = svc.with_capacity(control.clone());
     assert_eq!(svc.resolve_routes(&model).await.unwrap(), Some(vec![]));
@@ -236,7 +230,7 @@ async fn tracked_gateway_checks_capacity_before_freeze_and_through_delivery() {
         gateway.services().resolve_routes(&model).await.unwrap(),
         Some(vec![])
     );
-    let account = AccountId(id("first").customer);
+    let account = fixtures::account(id("first").customer);
     assert_eq!(
         wallet
             .balance(&account, Currency::Usd)
@@ -249,12 +243,9 @@ async fn tracked_gateway_checks_capacity_before_freeze_and_through_delivery() {
 }
 
 fn quote() -> billing::model::PricingBasis {
-    use billing::model::{PricingBasis, SellingPriceVersionId, TokenPrices};
+    use billing::model::{PricingBasis, TokenPrices};
     use kernel::model::CustomerType;
-    let cost = Money {
-        currency: Currency::Usd,
-        minor_units: 1,
-    };
+    let cost = fixtures::usd(1);
     let price = TokenPrices {
         input: cost,
         output: cost,
@@ -262,20 +253,19 @@ fn quote() -> billing::model::PricingBasis {
     };
     PricingBasis {
         channel: id("a").channel,
-        model: ModelId("m".into()),
-        price: SellingPriceVersionId("v".into()),
+        model: fixtures::model("m"),
+        price: fixtures::price("v"),
         cost: price,
         selling: price,
         customer: CustomerType::Stable,
-        at: UnixMillis(1),
+        at: fixtures::at(1),
     }
 }
 
 #[tokio::test]
 async fn only_confirmed_success_finishes_after_the_body() {
     use super::capacity::{finish, prepare, scope};
-    use billing::model::HoldId;
-    use kernel::model::RequestId;
+
     use relay_gateway::Dispatch;
     use router::ports::Upstream as _;
 
@@ -300,10 +290,10 @@ async fn only_confirmed_success_finishes_after_the_body() {
         let request = id(label);
         let attempt = Dispatch {
             channel: &basis.channel,
-            account: &AccountId(request.customer.clone()),
-            request: &RequestId(label.into()),
+            account: &fixtures::account(request.customer.clone()),
+            request: &fixtures::request(label),
             basis: &basis,
-            hold: &HoldId("held".into()),
+            hold: &fixtures::hold("held"),
             upstream_model: &basis.model,
         };
         Box::pin(scope(async {
@@ -331,8 +321,7 @@ async fn only_confirmed_success_finishes_after_the_body() {
 #[tokio::test]
 async fn failed_record_or_recheck_releases_only_unsent_requests() {
     use super::capacity::{prepare, scope};
-    use billing::model::HoldId;
-    use kernel::model::RequestId;
+
     use relay_gateway::Dispatch;
     use relay_http::UpstreamError;
 
@@ -340,8 +329,8 @@ async fn failed_record_or_recheck_releases_only_unsent_requests() {
     let control = policy(&pool).await;
     control.configure(&limits()).await.unwrap();
     let basis = quote();
-    let account = AccountId(id("a").customer);
-    let hold = HoldId("held".into());
+    let account = fixtures::account(id("a").customer);
+    let hold = fixtures::hold("held");
     Box::pin(scope(async {
         for label in [
             "storage",
@@ -351,7 +340,7 @@ async fn failed_record_or_recheck_releases_only_unsent_requests() {
             "expired",
             "ambiguous",
         ] {
-            let request = RequestId(label.into());
+            let request = fixtures::request(label);
             let attempt = Dispatch {
                 channel: &basis.channel,
                 account: &account,
@@ -459,7 +448,7 @@ async fn malformed_complete_text_reply_keeps_money_frozen_but_ends_dispatch() {
     tokio::time::timeout(Duration::from_secs(5), tasks.drain())
         .await
         .unwrap();
-    let account = AccountId(id("bad").customer);
+    let account = fixtures::account(id("bad").customer);
     assert_eq!(
         wallet
             .balance(&account, Currency::Usd)
@@ -484,7 +473,7 @@ async fn loss_of_last_slot_after_selection_skips_only_the_unavailable_route() {
     let endpoint = ChannelEndpoint::new(url, UpstreamKey::new("local-only").unwrap());
     let tasks = ActiveTasks::default();
     let (svc, wallet, key) = setup(&pool, endpoint, tasks.clone()).await;
-    let spare = ChannelId("reserve".into());
+    let spare = fixtures::channel("reserve");
     let registry = ChannelRegistry::new(pool.clone());
     let registration = registry.get(&id("a").channel).await.unwrap();
     registry
@@ -503,11 +492,11 @@ async fn loss_of_last_slot_after_selection_skips_only_the_unavailable_route() {
         .unwrap();
     supply_postgres::PostgresCatalog::new(pool.clone())
         .upsert(&CatalogRecord {
-            model: ModelId("m".into()),
+            model: fixtures::model("m"),
             channel: spare.clone(),
             status: ListingStatus::Listed,
             max_output_tokens: 10,
-            updated_at: UnixMillis(1),
+            updated_at: fixtures::at(1),
         })
         .await
         .unwrap();
@@ -547,7 +536,7 @@ async fn loss_of_last_slot_after_selection_skips_only_the_unavailable_route() {
         ..id("race")
     };
     assert_eq!(control.state(&assigned).await.unwrap(), State::Settled(1));
-    let account = AccountId(id("race").customer);
+    let account = fixtures::account(id("race").customer);
     assert_eq!(
         wallet
             .balance(&account, Currency::Usd)

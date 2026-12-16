@@ -1576,15 +1576,16 @@ const fn error_mapping<E>(
 }
 #[cfg(test)]
 mod tests {
+    use crate::fixtures;
     use std::time::{Duration, Instant};
 
     use ::billing::errors::BillingRejection as B;
     use ::billing::model::{ModelUsage, TokenUsage};
     use ::billing::ports::{Pricing, Quoted};
-    use ::identity::{model::RequestsPerMinute, ports::RateLimiter};
+    use ::identity::ports::RateLimiter;
     use axum::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
-    use kernel::model::{ChannelId, Currency, KeyId, ModelId, UnixMillis};
+    use kernel::model::Currency;
     use relay_gateway::{GatewayError as G, PriceSource, RequestIds, Spawn};
     use relay_openai::PrepareError as P;
     use runtime::errors::Rejection as R;
@@ -1744,7 +1745,7 @@ mod tests {
     #[test]
     fn maps_errors_headers_and_models() -> Result<(), toml::de::Error> {
         let ok = br#"{"model":"gpt-4o","messages":[]}"#;
-        assert_eq!(request_model(ok), Some(ModelId("gpt-4o".into())));
+        assert_eq!(request_model(ok), Some(fixtures::model("gpt-4o")));
         for bad in [br#"{"model":""}"#.as_slice(), b"{}", b"{"] {
             assert_eq!(request_model(bad), None);
         }
@@ -1759,7 +1760,7 @@ mod tests {
         let raw = "id='m'\nmax_output_tokens=8\ninput_minor=2\ncached_minor=1\noutput_minor=10";
         let p = StaticPrices::new(&[toml::from_str(raw)?]);
         let mk = |s: &str, input_tokens, cached_input_tokens, output_tokens| ModelUsage {
-            model: ModelId(s.into()),
+            model: fixtures::model(s),
             tokens: TokenUsage {
                 input_tokens,
                 cached_input_tokens,
@@ -1786,7 +1787,7 @@ mod tests {
         let start = Instant::now();
         TokioSpawn.sleep(Duration::from_millis(20)).await;
         assert!(start.elapsed() >= Duration::from_millis(10));
-        let (k, rpm, t) = (KeyId("k".into()), RequestsPerMinute(1), UnixMillis(0));
+        let (k, rpm, t) = (fixtures::key("k"), fixtures::rpm(1), fixtures::at(0));
         assert_eq!(
             NoLimitReport.admit(&k, rpm, t).await,
             Ok(::identity::model::Admission::Allowed)
@@ -1798,22 +1799,18 @@ mod tests {
         let raw = "id='m'\nmax_output_tokens=8\ninput_minor=2\ncached_minor=1\noutput_minor=10";
         let cfg: crate::ModelConfig = toml::from_str(raw).unwrap();
         let src = StaticPrices::new(&[cfg]);
-        let ch = ChannelId("ch-1".into());
-        let model = ModelId("m".into());
-        let snap = src.snapshot(&ch, &model, UnixMillis(42)).await.unwrap();
+        let ch = fixtures::channel("ch-1");
+        let model = fixtures::model("m");
+        let snap = src.snapshot(&ch, &model, fixtures::at(42)).await.unwrap();
         assert_eq!(snap.version().channel, ch);
         assert_eq!(snap.version().model, model);
-        assert_eq!(snap.version().effective_at, UnixMillis(42));
+        assert_eq!(snap.version().effective_at, fixtures::at(42));
         assert_eq!(snap.version().selling.input.minor_units, 2_000_000);
         assert_eq!(snap.version().selling.cached_input.minor_units, 1_000_000);
         assert_eq!(snap.version().selling.output.minor_units, 10_000_000);
         let usage = ModelUsage {
             model,
-            tokens: TokenUsage {
-                input_tokens: 10,
-                cached_input_tokens: 3,
-                output_tokens: 7,
-            },
+            tokens: fixtures::tokens(10, 3, 7),
         };
         assert_eq!(snap.price(&usage).unwrap().minor_units, 93);
         let reference = pricing_postgres::SellingSnapshot::new(snap.version().clone()).unwrap();
@@ -1824,7 +1821,7 @@ mod tests {
         let same = raw.replace("cached_minor=1", "cached_minor=2");
         let equal = StaticPrices::new(&[toml::from_str(&same).unwrap()]);
         let equal = equal
-            .snapshot(&ch, &usage.model, UnixMillis(42))
+            .snapshot(&ch, &usage.model, fixtures::at(42))
             .await
             .unwrap();
         assert_eq!(
@@ -1835,17 +1832,17 @@ mod tests {
         let big = raw.replace("input_minor=2", "input_minor=9223372036855");
         let invalid = StaticPrices::new(&[toml::from_str(&big).unwrap()]);
         assert!(invalid
-            .snapshot(&ch, &usage.model, UnixMillis(42))
+            .snapshot(&ch, &usage.model, fixtures::at(42))
             .await
             .is_err());
         let invalid = raw.replace("cached_minor=1", "cached_minor=3");
         let invalid = StaticPrices::new(&[toml::from_str(&invalid).unwrap()]);
         assert!(invalid
-            .snapshot(&ch, &usage.model, UnixMillis(42))
+            .snapshot(&ch, &usage.model, fixtures::at(42))
             .await
             .is_err());
         let missing = src
-            .snapshot(&ch, &ModelId("other".into()), UnixMillis(42))
+            .snapshot(&ch, &fixtures::model("other"), fixtures::at(42))
             .await
             .unwrap();
         assert_eq!(missing.version().selling.input.minor_units, 0);
@@ -1874,7 +1871,6 @@ mod tests {
     }
     #[tokio::test]
     async fn json_report_logs_channel_failed() {
-        use kernel::model::RequestId;
         use relay_gateway::{ChannelFailed, ChannelFailure as Cf, Report};
         let buf = LogBuf::default();
         let rep = std::sync::Arc::new(super::JsonReport::new(buf.clone()));
@@ -1883,7 +1879,7 @@ mod tests {
             format!("{:?}", super::JsonReport::stderr()),
             "JsonReport(..)"
         );
-        let at = UnixMillis(7);
+        let at = fixtures::at(7);
         super::CURRENT_MODEL
             .scope("m1".into(), async {
                 for failure in [
@@ -1893,8 +1889,8 @@ mod tests {
                     Cf::RateLimited,
                 ] {
                     rep.channel_failed(&ChannelFailed {
-                        request: RequestId("r1".into()),
-                        channel: ChannelId("ch-a".into()),
+                        request: fixtures::request("r1"),
+                        channel: fixtures::channel("ch-a"),
                         failure,
                         at,
                     });
@@ -1902,8 +1898,8 @@ mod tests {
                 let (r2, (tx, rx)) = (std::sync::Arc::clone(&rep), tokio::sync::oneshot::channel());
                 TokioSpawn.spawn(async move {
                     r2.channel_failed(&ChannelFailed {
-                        request: RequestId("r2".into()),
-                        channel: ChannelId("ch-b".into()),
+                        request: fixtures::request("r2"),
+                        channel: fixtures::channel("ch-b"),
                         failure: Cf::TimedOut,
                         at,
                     });
@@ -1930,7 +1926,6 @@ mod tests {
     }
     #[tokio::test]
     async fn json_report_logs_faults_without_secrets() {
-        use kernel::model::{AccountId, RequestId};
         use relay_gateway::{Fault, Report, Stage};
         let buf = LogBuf::default();
         let rep = super::JsonReport::new(buf.clone());
@@ -1984,8 +1979,8 @@ mod tests {
                 for (stage, det, ..) in cases {
                     rep.fault(&Fault {
                         stage,
-                        request: Some(RequestId("r1".into())),
-                        account: Some(AccountId("a1".into())),
+                        request: Some(fixtures::request("r1")),
+                        account: Some(fixtures::account("a1")),
                         attempts: 1,
                         detail: det.into(),
                     });
@@ -2007,21 +2002,17 @@ mod tests {
     }
     #[test]
     fn json_report_logs_usage_and_settlement_events() {
-        use kernel::model::{AccountId, Money, RequestId};
         use relay_gateway::{MeterFailed, Report, Shortfall, UsageUnreadableRatio};
         use runtime::events::{ActualCost, SettlementCapped, UsageUnreadable};
         let buf = LogBuf::default();
         let rep = super::JsonReport::new(buf.clone());
         let (req, acc, key, at) = (
-            RequestId("r1".into()),
-            AccountId("a1".into()),
-            KeyId("k1".into()),
-            UnixMillis(7),
+            fixtures::request("r1"),
+            fixtures::account("a1"),
+            fixtures::key("k1"),
+            fixtures::at(7),
         );
-        let held = Money {
-            currency: Currency::Usd,
-            minor_units: 9,
-        };
+        let held = fixtures::usd(9);
         rep.usage_unreadable(&UsageUnreadable {
             request: req.clone(),
             account: acc.clone(),
@@ -2195,12 +2186,11 @@ mod tracked_compensation_tests {
         NoLimitReport, Report, SettlementCapped, Shortfall, Stage, TrackedSpawn, UsageUnreadable,
     };
     use crate::billing::{connect_with_pool, scope_active_hold, ActiveHolds, PersistingWallet};
+    use crate::fixtures::{self, usd};
     use ::billing::errors::{BillingRejection, WalletError};
     use ::billing::model::{HoldId, KeyCap, PendingHold, PricingBasis};
     use ::billing::ports::Wallet;
-    use kernel::model::{
-        AccountId, CreditId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis,
-    };
+    use kernel::model::{AccountId, Currency, KeyId, Money, RequestId, SignedMoney, UnixMillis};
     use relay_gateway::{Spawn, UsageUnreadableRatio};
     use std::future::{ready, Future};
     use std::num::NonZeroU32;
@@ -2243,7 +2233,7 @@ mod tracked_compensation_tests {
             let scoped = format!("{url}{sep}options=-c%20search_path%3D{sc}");
             let (raw, pool) = connect_with_pool(&scoped).await.unwrap();
             raw.open_account(acc, Currency::Usd).await.unwrap();
-            raw.credit(acc, &CreditId(format!("{tag}-c")), usd(credit))
+            raw.credit(acc, &fixtures::credit(format!("{tag}-c")), usd(credit))
                 .await
                 .unwrap();
             Some(Self(sc, adm, pool, Arc::new(raw)))
@@ -2282,13 +2272,6 @@ mod tracked_compensation_tests {
         }
     }
 
-    fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
-    }
-
     async fn exec_sql(pool: &sqlx::PgPool, sql: &str) {
         sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
             .execute(pool)
@@ -2315,7 +2298,7 @@ mod tracked_compensation_tests {
 
     async fn dispatch_upstream() -> (relay_http::HttpUpstream, tokio::task::JoinHandle<()>) {
         use axum::{http::StatusCode, routing::post, Router};
-        use kernel::model::ChannelId;
+
         use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2326,14 +2309,14 @@ mod tracked_compensation_tests {
         };
         let channels = [
             (
-                ChannelId("lookup".into()),
+                fixtures::channel("lookup"),
                 endpoint("ok").with_usage_lookup().unwrap(),
             ),
             (
-                ChannelId("rejected".into()),
+                fixtures::channel("rejected"),
                 endpoint("reject").with_usage_lookup().unwrap(),
             ),
-            (ChannelId("plain".into()), endpoint("ok")),
+            (fixtures::channel("plain"), endpoint("ok")),
         ];
         let upstream = HttpUpstream::from_channels(channels, Timeouts::DEFAULT).unwrap();
         let app = Router::new()
@@ -2347,22 +2330,14 @@ mod tracked_compensation_tests {
     }
 
     fn dispatch_basis(channel: &str) -> PricingBasis {
-        use ::billing::model::{SellingPriceVersionId, TokenPrices};
-        use kernel::model::{ChannelId, CustomerType, ModelId};
-        let prices = TokenPrices {
-            input: usd(2),
-            cached_input: usd(1),
-            output: usd(10),
-        };
-        PricingBasis {
-            channel: ChannelId(channel.into()),
-            model: ModelId("gpt".into()),
-            price: SellingPriceVersionId("v1".into()),
-            cost: prices,
-            selling: prices,
-            customer: CustomerType::Stable,
-            at: UnixMillis(10),
-        }
+        let prices = fixtures::prices(2, 1, 10);
+        fixtures::stable_basis(
+            fixtures::channel(channel),
+            fixtures::model("gpt"),
+            fixtures::price("v1"),
+            prices,
+            fixtures::at(10),
+        )
     }
 
     async fn confirmation_store(
@@ -2397,7 +2372,7 @@ mod tracked_compensation_tests {
         use relay_gateway::{Dispatch, Services};
         use relay_openai::OpenAiChat;
 
-        let account = AccountId("dispatch".into());
+        let account = fixtures::account("dispatch");
         let Some(env) = TestEnv::open("confirm", &account, 200).await else {
             return;
         };
@@ -2434,8 +2409,8 @@ mod tracked_compensation_tests {
             ("no-lookup", "plain", 200, None),
             ("missing", "lookup", 200, Some(false)),
         ] {
-            let request = RequestId(name.into());
-            let key = KeyId("dispatch-key".into());
+            let request = fixtures::request(name);
+            let key = fixtures::key("dispatch-key");
             let hold = raw
                 .hold(&account, &request, &key, None, usd(10))
                 .await
@@ -2531,7 +2506,7 @@ mod tracked_compensation_tests {
 
     #[tokio::test]
     async fn tracked_admission_gate_and_release_compensation() {
-        let (a, k) = (AccountId("c-a".into()), KeyId("c-k".into()));
+        let (a, k) = (fixtures::account("c-a"), fixtures::key("c-k"));
         let Some(env) = TestEnv::open("comp", &a, 100).await else {
             return;
         };
@@ -2542,7 +2517,7 @@ mod tracked_compensation_tests {
         assert_eq!(format!("{sp:?}"), "TrackedSpawn(..)");
         assert_eq!(format!("{:?}", sp.clone()), "TrackedSpawn(..)");
         assert!(t0.elapsed() >= Duration::from_millis(15));
-        let [r0, r1, r2] = ["c-r0", "c-r1", "c-r2"].map(|s| RequestId(s.into()));
+        let [r0, r1, r2] = ["c-r0", "c-r1", "c-r2"].map(fixtures::request);
         let (ok_tx, ok_rx) = tokio::sync::oneshot::channel();
         scope_active_hold(async {
             let h0 = gated.hold(&a, &r0, &k, None, usd(10)).await.unwrap();
@@ -2578,11 +2553,11 @@ mod tracked_compensation_tests {
 
     #[tokio::test]
     async fn tracked_compensation_retries_storage_errors_and_reports_faults() {
-        let (a, k) = (AccountId("rt-a".into()), KeyId("rt-k".into()));
+        let (a, k) = (fixtures::account("rt-a"), fixtures::key("rt-k"));
         let Some(env) = TestEnv::open("retry", &a, 200).await else {
             return;
         };
-        let [r1, r2, r3] = ["rt-r1", "rt-r2", "rt-r3"].map(|s| RequestId(s.into()));
+        let [r1, r2, r3] = ["rt-r1", "rt-r2", "rt-r3"].map(fixtures::request);
         install_release_gate(&env.2).await;
         let rep = Arc::new(CaptureReport::default());
         let calls = || async {
@@ -2689,11 +2664,11 @@ mod tracked_compensation_tests {
 
     #[tokio::test]
     async fn drain_waits_for_inflight_hold_and_late_compensation() {
-        let (a, k) = (AccountId("dr-a".into()), KeyId("dr-k".into()));
+        let (a, k) = (fixtures::account("dr-a"), fixtures::key("dr-k"));
         let Some(env) = TestEnv::open("drain_race", &a, 100).await else {
             return;
         };
-        let (r1, r2) = (RequestId("dr-r1".into()), RequestId("dr-r2".into()));
+        let (r1, r2) = (fixtures::request("dr-r1"), fixtures::request("dr-r2"));
         let lock_id = i64::from(std::process::id()) + 700_000;
         let mut locker = install_hold_blocker(&env.1, &env.2, lock_id).await;
         let (ts, rep) = (ActiveTasks::default(), Arc::new(CaptureReport::default()));
@@ -2846,9 +2821,9 @@ mod tracked_compensation_tests {
         let w = FlakyReleaseWallet(AtomicU32::new(0));
         let rep = CaptureReport::default();
         let (a, r, h) = (
-            AccountId("m-a".into()),
-            RequestId("m-r".into()),
-            HoldId("m-h".into()),
+            fixtures::account("m-a"),
+            fixtures::request("m-r"),
+            fixtures::hold("m-h"),
         );
         let t0 = Instant::now();
         compensate_release(
@@ -2867,13 +2842,38 @@ mod tracked_compensation_tests {
 #[cfg(test)]
 mod task_observation {
     use super::ActiveTasks;
+    use crate::fixtures;
+    use std::time::Duration;
+    use tokio::time::timeout;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn drain_waits_for_the_last_admission_then_finishes() {
+        let tasks = ActiveTasks::default();
+        let account = fixtures::account("a");
+        let request = fixtures::request("r");
+        let permit = tasks.begin_hold(&account, &request).unwrap().unwrap();
+        let mut drain = std::pin::pin!(tasks.drain());
+
+        assert!(timeout(Duration::from_millis(30), &mut drain)
+            .await
+            .is_err());
+        assert_eq!(tasks.counts(), (0, 1));
+        assert!(tasks
+            .begin_hold(&account, &fixtures::request("later"))
+            .unwrap()
+            .is_none());
+
+        drop(permit);
+        timeout(Duration::from_secs(1), &mut drain).await.unwrap();
+        assert_eq!(tasks.counts(), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn reading_counters_does_not_close_admission() {
         let tasks = ActiveTasks::default();
         assert_eq!(tasks.counts(), (0, 0));
-        let a = kernel::model::AccountId("a".into());
-        let r = kernel::model::RequestId("r".into());
+        let a = fixtures::account("a");
+        let r = fixtures::request("r");
         let permit = tasks.begin_hold(&a, &r).unwrap().unwrap();
         assert!(tasks.begin_hold(&a, &r).is_err());
         assert_eq!(tasks.counts(), (0, 1));
@@ -2886,7 +2886,9 @@ mod task_observation {
             .is_ok());
         assert_eq!(tasks.counts(), (1, 0));
         drop(tx);
-        tasks.drain().await;
+        timeout(Duration::from_secs(1), tasks.drain())
+            .await
+            .unwrap();
         assert!(tasks.begin_hold(&a, &r).unwrap().is_none());
         assert_eq!(tasks.counts(), (0, 0));
     }

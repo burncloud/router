@@ -3,7 +3,7 @@
 #[path = "../../../tests/fixtures.rs"]
 pub mod fixtures;
 
-use fixtures::usd;
+use fixtures::{hold_basis as test_basis, usd};
 #[path = "billing/receipts.rs"]
 mod receipts;
 
@@ -308,17 +308,6 @@ fn entry(row: &sqlx::postgres::PgRow) -> Entry {
             unsigned(row, "amount"),
         ),
         fixtures::at(u64::try_from(at).expect("entry time")),
-    )
-}
-
-fn test_basis() -> PricingBasis {
-    let prices = fixtures::prices(2, 1, 10);
-    fixtures::stable_basis(
-        fixtures::channel("ch-1"),
-        fixtures::model("gpt"),
-        fixtures::price("sv-1"),
-        prices,
-        fixtures::at(10),
     )
 }
 

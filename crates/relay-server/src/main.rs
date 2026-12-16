@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
+#[cfg(test)]
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
 mod outbox;
+
 use std::collections::VecDeque;
 use std::env;
 use std::future::Future;
@@ -816,12 +820,10 @@ mod tests {
         CriticalReport, LogSink, LogWriter, MainError, ReportError, ServeError, ShutdownLimits,
         DRAIN_LIMIT, LOG_QUEUE_CAPACITY, LOSS_DRAIN_LIMIT, REPORT_LIMIT,
     };
-    use billing::model::{PricingBasis, SellingPriceVersionId, TokenPrices};
+    use crate::fixtures::{self, usd};
+    use billing::model::PricingBasis;
     use billing::ports::Wallet;
-    use kernel::model::{
-        AccountId, ChannelId, CreditId, Currency, CustomerType, KeyId, ModelId, Money, RequestId,
-        UnixMillis,
-    };
+    use kernel::model::{AccountId, Currency, KeyId, RequestId};
     use relay_server::billing::{ActiveHolds, InstanceLock, PersistingWallet};
     use relay_server::chat::{ActiveTasks, JsonReport};
     use std::io::{self, Write};
@@ -962,29 +964,6 @@ mod tests {
         q.execute(pool).await.unwrap();
     }
 
-    fn test_basis(usd: fn(u64) -> Money) -> PricingBasis {
-        let p = TokenPrices {
-            input: usd(2),
-            cached_input: usd(1),
-            output: usd(10),
-        };
-        PricingBasis {
-            channel: ChannelId("ch-1".into()),
-            model: ModelId("gpt".into()),
-            price: SellingPriceVersionId("sv-1".into()),
-            cost: p,
-            selling: p,
-            customer: CustomerType::Stable,
-            at: UnixMillis(10),
-        }
-    }
-    fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
-    }
-
     struct TestDb(
         String,
         (sqlx::PgPool, sqlx::PgPool),
@@ -1015,13 +994,16 @@ mod tests {
             let fenced = lock.connect_wallet().await.unwrap();
             let raw = fenced.wallet();
             let w = PersistingWallet::fenced(&fenced, ActiveHolds::default());
-            let (a, k) = (AccountId(format!("{tag}-a")), KeyId(format!("{tag}-k")));
+            let (a, k) = (
+                fixtures::account(format!("{tag}-a")),
+                fixtures::key(format!("{tag}-k")),
+            );
             raw.open_account(&a, Currency::Usd).await.unwrap();
-            let cid = CreditId(format!("{tag}-c"));
+            let cid = fixtures::credit(format!("{tag}-c"));
             raw.credit(&a, &cid, usd(100)).await.unwrap();
             let out = TestSink::default();
             let sink = LogSink::spawn(out.clone(), LOG_QUEUE_CAPACITY).unwrap();
-            let (reps, ids) = (sink.reports(REPORT_LIMIT), (a, k, test_basis(usd)));
+            let (reps, ids) = (sink.reports(REPORT_LIMIT), (a, k, fixtures::hold_basis()));
             Some(Self(sc, (adm, pool), lock, w, ids, (out, reps)))
         }
         fn logs(&self) -> String {
@@ -1089,7 +1071,7 @@ mod tests {
         let Some(db) = TestDb::open("m", Duration::from_millis(900)).await else {
             return;
         };
-        let [r1, r2, r3] = ["m-r1", "m-r2", "m-r3"].map(|s| RequestId(s.into()));
+        let [r1, r2, r3] = ["m-r1", "m-r2", "m-r3"].map(fixtures::request);
         let empty = ActiveTasks::default();
         let rm_tr = "DROP TRIGGER fail_pending ON hold_settlement_contexts";
         db.fail_settle(&r1, 40, 20).await;
@@ -1142,7 +1124,7 @@ mod tests {
         let Some(db) = TestDb::open("srv", Duration::from_millis(900)).await else {
             return;
         };
-        let [r1, r2] = ["srv-r1", "srv-r2"].map(|s| RequestId(s.into()));
+        let [r1, r2] = ["srv-r1", "srv-r2"].map(fixtures::request);
         let empty = ActiveTasks::default();
         let rm_tr = "DROP TRIGGER fail_pending ON hold_settlement_contexts";
         let full = (DRAIN_LIMIT, LOSS_DRAIN_LIMIT, DRAIN_LIMIT, REPORT_LIMIT);
@@ -1178,7 +1160,7 @@ mod tests {
         let Some(db) = TestDb::open("to", Duration::from_secs(10)).await else {
             return;
         };
-        let (r1, r2) = (RequestId("to-r1".into()), RequestId("to-r2".into()));
+        let (r1, r2) = (fixtures::request("to-r1"), fixtures::request("to-r2"));
         let (ts1, tx1) = db.late(&r1, 20, 10).await;
         let rel = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(45)).await;
@@ -1188,7 +1170,9 @@ mod tests {
         let l1 = (ms(10), ms(20), DRAIN_LIMIT, REPORT_LIMIT);
         let res1 = db.finish(&ts1, Ok(()), l1).await;
         rel.await.unwrap();
-        ts1.drain().await;
+        tokio::time::timeout(TEST_WAIT_LIMIT, ts1.drain())
+            .await
+            .unwrap();
         assert!(res1.is_ok() && db.3.pending().is_empty() && db.logs().is_empty());
         assert_eq!(db.bal().await, 90);
         let (ts2, tx2) = db.late(&r2, 20, 12).await;
@@ -1196,7 +1180,9 @@ mod tests {
         let res2 = db.finish(&ts2, Ok(()), l2).await;
         assert!(res2.is_ok() && db.logs().contains("aborted_tasks_undrained"));
         tx2.send(()).unwrap();
-        ts2.drain().await;
+        tokio::time::timeout(TEST_WAIT_LIMIT, ts2.drain())
+            .await
+            .unwrap();
         assert!(db.logs().contains("pending_unfinished:12"));
         db.close().await;
     }
@@ -1255,9 +1241,9 @@ mod tests {
         ));
     }
     fn record_pending(wallet: &PersistingWallet, req: &str, amount: u64) {
-        let (a, r) = (AccountId("acc".into()), RequestId(req.into()));
-        let h = billing::model::HoldId(format!("h-{req}"));
-        drop(wallet.settle(&a, &r, &h, usd(amount), &test_basis(usd)));
+        let (a, r) = (fixtures::account("acc"), fixtures::request(req));
+        let h = fixtures::hold(format!("h-{req}"));
+        drop(wallet.settle(&a, &r, &h, usd(amount), &fixtures::hold_basis()));
     }
     fn lazy_wallet(req: &str, amount: u64) -> PersistingWallet {
         let opts = sqlx::postgres::PgPoolOptions::new();
