@@ -122,3 +122,98 @@ fn signed_line_is_a_named_object_not_a_positional_array() {
     ]]);
     assert!(serde_json::from_str::<Bill>(&data.to_string()).is_err());
 }
+
+#[test]
+fn control_is_a_file_containing_one_bounded_object() {
+    use super::super::{authorize, Command, Error};
+    let dir = std::env::temp_dir().join(format!("relay-statement-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("test.json");
+    let check = |p: &std::path::Path| {
+        authorize(
+            Command::Supplier {
+                statement: sample(),
+                signature: "bad".into(),
+            },
+            Some(p),
+        )
+    };
+    assert!(matches!(check(&dir), Err(Error::Config)));
+    let mut body =
+        json!({"public_key":"example","statement_id":"s","channel":"c","from_ms":1,"until_ms":2})
+            .to_string()
+            .into_bytes();
+    for size in [8191, 8192, 8193, 8194] {
+        body.resize(size, b' ');
+        std::fs::write(&path, &body).unwrap();
+        if size <= 8192 {
+            assert!(matches!(check(&path), Err(Error::Invalid)));
+        } else {
+            assert!(matches!(check(&path), Err(Error::Config)));
+        }
+    }
+    std::fs::write(&path, br#"["example","s","c",1,2]"#).unwrap();
+    assert!(matches!(check(&path), Err(Error::Config)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn statement_constraints_reject_one_invalid_field_at_a_time() {
+    let raw: serde_json::Value = serde_json::from_str(&sample()).unwrap();
+    for (path, value) in [
+        ("/schema", json!("other")),
+        ("/currency", json!("EUR")),
+        ("/channel", json!("channel?")),
+        ("/statement_id", json!("")),
+        ("/from_ms", json!(-1)),
+        ("/until_ms", json!(1)),
+        ("/until_ms", json!(0)),
+        ("/lines/0/id", json!("a".repeat(129))),
+        ("/lines/0/model", json!("")),
+        ("/lines/0/model", json!("a".repeat(257))),
+        ("/lines/0/model", json!("line\nbreak")),
+        (
+            "/lines/0/trace",
+            json!("bf6695ff-4cf2-3efa-ad27-d58af7a29235"),
+        ),
+    ] {
+        let mut value_in = raw.clone();
+        *value_in.pointer_mut(path).unwrap() = value;
+        let bill: Bill = serde_json::from_value(value_in).unwrap();
+        assert!(validate(&bill).is_err(), "{path}");
+    }
+    assert!(super::id(&"a".repeat(128)));
+    assert!(super::id("ABC.:/_-9"));
+    let trace = "bf6695ff-4cf2-4efa-ad27-d58af7a29235";
+    for (index, byte) in [(8, "a"), (19, "7"), (0, "A"), (1, "x")] {
+        let mut bad = trace.to_owned();
+        bad.replace_range(index..=index, byte);
+        assert!(!super::uuid(&bad), "{bad}");
+    }
+    let mut object = raw;
+    object["lines"] = json!(vec![object["lines"][0].clone(); 4096]);
+    let mut bill: Bill = serde_json::from_value(object.clone()).unwrap();
+    object["lines"].as_array_mut().unwrap().push(json!({"id":"overflow","trace":trace,"model":"m","input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"cost_nanos":"0"}));
+    assert!(serde_json::from_value::<Bill>(object).is_err());
+    for (i, line) in bill.lines.iter_mut().enumerate() {
+        line.id = format!("line-{i}");
+        line.trace = format!("bf6695ff-4cf2-4efa-ad27-{i:012x}");
+    }
+    validate(&bill).unwrap();
+    let mut extra = serde_json::from_str::<Bill>(&sample())
+        .unwrap()
+        .lines
+        .pop()
+        .unwrap();
+    extra.id = "last".into();
+    bill.lines.push(extra);
+    assert!(validate(&bill).is_err());
+}
+
+#[test]
+fn binary_values_require_exact_lowercase_hex_pairs() {
+    assert_eq!(super::unhex::<3>("0a9fbc").unwrap(), [10, 159, 188]);
+    for bad in ["1", "8888", "GG", "é", "AF", "1x"] {
+        assert!(super::unhex::<1>(bad).is_err());
+    }
+}

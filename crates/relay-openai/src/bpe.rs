@@ -226,11 +226,11 @@ fn enqueue(bytes: &[u8], next: &[usize], start: usize, heap: &mut Pairs) {
 }
 
 fn merges(bytes: &[u8]) -> usize {
-    if bytes.len() == 1 || RANKS.contains_key(bytes) {
+    if RANKS.contains_key(bytes) {
         return 1;
     }
     let n = bytes.len();
-    let mut prev: Vec<usize> = (0..n).map(|i| i.saturating_sub(1)).collect();
+    let mut prev: Vec<_> = (0..n).map(|i| i.checked_sub(1)).collect();
     let mut next: Vec<usize> = (1..=n).collect();
     let mut heap = Pairs::new();
     for start in 0..n {
@@ -245,11 +245,11 @@ fn merges(bytes: &[u8]) -> usize {
         next[start] = end;
         next[mid] = n;
         if end < n {
-            prev[end] = start;
+            prev[end] = Some(start);
             enqueue(bytes, &next, start, &mut heap);
         }
-        if start > 0 {
-            enqueue(bytes, &next, prev[start], &mut heap);
+        if let Some(left) = prev[start] {
+            enqueue(bytes, &next, left, &mut heap);
         }
         count -= 1;
     }
@@ -322,6 +322,36 @@ mod tests {
             assert_eq!(count(text), Some(n), "{text:?}");
         }
         assert_eq!(count(&"a".repeat(6000)), Some(750));
+        assert_eq!(count(&"a".repeat(65_537)), None);
+    }
+}
+
+#[cfg(test)]
+mod boundaries {
+    use super::{count, merges, piece_len, word, RANKS};
+
+    #[test]
+    fn cuts_marks_contractions_and_whitespace_at_utf8_boundaries() {
+        for (text, first) in [
+            ("\u{301}?", "\u{301}"),
+            ("it'ſ now", "it'ſ"),
+            (" \t\u{2003}a", " \t"),
+            (" \t\u{2003}", " \t\u{2003}"),
+            ("\t3", "\t"),
+        ] {
+            assert_eq!(piece_len(text), Some(first.len()), "{text:?}");
+        }
+        assert_eq!(word("\u{301}B"), Some("\u{301}".len()));
+        assert_eq!(word("!"), None);
+    }
+
+    #[test]
+    fn accepts_every_byte_and_the_last_permitted_piece_length() {
+        for byte in 0..=u8::MAX {
+            assert!(RANKS.contains_key(&[byte][..]));
+            assert_eq!(merges(&[byte]), 1);
+        }
+        assert_eq!(count(&"a".repeat(65_536)), Some(8192));
         assert_eq!(count(&"a".repeat(65_537)), None);
     }
 }

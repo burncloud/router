@@ -448,4 +448,22 @@ mod buffer_limit {
         assert!(meter.ended());
         assert_eq!(meter.finish(), Err(MeterError::InvalidEvent));
     }
+
+    #[test]
+    fn upstream_reading_takes_precedence_even_with_a_cached_estimate() {
+        let request =
+            serde_json::json!({"model":"gpt-4o","messages":[{"role":"user","content":"Hello"}]});
+        let mut meter = OpenAiMeter::new(true);
+        meter.generated = super::Generated::prepare(request.as_object().unwrap(), 10);
+        meter
+            .feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n")
+            .unwrap();
+        assert_eq!(meter.generated_usage().unwrap().output_tokens, 1);
+        let cached = meter.generated.clone();
+        meter.feed(&usage_and_done()).unwrap();
+        assert!(meter.generated.is_none());
+        meter.generated = cached;
+        assert!(meter.generated_usage().is_none());
+        assert_eq!(meter.finish().unwrap(), EXPECTED);
+    }
 }
