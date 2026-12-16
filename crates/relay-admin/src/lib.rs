@@ -414,6 +414,13 @@ outcome_response!(
     AlreadyOpen
 );
 outcome_response!(CreditedOutcome, CreditResponse, Credited, "首次入账是 `Applied`。同一账户、同一 `CreditId`、同一金额再入是 `AlreadyApplied`，不再追加分录。", Applied, AlreadyApplied);
+/// 禁用、吊销请求及成功回执。只传密钥标识。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeactivateKey {
+    /// 待停用的密钥编号。
+    pub key_id: KeyIdWire,
+}
 /// 发 key 的请求，只含账户。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -457,7 +464,7 @@ pub enum CatalogStatusWire {
     /// 已下架，不参与路由与 `/v1/models`。
     Delisted,
 }
-/// 写入模型目录项（上架或下架）的请求，按 `model` 原文插入或覆盖。
+/// 写入模型目录项（上架或下架）的请求，按 `model` 和 `channel` 原文插入或覆盖。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpsertCatalogRequest {
@@ -507,3 +514,5 @@ impl From<IssuedKey> for IssueKeyResponse {
         }
     }
 }
+/// 按密钥替换限额的运营接口。
+pub mod limits;

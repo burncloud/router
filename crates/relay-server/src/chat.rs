@@ -51,7 +51,11 @@ use crate::billing::{
     PersistingWallet, SystemClock,
 };
 use crate::catalog::{RouteError, Routes};
-use crate::{admin, identity::KeyService, ModelConfig};
+use crate::{
+    admin,
+    identity::{KeyLimits, KeyService},
+    ModelConfig,
+};
 
 /// `OpenAI` chat completions 接口路径。
 pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
@@ -398,8 +402,8 @@ impl RequestIds for AtomicRequestIds {
     }
 }
 
-/// 包装 [`KeyService`] 供 `RelayGateway` 鉴权与读取限额：`identity-postgres 0.2.0` 的 `limit` 恒返回 `Ok(None)`，此处将其视为无额外限额，若返回 `Some` 或 `Err` 则原样透传。
-pub struct ChatKeys(Arc<KeyService<SystemClock>>);
+/// 包装 [`KeyService`]。数据库网关使用 [`KeyLimits`] 读取实际策略。
+pub struct ChatKeys(Arc<KeyService<SystemClock>>, Option<KeyLimits>);
 impl fmt::Debug for ChatKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ChatKeys(..)")
@@ -411,6 +415,9 @@ impl ApiKeys for ChatKeys {
         self.0.authenticate(key).await
     }
     async fn limit(&self, key: &KeyId) -> Result<Option<KeyLimit>, Self::Error> {
+        if let Some(store) = &self.1 {
+            return store.get(key).await;
+        }
         let none = KeyLimit {
             spend: None,
             requests_per_minute: None,
@@ -438,8 +445,26 @@ impl<L, P, R> fmt::Debug for ChatServices<L, P, R> {
         f.write_str("ChatServices(..)")
     }
 }
+impl<P, R> ChatServices<KeyLimits, P, R> {
+    /// 把同一个身份库用于读取策略和执行每分钟的限流。
+    #[must_use]
+    pub fn with_postgres_limits(
+        keys: Arc<KeyService<SystemClock>>,
+        wallet: Arc<PostgresWallet<SystemClock>>,
+        adapter: OpenAiChat,
+        upstream: HttpUpstream,
+        prices: P,
+        limits: KeyLimits,
+        report: R,
+    ) -> Self {
+        let mut services = Self::new(keys, wallet, adapter, upstream, prices, limits, report);
+        services.keys.1 = Some(services.limiter.clone());
+        services
+    }
+}
 impl<L, P, R> ChatServices<L, P, R> {
-    /// 装配 `POST /v1/chat/completions` 所需的服务实现与默认网关参数。
+    /// 使用底层 `ApiKeys` 的策略来源，锁定版 `identity-postgres` 在此路径不提供限额。
+    /// 连接实际数据库网关时请调用 [`Self::with_postgres_limits`] 同时启用限额查询和限流。
     #[must_use]
     pub fn new(
         keys: Arc<KeyService<SystemClock>>,
@@ -456,7 +481,7 @@ impl<L, P, R> ChatServices<L, P, R> {
             retry_delay: Duration::from_millis(50),
             unreadable_threshold: relay_gateway::UnreadableThreshold::DEFAULT,
         };
-        let (keys, ids) = (ChatKeys(keys), AtomicRequestIds::new());
+        let (keys, ids) = (ChatKeys(keys, None), AtomicRequestIds::new());
         let wallet = ActiveWallet(wallet, ActiveHolds::default());
         Self {
             keys,

@@ -31,7 +31,7 @@ sha2 = { version = "=0.11.3", default-features = false }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
 subtle = { version = "=2.6.1", default-features = false }
 supply = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
-supply-postgres = { git = "https://github.com/burncloud/supply", rev = "3321676d00276c359e5b15c012282b345d8926a3", version = "=0.1.0" }
+supply-postgres = { git = "https://github.com/burncloud/supply", rev = "a291a7bc72d6aab2db73311ad75850c801d3765e", version = "=0.1.0" }
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "signal", "time"] }
 toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }

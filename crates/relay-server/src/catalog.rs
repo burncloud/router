@@ -24,7 +24,7 @@ pub enum RouteError<E> {
 pub struct ListedModel {
     /// 模型标识原文。
     pub id: ModelId,
-    /// 创建或更新时间戳（Unix 秒，由 `catalog.updated_at` 毫秒整除 1000 得到）。
+    /// 当前已上架渠道中的最新更新时间戳（Unix 秒，由 `catalog.updated_at` 毫秒整除 1000 得到）。
     pub created: u64,
 }
 
@@ -43,7 +43,7 @@ pub enum ModelListError {
 }
 
 const LIST_LISTED_SQL: &str =
-    "SELECT model, updated_at FROM catalog WHERE status = 'listed' ORDER BY model COLLATE \"C\" ASC";
+    "SELECT model, CASE WHEN MIN(updated_at) < 0 THEN MIN(updated_at) ELSE MAX(updated_at) END FROM catalog WHERE status = 'listed' GROUP BY model ORDER BY model COLLATE \"C\" ASC";
 
 #[derive(Debug)]
 struct ModelsPool(AssertUnwindSafe<sqlx::PgPool>);
@@ -78,7 +78,7 @@ impl<C> Routes<C> {
         self
     }
 
-    /// 直接从已绑定的 Postgres 连接池读取 `catalog` 表中 `status = 'listed'` 的模型，按模型原文 `COLLATE "C"` 升序返回。
+    /// 直接从已绑定的 Postgres 连接池读取 `catalog` 表中 `status = 'listed'` 的模型，按官网模型去重后以模型原文 `COLLATE "C"` 升序返回。
     ///
     /// # Errors
     ///

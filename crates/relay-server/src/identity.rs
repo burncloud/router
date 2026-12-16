@@ -12,6 +12,11 @@ use kernel::model::{AccountId, Currency};
 use kernel::ports::Clock;
 use sqlx::PgPool;
 
+mod limits;
+pub(crate) use limits::ChangeError;
+/// 身份库中的密钥限额与滑动窗口。
+pub use limits::KeyLimits;
+
 /// 查询账户是否可发 key 时的失败。
 #[derive(Debug, thiserror::Error)]
 pub enum AccountCheckError {
@@ -94,6 +99,9 @@ pub async fn from_pool_with_customers<C: Clock + Send + Sync>(
 ) -> Result<(KeyService<C>, PostgresKeys), IdentityError> {
     let keys = PostgresKeys::new(pool.clone());
     keys.migrate().await.map_err(IdentityError::Migrate)?;
+    limits::migrate(&pool)
+        .await
+        .map_err(|error| IdentityError::Migrate(StoreError::Database(Box::new(error))))?;
     let customers = PostgresKeys::new(pool);
     let accounts = WalletAccounts::new(wallet);
     Ok((
