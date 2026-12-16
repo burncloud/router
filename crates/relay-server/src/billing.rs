@@ -29,6 +29,7 @@ mod completion;
 pub(crate) use completion::Binding;
 mod dispatch;
 mod history;
+mod meter;
 mod receipt;
 pub(crate) use receipt::OpenStatus;
 mod supplier;
@@ -498,6 +499,7 @@ impl InstanceLock {
                 .chain(usage::SCHEMA)
                 .chain(dispatch::SCHEMA)
                 .chain(history::SCHEMA)
+                .chain(meter::SCHEMA)
                 .chain(completion::SCHEMA)
                 .chain(completion::orphan::SCHEMA)
             {
@@ -513,6 +515,7 @@ impl InstanceLock {
         }
         tx.commit().await?;
         let w = Arc::new(PostgresWallet::new(pool.clone(), clock));
+        meter::restore(&pool).await?;
         receipt::restore(&pool, &w).await?;
         dispatch::restore(&pool, &w).await?;
         Ok(FencedWallet(
@@ -659,6 +662,7 @@ async fn scan_candidates<C: Clock + Send + Sync>(
 }
 
 /// 在单实例租约围栏下执行一轮挂起冻结扫描，本地无已确认金额时先调用 `lookup` 查询外部用量再决定补结或过期释放。
+/// 通用回查接口不携带上游尝试标识。已有派发记录时保留待核冻结，改用 [`scan_holds_once`] 核对对应回单。
 /// # Errors
 /// 无法列出未结束冻结时返回 [`PostgresError`]。
 pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLookup, R: Report>(
@@ -675,6 +679,28 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
     };
     scan_batch(fenced, active, (lookup, None), now, report, holds, &mut out).await;
     Ok(out)
+}
+
+async fn release_zero<C: Clock>(
+    fenced: &FencedWallet<C>,
+    ph: &PendingHold,
+    usage: &billing_postgres::ResolvedHoldUsage,
+    measured: Option<&supplier::Batch>,
+) -> PRes<Riu> {
+    let marked = match measured {
+        Some(batch) => batch.save_zero(fenced, ph, usage).await,
+        None => receipt::mark_release(&fenced.3, &ph.account, &ph.request, &ph.hold, true).await,
+    };
+    match marked {
+        Ok(()) => {
+            fenced
+                .0
+                .release_if_unreadable(&ph.account, &ph.request, &ph.hold)
+                .await
+        }
+        Err(WalletError::Rejected(Ar | As)) => Ok(Riu::AlreadyFinalized),
+        Err(e) => Err(e),
+    }
 }
 
 async fn scan_batch<C: Clock + Send + Sync, L: HoldUsageLookup, R: Report>(
@@ -728,25 +754,16 @@ async fn scan_batch<C: Clock + Send + Sync, L: HoldUsageLookup, R: Report>(
                     continue;
                 }
             }
+            if measured.is_none() {
+                if let Err(err) = supplier::require_undispatched(fenced, &ph).await {
+                    sc.lk_fail(ph, err);
+                    continue;
+                }
+            }
             let z = |m: Money| m.minor_units == 0 && m.currency == Currency::Usd;
             match lookup.lookup(&ph, ctx.as_ref().map(|st| &st.basis)).await {
                 Ok(Some(ru)) if z(ru.amount) => {
-                    let res = match receipt::mark_release(
-                        &fenced.3,
-                        &ph.account,
-                        &ph.request,
-                        &ph.hold,
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            wl.release_if_unreadable(&ph.account, &ph.request, &ph.hold)
-                                .await
-                        }
-                        Err(WalletError::Rejected(Ar | As)) => Ok(Riu::AlreadyFinalized),
-                        Err(e) => Err(e),
-                    };
+                    let res = release_zero(fenced, &ph, &ru, measured).await;
                     sc.apply_release(ph, None, res);
                 }
                 Ok(Some(ru)) => {
@@ -772,6 +789,15 @@ async fn scan_batch<C: Clock + Send + Sync, L: HoldUsageLookup, R: Report>(
                     }
                 }
                 Ok(None) if od => {
+                    if let Some(batch) = measured {
+                        if let Err(err) = batch
+                            .expiry(fenced, &ph, ctx.as_ref().map(|s| &s.basis))
+                            .await
+                        {
+                            sc.lk_fail(ph, err);
+                            continue;
+                        }
+                    }
                     let res = wl
                         .release_if_unreadable(&ph.account, &ph.request, &ph.hold)
                         .await;
@@ -936,6 +962,29 @@ impl<C> PersistingWallet<C> {
     #[must_use]
     pub fn pending(&self) -> PendingSettlements {
         self.pending.clone()
+    }
+    /// 停机时逐笔验证尚未结清的内存记录能否通过原持久回执或已确认金额恢复。
+    ///
+    /// # Errors
+    /// 数据库不可用、原报价无法序列化或库存发生变化时拒绝成功回执。
+    pub async fn pending_handoff(&self) -> Result<(usize, usize), sqlx::Error> {
+        let pool = self.receipts.as_ref().ok_or(sqlx::Error::PoolClosed)?;
+        let keys = self.pending.keys();
+        let mut handed = 0;
+        for key in &keys {
+            let (money, basis, _) = self.pending.get(key).ok_or(sqlx::Error::RowNotFound)?;
+            let payload =
+                receipt::encode(Some(money), &basis).map_err(|_| sqlx::Error::RowNotFound)?;
+            let ok:bool=sqlx::query_scalar("SELECT EXISTS(
+            SELECT 1 FROM holds h WHERE h.account=$1 AND h.request=$2 AND h.hold_token=$3 AND
+              (EXISTS (SELECT 1 FROM relay_meter_receipts WHERE account=$1 AND request=$2 AND hold_token=$3 AND payload=$4)
+            OR EXISTS (SELECT 1 FROM relay_pending_charges WHERE account=$1 AND request=$2 AND hold_token=$3 AND payload=$4)
+            OR EXISTS (SELECT 1 FROM hold_settlement_contexts WHERE account=$1 AND request=$2 AND resolved_amount=$5)))")
+            .bind(&key.0.0).bind(&key.1.0).bind(&key.2.0).bind(payload)
+            .bind(i64::try_from(money.minor_units).map_err(|_|sqlx::Error::RowNotFound)?).fetch_one(pool).await?;
+            handed += usize::from(ok);
+        }
+        Ok((handed, keys.len() - handed))
     }
     fn check_open(open: bool) -> PRes<()> {
         let err = || PostgresError::Database(Box::new(sqlx::Error::PoolClosed));

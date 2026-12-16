@@ -1,6 +1,9 @@
 //! `OpenAI` `POST /v1/chat/completions` 与 `GET /v1/models` 路由装配：按 [`Routes`] 查真实目录，再交给 [`RelayGateway`]、[`OpenAiChat`] 与 [`HttpUpstream`] 转发与结算。
 
 mod capacity;
+pub(crate) use capacity::completed_trace;
+#[cfg(test)]
+pub(crate) use capacity::with_completed_dispatch;
 #[cfg(test)]
 mod capacity_tests;
 use channel_registry::capacity::Control;
@@ -964,6 +967,24 @@ where
             .await
             .map_err(|_| String::from("charge receipt unavailable"))
     }
+    fn accepts_readings(&self, tokens: ::billing::model::TokenUsage) -> bool {
+        crate::billing::usage_counts(tokens).is_some()
+    }
+
+    async fn record_estimate(
+        &self,
+        account: &AccountId,
+        request: &RequestId,
+        hold: &HoldId,
+        basis: &::billing::model::PricingBasis,
+        tokens: ::billing::model::TokenUsage,
+    ) -> Result<(), String> {
+        self.1
+            .record_estimate(account, request, hold, basis, tokens)
+            .await
+            .map_err(|_| String::from("BPE evidence unavailable"))
+    }
+
     async fn confirm_metered_delivery(
         &self,
         account: &AccountId,
@@ -973,18 +994,10 @@ where
         basis: &::billing::model::PricingBasis,
         tokens: ::billing::model::TokenUsage,
     ) -> Result<(), String> {
-        let counts = crate::billing::usage_counts(tokens);
-        if counts.is_none() {
-            self.report().fault(&Fault {
-                request: Some(request.clone()),
-                account: Some(account.clone()),
-                stage: Stage::Settle,
-                attempts: 1,
-                detail: String::from("reason=meter_count_overflow"),
-            });
-        }
+        let values = crate::billing::usage_counts(tokens)
+            .ok_or_else(|| String::from("meter count overflow"))?;
         self.1
-            .confirm_delivery(account, request, hold, amount, basis, counts)
+            .confirm_delivery(account, request, hold, amount, basis, Some(values))
             .await
             .map_err(|_| String::from("charge receipt unavailable"))
     }

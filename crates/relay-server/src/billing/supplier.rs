@@ -47,13 +47,38 @@ pub(super) enum Failure {
 }
 
 type Checked = Result<Option<ResolvedHoldUsage>, Failure>;
-type Measured = Result<Option<(ResolvedHoldUsage, TokenUsage)>, Failure>;
+struct Observation {
+    trace: String,
+    accepted: bool,
+    usage: Option<(ResolvedHoldUsage, TokenUsage)>,
+}
+
+type Measured = Result<Option<Observation>, Failure>;
 type Attempt = (String, String, String, Vec<u8>, String, bool);
 #[derive(Default)]
 pub(super) struct Batch(HashMap<PendingKey, Measured>);
 
 fn key(p: &PendingHold) -> PendingKey {
     (p.account.clone(), p.request.clone(), p.hold.clone())
+}
+
+pub(super) async fn require_undispatched<C>(
+    wallet: &FencedWallet<C>,
+    pending: &PendingHold,
+) -> Result<(), Failure> {
+    let sent: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM relay_dispatches WHERE account=$1 AND request=$2)
+             OR EXISTS (SELECT 1 FROM relay_attempts WHERE account=$1 AND request=$2)",
+    )
+    .bind(&pending.account.0)
+    .bind(&pending.request.0)
+    .fetch_one(&wallet.3)
+    .await
+    .map_err(|_| Failure::Database)?;
+    if sent {
+        return Err(Failure::Deferred);
+    }
+    Ok(())
 }
 
 impl HoldUsageLookup for Batch {
@@ -68,32 +93,111 @@ impl HoldUsageLookup for Batch {
 }
 
 impl Batch {
+    fn observation(&self, key: &PendingKey) -> Result<Option<&Observation>, Failure> {
+        self.0
+            .get(key)
+            .ok_or(Failure::Deferred)?
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(|e| *e)
+    }
+
     fn verified(&self, p: &PendingHold, basis: Option<&PricingBasis>) -> Checked {
-        let found = self.0.get(&key(p)).ok_or(Failure::Deferred)?.clone()?;
-        if let Some((item, _)) = &found {
+        let found = self
+            .observation(&key(p))?
+            .and_then(|item| item.usage.as_ref());
+        if let Some((item, _)) = found {
             if basis.is_some_and(|saved| *saved != item.basis) {
                 return Err(Failure::Changed);
             }
         }
-        Ok(found.map(|(item, _)| item))
+        Ok(found.map(|(item, _)| item.clone()))
+    }
+
+    fn confirmed<'a>(
+        &'a self,
+        key: &PendingKey,
+        expected: &ResolvedHoldUsage,
+    ) -> super::PRes<(&'a str, TokenUsage, bool)> {
+        let failed = || WalletError::Storage(PostgresError::UnknownEntry);
+        let Some(Ok(Some(Observation {
+            trace,
+            accepted,
+            usage: Some((item, tokens)),
+        }))) = self.0.get(key)
+        else {
+            return Err(failed());
+        };
+        if item.amount != expected.amount || item.basis != expected.basis {
+            return Err(failed());
+        }
+        Ok((trace.as_str(), *tokens, *accepted))
+    }
+
+    pub(super) async fn expiry<C>(
+        &self,
+        wallet: &FencedWallet<C>,
+        pending: &PendingHold,
+        basis: Option<&PricingBasis>,
+    ) -> Result<(), Failure> {
+        let found = self.observation(&key(pending))?;
+        let current: Option<(String, String, String, bool)> = sqlx::query_as(
+            "SELECT hold_token,trace::text,quote,lookup_required FROM relay_dispatches
+             WHERE account=$1 AND request=$2",
+        )
+        .bind(&pending.account.0)
+        .bind(&pending.request.0)
+        .fetch_optional(&wallet.3)
+        .await
+        .map_err(|_| Failure::Database)?;
+        let Some((token, trace, payload, required)) = current else {
+            return if found.is_none() {
+                require_undispatched(wallet, pending).await
+            } else {
+                Err(Failure::Changed)
+            };
+        };
+        let (None, quote) = receipt::decode(&payload).map_err(|_| Failure::Invalid)? else {
+            return Err(Failure::Invalid);
+        };
+        if token != pending.hold.0 || basis != Some(&quote) {
+            return Err(Failure::Deferred);
+        }
+        match (required, found) {
+            (false, None) => Ok(()),
+            (true, Some(observed)) if observed.trace == trace && observed.usage.is_none() => Ok(()),
+            _ => Err(Failure::Changed),
+        }
+    }
+
+    pub(super) async fn save_zero<C>(
+        &self,
+        wallet: &FencedWallet<C>,
+        pending: &PendingHold,
+        item: &ResolvedHoldUsage,
+    ) -> super::PRes<()> {
+        if item.amount.minor_units != 0 {
+            return Err(WalletError::Storage(PostgresError::UnknownEntry));
+        }
+        let key = key(pending);
+        let (trace, tokens, accepted) = self.confirmed(&key, item)?;
+        if super::usage::counts(tokens) != Some([0, 0, 0]) {
+            return Err(WalletError::Storage(PostgresError::UnknownEntry));
+        }
+        receipt::verified_zero(&wallet.3, &key, trace, &item.basis, accepted).await
     }
 
     pub(super) async fn save_charge<C, R: Report>(
         &self,
         wallet: &FencedWallet<C>,
         pending: &PendingHold,
-        verified: &ResolvedHoldUsage,
+        item: &ResolvedHoldUsage,
         report: &R,
     ) -> super::PRes<billing_postgres::HoldSettlementContext> {
         let key = key(pending);
         let failed = || WalletError::Storage(PostgresError::UnknownEntry);
-        let Some(Ok(Some((item, tokens)))) = self.0.get(&key) else {
-            return Err(failed());
-        };
-        if item.amount != verified.amount || item.basis != verified.basis {
-            return Err(failed());
-        }
-        let counts = super::usage::counts(*tokens);
+        let (trace, tokens, _) = self.confirmed(&key, item)?;
+        let counts = super::usage::counts(tokens);
         if counts.is_none() {
             emit_fault(
                 report,
@@ -101,8 +205,17 @@ impl Batch {
                 Some(pending),
                 "reason=meter_count_overflow".into(),
             );
+            return Err(failed());
         }
-        receipt::stage(&wallet.3, &key, item.amount, &item.basis, counts).await?;
+        receipt::stage_charge(
+            &wallet.3,
+            &key,
+            item.amount,
+            &item.basis,
+            counts,
+            Some(trace),
+        )
+        .await?;
         let saved = wallet
             .recover_context(&pending.account, &pending.request, &pending.hold)
             .await
@@ -168,7 +281,11 @@ impl Source {
             .await
             .map_err(|_| Failure::Unreachable)?;
         let Some(tokens) = parse(&data, &trace, &channel, &model, accepted)? else {
-            return Ok(None);
+            return Ok(Some(Observation {
+                trace,
+                accepted,
+                usage: None,
+            }));
         };
         let snapshot = self
             .prices
@@ -194,7 +311,11 @@ impl Source {
         if i64::try_from(amount.minor_units).is_err() {
             return Err(Failure::Invalid);
         }
-        Ok(Some((ResolvedHoldUsage { amount, basis }, tokens)))
+        Ok(Some(Observation {
+            trace,
+            accepted,
+            usage: Some((ResolvedHoldUsage { amount, basis }, tokens)),
+        }))
     }
 }
 
@@ -295,8 +416,9 @@ impl<C: Clock + Send + Sync> FencedWallet<C> {
                         .await
                         .map_err(store_error)?;
                 }
-                Ok(Some(_)) => {
-                    receipt::mark_release(&self.3, &p.account, &p.request, &p.hold, true)
+                Ok(Some(item)) => {
+                    batch
+                        .save_zero(&self, &p, &item)
                         .await
                         .map_err(store_error)?;
                 }

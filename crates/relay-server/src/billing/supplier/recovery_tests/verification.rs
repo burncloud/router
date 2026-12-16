@@ -47,6 +47,57 @@ async fn with_wallet(case: &str, check: impl std::ops::AsyncFnOnce(&FencedWallet
 }
 
 #[tokio::test]
+async fn stage_charge_uses_exactly_one_delivery_proof() {
+    use crate::billing::Binding;
+    use channel_registry::capacity::Request;
+
+    with_wallet("delivery", async |wallet| {
+        let q = quote();
+        for (name, verified) in [("local", false), ("supplier", true)] {
+            let p = create_hold(wallet, name).await;
+            let trace = dispatch(wallet, &p, "http://127.0.0.1:8080/", true).await;
+            sqlx::query("UPDATE relay_dispatches SET capacity_bound=TRUE WHERE trace::text=$1")
+                .bind(&trace)
+                .execute(&wallet.3)
+                .await
+                .unwrap();
+            let id = Request {
+                customer: p.account.0.clone(),
+                request: p.request.0.clone(),
+                channel: q.basis.channel.clone(),
+            };
+            let local = if verified {
+                "00000000-0000-0000-0000-000000000000"
+            } else {
+                &trace
+            };
+            let binding = Binding::test_binding(local, &p.hold.0);
+            let key = (p.account, p.request, p.hold);
+            let task = receipt::stage_charge(
+                &wallet.3,
+                &key,
+                q.amount,
+                &q.basis,
+                None,
+                verified.then_some(trace.as_str()),
+            );
+            Box::pin(crate::chat::with_completed_dispatch(id, binding, task))
+                .await
+                .unwrap();
+            let proofs: Vec<(String, i16)> = sqlx::query_as(
+                "SELECT trace::text,used FROM relay_capacity_returns WHERE request=$1",
+            )
+            .bind(name)
+            .fetch_all(&wallet.3)
+            .await
+            .unwrap();
+            assert_eq!(proofs, [(trace, 1)]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn recover_context_transfers_only_the_matching_hold_receipt() {
     with_wallet("transfer", async |wallet| {
         let p = create_hold(wallet, "transfer").await;
@@ -288,6 +339,89 @@ async fn check_conflicts(wallet: &FencedWallet, url: &str) {
         assert_eq!(retained.resolved_amount, Some(other.amount));
         assert_eq!(retained.basis, other.basis);
     }
+}
+
+#[tokio::test]
+async fn handoff_counts_only_durable_receipts_for_the_current_hold() {
+    with_wallet("handoff", async |wallet| {
+        let active = ActiveHolds::default();
+        let live = PersistingWallet::fenced(wallet, active.clone());
+        assert_eq!(live.pending_handoff().await.unwrap(), (0, 0));
+        let q = quote();
+        for (id, counts) in [("one", (0, 1)), ("two", (1, 1))] {
+            let p = create_hold(wallet, id).await;
+            let k = super::key(&p);
+            live.pending().record(&active, &k, q.amount, &q.basis, None);
+            assert_eq!(live.pending_handoff().await.unwrap(), counts);
+            receipt::stage(&wallet.3, &k, q.amount, &q.basis, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(live.pending_handoff().await.unwrap(), (2, 0));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn expiry_requires_the_same_hold_quote_trace_and_absent_usage() {
+    use crate::billing::supplier::{key, Batch, Failure, Observation};
+    with_wallet("expiry", async |wallet| {
+        let mut p = create_hold(wallet, "ttl").await;
+        let trace = dispatch(
+            wallet,
+            &p,
+            "http://127.0.0.1:8091/v1/chat/completions",
+            false,
+        )
+        .await;
+        let q = quote();
+        let basis = Some(&q.basis);
+        let snapshot = |id: &str| {
+            Batch(
+                [(
+                    key(&p),
+                    Ok(Some(Observation {
+                        trace: id.into(),
+                        accepted: false,
+                        usage: None,
+                    })),
+                )]
+                .into(),
+            )
+        };
+        let observed = snapshot(&trace);
+        observed.expiry(wallet, &p, basis).await.unwrap();
+        assert!(matches!(
+            observed.expiry(wallet, &p, None).await,
+            Err(Failure::Deferred)
+        ));
+        assert!(matches!(
+            snapshot("other").expiry(wallet, &p, basis).await,
+            Err(Failure::Changed)
+        ));
+        let charged = super::batch(&p, trace, q.clone());
+        assert!(matches!(
+            charged.expiry(wallet, &p, basis).await,
+            Err(Failure::Changed)
+        ));
+        let absent = Batch([(key(&p), Ok(None))].into());
+        assert!(matches!(
+            absent.expiry(wallet, &p, basis).await,
+            Err(Failure::Changed)
+        ));
+        sqlx::query("UPDATE relay_dispatches SET lookup_required=FALSE")
+            .execute(&wallet.3)
+            .await
+            .unwrap();
+        absent.expiry(wallet, &p, basis).await.unwrap();
+        p.hold.0.push('x');
+        let other = Batch([(key(&p), Ok(None))].into());
+        assert!(matches!(
+            other.expiry(wallet, &p, basis).await,
+            Err(Failure::Deferred)
+        ));
+    })
+    .await;
 }
 
 fn supplier_response(trace: &str, failed: bool) -> String {

@@ -36,6 +36,26 @@ pub(super) async fn scope(task: impl Future<Output = ()>) {
         .await;
 }
 
+pub(crate) fn completed_trace(
+    account: &AccountId,
+    request: &RequestId,
+    hold: &::billing::model::HoldId,
+    channel: &ChannelId,
+) -> Option<String> {
+    COMPLETED
+        .try_with(|slot| {
+            let guard = slot.borrow();
+            let (id, binding) = guard.as_ref()?;
+            (id.channel == *channel
+                && id.customer == account.0
+                && id.request == request.0
+                && binding.hold == hold.0)
+                .then(|| binding.trace.clone())
+        })
+        .ok()
+        .flatten()
+}
+
 pub(super) async fn available(
     control: Option<&Control>,
     routes: Vec<CandidateRoute>,
@@ -210,4 +230,42 @@ pub(super) fn finish<R: Report>(
             permit.fault(report.as_ref(), "capacity_response_uncertain");
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn with_completed_dispatch<F: Future>(
+    id: Request,
+    binding: Binding,
+    task: F,
+) -> F::Output {
+    COMPLETED
+        .scope(RefCell::new(Some((id, binding))), task)
+        .await
+}
+
+#[tokio::test]
+async fn completed_trace_is_scoped_to_the_exact_dispatch() {
+    use ::billing::model::HoldId;
+    let account = AccountId("a".into());
+    let request = RequestId("r".into());
+    let hold = HoldId("h".into());
+    let channel = ChannelId("c".into());
+    let id = Request {
+        channel: channel.clone(),
+        customer: account.0.clone(),
+        request: request.0.clone(),
+    };
+    let proof = Binding::test_binding("trace", &hold.0);
+    let read = || completed_trace(&account, &request, &hold, &channel);
+    assert!(read().is_none());
+    COMPLETED
+        .scope(RefCell::new(Some((id, proof))), async {
+            assert_eq!(read().as_deref(), Some("trace"));
+            assert!(completed_trace(&AccountId("b".into()), &request, &hold, &channel).is_none());
+            assert!(completed_trace(&account, &RequestId("s".into()), &hold, &channel).is_none());
+            assert!(completed_trace(&account, &request, &HoldId("i".into()), &channel).is_none());
+            assert!(completed_trace(&account, &request, &hold, &ChannelId("d".into())).is_none());
+        })
+        .await;
+    assert!(read().is_none());
 }

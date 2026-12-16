@@ -3,7 +3,7 @@
 //! 本机只有读完响应或确认未发送才能主动核销。先锁核销凭证，再锁预留。
 //! 删除必须精确命中凭证，使提交时再次检查租约。重试遇到绑定冲突时保留凭证。
 pub(super) mod orphan;
-use super::{receipt, PRes, PostgresError, WalletError};
+use super::{receipt, PRes, PendingKey, PostgresError, PricingBasis, WalletError};
 use channel_registry::capacity::{Control, Error, Request};
 use kernel::model::ChannelId;
 use sqlx::{PgConnection, PgPool};
@@ -42,6 +42,55 @@ async fn remember(tx: &mut PgConnection, trace: &str, used: i16) -> PRes<()> {
 
 pub(super) async fn rejected(tx: &mut PgConnection, trace: &str, local: bool) -> PRes<()> {
     remember(tx, trace, i16::from(!local)).await
+}
+
+pub(super) async fn confirm(
+    tx: &mut PgConnection,
+    key: &PendingKey,
+    trace: &str,
+    basis: &PricingBasis,
+    lookup: bool,
+) -> PRes<()> {
+    let bound: Option<bool> = sqlx::query_scalar(
+        "SELECT capacity_bound FROM relay_dispatches
+         WHERE account=$1 AND request=$2 AND hold_token=$3 AND channel=$4 AND trace::text=$5
+         AND quote=$6 AND rejected_status IS NULL AND NOT rejection_final
+         AND (NOT $7 OR lookup_required) FOR UPDATE",
+    )
+    .bind(&key.0 .0)
+    .bind(&key.1 .0)
+    .bind(&key.2 .0)
+    .bind(&basis.channel.0)
+    .bind(trace)
+    .bind(receipt::encode(None, basis)?)
+    .bind(lookup)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(receipt::storage)?;
+    if bound.ok_or_else(mismatch)? {
+        remember(tx, trace, 1).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn verified(
+    tx: &mut PgConnection,
+    key: &PendingKey,
+    trace: &str,
+    basis: &PricingBasis,
+) -> PRes<()> {
+    confirm(tx, key, trace, basis, true).await
+}
+
+pub(super) async fn delivered(
+    tx: &mut PgConnection,
+    key: &PendingKey,
+    basis: &PricingBasis,
+) -> PRes<()> {
+    if let Some(trace) = crate::chat::completed_trace(&key.0, &key.1, &key.2, &basis.channel) {
+        confirm(tx, key, &trace, basis, false).await?;
+    }
+    Ok(())
 }
 
 type Proof = (String, String, String, String, String, i16);
@@ -140,5 +189,16 @@ impl Binding {
         .execute(conn)
         .await?;
         Ok(result.rows_affected() == 1)
+    }
+}
+
+#[cfg(test)]
+impl Binding {
+    pub(crate) fn test_binding(trace: &str, hold: &str) -> Self {
+        Self {
+            trace: trace.into(),
+            hold: hold.into(),
+            pool: PgPool::connect_lazy("postgresql://127.0.0.1/test").unwrap(),
+        }
     }
 }
