@@ -213,9 +213,7 @@ impl ResponseBody {
         let mut bytes = Vec::new();
         while let Some(chunk) = self.next_chunk().await {
             let data = chunk?;
-            if data.len() > MAX_BODY - bytes.len() {
-                return Err(StreamError::Protocol);
-            }
+            check_body_size(bytes.len(), data.len())?;
             bytes.extend_from_slice(&data);
         }
         self.conversion = Conversion::Complete;
@@ -224,9 +222,7 @@ impl ResponseBody {
             .map_err(|_| StreamError::Protocol)?;
         let normalized =
             serde_json::to_vec(completion.chat()).map_err(|_| StreamError::Protocol)?;
-        if normalized.len() > MAX_BODY {
-            return Err(StreamError::Protocol);
-        }
+        check_body_size(0, normalized.len())?;
         Ok(normalized)
     }
 }
@@ -303,3 +299,17 @@ impl HttpUpstream {
         Ok(reply)
     }
 }
+
+fn check_body_size(previous: usize, added: usize) -> Result<(), StreamError> {
+    if previous
+        .checked_add(added)
+        .is_some_and(|size| size <= MAX_BODY)
+    {
+        Ok(())
+    } else {
+        Err(StreamError::Protocol)
+    }
+}
+
+#[cfg(test)]
+mod boundaries;

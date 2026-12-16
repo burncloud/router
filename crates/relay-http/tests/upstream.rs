@@ -1177,3 +1177,46 @@ fn keys_and_endpoints_keep_unwind_guarantees() {
     check::<relay_http::UpstreamKey>();
     check::<relay_http::ChannelEndpoint>();
 }
+
+async fn inspect_worker(status: u16, body: String) -> bool {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let client =
+        HttpUpstream::from_channels([(ch(), usage_endpoint(&url).unwrap())], Timeouts::DEFAULT)
+            .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let req = read_http_request(&mut stream).await;
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.target, "/v1/models");
+        assert_eq!(req.header("authorization"), Some("Bearer usage-fixture"));
+        let (first, rest) = body.split_at(10);
+        let reply = format!(
+            "HTTP/1.1 {status} Reply\r\nTransfer-Encoding: chunked\r\n\r\na\r\n{first}\r\n{:x}\r\n{rest}\r\n0\r\n\r\n",
+            rest.len()
+        );
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    });
+    let ready = client.local_model_ready(&ch(), "loaded").await;
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+    ready
+}
+
+#[tokio::test]
+async fn listing_requires_success_a_single_ready_model_and_at_most_four_kibibytes() {
+    let body = r#"{"ready":true,"data":[{"id":"loaded"}]}"#;
+    assert!(inspect_worker(200, body.to_owned()).await);
+    assert!(!inspect_worker(201, body.to_owned()).await);
+    assert!(!inspect_worker(200, body.replace("true", "false")).await);
+    assert!(!inspect_worker(200, body.replace("loaded", "other")).await);
+    assert!(!inspect_worker(200, body.replace("}]", r#"},{"id":"extra"}]"#)).await);
+    for size in [4096, 4097, 4100] {
+        assert_eq!(
+            inspect_worker(200, format!("{body:<size$}")).await,
+            size == 4096
+        );
+    }
+}
