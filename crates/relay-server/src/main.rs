@@ -877,7 +877,13 @@ mod tests {
             let sep = if url.contains('?') { '&' } else { '?' };
             let scoped = format!("{url}{sep}options=-c%20search_path%3D{sc}");
             let pool = sqlx::PgPool::connect(&scoped).await.unwrap();
-            let lock = InstanceLock::try_acquire(&scoped, ttl).await.unwrap()?;
+            billing_postgres::PostgresWallet::<relay_server::billing::SystemClock>::migrate(&pool)
+                .await
+                .unwrap();
+            let lock = InstanceLock::try_acquire(&scoped, ttl)
+                .await
+                .unwrap()
+                .expect("a new schema must grant the test lease");
             let fenced = lock.connect_wallet().await.unwrap();
             let raw = fenced.wallet();
             let w = PersistingWallet::fenced(&fenced, ActiveHolds::default());
