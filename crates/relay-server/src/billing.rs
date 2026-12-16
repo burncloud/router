@@ -240,16 +240,17 @@ const fn lease_ok(held: bool, local: bool) -> bool {
     held && local
 }
 fn lease_expiry(start: Instant, ttl: Duration) -> Instant {
-    start + ttl
+    // 截止时间无法表示时立即到期，禁止在无法确认的租期内继续计费。
+    start.checked_add(ttl).unwrap_or(start)
 }
 fn renew_shift(now: Instant, ttl: Duration) -> (Instant, Instant, Duration, Duration, Instant) {
     let (period, op) = (ttl / 3, (ttl / 5).min(Duration::from_secs(5)));
     (
-        lease_expiry(now, ttl) - op,
-        now + period,
+        lease_expiry(now, ttl).checked_sub(op).unwrap_or(now),
+        lease_expiry(now, period),
         period,
         op,
-        now + op.min(ttl / 10),
+        lease_expiry(now, op.min(ttl / 10)),
     )
 }
 fn alive_ok<T>(a: &AtomicBool, v: T) -> Result<T, sqlx::Error> {
@@ -1350,6 +1351,10 @@ mod tests {
         let ms = Duration::from_millis;
         let ttl = ms(600);
         assert_eq!(lease_expiry(start, ttl), start + ms(600));
+        assert_eq!(lease_expiry(start, Duration::ZERO), start);
+        assert_eq!(lease_expiry(start, Duration::MAX), start);
+        let (unavailable, _, _, _, _) = renew_shift(start, Duration::MAX);
+        assert!(unavailable <= start);
         let renewed = start + ms(200);
         let (deadline, next, _, limit, retry) = renew_shift(renewed, ttl);
         assert_eq!(deadline, start + ms(680));
