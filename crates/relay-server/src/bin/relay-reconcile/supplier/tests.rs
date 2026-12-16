@@ -213,7 +213,20 @@ fn statement_constraints_reject_one_invalid_field_at_a_time() {
 #[test]
 fn binary_values_require_exact_lowercase_hex_pairs() {
     assert_eq!(super::unhex::<3>("0a9fbc").unwrap(), [10, 159, 188]);
-    for bad in ["1", "8888", "GG", "é", "AF", "1x"] {
+    for byte in 0..=u8::MAX {
+        assert_eq!(super::unhex::<1>(&hex(&[byte])).unwrap(), [byte]);
+    }
+    for bad in ["1", "8888", "GG", "é", "AF", "1x", "1A", "+1", "-1", "g0"] {
         assert!(super::unhex::<1>(bad).is_err());
     }
+}
+
+#[test]
+fn statement_can_start_at_the_epoch() {
+    let mut bill: Bill = serde_json::from_str(&sample()).unwrap();
+    bill.from_ms = 0;
+    bill.until_ms = 1;
+    validate(&bill).unwrap();
+    bill.from_ms = -1;
+    assert!(matches!(validate(&bill), Err(super::Error::Invalid)));
 }

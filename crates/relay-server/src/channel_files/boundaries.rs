@@ -99,6 +99,22 @@ mod unix {
     }
 
     #[test]
+    fn deployment_requires_the_exact_contents_even_when_the_length_is_identical() {
+        use super::super::{unsupported_identity, Origin};
+        let fixture = Fixture::new("contents");
+        let path = fixture.config();
+        assert!(Origin::new(&path, "").is_some());
+        let prefix = "x".repeat(8192);
+        let expected = format!("{prefix}a");
+        let config = fixture.write("config.toml", &expected);
+        assert!(unsupported_identity(&config).is_none());
+        let origin = Origin::new(&config, &expected).unwrap();
+        assert!(origin.verify_deployment().is_some());
+        assert!(Origin::new(&config, &format!("{prefix}b")).is_none());
+        assert!(Origin::new(&config, &prefix).is_none());
+    }
+
+    #[test]
     fn deployment_identity_rejects_writable_sources_and_nonregular_paths() {
         use super::super::identity;
         let fixture = Fixture::new("deployment");

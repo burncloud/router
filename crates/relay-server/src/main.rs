@@ -1005,7 +1005,13 @@ mod tests {
             let sep = if url.contains('?') { '&' } else { '?' };
             let scoped = format!("{url}{sep}options=-c%20search_path%3D{sc}");
             let pool = sqlx::PgPool::connect(&scoped).await.unwrap();
-            let lock = InstanceLock::try_acquire(&scoped, ttl).await.unwrap()?;
+            billing_postgres::PostgresWallet::<relay_server::billing::SystemClock>::migrate(&pool)
+                .await
+                .unwrap();
+            let lock = InstanceLock::try_acquire(&scoped, ttl)
+                .await
+                .unwrap()
+                .expect("a new schema must grant the test lease");
             let fenced = lock.connect_wallet().await.unwrap();
             let raw = fenced.wallet();
             let w = PersistingWallet::fenced(&fenced, ActiveHolds::default());
@@ -1519,6 +1525,15 @@ mod tests {
         let (out, wallet) = (TestSink::default(), lazy_wallet("rec-r1", 50));
         let _resume = ResumeGuard(out.clone());
         let sink = LogSink::spawn(out.clone(), LOG_QUEUE_CAPACITY).unwrap();
+        let (mut writer, ready) = (sink.normal_writer(), out.clone());
+        tokio::task::spawn_blocking(move || {
+            let marker = b"rec-ready\n";
+            emit(&mut writer, marker);
+            ready.wait_contains(marker);
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.take(), "rec-ready\n");
         let (_, critical) = sink.reports(ms(50));
         assert!(
             finalize_unfinished(wallet.pending(), critical.clone(), false, ms(50), Ok(()))
