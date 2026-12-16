@@ -1,2 +1,2 @@
--- 为 identity-postgres 创建独立 schema，避免与 billing 的 _sqlx_migrations 冲突。
+-- 为 identity-postgres 创建独立 schema，保持已有部署的密钥数据位置。
 CREATE SCHEMA IF NOT EXISTS identity;

@@ -46,11 +46,11 @@ impl Catalog for Memory {
                 .iter()
                 .find(|(name, _)| *name == model.0.as_str())
             {
-                Some((_, Listing::Listed(channel))) => Ok(ModelRoute {
-                    model: model.clone(),
-                    channel: fixtures::channel(*channel),
-                    upstream_model: model.clone(),
-                }),
+                Some((_, Listing::Listed(channel))) => Ok(ModelRoute::new(
+                    model.clone(),
+                    fixtures::channel(*channel),
+                    model.clone(),
+                )),
                 Some((_, Listing::Delisted)) | None => {
                     Err(CatalogError::Rejected(CatalogRejection::UnknownModel))
                 }

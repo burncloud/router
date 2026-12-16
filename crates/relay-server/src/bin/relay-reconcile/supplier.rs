@@ -201,11 +201,11 @@ fn charge(
     let [input, cached, output] = rates.map(NanosPerMillionTokens::new);
     ModelPrice::new(Currency::Usd, input, cached, output)
         .map_err(|_| Error::Database)?
-        .price(&TokenUsage {
+        .price(&TokenUsage::new(
             input_tokens,
             cached_input_tokens,
             output_tokens,
-        })
+        ))
         .map(|v| v.minor_units)
         .map_err(|_| Error::Database)
 }

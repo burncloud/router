@@ -273,11 +273,7 @@ mod buffer_limit {
 
     const USAGE: &str = r#"{"prompt_tokens":13,"completion_tokens":7,"total_tokens":20,"prompt_tokens_details":{"cached_tokens":3,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":2,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}"#;
 
-    const EXPECTED: TokenUsage = TokenUsage {
-        input_tokens: 10,
-        cached_input_tokens: 3,
-        output_tokens: 7,
-    };
+    const EXPECTED: TokenUsage = TokenUsage::new(10, 3, 7);
 
     #[test]
     fn outgoing_sse_respects_split_frames_and_terminal_events() {

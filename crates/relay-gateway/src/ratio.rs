@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn default_threshold_alerts_on_rising_edges_only() {
-        let at = UnixMillis(4);
+        let at = UnixMillis::new(4);
         let early = Watch::new(UnreadableThreshold::DEFAULT);
         for _ in 0..99 {
             assert!(early.record(true, at).is_none());
@@ -205,7 +205,7 @@ mod tests {
                 let alerts = &alerts;
                 scope.spawn(move || {
                     for _ in 0..20 {
-                        if watch.record(true, UnixMillis(0)).is_some() {
+                        if watch.record(true, UnixMillis::new(0)).is_some() {
                             alerts.fetch_add(1, Ordering::SeqCst);
                         }
                     }
@@ -234,12 +234,12 @@ mod tests {
             for step in steps {
                 decided += 1;
                 unreadable += u64::from(step);
-                let event = watch.record(step, UnixMillis(decided));
+                let event = watch.record(step, UnixMillis::new(decided));
                 let now = exceeds(decided, unreadable, threshold);
                 prop_assert_eq!(event.is_some(), now && !above);
                 if let Some(event) = event {
                     prop_assert_eq!((event.decided, event.unreadable), (decided, unreadable));
-                    prop_assert_eq!(event.at, UnixMillis(decided));
+                    prop_assert_eq!(event.at, UnixMillis::new(decided));
                 }
                 above = now;
             }

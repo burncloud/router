@@ -28,10 +28,7 @@ pub const DEFAULT_INTERVAL_SECS: u64 = 3600;
 pub const DEFAULT_PENDING_TTL_SECS: u64 = 86_400;
 const FETCH_ERR: &str = "http fetch failed";
 const OFFICIAL_ORIGIN: &str = "relay-pricing:openai";
-const FULL_RATIO: DiscountRatio = DiscountRatio {
-    numerator: 1,
-    denominator: 1,
-};
+const FULL_RATIO: DiscountRatio = DiscountRatio::new(1, 1);
 const CURL_ARGS: &str =
     "-fsSL --max-redirs 5 --noproxy localhost,127.0.0.1 --max-time 30 --proto =http,https --proto-redir =http,https -w :%{http_code} --";
 #[derive(Debug, Default, Deserialize)]
@@ -99,7 +96,7 @@ impl PricingConfig {
             return Err(SettingsError::InvalidUrl);
         }
         Ok(Self {
-            channel: ChannelId(ch.to_owned()),
+            channel: ChannelId::new(ch.to_owned()),
             interval,
             official_url: url.to_owned(),
             pending_ttl,
@@ -211,7 +208,7 @@ where
     Fut: Future<Output = Result<String, String>> + Send,
 {
     let sid = pf::SourceId::new(po::OPENAI_SOURCE_ID).map_err(|_| FetcherError::Config)?;
-    let origin = VersionOrigin(String::from(OFFICIAL_ORIGIN));
+    let origin = VersionOrigin::new(String::from(OFFICIAL_ORIGIN));
     let official = po::OfficialPriceSink::new(store, origin).map_err(|_| FetcherError::Config)?;
     let log = JsonLog(Mutex::new(log));
     let (ch, ms) = (&cfg.channel.0, cfg.interval.as_millis());
@@ -313,11 +310,11 @@ impl<W: Write + Send> FullPriceSink<'_, W> {
         model: &ModelId,
         at: UnixMillis,
     ) -> Result<Option<OfficialPriceVersion>, SinkError> {
-        let plat = PlatformId(po::OPENAI_PLATFORM_ID.to_owned());
+        let plat = PlatformId::new(po::OPENAI_PLATFORM_ID.to_owned());
         match self.official.store().official_at(&plat, model, at).await {
             Ok(ver) => Ok(Some(ver)),
             Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => Ok(None),
-            Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => Err(SinkError),
+            Err(_) => Err(SinkError),
         }
     }
     async fn selling_at_opt(
@@ -333,7 +330,7 @@ impl<W: Write + Send> FullPriceSink<'_, W> {
         {
             Ok(ver) => Ok(Some(ver)),
             Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => Ok(None),
-            Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => Err(SinkError),
+            Err(_) => Err(SinkError),
         }
     }
     async fn sale_coefficient_opt(
@@ -348,7 +345,7 @@ impl<W: Write + Send> FullPriceSink<'_, W> {
         {
             Ok(ver) => Ok(Some(ver)),
             Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => Ok(None),
-            Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => Err(SinkError),
+            Err(_) => Err(SinkError),
         }
     }
     async fn is_full_coefficient(&self, at: UnixMillis) -> Result<bool, SinkError> {
@@ -364,7 +361,8 @@ impl<W: Write + Send> FullPriceSink<'_, W> {
             return Ok(());
         }
         let id = format!("fetch:coef:{}:{}", self.channel.0, at.0);
-        let (ch, orig) = (self.channel.clone(), VersionOrigin(OFFICIAL_ORIGIN.into()));
+        let ch = self.channel.clone();
+        let orig = VersionOrigin::new(OFFICIAL_ORIGIN.into());
         let coef = pp::SaleCoefficientVersion::new(id.clone(), ch, FULL_RATIO, at, orig);
         let inserted = self.official.store().insert_sale_coefficient(coef).await;
         inserted.map_err(|_| SinkError)?;
@@ -442,7 +440,7 @@ impl<W: Write + Send> FullPriceSink<'_, W> {
                 }))
             }
             Ok(_) | Err(PvErr::Rejected(PvRej::NoEffectiveVersion)) => Ok(None),
-            Err(PvErr::Rejected(PvRej::DuplicateEffectiveAt) | PvErr::Storage(_)) => Err(SinkError),
+            Err(_) => Err(SinkError),
         }
     }
 }
@@ -506,9 +504,9 @@ impl<W: Write + Send> pf::VersionSink<MKey, Prices> for FullPriceSink<'_, W> {
             return Ok(());
         }
         let st = self.official.store();
-        let plat = PlatformId(po::OPENAI_PLATFORM_ID.to_owned());
+        let plat = PlatformId::new(po::OPENAI_PLATFORM_ID.to_owned());
         let tag = format!("{}:{}:{}", self.channel.0, key.as_str(), at.0);
-        let cid = SellingPriceVersionId(format!("fetch:{tag}"));
+        let cid = SellingPriceVersionId::new(format!("fetch:{tag}"));
         let proposed = st.propose_selling(self.channel, &plat, &model, FULL_RATIO, at, cid);
         let _cand = proposed.await.map_err(|_| SinkError)?;
         let (rid, th) = (format!("fetch:review:{tag}"), ChangeThreshold::default());

@@ -473,7 +473,7 @@ async fn finish_success<S: Services>(
         meter_failed,
     } = outcome;
     let basis = pricing_basis(prices.version(), customer, at);
-    let actual = tokens.and_then(|tokens| prices.price(&ModelUsage { model, tokens }).ok());
+    let actual = tokens.and_then(|tokens| prices.price(&ModelUsage::new(model, tokens)).ok());
     let mut settled_tokens = tokens;
     if let Some(reading) = tokens.filter(|_| estimated) {
         if !actual.is_some_and(|cost| {
@@ -597,15 +597,15 @@ fn pricing_basis(
     customer: CustomerType,
     at: UnixMillis,
 ) -> PricingBasis {
-    PricingBasis {
-        channel: version.channel.clone(),
-        model: version.model.clone(),
-        price: version.id.clone(),
-        cost: version.cost,
-        selling: version.selling,
+    PricingBasis::new(
+        version.channel.clone(),
+        version.model.clone(),
+        version.id.clone(),
+        version.cost,
+        version.selling,
         customer,
         at,
-    }
+    )
 }
 
 fn billable_amount<S: Services>(
@@ -706,6 +706,10 @@ async fn retry<S, F, Fut, E>(
                 attempts += 1;
                 services.spawner().sleep(config.retry_delay).await;
             }
+            Err(error) => {
+                fault(services, stage, principal, request, attempts, &error);
+                return;
+            }
         }
     }
 }
@@ -777,10 +781,7 @@ mod tests {
     }
 
     fn money(currency: Currency, minor_units: u64) -> Money {
-        Money {
-            currency,
-            minor_units,
-        }
+        Money::new(currency, minor_units)
     }
 
     #[test]

@@ -3,10 +3,10 @@ use kernel::model::{ChannelId, ModelId};
 
 #[must_use]
 pub fn model(value: impl Into<String>) -> ModelId {
-    ModelId(value.into())
+    ModelId::new(value.into())
 }
 
 #[must_use]
 pub fn channel(value: impl Into<String>) -> ChannelId {
-    ChannelId(value.into())
+    ChannelId::new(value.into())
 }

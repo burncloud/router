@@ -160,7 +160,7 @@ impl Clock for SystemClock {
             .map_or(0, |elapsed| {
                 u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
             });
-        UnixMillis(millis)
+        UnixMillis::new(millis)
     }
 }
 /// 计费存储的装配失败。
@@ -377,7 +377,7 @@ impl<C> FencedWallet<C> {
         .fetch_optional(&self.3)
         .await
         .map_err(|err| PostgresError::Database(Box::new(err)))?;
-        Ok(row.map(|(id, zero)| (HoldId(id), zero)))
+        Ok(row.map(|(id, zero)| (HoldId::new(id), zero)))
     }
 
     /// 返回受单实例租约围栏保护的底层 [`PostgresWallet`]。
@@ -625,7 +625,7 @@ pub async fn scan_holds_once<C: Clock + Send + Sync, R: Report>(
          OR EXISTS(SELECT 1 FROM relay_pending_releases r WHERE r.account=h.account AND r.request=h.request)
          OR EXISTS(SELECT 1 FROM relay_pending_charges q WHERE q.account=h.account AND q.request=h.request))"
     ).fetch_all(&fenced.3).await.map_err(|e| PostgresError::Database(Box::new(e)))?
-        .into_iter().map(|(a,r)| (AccountId(a), RequestId(r))).collect();
+        .into_iter().map(|(a,r)| (AccountId::new(a), RequestId::new(r))).collect();
     let (ready, deferred): (Vec<_>, Vec<_>) = holds
         .into_iter()
         .partition(|p| local.contains(&(p.account.clone(), p.request.clone())));
@@ -672,7 +672,7 @@ async fn scan_candidates<C: Clock + Send + Sync>(
     fenced: &FencedWallet<C>,
     now: UnixMillis,
 ) -> Result<Vec<PendingHold>, PostgresError> {
-    let cutoff = UnixMillis(now.0.saturating_sub(SETTLE_AGE_MILLIS));
+    let cutoff = UnixMillis::new(now.0.saturating_sub(SETTLE_AGE_MILLIS));
     fenced
         .0
         .open_holds_created_before(cutoff)
@@ -1172,7 +1172,8 @@ const fn is_permanent_rejection(rejection: BillingRejection) -> bool {
         BillingRejection::OverdraftLimitExceeded
         | BillingRejection::InsufficientBalance
         | BillingRejection::LimitExceeded
-        | BillingRejection::DuplicateRequest => false,
+        | BillingRejection::DuplicateRequest
+        | _ => false,
     }
 }
 type PRes<T> = WRes<T, PostgresError>;

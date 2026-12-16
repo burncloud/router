@@ -60,7 +60,8 @@ fn request_limit_includes_json_whitespace() {
     for n in [65_536, 65_537, 65_538] {
         bytes.resize(n, b' ');
         assert_eq!(
-            plan.prepare(&ModelId("m".into()), &bytes, false).is_some(),
+            plan.prepare(&ModelId::new("m".into()), &bytes, false)
+                .is_some(),
             n == 65_536
         );
     }

@@ -66,7 +66,7 @@ impl DatabaseConfig {
     pub fn url(&self) -> &str {
         &self.url
     }
-    /// 返回密钥库独立 schema 所需的数据库连接串。
+    /// 返回密钥库的数据库连接串。
     #[must_use]
     pub fn identity_url(&self) -> &str {
         &self.identity_url
@@ -139,7 +139,7 @@ impl ChannelUpstreamConfig {
             return false;
         };
         upstream
-            .local_model_ready(&ChannelId(self.channel.clone()), alias)
+            .local_model_ready(&ChannelId::new(self.channel.clone()), alias)
             .await
     }
 
@@ -171,7 +171,7 @@ impl ChannelUpstreamConfig {
         } else {
             endpoint
         };
-        Ok((ChannelId(self.channel.clone()), endpoint))
+        Ok((ChannelId::new(self.channel.clone()), endpoint))
     }
 }
 impl UpstreamConfig {
@@ -253,7 +253,7 @@ impl ModelConfig {
     /// 转为 `OpenAiChat` 使用的 [`ModelLimit`]。
     #[must_use]
     pub fn limit(&self) -> ModelLimit {
-        let (model, max_output_tokens) = (ModelId(self.id.clone()), self.max_output_tokens);
+        let (model, max_output_tokens) = (ModelId::new(self.id.clone()), self.max_output_tokens);
         ModelLimit {
             model,
             max_output_tokens,
@@ -318,7 +318,7 @@ impl Config {
         let registry = channel_registry::ChannelRegistry::new(pool.clone());
         for ch in self.channels() {
             let record = registry
-                .get(&ChannelId(ch.channel.clone()))
+                .get(&ChannelId::new(ch.channel.clone()))
                 .await
                 .map_err(|_| Error::Missing)?;
             if ch.resolved_file.as_deref() != Some(record.key_ref.0.as_str())
@@ -358,7 +358,7 @@ impl Config {
                 let map = ch
                     .models
                     .iter()
-                    .map(|(key, value)| (key.clone(), ModelId(value.clone())))
+                    .map(|(key, value)| (key.clone(), ModelId::new(value.clone())))
                     .collect();
                 (ch.channel.clone(), map)
             })

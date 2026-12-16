@@ -242,11 +242,11 @@ pub(super) fn parse(
     if receipt.trace != trace || receipt.model != model || receipt.channel != channel {
         return Err(Failure::Changed);
     }
-    let tokens = TokenUsage {
-        input_tokens: receipt.input_tokens,
-        cached_input_tokens: receipt.cached_input_tokens,
-        output_tokens: receipt.output_tokens,
-    };
+    let tokens = TokenUsage::new(
+        receipt.input_tokens,
+        receipt.cached_input_tokens,
+        receipt.output_tokens,
+    );
     super::usage::counts(tokens).ok_or(Failure::Invalid)?;
     let empty =
         tokens.input_tokens == 0 && tokens.cached_input_tokens == 0 && tokens.output_tokens == 0;
@@ -303,10 +303,7 @@ impl Source {
             return Err(Failure::Changed);
         }
         let amount = snapshot
-            .price(&ModelUsage {
-                model: basis.model.clone(),
-                tokens,
-            })
+            .price(&ModelUsage::new(basis.model.clone(), tokens))
             .map_err(|_| Failure::Invalid)?;
         if i64::try_from(amount.minor_units).is_err() {
             return Err(Failure::Invalid);
@@ -397,7 +394,7 @@ impl<C: Clock + Send + Sync> FencedWallet<C> {
         self.4 = Some(Arc::new(Source { upstream, prices }));
         let holds = self
             .0
-            .open_holds_created_before(UnixMillis(i64::MAX.unsigned_abs()))
+            .open_holds_created_before(UnixMillis::new(i64::MAX.unsigned_abs()))
             .await
             .map_err(super::recovery_error)?;
         let batch = collect_for(&self, &ActiveHolds::default(), &holds, true).await;

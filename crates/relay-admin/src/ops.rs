@@ -12,6 +12,7 @@ pub mod model {
             Ok(match currency {
                 Currency::Usd => Self::Usd,
                 Currency::Cny => Self::Cny,
+                _ => return Err(ErrorCode::UnsupportedCurrency),
             })
         }
     }
@@ -40,7 +41,7 @@ pub mod model {
     }
     impl From<KeyIdWire> for KeyId {
         fn from(value: KeyIdWire) -> Self {
-            Self(value.0)
+            Self::new(value.0)
         }
     }
     impl From<BillingRejection> for ErrorCode {
@@ -58,14 +59,16 @@ pub mod model {
                 BillingRejection::Overflow => Self::Overflow,
                 BillingRejection::HoldMismatch => Self::HoldMismatch,
                 BillingRejection::UnsupportedCurrency => Self::UnsupportedCurrency,
+                _ => Self::Storage,
             }
         }
     }
     impl<E> From<WalletError<E>> for ErrorCode {
         fn from(error: WalletError<E>) -> Self {
-            match error {
-                WalletError::Rejected(rejection) => Self::from(rejection),
-                WalletError::Storage(_) => Self::Storage,
+            if let WalletError::Rejected(rejection) = error {
+                Self::from(rejection)
+            } else {
+                Self::Storage
             }
         }
     }
@@ -195,7 +198,7 @@ pub mod model {
             (
                 self.key_id.into(),
                 self.currency.into(),
-                UnixMillis(self.since),
+                UnixMillis::new(self.since),
             )
         }
     }
@@ -246,14 +249,14 @@ pub mod model {
     }
     impl From<HoldWire> for PendingHold {
         fn from(value: HoldWire) -> Self {
-            Self {
-                hold: HoldId(value.hold_id),
-                account: value.account.into(),
-                request: RequestId(value.request_id),
-                key: value.key_id.into(),
-                amount: value.amount.into(),
-                created_at: UnixMillis(value.created_at),
-            }
+            Self::new(
+                HoldId::new(value.hold_id),
+                value.account.into(),
+                RequestId::new(value.request_id),
+                value.key_id.into(),
+                value.amount.into(),
+                UnixMillis::new(value.created_at),
+            )
         }
     }
     /// 挂起冻结的三种状态。列出时不结算、不释放，也不表示已经过期。

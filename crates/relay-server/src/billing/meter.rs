@@ -114,11 +114,11 @@ fn verify_amount(basis: &PricingBasis, counts: [i64; 3], amount: Money, held: i6
         .map(|v| NanosPerMillionTokens::new(v.minor_units));
     let price = ModelPrice::new(Currency::Usd, input, cached, output).map_err(|_| invalid())?;
     let [input_tokens, cached_input_tokens, output_tokens] = counts.map(i64::unsigned_abs);
-    let actual = price.price(&TokenUsage {
+    let actual = price.price(&TokenUsage::new(
         input_tokens,
         cached_input_tokens,
         output_tokens,
-    });
+    ));
     let charged = actual
         .ok()
         .and_then(|v| i64::try_from(v.minor_units).ok())
@@ -255,7 +255,7 @@ pub(super) async fn restore(pool: &PgPool) -> Result<(), PostgresError> {
         let (Some(amount), basis) = receipt::decode(&payload)? else {
             return Err(PostgresError::UnknownEntry);
         };
-        let key = (AccountId(a), RequestId(r), HoldId(h));
+        let key = (AccountId::new(a), RequestId::new(r), HoldId::new(h));
         receipt::stage(pool, &key, amount, &basis, Some([input, cached, output]))
             .await
             .map_err(super::recovery_error)?;

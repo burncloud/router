@@ -93,27 +93,21 @@ impl KeyLimits {
             .map(u32::try_from)
             .transpose()
             .map_err(|_| invalid())?
-            .map(RequestsPerMinute);
+            .map(RequestsPerMinute::new);
         let spend = match (code.as_deref(), amount) {
             (None, None) => None,
-            (Some(period), Some(nanos)) => Some(SpendLimit {
-                period: match period {
+            (Some(period), Some(nanos)) => Some(SpendLimit::new(
+                Money::new(Currency::Usd, u64::try_from(nanos).map_err(|_| invalid())?),
+                match period {
                     "daily" => LimitPeriod::Daily,
                     "monthly" => LimitPeriod::Monthly,
                     "lifetime" => LimitPeriod::Lifetime,
                     _ => return Err(invalid()),
                 },
-                amount: Money {
-                    currency: Currency::Usd,
-                    minor_units: u64::try_from(nanos).map_err(|_| invalid())?,
-                },
-            }),
+            )),
             _ => return Err(invalid()),
         };
-        Ok(Some(KeyLimit {
-            requests_per_minute,
-            spend,
-        }))
+        Ok(Some(KeyLimit::new(spend, requests_per_minute)))
     }
 
     pub(crate) async fn replace(
@@ -130,6 +124,7 @@ impl KeyLimits {
                 LimitPeriod::Daily => "daily",
                 LimitPeriod::Monthly => "monthly",
                 LimitPeriod::Lifetime => "lifetime",
+                _ => return Err(ChangeError::Storage),
             };
             let nanos =
                 i64::try_from(spend.amount.minor_units).map_err(|_| ChangeError::Overflow)?;

@@ -273,16 +273,9 @@ fn decode_candidate_prices(row: &CandidatePriceRow) -> Result<TokenPrices, Error
     }
     let m = |minor: i64| -> Result<Money, ErrorCode> {
         let minor_units = u64::try_from(minor).map_err(|_| ErrorCode::Storage)?;
-        Ok(Money {
-            currency: c0,
-            minor_units,
-        })
+        Ok(Money::new(c0, minor_units))
     };
-    Ok(TokenPrices {
-        input: m(row.1)?,
-        cached_input: m(row.3)?,
-        output: m(row.5)?,
-    })
+    Ok(TokenPrices::new(m(row.1)?, m(row.3)?, m(row.5)?))
 }
 fn classify_guard_reasons(reasons: &[BlockReason]) -> ErrorCode {
     let has = |f: fn(&BlockReason) -> bool| reasons.iter().any(f);

@@ -21,62 +21,62 @@ use kernel::model::{
 
 #[must_use]
 pub const fn at(value: u64) -> UnixMillis {
-    UnixMillis(value)
+    UnixMillis::new(value)
 }
 
 #[must_use]
 pub fn account(value: impl Into<String>) -> AccountId {
-    AccountId(value.into())
+    AccountId::new(value.into())
 }
 
 #[must_use]
 pub fn key(value: impl Into<String>) -> KeyId {
-    KeyId(value.into())
+    KeyId::new(value.into())
 }
 
 #[must_use]
 pub fn credit(value: impl Into<String>) -> CreditId {
-    CreditId(value.into())
+    CreditId::new(value.into())
 }
 
 #[must_use]
 pub fn request(value: impl Into<String>) -> RequestId {
-    RequestId(value.into())
+    RequestId::new(value.into())
 }
 
 #[must_use]
 pub fn hold(value: impl Into<String>) -> HoldId {
-    HoldId(value.into())
+    HoldId::new(value.into())
 }
 
 #[must_use]
 pub fn price(value: impl Into<String>) -> SellingPriceVersionId {
-    SellingPriceVersionId(value.into())
+    SellingPriceVersionId::new(value.into())
 }
 
 #[must_use]
 pub fn official(value: impl Into<String>) -> OfficialPriceVersionId {
-    OfficialPriceVersionId(value.into())
+    OfficialPriceVersionId::new(value.into())
 }
 
 #[must_use]
 pub fn discount(value: impl Into<String>) -> DiscountVersionId {
-    DiscountVersionId(value.into())
+    DiscountVersionId::new(value.into())
 }
 
 #[must_use]
 pub fn platform(value: impl Into<String>) -> PlatformId {
-    PlatformId(value.into())
+    PlatformId::new(value.into())
 }
 
 #[must_use]
 pub fn origin(value: impl Into<String>) -> VersionOrigin {
-    VersionOrigin(value.into())
+    VersionOrigin::new(value.into())
 }
 
 #[must_use]
 pub const fn rpm(value: u32) -> RequestsPerMinute {
-    RequestsPerMinute(value)
+    RequestsPerMinute::new(value)
 }
 
 #[must_use]
@@ -86,40 +86,27 @@ pub const fn usd(minor_units: u64) -> Money {
 
 #[must_use]
 pub const fn prices(input: u64, cached_input: u64, output: u64) -> TokenPrices {
-    TokenPrices {
-        input: usd(input),
-        cached_input: usd(cached_input),
-        output: usd(output),
-    }
+    TokenPrices::new(usd(input), usd(cached_input), usd(output))
 }
 
 #[must_use]
 pub const fn money(currency: Currency, minor_units: u64) -> Money {
-    Money {
-        currency,
-        minor_units,
-    }
+    Money::new(currency, minor_units)
 }
 
 #[must_use]
 pub const fn signed(currency: Currency, minor_units: i64) -> SignedMoney {
-    SignedMoney {
-        currency,
-        minor_units,
-    }
+    SignedMoney::new(currency, minor_units)
 }
 
 #[must_use]
 pub const fn unlimited() -> KeyLimit {
-    KeyLimit {
-        spend: None,
-        requests_per_minute: None,
-    }
+    KeyLimit::new(None, None)
 }
 
 #[must_use]
 pub const fn spending(amount: Money, period: LimitPeriod) -> SpendLimit {
-    SpendLimit { amount, period }
+    SpendLimit::new(amount, period)
 }
 
 /// 构造没有结算依据的账本分录，用于测试充值、冻结和释放。
@@ -132,15 +119,7 @@ pub const fn entry_without_basis(
     amount: Money,
     at: UnixMillis,
 ) -> Entry {
-    Entry {
-        reference,
-        account,
-        key,
-        direction,
-        amount,
-        at,
-        basis: None,
-    }
+    Entry::new(reference, account, key, direction, amount, at, None)
 }
 
 /// 构造进价和售价相同的稳定客户结算依据。
@@ -152,24 +131,24 @@ pub const fn stable_basis(
     prices: TokenPrices,
     at: UnixMillis,
 ) -> PricingBasis {
-    PricingBasis {
+    PricingBasis::new(
         channel,
         model,
         price,
-        cost: prices,
-        selling: prices,
-        customer: CustomerType::Stable,
+        prices,
+        prices,
+        CustomerType::Stable,
         at,
-    }
+    )
 }
 
 #[must_use]
 pub fn issued(key: KeyId, plaintext: impl Into<String>, prefix: impl Into<String>) -> IssuedKey {
-    IssuedKey {
+    IssuedKey::new(
         key,
-        plaintext: KeyPlaintext(plaintext.into()),
-        prefix: KeyPrefix(prefix.into()),
-    }
+        KeyPlaintext::new(plaintext.into()),
+        KeyPrefix::new(prefix.into()),
+    )
 }
 
 /// 服务、钱包和收据测试共同使用的冻结结算依据。
@@ -187,16 +166,16 @@ pub fn hold_basis() -> PricingBasis {
 /// 为供应商收据校验重建对应的价格版本，生效时间可早于请求时间。
 #[must_use]
 pub fn sale_from_basis(basis: &PricingBasis, effective_at: UnixMillis) -> SellingPriceVersion {
-    SellingPriceVersion {
-        id: basis.price.clone(),
-        model: basis.model.clone(),
-        channel: basis.channel.clone(),
-        cost: basis.cost,
-        selling: basis.selling,
+    SellingPriceVersion::new(
+        (
+            basis.price.clone(),
+            basis.channel.clone(),
+            basis.model.clone(),
+        ),
+        (basis.cost, basis.selling),
         effective_at,
-        official: official("official"),
-        discount: discount("discount"),
-    }
+        (official("official"), discount("discount")),
+    )
 }
 
 /// 构造无加价的测试版本，同时保留官网价和折扣来源。
@@ -210,21 +189,17 @@ pub fn sale_at_cost(
     official: OfficialPriceVersionId,
     discount: DiscountVersionId,
 ) -> SellingPriceVersion {
-    SellingPriceVersion {
-        id,
-        channel,
-        model,
-        cost: prices,
-        selling: prices,
+    SellingPriceVersion::new(
+        (id, channel, model),
+        (prices, prices),
         effective_at,
-        official,
-        discount,
-    }
+        (official, discount),
+    )
 }
 
 #[must_use]
 pub const fn principal(account: AccountId, key: KeyId) -> Principal {
-    Principal { account, key }
+    Principal::new(account, key)
 }
 
 #[must_use]
@@ -236,17 +211,10 @@ pub const fn pending(
     amount: Money,
     created_at: UnixMillis,
 ) -> PendingHold {
-    PendingHold {
-        hold,
-        account,
-        request,
-        key,
-        amount,
-        created_at,
-    }
+    PendingHold::new(hold, account, request, key, amount, created_at)
 }
 
 #[must_use]
 pub const fn usage(model: ModelId, tokens: TokenUsage) -> ModelUsage {
-    ModelUsage { model, tokens }
+    ModelUsage::new(model, tokens)
 }

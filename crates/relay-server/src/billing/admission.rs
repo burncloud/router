@@ -91,7 +91,7 @@ impl Probe {
         }
         tx.commit().await?;
         let wallet = PostgresWallet::new(self.pool.clone(), SystemClock);
-        let _ = wallet.release(account, request, &HoldId(token)).await;
+        let _ = wallet.release(account, request, &HoldId::new(token)).await;
         Ok(())
     }
 }

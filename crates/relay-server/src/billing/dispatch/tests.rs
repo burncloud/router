@@ -9,15 +9,15 @@ use sqlx::{Connection, PgConnection};
 
 fn basis() -> PricingBasis {
     let prices = fixtures::prices(1, 0, 2);
-    PricingBasis {
-        channel: fixtures::channel("local"),
-        model: fixtures::model("test"),
-        price: fixtures::price("v1"),
-        customer: CustomerType::Cheapest,
-        at: fixtures::at(1),
-        selling: prices,
-        cost: prices,
-    }
+    PricingBasis::new(
+        fixtures::channel("local"),
+        fixtures::model("test"),
+        fixtures::price("v1"),
+        prices,
+        prices,
+        CustomerType::Cheapest,
+        fixtures::at(1),
+    )
 }
 
 async fn isolated() -> (PgConnection, String, String) {

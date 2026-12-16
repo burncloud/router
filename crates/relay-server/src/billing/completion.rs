@@ -119,7 +119,7 @@ async fn drain(pool: &PgPool) -> Result<(), PostgresError> {
     .map_err(database)?;
     for (trace, customer, request, hold, channel, used) in proofs {
         let id = Request {
-            channel: ChannelId(channel),
+            channel: ChannelId::new(channel),
             customer,
             request,
         };

@@ -92,8 +92,8 @@ impl Permit {
 
     fn fault(&self, report: &impl Report, reason: &str) {
         report.fault(&Fault {
-            request: Some(RequestId(self.id.request.clone())),
-            account: Some(AccountId(self.id.customer.clone())),
+            request: Some(RequestId::new(self.id.request.clone())),
+            account: Some(AccountId::new(self.id.customer.clone())),
             stage: Stage::Upstream,
             attempts: 1,
             detail: format!("reason={reason} channel={}", self.id.channel.0),
@@ -245,11 +245,11 @@ pub(crate) async fn with_completed_dispatch<F: Future>(
 
 #[tokio::test]
 async fn completed_trace_is_scoped_to_the_exact_dispatch() {
-    use ::billing::model::HoldId;
-    let account = AccountId("a".into());
-    let request = RequestId("r".into());
-    let hold = HoldId("h".into());
-    let channel = ChannelId("c".into());
+    use crate::fixtures;
+    let account = fixtures::account("a");
+    let request = fixtures::request("r");
+    let hold = fixtures::hold("h");
+    let channel = fixtures::channel("c");
     let id = Request {
         channel: channel.clone(),
         customer: account.0.clone(),
@@ -261,10 +261,10 @@ async fn completed_trace_is_scoped_to_the_exact_dispatch() {
     COMPLETED
         .scope(RefCell::new(Some((id, proof))), async {
             assert_eq!(read().as_deref(), Some("trace"));
-            assert!(completed_trace(&AccountId("b".into()), &request, &hold, &channel).is_none());
-            assert!(completed_trace(&account, &RequestId("s".into()), &hold, &channel).is_none());
-            assert!(completed_trace(&account, &request, &HoldId("i".into()), &channel).is_none());
-            assert!(completed_trace(&account, &request, &hold, &ChannelId("d".into())).is_none());
+            assert!(completed_trace(&fixtures::account("b"), &request, &hold, &channel).is_none());
+            assert!(completed_trace(&account, &fixtures::request("s"), &hold, &channel).is_none());
+            assert!(completed_trace(&account, &request, &fixtures::hold("i"), &channel).is_none());
+            assert!(completed_trace(&account, &request, &hold, &fixtures::channel("d")).is_none());
         })
         .await;
     assert!(read().is_none());

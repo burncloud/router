@@ -111,7 +111,7 @@ async fn inspect_mig(base: &str, sb: &str, si: &str) -> Res<(Vec<String>, Vec<St
     let q = "SELECT table_name FROM information_schema.tables WHERE table_schema=$1 ORDER BY 1";
     let tm = sqlx::query_scalar(q).bind(sb).fetch_all(&mut cn).await?;
     let ti = sqlx::query_scalar(q).bind(si).fetch_all(&mut cn).await?;
-    let cq = AssertSqlSafe(format!("SELECT c FROM (SELECT 1 o,COUNT(*) c FROM {sb}._sqlx_migrations UNION ALL SELECT 2,COUNT(*) FROM {si}._sqlx_migrations UNION ALL SELECT 3,COUNT(*) FROM {sb}._supply_sqlx_migrations UNION ALL SELECT 4,COUNT(*) FROM {sb}._pricing_sqlx_migrations) t ORDER BY o"));
+    let cq = AssertSqlSafe(format!("SELECT c FROM (SELECT 1 o,COUNT(*) c FROM {sb}._sqlx_migrations UNION ALL SELECT 2,COUNT(*) FROM {si}._identity_sqlx_migrations UNION ALL SELECT 3,COUNT(*) FROM {sb}._supply_sqlx_migrations UNION ALL SELECT 4,COUNT(*) FROM {sb}._pricing_sqlx_migrations) t ORDER BY o"));
     let cnt = sqlx::query_scalar(cq).fetch_all(&mut cn).await?;
     cn.close().await?;
     Ok((tm, ti, cnt))
@@ -211,10 +211,7 @@ fn mk_selling(
     )
 }
 const fn ratio(numerator: u64, denominator: u64) -> bm::DiscountRatio {
-    bm::DiscountRatio {
-        numerator,
-        denominator,
-    }
+    bm::DiscountRatio::new(numerator, denominator)
 }
 async fn snap(st: &Store, ch: &str, mdl: &str, at: u64) -> Res<bm::SellingPriceVersion> {
     let (ch, mid) = (fixtures::channel(ch), fixtures::model(mdl));
@@ -428,6 +425,9 @@ async fn migrate_runs_in_order_is_idempotent_and_fails_fast() -> Res {
     assert!(need.split(' ').all(has) && first.1.iter().any(|tbl| tbl == "api_keys"));
     rm::run_with_log(&mu, &iu, &mut Vec::new()).await?;
     assert_eq!(inspect_mig(&base, &sb, &si).await?, first);
+    let shared = sc_url(&base, &sf);
+    rm::run_with_log(&shared, &shared, &mut Vec::new()).await?;
+    assert_eq!(inspect_mig(&base, &sf, &sf).await?.2, first.2);
     let cfg_s = format!("[database]\nurl = \"{mu}\"\nidentity_url = \"{iu}\"\n");
     let cfg = Tmp::new("mbin", &cfg_s);
     let out = Command::new(MIG_EXE).arg(&cfg.0).output()?;
@@ -609,14 +609,14 @@ async fn fetcher_writes_missing_selling_and_enforces_full_price_coefficient() ->
     let Some((base, sc, store, _)) = open_db("prc_p1").await? else {
         return Ok(());
     };
-    let ver = bm::OfficialPriceVersion {
-        id: fixtures::official("ov-pre-4o"),
-        platform: fixtures::platform(po::OPENAI_PLATFORM_ID),
-        model: fixtures::model("gpt-4o"),
-        prices: P4O,
-        effective_at: fixtures::at(10_000),
-        origin: fixtures::origin("seed"),
-    };
+    let ver = bm::OfficialPriceVersion::new(
+        fixtures::official("ov-pre-4o"),
+        fixtures::platform(po::OPENAI_PLATFORM_ID),
+        fixtures::model("gpt-4o"),
+        P4O,
+        fixtures::at(10_000),
+        fixtures::origin("seed"),
+    );
     let pv = |err| format!("{err:?}");
     store.insert_official(ver).await.map_err(pv)?;
     let one = format!("{HEAD}| gpt-4o | $2.50 | $10.00 | $1.25 |\n");

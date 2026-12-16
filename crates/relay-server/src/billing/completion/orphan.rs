@@ -90,10 +90,10 @@ impl Check {
 fn decode(row: &sqlx::postgres::PgRow) -> Result<Check, sqlx::Error> {
     Ok(Check {
         trace: row.try_get(0)?,
-        account: AccountId(row.try_get(1)?),
-        request: RequestId(row.try_get(2)?),
+        account: AccountId::new(row.try_get(1)?),
+        request: RequestId::new(row.try_get(2)?),
         hold: row.try_get(3)?,
-        channel: ChannelId(row.try_get(4)?),
+        channel: ChannelId::new(row.try_get(4)?),
         model: row.try_get(5)?,
         hash: row.try_get(6)?,
         accepted: row.try_get(7)?,

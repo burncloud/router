@@ -27,6 +27,9 @@ pub enum AccountCheckError {
     /// 计费层返回非预期的业务拒绝。
     #[error("unexpected billing rejection while checking account: {0:?}")]
     Rejected(BillingRejection),
+    /// 无法识别钱包的错误类型，禁止继续发放密钥。
+    #[error("unsupported wallet error while checking account")]
+    Unsupported(WalletError<PostgresError>),
 }
 
 /// 用 `PostgresWallet` 判断账户是否已按 USD 开户，供 `PostgresKeyService` 决定能否发 key。
@@ -52,12 +55,13 @@ impl<C: Clock + Send + Sync> Accounts for WalletAccounts<C> {
     type Error = AccountCheckError;
 
     async fn can_issue(&self, account: &AccountId) -> Result<bool, Self::Error> {
-        let account = AccountId(account.0.clone());
+        let account = AccountId::new(account.0.clone());
         match self.wallet.balance(&account, Currency::Usd).await {
             Ok(_balance) => Ok(true),
             Err(WalletError::Storage(PostgresError::MissingBalance)) => Ok(false),
             Err(WalletError::Storage(source)) => Err(AccountCheckError::Storage(source)),
             Err(WalletError::Rejected(rejection)) => Err(AccountCheckError::Rejected(rejection)),
+            Err(error) => Err(AccountCheckError::Unsupported(error)),
         }
     }
 }
@@ -76,7 +80,7 @@ pub enum IdentityError {
 /// 由 Postgres 与 `WalletAccounts` 装配的密钥服务。
 pub type KeyService<C> = PostgresKeyService<SystemClock, WalletAccounts<C>>;
 
-/// 在已连接的 `PgPool` 上执行 identity 迁移，返回由 `wallet` 判定账户状态的 `PostgresKeyService`。与 billing 共用库时，传入的连接池需使用独立 schema（不要共用默认 `search_path`），否则两套 sqlx 迁移可能在 `_sqlx_migrations` 上冲突。
+/// 在已连接的 `PgPool` 上执行 identity 迁移，返回由 `wallet` 判定账户状态的 `PostgresKeyService`。身份库的迁移记录保存在 `_identity_sqlx_migrations`。升级已有部署时应保留原来的 `search_path`。
 ///
 /// # Errors
 ///
@@ -111,7 +115,7 @@ pub async fn from_pool_with_customers<C: Clock + Send + Sync>(
     ))
 }
 
-/// 连接 `database_url`，执行 identity 迁移，返回 `PostgresKeyService`。与 billing 共用库时需使用独立 schema。
+/// 连接 `database_url`，执行 identity 迁移，返回 `PostgresKeyService`。身份库与计费库可以共用 schema。
 ///
 /// # Errors
 ///

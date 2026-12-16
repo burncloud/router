@@ -349,7 +349,7 @@ async fn opt_in_is_explicit_and_each_dialect_selects_its_own_wire_format() {
         json!({"model":"pinned","messages":[{"role":"user","content":"test"}],
       "service_tier":"default","stream":true,"stream_options":{"include_usage":usage},"max_tokens":4}).to_string()
     };
-    let model = ModelId("public".into());
+    let model = ModelId::new("public".into());
     let endpoint = UpstreamUrl::parse("https://example.org/v1").unwrap();
     let map = [("public".into(), "pinned".into())].into();
     let formats = ["gemini-sse-v1", "claude-sse-v1", "compatible-sse-v1"];

@@ -102,6 +102,7 @@ pub(super) fn encode(amount: Option<Money>, basis: &PricingBasis) -> PRes<String
         CustomerType::Cheapest => "cheapest",
         CustomerType::Stable => "stable",
         CustomerType::Quality => "quality",
+        _ => return Err(WalletError::Storage(PostgresError::UnknownEntry)),
     };
     serde_json::to_string(&Charge {
         amount: amount.map(|v| checked(v.minor_units)).transpose()?,
@@ -118,15 +119,8 @@ pub(super) fn encode(amount: Option<Money>, basis: &PricingBasis) -> PRes<String
 
 pub(super) fn decode(payload: &str) -> Result<(Option<Money>, PricingBasis), PostgresError> {
     let item: Charge = serde_json::from_str(payload).map_err(|_| PostgresError::UnknownEntry)?;
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
-    let triple = |[i, c, o]: [u64; 3]| TokenPrices {
-        input: usd(i),
-        cached_input: usd(c),
-        output: usd(o),
-    };
+    let usd = |minor_units| Money::new(Currency::Usd, minor_units);
+    let triple = |[i, c, o]: [u64; 3]| TokenPrices::new(usd(i), usd(c), usd(o));
     let customer = match item.customer.as_str() {
         "cheapest" => CustomerType::Cheapest,
         "stable" => CustomerType::Stable,
@@ -135,15 +129,15 @@ pub(super) fn decode(payload: &str) -> Result<(Option<Money>, PricingBasis), Pos
     };
     Ok((
         item.amount.map(usd),
-        PricingBasis {
-            channel: ChannelId(item.channel),
-            model: ModelId(item.model),
-            price: SellingPriceVersionId(item.price),
+        PricingBasis::new(
+            ChannelId::new(item.channel),
+            ModelId::new(item.model),
+            SellingPriceVersionId::new(item.price),
+            triple(item.cost),
+            triple(item.selling),
             customer,
-            at: UnixMillis(item.at),
-            cost: triple(item.cost),
-            selling: triple(item.selling),
-        },
+            UnixMillis::new(item.at),
+        ),
     ))
 }
 
@@ -340,7 +334,11 @@ pub(super) async fn restore<C>(
         let Some((account, request, token, payload)) = row else {
             return Ok(());
         };
-        let key = (AccountId(account), RequestId(request), HoldId(token));
+        let key = (
+            AccountId::new(account),
+            RequestId::new(request),
+            HoldId::new(token),
+        );
         transfer(pool, wallet, &key, &payload).await?;
     }
 }
@@ -403,10 +401,10 @@ impl<C> super::FencedWallet<C> {
             return Err(WalletError::Rejected(BillingRejection::HoldMismatch));
         }
         let confirmed = match (currency.as_deref(), amount) {
-            (Some("usd"), Some(value)) => Some(Money {
-                currency: Currency::Usd,
-                minor_units: value.try_into().map_err(|_| invalid())?,
-            }),
+            (Some("usd"), Some(value)) => Some(Money::new(
+                Currency::Usd,
+                value.try_into().map_err(|_| invalid())?,
+            )),
             (None, None) => None,
             _ => return Err(invalid()),
         };

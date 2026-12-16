@@ -33,10 +33,10 @@ mod manifest {
         assert_eq!(stage, crate::Stage::Prices);
         let shortfall: crate::Shortfall = runtime::events::Shortfall::Minor(2);
         assert_eq!(shortfall, crate::Shortfall::Minor(2));
-        let at = UnixMillis(1);
-        let request = RequestId(String::from("r"));
-        let account = AccountId(String::from("a"));
-        let key = KeyId(String::from("k"));
+        let at = UnixMillis::new(1);
+        let request = RequestId::new(String::from("r"));
+        let account = AccountId::new(String::from("a"));
+        let key = KeyId::new(String::from("k"));
         let ratio = runtime::events::UsageUnreadableRatio {
             decided: 4,
             unreadable: 1,
@@ -60,10 +60,7 @@ mod manifest {
             request,
             account,
             key,
-            held: Money {
-                currency: Currency::Usd,
-                minor_units: 3,
-            },
+            held: Money::new(Currency::Usd, 3),
             at,
         };
         let same_failed: crate::MeterFailed = failed.clone();
