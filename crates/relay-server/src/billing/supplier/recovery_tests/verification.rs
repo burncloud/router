@@ -362,3 +362,88 @@ async fn startup_separates_charges_from_zero_and_rechecks_each_supplier_field() 
     })
     .await;
 }
+
+#[tokio::test]
+async fn orphan_lookup_skips_active_requests_and_requires_final_matching_usage() {
+    use crate::billing::completion::orphan::collect;
+    use billing::ports::Wallet;
+
+    with_wallet("orphan", async |wallet| {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/chat/completions",listener.local_addr().unwrap());
+        let source = usage_source(wallet,&url).await;
+        let active = ActiveHolds::default();
+        let mut traces = Vec::new();
+        for name in ["billed", "failed", "moved", "accepted", "unknown"] {
+            let p=create_hold(wallet,name).await;
+            let trace=dispatch(wallet,&p,&url,name=="accepted").await;
+            sqlx::query("INSERT INTO relay_capacity_lookups
+                (trace,account,request,hold_token,channel,upstream_model,endpoint_hash)
+                SELECT trace,account,request,hold_token,channel,upstream_model,
+                 CASE WHEN request='moved' THEN 'different'::bytea ELSE endpoint_hash END
+                 FROM relay_dispatches WHERE trace=$1::text::uuid")
+                .bind(&trace).execute(&wallet.3).await.unwrap();
+            wallet.0.release(&p.account,&p.request,&p.hold).await.unwrap();
+            if name=="billed" { active.insert(p.account,p.request); }
+            traces.push(trace);
+        }
+        let app=Router::new().route("/v1/burncloud/usage/{trace}",get(move |Path(trace):Path<String>| {
+            let mut body=supplier_response(&trace, trace==traces[1] || trace==traces[3]);
+            if trace==traces[4] {body.clear();}
+            std::future::ready(body)
+        }));
+        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        let returns=async || sqlx::query_scalar::<_, String>("SELECT request FROM relay_capacity_returns ORDER BY request")
+            .fetch_all(&wallet.3).await.unwrap();
+        collect(&source,&active,false).await.unwrap();
+        assert_eq!(returns().await,["failed"]);
+        collect(&source,&ActiveHolds::default(),false).await.unwrap();
+        assert_eq!(returns().await,["billed","failed"]);
+        let checked:Vec<String>=sqlx::query_scalar("SELECT request FROM relay_capacity_lookups WHERE last_check IS NOT NULL ORDER BY request")
+            .fetch_all(&wallet.3).await.unwrap();
+        assert_eq!(checked,["accepted","moved","unknown"]);
+        server.abort();
+    }).await;
+}
+
+#[tokio::test]
+async fn mismatched_claim_never_consumes_the_original_return_proof() {
+    use crate::billing::Binding;
+    use channel_registry::capacity::{Error, Request};
+
+    with_wallet("proof", async |wallet| {
+        let p = create_hold(wallet, "bound").await;
+        let trace = dispatch(
+            wallet,
+            &p,
+            "http://127.0.0.1:8080/v1/chat/completions",
+            false,
+        )
+        .await;
+        sqlx::query("UPDATE relay_dispatches SET capacity_bound=TRUE")
+            .execute(&wallet.3)
+            .await
+            .unwrap();
+        let binding = Binding {
+            trace,
+            hold: p.hold.0,
+            pool: wallet.3.clone(),
+        };
+        let wrong = Request {
+            channel: quote().basis.channel,
+            customer: p.account.0,
+            request: "unrelated".into(),
+        };
+        assert!(matches!(
+            binding.finish(&wrong, 1).await,
+            Err(Error::Conflict)
+        ));
+        let proof: (String, i16) =
+            sqlx::query_as("SELECT request,used FROM relay_capacity_returns")
+                .fetch_one(&wallet.3)
+                .await
+                .unwrap();
+        assert_eq!(proof, (p.request.0, 1));
+    })
+    .await;
+}

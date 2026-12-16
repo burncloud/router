@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 pub(super) struct Source {
-    upstream: HttpUpstream,
+    pub(super) upstream: HttpUpstream,
     prices: PostgresPrices,
 }
 
@@ -115,7 +115,7 @@ impl Batch {
     }
 }
 
-fn parse(
+pub(super) fn parse(
     raw: &[u8],
     trace: &str,
     channel: &str,
@@ -134,6 +134,7 @@ fn parse(
         cached_input_tokens: receipt.cached_input_tokens,
         output_tokens: receipt.output_tokens,
     };
+    super::usage::counts(tokens).ok_or(Failure::Invalid)?;
     let empty =
         tokens.input_tokens == 0 && tokens.cached_input_tokens == 0 && tokens.output_tokens == 0;
     match receipt.outcome.as_str() {
@@ -308,6 +309,7 @@ impl<C: Clock + Send + Sync> FencedWallet<C> {
                 ),
             }
         }
+        super::completion::recover(&self, &ActiveHolds::default(), true).await?;
         Ok(self)
     }
 }
@@ -385,6 +387,25 @@ mod tests {
             assert!(check(&doc).is_err());
         }
         assert!(parse(valid.as_bytes(), "tr", "c", "m", false).is_err());
+    }
+
+    #[test]
+    fn supplier_token_totals_must_fit_each_stored_counter() {
+        let mut doc = serde_json::json!({
+            "trace":"tr", "model":"m", "channel":"c", "outcome":"usage",
+            "input_tokens":1, "cached_input_tokens":1, "output_tokens":1
+        });
+        for field in ["input_tokens", "cached_input_tokens", "output_tokens"] {
+            let limit = i64::MAX.unsigned_abs();
+            doc[field] = limit.into();
+            assert!(matches!(
+                parse(doc.to_string().as_bytes(), "tr", "c", "m", true),
+                Ok(Some(_))
+            ));
+            doc[field] = (limit + 1).into();
+            assert!(parse(doc.to_string().as_bytes(), "tr", "c", "m", true).is_err());
+            doc[field] = 1.into();
+        }
     }
 
     #[test]
