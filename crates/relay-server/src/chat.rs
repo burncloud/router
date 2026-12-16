@@ -438,6 +438,7 @@ pub struct ChatServices<L, P, R> {
     report: Arc<R>,
     config: GatewayConfig,
     listings: Option<PostgresCatalog>,
+    metrics: Option<sqlx::PgPool>,
     customer_types: Option<PostgresKeys>,
 }
 impl<L, P, R> fmt::Debug for ChatServices<L, P, R> {
@@ -494,6 +495,7 @@ impl<L, P, R> ChatServices<L, P, R> {
             report: Arc::new(report),
             config,
             listings: None,
+            metrics: None,
             customer_types: None,
         }
     }
@@ -501,6 +503,12 @@ impl<L, P, R> ChatServices<L, P, R> {
     #[must_use]
     pub fn with_listings(mut self, listings: PostgresCatalog) -> Self {
         self.listings = Some(listings);
+        self
+    }
+    /// 从已迁移的价格数据库读取滚动一小时渠道指标。
+    #[must_use]
+    pub fn with_metrics(mut self, pool: sqlx::PgPool) -> Self {
+        self.metrics = Some(pool);
         self
     }
     /// 注入共享 [`ActiveHolds`]，在网关冻结/结算/释放期间登记处理中的请求，避免扫描器误释。
@@ -675,6 +683,31 @@ where
     fn pending_event(&self, meter: &relay_openai::OpenAiMeter) -> Option<(usize, usize)> {
         Some((meter.pending_event_bytes(), relay_openai::MAX_BUFFER_BYTES))
     }
+    fn observe_chunk(
+        &self,
+        body: &mut relay_http::ResponseBody,
+        meter: &relay_openai::OpenAiMeter,
+    ) {
+        if meter.has_output() {
+            body.observe_output(meter.awaiting_confirmation());
+        }
+    }
+    fn observe_response(
+        &self,
+        version: &SellingPriceVersion,
+        body: &relay_http::ResponseBody,
+        finished: bool,
+        output_tokens: Option<u64>,
+    ) -> impl Future<Output = ()> + Send + 'static + use<L, P, R> {
+        crate::channel_metrics::response(
+            self.0.metrics.clone(),
+            Arc::clone(&self.0.report),
+            version,
+            body,
+            finished,
+            output_tokens,
+        )
+    }
     async fn dispatch(
         &self,
         attempt: relay_gateway::Dispatch<'_>,
@@ -702,8 +735,16 @@ where
             .as_ref()
             .unwrap_or_else(|| self.upstream())
             .call(attempt.channel, body, streaming)
-            .await
-            .map_err(DispatchError::Upstream)?;
+            .await;
+        if let Some(pool) = &self.0.metrics {
+            let status = reply.as_ref().ok().map(|reply| reply.status);
+            if !matches!(status, Some(200..=299))
+                && !matches!(reply, Err(relay_http::UpstreamError::UnknownChannel))
+            {
+                crate::channel_metrics::rejected(pool, self.report(), attempt.basis, status).await;
+            }
+        }
+        let reply = reply.map_err(DispatchError::Upstream)?;
         if (200..300).contains(&reply.status)
             && self.upstream().usage_enabled(attempt.channel)
             && self
@@ -758,6 +799,14 @@ where
             .await
             .map_err(|_| String::from("charge receipt unavailable"))
     }
+    async fn routing_metrics(
+        &self,
+        model: &ModelId,
+        candidates: &mut [router::model::ChannelCandidate],
+        at: UnixMillis,
+    ) -> Result<router::model::ModelAverages, String> {
+        self.0.routing_metrics(model, candidates, at).await
+    }
     fn channel_registered(&self, channel: &ChannelId) -> bool {
         self.0.channel_registered(channel)
     }
@@ -804,6 +853,22 @@ where
         report -> Self::Report : &self.report;
         config -> GatewayConfig : &self.config;
     );
+    async fn routing_metrics(
+        &self,
+        model: &ModelId,
+        candidates: &mut [router::model::ChannelCandidate],
+        at: UnixMillis,
+    ) -> Result<router::model::ModelAverages, String> {
+        let Some(pool) = &self.metrics else {
+            for candidate in candidates {
+                candidate.metrics = relay_gateway::EMPTY_METRICS;
+            }
+            return Ok(relay_gateway::EMPTY_AVERAGES);
+        };
+        crate::channel_metrics::read_window(pool, &model.0, candidates, at.0)
+            .await
+            .map_err(|_| String::from("reason=channel_metrics_unavailable"))
+    }
     fn channel_registered(&self, channel: &ChannelId) -> bool {
         self.upstream.has_channel(channel)
     }

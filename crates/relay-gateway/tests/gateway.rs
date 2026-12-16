@@ -2079,3 +2079,33 @@ fn admission_precedes_id_and_catalog_checks_and_runs_once() {
     assert_eq!(checks.load(Ordering::SeqCst), 1);
     assert_eq!(lock(&gateway.services().limiter.calls).len(), 4);
 }
+
+#[test]
+fn request_snapshot_precedes_catalog_lookup() {
+    let gateway = stack();
+    let services = gateway.services();
+    *lock(&services.customer) = Ok(CustomerType::Cheapest);
+    services.upstream.push(Script::Reply(
+        200,
+        vec![chunk("usage:3,1,2"), chunk("done")],
+    ));
+    let delayed_catalog = async {
+        services.clock.0.store(NOW + 1_000, Ordering::SeqCst);
+        *lock(&services.customer) = Ok(CustomerType::Quality);
+        Ok(())
+    };
+    let reply: Outcome = block_on(gateway.handle_checked(KEY, Ok(None), b"gpt", delayed_catalog));
+    let _ = drain(reply.unwrap().body);
+    services.threads.join();
+    let basis = services.wallet.settled_bases();
+    assert_eq!(
+        (basis[0].at, basis[0].customer),
+        (UnixMillis(NOW), CustomerType::Cheapest)
+    );
+    *lock(&services.customer) = Err("unavailable".to_owned());
+    let outage: Outcome = block_on(gateway.handle_checked(KEY, Ok(None), b"gpt", async {
+        Err(GatewayError::PricesUnavailable)
+    }));
+    assert!(matches!(outage, Err(GatewayError::Identity)));
+    assert_eq!(holds(&gateway).len(), 1);
+}

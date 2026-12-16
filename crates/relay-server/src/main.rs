@@ -375,6 +375,17 @@ async fn bind_database(listen: SocketAddr) -> Result<Bound, MainError> {
         .map_err(MainError::Serve)
 }
 
+async fn connect_prices(url: &str) -> Result<(pricing::PostgresPrices, sqlx::PgPool), MainError> {
+    let (prices, pool) = pricing::connect_with_pool(url).await.map_err(ie)?;
+    migrate::migrate_price_reviews_pool(&pool)
+        .await
+        .map_err(ie)?;
+    migrate::migrate_channel_metrics_pool(&pool)
+        .await
+        .map_err(ie)?;
+    Ok((prices, pool))
+}
+
 async fn listen_database<F>(
     config: &Config,
     db: &DatabaseConfig,
@@ -402,17 +413,14 @@ where
             .await
             .map_err(ie)?;
         let rt = catalog::Routes::new(cat).with_models_pool(cat_pool.clone());
-        let (pr, pr_pool) = pricing::connect_with_pool(db.url()).await.map_err(ie)?;
-        migrate::migrate_price_reviews_pool(&pr_pool)
-            .await
-            .map_err(ie)?;
+        let (pr, pr_pool) = connect_prices(db.url()).await?;
         let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
             .with_key_limits(limits.clone())
             .with_customer_types(identity_postgres::PostgresKeys::new(identity_pool))
             .with_postgres_wallet(fenced.clone(), active.clone())
             .with_billing_queries(wl_pool)
             .with_catalog(supply_postgres::PostgresCatalog::new(cat_pool))
-            .with_price_reviews(pr_pool);
+            .with_price_reviews(pr_pool.clone());
         let lim = config.models().iter().map(ModelConfig::limit);
         let default_up = UpstreamConfig::default();
         let up = config.upstream().unwrap_or(&default_up);
@@ -427,6 +435,7 @@ where
             .map_err(ie)?;
         let wallet = billing::PersistingWallet::fenced(&fenced, active.clone());
         let svc = ChatServices::with_postgres_limits(ks, wl, ad, uc, pr, limits, report)
+            .with_metrics(pr_pool)
             .with_listings(list)
             .with_customer_types(ct)
             .with_persisting(wallet.clone(), tasks.clone());

@@ -226,9 +226,15 @@ async fn check_channel_wiring(
     (bp, ip, alice): (PgPool, PgPool, &AccountId),
 ) -> Res {
     let endpoint = ChannelEndpoint::new(up_url, UpstreamKey::new(UP_KEY)?);
-    let upstream =
-        HttpUpstream::from_channels([(ChannelId("ch-a".into()), endpoint)], Timeouts::DEFAULT)?;
-    let (_, list) = catalog::from_pool_pair(bp).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = UpstreamUrl::parse(&format!("http://{}{CHAT}", listener.local_addr()?))?;
+    let probe = ChannelEndpoint::new(url, UpstreamKey::new(UP_KEY)?);
+    let channels = [
+        (ChannelId("ch-a".into()), endpoint),
+        (ChannelId("probe".into()), probe),
+    ];
+    let upstream = HttpUpstream::from_channels(channels, Timeouts::DEFAULT)?;
+    let (_, list) = catalog::from_pool_pair(bp.clone()).await?;
     let (_, ct) = identity::from_pool_with_customers(ip, Arc::clone(&wallet)).await?;
     let bare = ChatServices::new(
         Arc::clone(&keys),
@@ -251,7 +257,7 @@ async fn check_channel_wiring(
         upstream,
         StaticPrices::new(mc),
         NoLimitReport,
-        NoLimitReport,
+        relay_server::chat::JsonReport::new(UnexpectedEvent),
     )
     .with_listings(list)
     .with_customer_types(ct);
@@ -277,7 +283,8 @@ async fn check_channel_wiring(
         Some(relay_openai::PrepareError::ModelNotFound)
     );
     assert_eq!(ch_svc.customer_type(alice).await?, CustomerType::Stable);
-    let tracked = ch_svc.with_persisting(
+    relay_server::migrate::migrate_channel_metrics_pool(&bp).await?;
+    let tracked = ch_svc.with_metrics(bp.clone()).with_persisting(
         relay_server::billing::PersistingWallet::new(
             wallet,
             relay_server::billing::ActiveHolds::default(),
@@ -288,6 +295,243 @@ async fn check_channel_wiring(
         tracked.model_not_found_error(),
         Some(relay_openai::PrepareError::ModelNotFound)
     );
+    check_attempt_metrics(&tracked, &bp, listener).await?;
+    check_routing_window(&tracked, &bp).await?;
+    Ok(())
+}
+
+struct UnexpectedEvent;
+impl std::io::Write for UnexpectedEvent {
+    fn write(&mut self, event: &[u8]) -> std::io::Result<usize> {
+        panic!(
+            "unexpected event after successful metric write: {}",
+            String::from_utf8_lossy(event)
+        );
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn check_attempt_metrics<
+    S: relay_gateway::Services<Upstream = HttpUpstream, Prices = StaticPrices>,
+>(
+    service: &S,
+    pool: &PgPool,
+    listener: TcpListener,
+) -> Res {
+    use billing::ports::Quoted as _;
+    use relay_gateway::PriceSource as _;
+    use router::ports::ByteStream as _;
+    type Sample = (bool, bool, Option<i64>, Option<i64>);
+    let channel = ChannelId("probe".into());
+    let model = ModelId(MODEL.into());
+    let snapshot = service
+        .prices()
+        .snapshot(&channel, &model, UnixMillis(1))
+        .await?;
+    let version = snapshot.version();
+    let basis = billing::model::PricingBasis {
+        channel: channel.clone(),
+        model: model.clone(),
+        price: version.id.clone(),
+        cost: version.cost,
+        selling: version.selling,
+        customer: CustomerType::Stable,
+        at: version.effective_at,
+    };
+    let listener = Arc::new(listener);
+    for (index, status) in [200, 200, 503].into_iter().enumerate() {
+        let peer = Arc::clone(&listener);
+        let (send, wait) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = peer.accept().await.unwrap();
+            read_req(&mut s).await.unwrap();
+            let header = format!(
+                "HTTP/1.1 {status} Reply\r\nContent-Length: 1\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(header.as_bytes()).await.unwrap();
+            wait.await.unwrap();
+            if index == 1 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            s.write_all(b"x").await.unwrap();
+        });
+        let attempt = relay_gateway::Dispatch {
+            account: &AccountId("a".into()),
+            request: &RequestId(format!("req-{index}")),
+            hold: &HoldId(format!("hold-{index}")),
+            channel: &channel,
+            upstream_model: &model,
+            basis: &basis,
+        };
+        let mut reply = ok(service.dispatch(attempt, b"{}".to_vec(), false).await)?;
+        assert_eq!(reply.status, status);
+        if index == 1 {
+            reply.body.observe_output(false);
+        }
+        send.send(()).unwrap();
+        assert_eq!(reply.body.next_chunk().await.unwrap()?, b"x");
+        server.await?;
+        if status == 200 {
+            reply.body.observe_output(true);
+            service
+                .observe_response(version, &reply.body, true, Some(3))
+                .await;
+        }
+    }
+    let rows: Vec<Sample> = sqlx::query_as(
+        "SELECT counted, failed, output_tokens, output_millis
+         FROM router_channel_metric_samples WHERE channel='probe' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], (true, false, Some(3), None));
+    assert!(matches!(rows[1], (true, false, Some(3), Some(n)) if n > 0));
+    assert_eq!(rows[2], (true, true, None, None));
+    Ok(())
+}
+
+fn routing_candidates() -> [router::model::ChannelCandidate; 3] {
+    use relay_gateway::EMPTY_METRICS;
+    use router::model::ChannelCandidate;
+    let candidate = |channel: &str, minor_units| ChannelCandidate {
+        channel: ChannelId(channel.to_owned()),
+        price: Money {
+            currency: Currency::Usd,
+            minor_units,
+        },
+        metrics: EMPTY_METRICS,
+    };
+    [
+        candidate("first", 10),
+        candidate("second", 2),
+        candidate("empty", 1),
+    ]
+}
+
+async fn check_routing_window<S: relay_gateway::Services>(service: &S, pool: &PgPool) -> Res {
+    use relay_gateway::{EMPTY_AVERAGES, EMPTY_METRICS};
+    use relay_server::migrate::{insert_channel_metric_sample_pool, ChannelMetricSample};
+    use router::model::{ChannelMetrics, ModelAverages};
+
+    let mut candidates = routing_candidates();
+    let now = UnixMillis(3_700_000);
+    let model = ModelId(MODEL.to_owned());
+    let sample = ChannelMetricSample {
+        channel: "first",
+        model: MODEL,
+        recorded_at: 3_700_000,
+        counted: true,
+        failed: false,
+        ttft_millis: Some(200),
+        output_tokens: Some(8),
+        output_millis: Some(100),
+    };
+    seed_routing_window(pool, sample).await?;
+    let second = ChannelMetricSample {
+        recorded_at: 100_001,
+        channel: "second",
+        ttft_millis: Some(400),
+        output_tokens: Some(2),
+        ..sample
+    };
+    insert_channel_metric_sample_pool(pool, second).await?;
+    let insufficient = service
+        .routing_metrics(&model, &mut candidates, now)
+        .await?;
+    assert_eq!(insufficient, EMPTY_AVERAGES);
+    insert_channel_metric_sample_pool(pool, sample).await?;
+    let window = service
+        .routing_metrics(&model, &mut candidates, now)
+        .await?;
+    assert_eq!(
+        window,
+        ModelAverages {
+            ttft_p50_millis: Some(300),
+            output_tokens_per_second: Some(77)
+        }
+    );
+    assert_eq!(
+        candidates[0].metrics,
+        ChannelMetrics {
+            requests: 19,
+            failures: 0,
+            ttft_p50_millis: Some(200),
+            output_tokens_per_second: Some(80)
+        }
+    );
+    assert_eq!(candidates[1].metrics.requests, 1);
+    assert_eq!(candidates[1].metrics.output_tokens_per_second, Some(20));
+    assert_eq!(candidates[2].metrics, EMPTY_METRICS);
+    insert_channel_metric_sample_pool(pool, sample).await?;
+    let failure = ChannelMetricSample {
+        failed: true,
+        ttft_millis: None,
+        output_tokens: None,
+        output_millis: None,
+        ..second
+    };
+    insert_channel_metric_sample_pool(pool, failure).await?;
+    let window = service
+        .routing_metrics(&model, &mut candidates, now)
+        .await?;
+    assert_eq!(candidates[1].metrics.failures, 1);
+    for kind in [CustomerType::Stable, CustomerType::Quality] {
+        assert_eq!(
+            service.rank_candidates(kind, &model, &candidates, &window),
+            [ChannelId("first".into())]
+        );
+    }
+    let next = service
+        .routing_metrics(&model, &mut candidates, UnixMillis(7_300_000))
+        .await?;
+    assert_eq!(next, EMPTY_AVERAGES);
+    assert_eq!(candidates[0].metrics.requests, 1);
+    let empty = service
+        .routing_metrics(&model, &mut candidates, UnixMillis(7_300_001))
+        .await?;
+    assert_eq!(empty, EMPTY_AVERAGES);
+    assert!(candidates.iter().all(|c| c.metrics == EMPTY_METRICS));
+    sqlx::query("DROP TABLE router_channel_metric_samples")
+        .execute(pool)
+        .await?;
+    assert!(service
+        .routing_metrics(&model, &mut candidates, now)
+        .await
+        .is_err());
+    Ok(())
+}
+
+async fn seed_routing_window(
+    pool: &PgPool,
+    sample: relay_server::migrate::ChannelMetricSample<'_>,
+) -> Res {
+    use relay_server::migrate::{insert_channel_metric_sample_pool, ChannelMetricSample};
+    for skipped in [
+        ChannelMetricSample {
+            recorded_at: 100_000,
+            ..sample
+        },
+        ChannelMetricSample {
+            recorded_at: 3_700_001,
+            ..sample
+        },
+        ChannelMetricSample {
+            counted: false,
+            ..sample
+        },
+        ChannelMetricSample {
+            model: "unknown",
+            ..sample
+        },
+    ] {
+        insert_channel_metric_sample_pool(pool, skipped).await?;
+    }
+    for _ in 0..18 {
+        insert_channel_metric_sample_pool(pool, sample).await?;
+    }
     Ok(())
 }
 
