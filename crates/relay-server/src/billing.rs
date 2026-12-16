@@ -1312,9 +1312,10 @@ fn dispatch_alert<R: Report>(alert: &ScanAlert, report: &R) {
 }
 #[cfg(test)]
 mod tests {
+    use crate::fixtures::{self, usd};
     use billing::ports::Funding;
     use billing_memory::{ManualClock, MemoryWallet};
-    use kernel::model::CreditId;
+
     use relay_gateway::{ChannelFailed, MeterFailed, Shortfall, UsageUnreadableRatio};
     use runtime::events::{SettlementCapped, UsageUnreadable};
 
@@ -1323,12 +1324,7 @@ mod tests {
         reason = "unit tests exercise private module helpers"
     )]
     use super::*;
-    fn usd(minor_units: u64) -> Money {
-        Money {
-            currency: Currency::Usd,
-            minor_units,
-        }
-    }
+
     #[derive(Default)]
     struct Sink(Mutex<Vec<HoldExpiredReleased>>, Mutex<Vec<Fault>>);
     impl Report for Sink {
@@ -1386,11 +1382,14 @@ mod tests {
         assert!(schema_lock_key("s1") != schema_lock_key("s2") && short_hex("a").len() == 16);
         assert_ne!(short_hex("a"), short_hex("b"));
         let (active, cur) = (ActiveHolds::default(), Currency::Usd);
-        let mem = Arc::new(MemoryWallet::new(ManualClock::new(UnixMillis(1))));
-        let (a, k) = (AccountId("a".into()), KeyId("k".into()));
-        let [r1, r2, r3, r4] = ["r1", "r2", "r3", "r4"].map(|s| RequestId(s.into()));
+        let mem = Arc::new(MemoryWallet::new(ManualClock::new(fixtures::at(1))));
+        let (a, k) = (fixtures::account("a"), fixtures::key("k"));
+        let [r1, r2, r3, r4] = ["r1", "r2", "r3", "r4"].map(fixtures::request);
         mem.open_account(&a, cur).await.unwrap();
-        assert!(mem.credit(&a, &CreditId("c".into()), usd(50)).await.is_ok());
+        assert!(mem
+            .credit(&a, &fixtures::credit("c"), usd(50))
+            .await
+            .is_ok());
         let aw = ActiveWallet(mem, active.clone());
         let h1 = aw.hold(&a, &r1, &k, None, usd(10)).await.unwrap();
         assert!(!active.contains(&a, &r1) && aw.release(&a, &r1, &h1).await.is_ok());
@@ -1417,7 +1416,7 @@ mod tests {
     fn active_holds_refcount_and_dispatch_alert_work() {
         use BillingRejection as Br;
         let active = ActiveHolds::default();
-        let (acc, req) = (AccountId("a".into()), RequestId("r".into()));
+        let (acc, req) = (fixtures::account("a"), fixtures::request("r"));
         assert!(!active.contains(&acc, &req));
         active.insert(acc.clone(), req.clone());
         active.insert(acc.clone(), req.clone());
@@ -1427,19 +1426,19 @@ mod tests {
         active.remove(&acc, &req);
         assert!(!active.contains(&acc, &req));
         let ph = PendingHold {
-            hold: HoldId("h-1".into()),
+            hold: fixtures::hold("h-1"),
             account: acc,
             request: req,
-            key: KeyId("k-1".into()),
+            key: fixtures::key("k-1"),
             amount: usd(10),
-            created_at: UnixMillis(1),
+            created_at: fixtures::at(1),
         };
         assert!(!is_overdue_24h(EXPIRE_AGE_MILLIS) && is_overdue_24h(EXPIRE_AGE_MILLIS + 1));
         let (st, mk, amt, rej) = (Stage::Settle, || ph.clone(), usd(5), WalletError::Rejected);
         let (mut rep, sink) = (ScanReport::default(), Sink::default());
         let mut sc = ScanAcc(&mut rep, &sink);
         let se = || WalletError::Storage(PostgresError::UnknownEntry);
-        sc.apply_release(mk(), Some(UnixMillis(99)), Ok(Riu::Released));
+        sc.apply_release(mk(), Some(fixtures::at(99)), Ok(Riu::Released));
         sc.lk_fail(mk(), "boom");
         sc.apply_settle(mk(), usd(50), true, Err(rej(Br::OverdraftLimitExceeded)));
         sc.apply_settle(mk(), usd(60), false, Err(se()));
@@ -1466,25 +1465,6 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    fn hold_basis() -> PricingBasis {
-        use billing::model::{SellingPriceVersionId, TokenPrices};
-        use kernel::model::{ChannelId, CustomerType, ModelId};
-        let p = TokenPrices {
-            input: usd(2),
-            cached_input: usd(1),
-            output: usd(10),
-        };
-        PricingBasis {
-            channel: ChannelId("ch-1".into()),
-            model: ModelId("gpt".into()),
-            price: SellingPriceVersionId("sv-1".into()),
-            cost: p,
-            selling: p,
-            customer: CustomerType::Stable,
-            at: UnixMillis(10),
-        }
-    }
-
     #[tokio::test]
     async fn suspend_preserves_storage_errors_and_marks_only_matching_dispatches() {
         let Some(url) = std::env::var("DATABASE_URL").ok().filter(|u| !u.is_empty()) else {
@@ -1502,11 +1482,11 @@ mod tests {
         let fenced = lease.connect_wallet().await.unwrap();
         let raw = fenced.wallet();
         let pool = &fenced.3;
-        let acc = AccountId("suspend-account".into());
-        let req = RequestId("suspend-request".into());
-        let (basis, key) = (hold_basis(), KeyId("key".into()));
+        let acc = fixtures::account("suspend-account");
+        let req = fixtures::request("suspend-request");
+        let (basis, key) = (fixtures::hold_basis(), fixtures::key("key"));
         raw.open_account(&acc, Currency::Usd).await.unwrap();
-        raw.credit(&acc, &CreditId("fund".into()), usd(50))
+        raw.credit(&acc, &fixtures::credit("fund"), usd(50))
             .await
             .unwrap();
         let hold = raw.hold(&acc, &req, &key, None, usd(20)).await.unwrap();
@@ -1545,9 +1525,9 @@ mod tests {
         let active = ActiveHolds::default();
         let raw = Arc::new(PostgresWallet::new(pool, SystemClock));
         let wallet = PersistingWallet::new(raw, active.clone());
-        let (acc, req) = (AccountId("a-lock".into()), RequestId("r-lock".into()));
-        let hold = HoldId("h-lock".into());
-        let basis = hold_basis();
+        let (acc, req) = (fixtures::account("a-lock"), fixtures::request("r-lock"));
+        let hold = fixtures::hold("h-lock");
+        let basis = fixtures::hold_basis();
         let guard = wallet.serial.lock().await;
         let t = Duration::from_millis(20);
         let c1 = tokio::time::timeout(t, wallet.settle(&acc, &req, &hold, usd(42), &basis)).await;
@@ -1562,7 +1542,7 @@ mod tests {
         wallet.pending().report_unfinished(&sink);
         let sealed = Arc::new(Sink::default());
         wallet.pending().seal_unfinished(&sealed);
-        let (r2, h2) = (RequestId("r-late".into()), HoldId("h-late".into()));
+        let (r2, h2) = (fixtures::request("r-late"), fixtures::hold("h-late"));
         let c3 = tokio::time::timeout(t, wallet.settle(&acc, &r2, &h2, usd(17), &basis)).await;
         let c4 = tokio::time::timeout(t, wallet.settle(&acc, &r2, &h2, usd(88), &basis)).await;
         assert!(c3.is_err() && c4.is_err() && wallet.pending().len() == 2);

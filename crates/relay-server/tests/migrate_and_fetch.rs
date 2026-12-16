@@ -200,16 +200,15 @@ fn mk_selling(
     prices: bm::TokenPrices,
     official: &str,
 ) -> bm::SellingPriceVersion {
-    bm::SellingPriceVersion {
-        id: fixtures::price(id),
-        channel: fixtures::channel(chan),
-        model: fixtures::model("gpt-4o"),
-        cost: prices,
-        selling: prices,
-        effective_at: fixtures::at(at),
-        official: fixtures::official(official),
-        discount: fixtures::discount(pp::NO_DISCOUNT_VERSION_ID),
-    }
+    fixtures::sale_at_cost(
+        fixtures::price(id),
+        fixtures::channel(chan),
+        fixtures::model("gpt-4o"),
+        prices,
+        fixtures::at(at),
+        fixtures::official(official),
+        fixtures::discount(pp::NO_DISCOUNT_VERSION_ID),
+    )
 }
 const fn ratio(numerator: u64, denominator: u64) -> bm::DiscountRatio {
     bm::DiscountRatio {

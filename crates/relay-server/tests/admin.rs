@@ -1567,16 +1567,15 @@ fn pr_prices(inp: u64, out: u64) -> TokenPrices {
     fixtures::prices(inp, 0, out)
 }
 fn pr_selling(id: &str, model: &str, p: TokenPrices, at: u64) -> SellingPriceVersion {
-    SellingPriceVersion {
-        id: fixtures::price(id),
-        channel: fixtures::channel(PR_CH),
-        model: fixtures::model(model),
-        cost: p,
-        selling: p,
-        effective_at: fixtures::at(at),
-        official: fixtures::official(format!("off-{id}")),
-        discount: fixtures::discount(NO_DISCOUNT_VERSION_ID),
-    }
+    fixtures::sale_at_cost(
+        fixtures::price(id),
+        fixtures::channel(PR_CH),
+        fixtures::model(model),
+        p,
+        fixtures::at(at),
+        fixtures::official(format!("off-{id}")),
+        fixtures::discount(NO_DISCOUNT_VERSION_ID),
+    )
 }
 async fn pr_run(
     store: &PostgresPriceVersions,

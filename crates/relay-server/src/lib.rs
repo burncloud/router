@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 //! 网关服务端装配层：加载配置、连接存储与迁移，并对外提供聊天转发、健康检查与运营管理 HTTP 服务。
+#[cfg(test)]
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Write};
@@ -691,6 +695,7 @@ fn healthz() -> std::future::Ready<(StatusCode, &'static str)> {
 
 #[cfg(test)]
 mod tests {
+    use crate::fixtures;
     use std::time::Duration;
 
     use relay_http::{ConfigError as HttpConfigError, Timeouts};
@@ -766,10 +771,10 @@ mod tests {
         );
         let list = [ch];
         let up = def.channels_client(&list).unwrap();
-        assert!(up.has_channel(&kernel::model::ChannelId(String::from("qiniu"))));
-        assert!(!up.has_channel(&kernel::model::ChannelId(String::from("other"))));
+        assert!(up.has_channel(&fixtures::channel("qiniu")));
+        assert!(!up.has_channel(&fixtures::channel("other")));
         let via_compat = def.client_with_channels(&list).unwrap();
-        assert!(via_compat.has_channel(&kernel::model::ChannelId(String::from("qiniu"))));
+        assert!(via_compat.has_channel(&fixtures::channel("qiniu")));
         assert_eq!(
             def.client_with_channels(&[]).unwrap().url(),
             def.client().unwrap().url()

@@ -1,13 +1,11 @@
 use super::{create_hold, quote, rows, usd, FencedWallet, InstanceLock, NoLimitReport};
 use crate::billing::{receipt, supplier::collect_for, ActiveHolds, PersistingWallet};
+use crate::fixtures;
 use axum::{extract::Path, routing::get, Router};
 use billing::errors::{BillingRejection, WalletError};
-use billing::model::{
-    DiscountVersionId, OfficialPriceVersionId, PendingHold, SellingPriceVersion,
-    SellingPriceVersionId,
-};
+use billing::model::PendingHold;
 use billing_postgres::{PostgresError, ResolvedHoldUsage};
-use kernel::model::{AccountId, CreditId, Currency};
+use kernel::model::Currency;
 use relay_http::{ChannelEndpoint, HttpUpstream, Timeouts, UpstreamKey, UpstreamUrl};
 use sha2::{Digest as _, Sha256};
 use sqlx::{Connection, PgConnection};
@@ -27,7 +25,7 @@ async fn with_wallet(case: &str, check: impl std::ops::AsyncFnOnce(&FencedWallet
         .unwrap()
         .unwrap();
     let wallet = lease.connect_wallet().await.unwrap();
-    let account = AccountId("meter".into());
+    let account = fixtures::account("meter");
     wallet
         .0
         .open_account(&account, Currency::Usd)
@@ -35,7 +33,7 @@ async fn with_wallet(case: &str, check: impl std::ops::AsyncFnOnce(&FencedWallet
         .unwrap();
     wallet
         .0
-        .credit(&account, &CreditId("fund".into()), usd(1000))
+        .credit(&account, &fixtures::credit("fund"), usd(1000))
         .await
         .unwrap();
     check(&wallet).await;
@@ -158,7 +156,7 @@ async fn recover_context_transfers_only_the_matching_hold_receipt() {
 
 fn conflicts() -> [ResolvedHoldUsage; 2] {
     let mut price = quote();
-    price.basis.price = SellingPriceVersionId("other".into());
+    price.basis.price = fixtures::price("other");
     [
         ResolvedHoldUsage {
             amount: usd(94),
@@ -272,16 +270,7 @@ async fn usage_source(wallet: &FencedWallet, url: &str) -> FencedWallet {
     let prices = crate::pricing::from_pool(wallet.3.clone()).await.unwrap();
     prices
         .store()
-        .insert_selling(SellingPriceVersion {
-            id: basis.price,
-            model: basis.model,
-            channel: basis.channel.clone(),
-            cost: basis.cost,
-            selling: basis.selling,
-            effective_at: basis.at,
-            official: OfficialPriceVersionId("official".into()),
-            discount: DiscountVersionId("discount".into()),
-        })
+        .insert_selling(fixtures::sale_from_basis(&basis, basis.at))
         .await
         .unwrap();
     let endpoint = ChannelEndpoint::new(

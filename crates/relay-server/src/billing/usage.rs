@@ -63,30 +63,22 @@ pub(super) async fn append(
 
 #[cfg(test)]
 mod tests {
-    use super::{append, counts, TokenUsage, SCHEMA};
+    use super::{append, counts, SCHEMA};
+    use crate::fixtures;
     use sqlx::{Connection, PgConnection};
 
     #[test]
     fn counts_keep_zeroes_and_never_wrap_or_saturate() {
-        let valid = TokenUsage {
-            input_tokens: 0,
-            cached_input_tokens: 3,
-            output_tokens: i64::MAX.unsigned_abs(),
-        };
+        let valid = fixtures::tokens(0, 3, i64::MAX.unsigned_abs());
         assert_eq!(counts(valid), Some([0, 3, i64::MAX]));
         for tokens in [
-            TokenUsage {
-                input_tokens: u64::MAX,
-                ..valid
-            },
-            TokenUsage {
-                cached_input_tokens: u64::MAX,
-                ..valid
-            },
-            TokenUsage {
-                output_tokens: valid.output_tokens + 1,
-                ..valid
-            },
+            fixtures::tokens(u64::MAX, valid.cached_input_tokens, valid.output_tokens),
+            fixtures::tokens(valid.input_tokens, u64::MAX, valid.output_tokens),
+            fixtures::tokens(
+                valid.input_tokens,
+                valid.cached_input_tokens,
+                valid.output_tokens + 1,
+            ),
         ] {
             assert!(counts(tokens).is_none());
         }

@@ -512,16 +512,15 @@ pub fn sample_version(
         cached_input: fixtures::money(rate.currency, rate.cached),
         output: fixtures::money(rate.currency, rate.output),
     };
-    SellingPriceVersion {
-        id: fixtures::price(format!("sv-{}-{}", channel.0, model.0)),
-        channel: channel.clone(),
-        model: model.clone(),
-        cost: prices,
-        selling: prices,
-        effective_at: at,
-        official: fixtures::official("ov-1"),
-        discount: fixtures::discount("dv-1"),
-    }
+    fixtures::sale_at_cost(
+        fixtures::price(format!("sv-{}-{}", channel.0, model.0)),
+        channel.clone(),
+        model.clone(),
+        prices,
+        at,
+        fixtures::official("ov-1"),
+        fixtures::discount("dv-1"),
+    )
 }
 
 pub fn sample_basis() -> PricingBasis {
