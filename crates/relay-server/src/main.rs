@@ -877,7 +877,6 @@ mod tests {
             let sep = if url.contains('?') { '&' } else { '?' };
             let scoped = format!("{url}{sep}options=-c%20search_path%3D{sc}");
             let pool = sqlx::PgPool::connect(&scoped).await.unwrap();
-            // 首次建表可能等待迁移锁。先建好空库，再开始测试短租约。
             billing_postgres::PostgresWallet::<relay_server::billing::SystemClock>::migrate(&pool)
                 .await
                 .unwrap();
