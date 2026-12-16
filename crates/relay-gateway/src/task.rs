@@ -46,9 +46,16 @@ pub(crate) struct Job<S: Services> {
 
 struct Forward {
     sender: Option<Sender>,
+    terminal: Option<Vec<u8>>,
 }
 
 impl Forward {
+    async fn complete(mut self) {
+        if let Some(bytes) = self.terminal.take() {
+            self.send(Message::Chunk(bytes)).await;
+        }
+    }
+
     async fn send(&mut self, message: Message) {
         if let Some(sender) = &mut self.sender {
             if sender.send(message).await.is_err() {
@@ -81,6 +88,7 @@ pub(crate) async fn relay<S: Services>(
     } = job;
     let mut forward = Forward {
         sender: Some(sender),
+        terminal: None,
     };
     let (reply, selected_prices) = match try_candidates(
         services,
@@ -120,8 +128,8 @@ pub(crate) async fn relay<S: Services>(
     }
     forward.send(Message::Head(reply.status)).await;
     let mut body = reply.body;
-    let (finished, meter_failed) = stream_body(&mut body, &mut meter, &mut forward, success).await;
-    drop(forward);
+    let (finished, meter_failed) =
+        stream_body(&mut body, &mut meter, &mut forward, success, streaming).await;
     let Some(prices) = selected_prices.filter(|_| success) else {
         count(services, watch, false, services.clock().now());
         return;
@@ -134,6 +142,7 @@ pub(crate) async fn relay<S: Services>(
         &hold_id,
         held,
         SuccessOutcome {
+            forward,
             model,
             customer,
             at,
@@ -238,6 +247,7 @@ async fn stream_body<B, M>(
     meter: &mut M,
     forward: &mut Forward,
     meter_body: bool,
+    streaming: bool,
 ) -> (bool, bool)
 where
     B: ByteStream,
@@ -250,12 +260,19 @@ where
             Some(Err(_)) => None,
             None => break true,
         };
+        if let Some(previous) = forward.terminal.take() {
+            forward.send(Message::Chunk(previous)).await;
+        }
         let Some(bytes) = chunk else {
             forward.send(Message::Broken).await;
             break false;
         };
         if meter_body {
             meter_failed |= meter.feed(&bytes).is_err();
+            if !streaming || meter.ended() {
+                forward.terminal = Some(bytes);
+                continue;
+            }
         }
         forward.send(Message::Chunk(bytes)).await;
     };
@@ -263,6 +280,7 @@ where
 }
 
 struct SuccessOutcome<S: Services> {
+    forward: Forward,
     model: ModelId,
     customer: CustomerType,
     at: UnixMillis,
@@ -282,6 +300,7 @@ async fn finish_success<S: Services>(
     outcome: SuccessOutcome<S>,
 ) {
     let SuccessOutcome {
+        mut forward,
         model,
         customer,
         at,
@@ -295,10 +314,23 @@ async fn finish_success<S: Services>(
         Some(tokens) => {
             let actual = prices.price(&ModelUsage { model, tokens }).ok();
             let basis = pricing_basis(prices.version(), customer, at);
-            settle(services, principal, request, hold_id, held, actual, &basis).await;
+            let amount = billable_amount(services, principal, request, held, actual);
+            match services
+                .confirm_delivery(&principal.account, request, hold_id, amount, &basis)
+                .await
+            {
+                Ok(()) => forward.complete().await,
+                Err(e) => {
+                    fault(services, Stage::Settle, principal, request, 1, &e);
+                    forward.send(Message::Broken).await;
+                    drop(forward);
+                }
+            }
+            settle(services, principal, request, hold_id, amount, &basis).await;
             count(services, watch, false, services.clock().now());
         }
         None if ended => {
+            forward.complete().await;
             let at = services.clock().now();
             services.report().usage_unreadable(&UsageUnreadable {
                 request: request.clone(),
@@ -310,6 +342,7 @@ async fn finish_success<S: Services>(
             count(services, watch, true, at);
         }
         None => {
+            forward.complete().await;
             if meter_failed {
                 services.report().meter_failed(&MeterFailed {
                     request: request.clone(),
@@ -378,16 +411,14 @@ fn pricing_basis(
     }
 }
 
-async fn settle<S: Services>(
+fn billable_amount<S: Services>(
     services: &S,
     principal: &Principal,
     request: &RequestId,
-    hold_id: &HoldId,
     held: Money,
     actual: Option<Money>,
-    basis: &PricingBasis,
-) {
-    let amount = match (actual, capped(held, actual)) {
+) -> Money {
+    match (actual, capped(held, actual)) {
         (_, Some((cost, shortfall))) => {
             services.report().settlement_capped(
                 &SettlementCapped {
@@ -404,7 +435,17 @@ async fn settle<S: Services>(
         }
         (Some(actual), None) => actual,
         (None, None) => held,
-    };
+    }
+}
+
+async fn settle<S: Services>(
+    services: &S,
+    principal: &Principal,
+    request: &RequestId,
+    hold_id: &HoldId,
+    amount: Money,
+    basis: &PricingBasis,
+) {
     let wallet = services.wallet();
     retry(
         services,
