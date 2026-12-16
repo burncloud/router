@@ -44,7 +44,7 @@ tr -d '\r\n' < docker/admin.token | sha256sum | cut -d' ' -f1 > docker/admin.sha
 cp docker/config.example.toml docker/config.local.toml
 # 编辑 docker/config.local.toml：
 # - [database].url 与 identity_url 中的账号/密码/库名须与 .env 一致
-# - identity_url 保留 ?options=-c%20search_path%3Didentity，与 billing 隔离 _sqlx_migrations
+# - identity_url 保留 ?options=-c%20search_path%3Didentity，使升级继续访问已有密钥数据
 # - [upstream] 与 [[channels]] 的 url 支持 https:// 与 http://，并填入真实密钥
 ```
 

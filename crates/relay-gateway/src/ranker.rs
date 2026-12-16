@@ -45,6 +45,7 @@ impl ChannelRanker for DefaultChannelRanker {
             CustomerType::Cheapest => unique,
             CustomerType::Stable => select_stable(&unique, averages),
             CustomerType::Quality => select_quality(&unique, averages),
+            _ => return Vec::new(),
         };
         match customer {
             CustomerType::Cheapest | CustomerType::Stable => {
@@ -53,6 +54,7 @@ impl ChannelRanker for DefaultChannelRanker {
             CustomerType::Quality => {
                 selected.sort_by(|left, right| cmp_quality_then_id(left, right));
             }
+            _ => return Vec::new(),
         }
         selected
             .into_iter()
@@ -177,11 +179,8 @@ mod tests {
         speed: Option<u64>,
     ) -> ChannelCandidate {
         ChannelCandidate {
-            channel: ChannelId(String::from(id)),
-            price: Money {
-                currency: Currency::Usd,
-                minor_units: price,
-            },
+            channel: ChannelId::new(String::from(id)),
+            price: Money::new(Currency::Usd, price),
             metrics: ChannelMetrics {
                 requests,
                 failures,
@@ -197,7 +196,7 @@ mod tests {
 
     #[test]
     fn cheapest_sorts_by_price_then_id_and_deduplicates() {
-        let model = ModelId(String::from("gpt"));
+        let model = ModelId::new(String::from("gpt"));
         assert_eq!(
             DefaultChannelRanker.rank(CustomerType::Cheapest, &model, &[], &EMPTY_AVERAGES),
             []
@@ -216,7 +215,7 @@ mod tests {
 
     #[test]
     fn stable_applies_tiers_and_boundaries() {
-        let model = ModelId(String::from("gpt"));
+        let model = ModelId::new(String::from("gpt"));
         let avg = ModelAverages {
             ttft_p50_millis: Some(300),
             output_tokens_per_second: Some(50),
@@ -245,19 +244,13 @@ mod tests {
 
         let empty_list = vec![
             ChannelCandidate {
-                channel: ChannelId(String::from("ch-2")),
-                price: Money {
-                    currency: Currency::Usd,
-                    minor_units: 20,
-                },
+                channel: ChannelId::new(String::from("ch-2")),
+                price: Money::new(Currency::Usd, 20),
                 metrics: EMPTY_METRICS,
             },
             ChannelCandidate {
-                channel: ChannelId(String::from("ch-1")),
-                price: Money {
-                    currency: Currency::Usd,
-                    minor_units: 10,
-                },
+                channel: ChannelId::new(String::from("ch-1")),
+                price: Money::new(Currency::Usd, 10),
                 metrics: EMPTY_METRICS,
             },
         ];
@@ -274,7 +267,7 @@ mod tests {
 
     #[test]
     fn quality_applies_tiers_none_ordering_and_ignores_price() {
-        let model = ModelId(String::from("gpt"));
+        let model = ModelId::new(String::from("gpt"));
         let avg = ModelAverages {
             ttft_p50_millis: Some(300),
             output_tokens_per_second: Some(50),

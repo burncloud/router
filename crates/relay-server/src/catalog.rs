@@ -18,6 +18,9 @@ pub enum RouteError<E> {
     /// 读取目录存储失败。
     #[error("catalog storage failure")]
     Storage(E),
+    /// 目录返回当前网关无法解释的错误。
+    #[error("unsupported catalog error")]
+    Unsupported(CatalogError<E>),
 }
 
 /// 目录中当前已上架模型对外展示所需的只读摘要。
@@ -166,7 +169,7 @@ impl<C> Routes<C> {
                 let millis =
                     u64::try_from(updated_at).map_err(|_| ModelListError::InvalidTimestamp)?;
                 Ok(ListedModel {
-                    id: ModelId(model),
+                    id: ModelId::new(model),
                     created: millis / 1000,
                 })
             })
@@ -180,14 +183,18 @@ impl<C: Catalog> Routes<C> {
     /// # Errors
     ///
     /// 目录里没有这个模型或已下架时返回 [`RouteError::UnknownModel`]。读取目录失败时返回
-    /// [`RouteError::Storage`]。
+    /// [`RouteError::Storage`]。无法识别的目录错误保留在 [`RouteError::Unsupported`] 中。
     pub async fn resolve(&self, model: &ModelId) -> Result<ModelRoute, RouteError<C::Error>> {
         self.catalog
             .lookup(model)
             .await
             .map_err(|error| match error {
-                CatalogError::Rejected(CatalogRejection::UnknownModel) => RouteError::UnknownModel,
+                CatalogError::Rejected(reason) => match reason {
+                    CatalogRejection::UnknownModel => RouteError::UnknownModel,
+                    _ => RouteError::Unsupported(CatalogError::Rejected(reason)),
+                },
                 CatalogError::Storage(detail) => RouteError::Storage(detail),
+                other => RouteError::Unsupported(other),
             })
     }
 }

@@ -282,7 +282,12 @@ pub(super) async fn restore<C>(
             return Err(PostgresError::UnknownEntry);
         };
         wallet
-            .save_hold_basis(&AccountId(a), &RequestId(r), &HoldId(h), &basis)
+            .save_hold_basis(
+                &AccountId::new(a),
+                &RequestId::new(r),
+                &HoldId::new(h),
+                &basis,
+            )
             .await
             .map_err(super::recovery_error)?;
     }

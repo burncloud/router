@@ -96,14 +96,14 @@ impl Adapter for OpenAiChat {
         let mut meter = OpenAiMeter::new(streaming);
         meter.generated = crate::generated::Generated::prepare(&request, output_tokens);
         Ok(Prepared {
-            limit: ModelUsage {
-                model: ModelId(model),
-                tokens: TokenUsage {
-                    input_tokens: u64::try_from(body.len()).unwrap_or(u64::MAX),
-                    cached_input_tokens: 0,
+            limit: ModelUsage::new(
+                ModelId::new(model),
+                TokenUsage::new(
+                    u64::try_from(body.len()).unwrap_or(u64::MAX),
+                    0,
                     output_tokens,
-                },
-            },
+                ),
+            ),
             upstream_body: Value::Object(request).to_string().into_bytes(),
             streaming,
             meter,

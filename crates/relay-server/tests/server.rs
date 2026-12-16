@@ -616,7 +616,7 @@ async fn binary_startup_migrates_real_postgres_catalog() -> Result<(), Box<dyn s
     let req = "POST /v1/chat/completions HTTP/1.1\r\nHost:h\r\nContent-Type:application/json\r\nContent-Length:2\r\nConnection:close\r\n\r\n{}";
     let chat = exchange(addr, req).await;
     let mq = format!(
-        "SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.relay_instance_lease') IS NOT NULL AND to_regclass('{si}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.router_price_review_decisions') IS NOT NULL AND to_regclass('{sb}.router_channel_metric_samples') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname='{sb}' AND t.tgname='relay_lease_holds')"
+        "SELECT to_regclass('{sb}._supply_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._pricing_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}._sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.relay_instance_lease') IS NOT NULL AND to_regclass('{si}._identity_sqlx_migrations') IS NOT NULL AND to_regclass('{sb}.router_price_review_decisions') IS NOT NULL AND to_regclass('{sb}.router_channel_metric_samples') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname='{sb}' AND t.tgname='relay_lease_holds')"
     );
     let mig: bool = sqlx::query_scalar(AssertSqlSafe(mq))
         .fetch_one(&mut c)
@@ -876,11 +876,11 @@ impl supply::ports::Catalog for StubCatalog {
         Output = Result<supply::model::ModelRoute, supply::errors::CatalogError<Self::Error>>,
     > + Send {
         let out = if model.0 == "gpt-4o-mini" {
-            Ok(supply::model::ModelRoute {
-                model: model.clone(),
-                channel: fixtures::channel("ch-openai"),
-                upstream_model: model.clone(),
-            })
+            Ok(supply::model::ModelRoute::new(
+                model.clone(),
+                fixtures::channel("ch-openai"),
+                model.clone(),
+            ))
         } else {
             Err(supply::errors::CatalogError::Rejected(
                 supply::errors::CatalogRejection::UnknownModel,

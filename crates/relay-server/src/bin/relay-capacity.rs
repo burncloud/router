@@ -83,11 +83,11 @@ async fn apply(control: Control, command: Command) -> Result<Value, Error> {
         } => {
             control
                 .register_once(&ChannelRegistration {
-                    id: ChannelId(channel),
+                    id: ChannelId::new(channel),
                     kind: ChannelKind::Qiniu,
                     account: Account(account),
                     key_ref: KeyRef(key_file),
-                    updated_at: UnixMillis(updated_at),
+                    updated_at: UnixMillis::new(updated_at),
                 })
                 .await?;
         }
@@ -137,7 +137,7 @@ async fn apply(control: Control, command: Command) -> Result<Value, Error> {
             control
                 .configure_for(
                     &Limits {
-                        channel: ChannelId(channel),
+                        channel: ChannelId::new(channel),
                         platform_id,
                         enabled,
                         physical: Some(physical),
@@ -151,7 +151,7 @@ async fn apply(control: Control, command: Command) -> Result<Value, Error> {
                 .await?;
         }
         Command::Status { channel } => {
-            let snapshot = control.status(&ChannelId(channel)).await?;
+            let snapshot = control.status(&ChannelId::new(channel)).await?;
             return Ok(report(&snapshot));
         }
     }
@@ -267,7 +267,7 @@ mod tests {
     fn availability_subtracts_active_consumed_and_reserved_without_negative_results() {
         let mut snapshot = channel_registry::capacity::Status {
             limits: Some(super::Limits {
-                channel: super::ChannelId("test".into()),
+                channel: super::ChannelId::new("test".into()),
                 platform_id: "p".into(),
                 enabled: true,
                 physical: Some(13),

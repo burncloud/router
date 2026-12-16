@@ -53,16 +53,18 @@ pub struct KeyLimitsWire {
 
 impl From<&KeyLimitsWire> for KeyLimit {
     fn from(wire: &KeyLimitsWire) -> Self {
-        Self {
-            requests_per_minute: wire.requests_per_minute.map(RequestsPerMinute),
-            spend: wire.spend.map(|s| SpendLimit {
-                amount: s.amount.into(),
-                period: match s.period {
-                    PeriodWire::Daily => LimitPeriod::Daily,
-                    PeriodWire::Monthly => LimitPeriod::Monthly,
-                    PeriodWire::Lifetime => LimitPeriod::Lifetime,
-                },
+        Self::new(
+            wire.spend.map(|s| {
+                SpendLimit::new(
+                    s.amount.into(),
+                    match s.period {
+                        PeriodWire::Daily => LimitPeriod::Daily,
+                        PeriodWire::Monthly => LimitPeriod::Monthly,
+                        PeriodWire::Lifetime => LimitPeriod::Lifetime,
+                    },
+                )
             }),
-        }
+            wire.requests_per_minute.map(RequestsPerMinute::new),
+        )
     }
 }

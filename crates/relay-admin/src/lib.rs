@@ -174,10 +174,7 @@ pub struct MoneyWire {
 }
 impl From<MoneyWire> for Money {
     fn from(value: MoneyWire) -> Self {
-        Self {
-            currency: value.currency.into(),
-            minor_units: value.minor_units,
-        }
+        Self::new(value.currency.into(), value.minor_units)
     }
 }
 /// 带符号金额，用于账户余额等允许小额负数的查询响应，单位为 `10^-9` 纳单位，展示真实负数不截断为 0。
@@ -191,10 +188,7 @@ pub struct SignedMoneyWire {
 }
 impl From<SignedMoneyWire> for SignedMoney {
     fn from(value: SignedMoneyWire) -> Self {
-        Self {
-            currency: value.currency.into(),
-            minor_units: value.minor_units,
-        }
+        Self::new(value.currency.into(), value.minor_units)
     }
 }
 /// 账户标识。是否为空与 `AccountId` 一致，入口不另加规则。
@@ -203,7 +197,7 @@ impl From<SignedMoneyWire> for SignedMoney {
 pub struct AccountWire(pub String);
 impl From<AccountWire> for AccountId {
     fn from(value: AccountWire) -> Self {
-        Self(value.0)
+        Self::new(value.0)
     }
 }
 /// 入账单号。空字符串转成 `CreditId` 时拒绝。
@@ -217,7 +211,7 @@ impl CreditIdWire {
         if self.0.is_empty() {
             Err(ErrorCode::EmptyCreditId)
         } else {
-            Ok(CreditId(self.0))
+            Ok(CreditId::new(self.0))
         }
     }
 }
@@ -300,6 +294,7 @@ macro_rules! error_codes {
             fn from(rejection: FundingRejection) -> Self {
                 match rejection {
                     $(FundingRejection::$name => Self::$name,)*
+                    _ => Self::Storage,
                 }
             }
         }
@@ -321,22 +316,25 @@ impl ErrorCode {
             KeyLifecycleRejection::AccountUnavailable => Self::AccountUnavailable,
             KeyLifecycleRejection::UnknownKey => Self::UnknownKey,
             KeyLifecycleRejection::AlreadyInactive => Self::AlreadyInactive,
+            _ => Self::Storage,
         }
     }
 }
 impl<E> From<FundingError<E>> for ErrorCode {
     fn from(error: FundingError<E>) -> Self {
-        match error {
-            FundingError::Rejected(rejection) => Self::from(rejection),
-            FundingError::Storage(_) => Self::Storage,
+        if let FundingError::Rejected(rejection) = error {
+            Self::from(rejection)
+        } else {
+            Self::Storage
         }
     }
 }
 impl<E> From<KeyLifecycleError<E>> for ErrorCode {
     fn from(error: KeyLifecycleError<E>) -> Self {
-        match error {
-            KeyLifecycleError::Rejected(rejection) => Self::from_issue(rejection),
-            KeyLifecycleError::Storage(_) => Self::Storage,
+        if let KeyLifecycleError::Rejected(rejection) = error {
+            Self::from_issue(rejection)
+        } else {
+            Self::Storage
         }
     }
 }
@@ -401,7 +399,7 @@ macro_rules! outcome_response {
         impl TryFrom<$src> for $resp {
             type Error = ErrorCode;
             fn try_from(value: $src) -> Result<Self, Self::Error> {
-                Ok(Self { outcome: match value { $($src::$var => $enum_name::$var,)+ } })
+                Ok(Self { outcome: match value { $($src::$var => $enum_name::$var,)+ _ => return Err(ErrorCode::Storage), } })
             }
         }
     };

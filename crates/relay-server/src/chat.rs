@@ -241,10 +241,7 @@ impl Pricing for StaticPrices {
         let cac = tok.cached_input_tokens.checked_mul(cached_minor);
         let out = tok.output_tokens.checked_mul(rate.output_minor);
         let minor_units = (|| inp?.checked_add(cac?)?.checked_add(out?))().ok_or("overflow")?;
-        Ok(Money {
-            currency: Currency::Usd,
-            minor_units,
-        })
+        Ok(Money::new(Currency::Usd, minor_units))
     }
 }
 /// 单词元静态价格转换为每百万词元报价，计量与持久化恢复使用相同单位。
@@ -279,44 +276,37 @@ impl PriceSource for StaticPrices {
             minor
                 .checked_mul(1_000_000)
                 .filter(|v| i64::try_from(*v).is_ok())
-                .map(|minor_units| Money {
-                    currency: Currency::Usd,
-                    minor_units,
-                })
+                .map(|minor_units| Money::new(Currency::Usd, minor_units))
         };
         let convert = |r: &ModelConfig| {
-            Some(TokenPrices {
-                input: scaled(r.input_minor)?,
-                cached_input: scaled(r.cached_minor)?,
-                output: scaled(r.output_minor)?,
-            })
+            Some(TokenPrices::new(
+                scaled(r.input_minor)?,
+                scaled(r.cached_minor)?,
+                scaled(r.output_minor)?,
+            ))
         };
-        let zero = Money {
-            currency: Currency::Usd,
-            minor_units: 0,
-        };
+        let zero = Money::new(Currency::Usd, 0);
         let prices = match rate.map(convert) {
             Some(Some(prices)) if prices.cached_input.minor_units > prices.input.minor_units => {
                 return ready(Err("static cached rate exceeds input rate"));
             }
             Some(Some(prices)) => prices,
             Some(None) => return ready(Err("static rate out of range")),
-            None => TokenPrices {
-                input: zero,
-                cached_input: zero,
-                output: zero,
-            },
+            None => TokenPrices::new(zero, zero, zero),
         };
-        let version = SellingPriceVersion {
-            id: SellingPriceVersionId(String::from("static")),
-            channel: channel.clone(),
-            model: model.clone(),
-            cost: prices,
-            selling: prices,
-            effective_at: at,
-            official: OfficialPriceVersionId(String::from("static")),
-            discount: DiscountVersionId(String::from("static")),
-        };
+        let version = SellingPriceVersion::new(
+            (
+                SellingPriceVersionId::new(String::from("static")),
+                channel.clone(),
+                model.clone(),
+            ),
+            (prices, prices),
+            at,
+            (
+                OfficialPriceVersionId::new(String::from("static")),
+                DiscountVersionId::new(String::from("static")),
+            ),
+        );
         ready(Ok(StaticSnapshot {
             models: Arc::clone(&self.0),
             version,
@@ -517,7 +507,7 @@ impl Default for AtomicRequestIds {
 }
 impl RequestIds for AtomicRequestIds {
     fn next_id(&self) -> RequestId {
-        RequestId(format!(
+        RequestId::new(format!(
             "{}-{}",
             self.0,
             self.1.fetch_add(1, Ordering::Relaxed)
@@ -558,10 +548,7 @@ impl ApiKeys for ChatKeys {
         if let Some(store) = &self.1 {
             return store.get(key).await;
         }
-        let none = KeyLimit {
-            spend: None,
-            requests_per_minute: None,
-        };
+        let none = KeyLimit::new(None, None);
         Ok(Some(self.0.limit(key).await?.unwrap_or(none)))
     }
 }
@@ -737,6 +724,19 @@ async fn compensate_release<W, R>(
             Err(WalletError::Storage(_)) => {
                 attempts += 1;
                 tokio::time::sleep(retry_delay).await;
+            }
+            Err(error) => {
+                report.fault(&Fault {
+                    stage: Stage::Release,
+                    request: Some(request.clone()),
+                    account: Some(account.clone()),
+                    attempts,
+                    detail: format!(
+                        "reason=compensation_release_unknown hold={} error={error:?}",
+                        hold.0
+                    ),
+                });
+                return;
             }
         }
     }
@@ -1161,6 +1161,7 @@ where
             )),
             Err(CatalogError::Rejected(CatalogRejection::UnknownModel)) => Ok(None),
             Err(CatalogError::Storage(error)) => Err(format!("{error:?}")),
+            Err(error) => Err(format!("unsupported catalog response: {error:?}")),
         }
     }
     fn model_not_found_error(&self) -> Option<PrepareError> {
@@ -1256,7 +1257,7 @@ where
 fn request_model(body: &[u8]) -> Option<ModelId> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     let m = v.get("model")?.as_str()?;
-    (!m.is_empty()).then(|| ModelId(m.to_owned()))
+    (!m.is_empty()).then(|| ModelId::new(m.to_owned()))
 }
 fn idempotency_header(headers: &HeaderMap) -> Result<Option<&str>, ()> {
     let mut it = headers.get_all(IDEM).iter();
@@ -1400,7 +1401,7 @@ where
                 Err(RouteError::UnknownModel) => {
                     return Err(ChatFailure(StatusCode::NOT_FOUND, "model_not_found", None));
                 }
-                Err(RouteError::Storage(_)) => {
+                Err(RouteError::Storage(_) | RouteError::Unsupported(_)) => {
                     return Err(ChatFailure(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "catalog_unavailable",
@@ -1806,10 +1807,7 @@ mod tests {
         assert_eq!(snap.version().selling.input.minor_units, 2_000_000);
         assert_eq!(snap.version().selling.cached_input.minor_units, 1_000_000);
         assert_eq!(snap.version().selling.output.minor_units, 10_000_000);
-        let usage = ModelUsage {
-            model,
-            tokens: fixtures::tokens(10, 3, 7),
-        };
+        let usage = ModelUsage::new(model, fixtures::tokens(10, 3, 7));
         assert_eq!(snap.price(&usage).unwrap().minor_units, 93);
         let reference = pricing_postgres::SellingSnapshot::new(snap.version().clone()).unwrap();
         assert_eq!(
@@ -2895,13 +2893,13 @@ mod task_observation {
 #[tokio::test]
 async fn closing_admission_preserves_in_flight_counts_until_drop() {
     let tasks = ActiveTasks::default();
-    let a = AccountId("a".into());
-    let r = RequestId("r".into());
+    let a = AccountId::new("a".into());
+    let r = RequestId::new("r".into());
     let permit = tasks.begin_hold(&a, &r).unwrap().unwrap();
     tasks.close();
     assert_eq!(tasks.counts(), (0, 1));
     assert!(tasks
-        .begin_hold(&a, &RequestId("later".into()))
+        .begin_hold(&a, &RequestId::new("later".into()))
         .unwrap()
         .is_none());
     assert!(tasks.try_spawn(async {}).is_err());

@@ -98,11 +98,11 @@ fn token_usage(wire: &WireUsage) -> Result<TokenUsage, MeterError> {
     let Some(input_tokens) = wire.prompt_tokens.checked_sub(cached) else {
         return Err(MeterError::CachedExceedsPrompt);
     };
-    Ok(TokenUsage {
+    Ok(TokenUsage::new(
         input_tokens,
-        cached_input_tokens: cached,
-        output_tokens: wire.completion_tokens,
-    })
+        cached,
+        wire.completion_tokens,
+    ))
 }
 
 fn check_service_tier(object: &Map<String, Value>) -> Result<(), MeterError> {

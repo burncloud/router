@@ -21,7 +21,7 @@ use runtime::ports::{Gateway, PriceSource, Report, RequestIds, Spawn};
 
 use crate::channel::{channel, Message, ReplyBody};
 use crate::error::GatewayError;
-use crate::period::since;
+use crate::period::checked_since;
 use crate::ranker::{DefaultChannelRanker, EMPTY_AVERAGES, EMPTY_METRICS};
 use crate::ratio::{UnreadableThreshold, Watch};
 use crate::task::{relay, Job, PricedCandidate};
@@ -286,7 +286,7 @@ pub trait Services: Send + Sync + 'static {
     /// 返回按尝试顺序排列的候选渠道列表；未覆盖时退回单渠道 `"default"` 占位。
     fn candidate_routes(&self, model: &ModelId) -> Vec<CandidateRoute> {
         vec![CandidateRoute {
-            channel: ChannelId(String::from("default")),
+            channel: ChannelId::new(String::from("default")),
             upstream_model: model.clone(),
         }]
     }
@@ -451,6 +451,7 @@ impl<S: Services> RelayGateway<S> {
             {
                 Ok(Admission::Allowed) => {}
                 Ok(Admission::Throttled) => return Err(Rejection::RateLimited.into()),
+                Ok(_) => return Err(GatewayError::Identity),
                 Err(error) => {
                     self.fault(Stage::Admit, Some(&principal), &error);
                     return Err(GatewayError::Identity);
@@ -463,7 +464,7 @@ impl<S: Services> RelayGateway<S> {
     fn request_id(&self, idempotency_key: Option<&str>) -> Result<RequestId, Failure<S>> {
         match idempotency_key {
             None => Ok(self.services.ids().next_id()),
-            Some(key) if valid_idempotency_key(key) => Ok(RequestId(key.to_owned())),
+            Some(key) if valid_idempotency_key(key) => Ok(RequestId::new(key.to_owned())),
             Some(_) => Err(GatewayError::InvalidIdempotencyKey),
         }
     }
@@ -562,6 +563,7 @@ impl<S: Services> RelayGateway<S> {
                     self.fault(Stage::Upstream, Some(principal), &error);
                     GatewayError::Storage
                 })?,
+            _ => return Err(GatewayError::Identity),
         };
         let order = services.rank_candidates(customer, &limit.model, &inputs, &averages);
         rank_and_hold(entries, order)
@@ -590,10 +592,7 @@ fn rank_and_hold<S: Services>(
     if ranked.is_empty() {
         return Err(GatewayError::PricesUnavailable);
     }
-    let held = Money {
-        currency: Currency::Usd,
-        minor_units: max_minor,
-    };
+    let held = Money::new(Currency::Usd, max_minor);
     Ok((held, ranked))
 }
 
@@ -644,6 +643,7 @@ fn hold_failure<S: Services>(
         | BillingRejection::Overflow
         | BillingRejection::HoldMismatch
         | BillingRejection::UnsupportedCurrency => GatewayError::Billing(*reason),
+        _ => return None,
     })
 }
 
@@ -693,15 +693,20 @@ impl<S: Services> RelayGateway<S> {
         body: &[u8],
         preflight: impl core::future::Future<Output = Result<Option<S::Adapter>, E>> + Send,
     ) -> Result<Reply<ReplyBody>, E> {
+        use CustomerType::{Cheapest, Quality, Stable};
         let (principal, spend) = self.admit(key).await?;
         let request = self.request_id(idempotency_key?)?;
         let at = self.services.clock().now();
-        let cap = spend.map(|limit| KeyCap {
-            since: since(limit.period, at),
-            limit: limit.amount,
-        });
+        let cap = match spend {
+            Some(limit) => Some(KeyCap::new(
+                checked_since(limit.period, at).ok_or_else(|| E::from(GatewayError::Identity))?,
+                limit.amount,
+            )),
+            None => None,
+        };
         let customer = match self.services.customer_type(&principal.account).await {
-            Ok(customer) => customer,
+            Ok(customer @ (Cheapest | Stable | Quality)) => customer,
+            Ok(_) => return Err(E::from(GatewayError::Identity)),
             Err(error) => {
                 self.fault(Stage::Authenticate, Some(&principal), &error);
                 return Err(E::from(GatewayError::Identity));

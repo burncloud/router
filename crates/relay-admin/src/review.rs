@@ -60,6 +60,7 @@ pub mod model {
                 reference: match value.reference {
                     EntryRef::Request(id) => EntryRefWire::Request(id.0),
                     EntryRef::Credit(id) => EntryRefWire::Credit(id.0),
+                    _ => return Err(ErrorCode::Storage),
                 },
                 account: match value.account {
                     LedgerAccount::Available(account) => {
@@ -68,11 +69,13 @@ pub mod model {
                     LedgerAccount::Held(account) => LedgerAccountWire::Held(account.into()),
                     LedgerAccount::Revenue => LedgerAccountWire::Revenue,
                     LedgerAccount::Funding => LedgerAccountWire::Funding,
+                    _ => return Err(ErrorCode::Storage),
                 },
                 key_id: value.key.map(KeyIdWire::from),
                 direction: match value.direction {
                     Direction::Debit => LedgerDirection::Debit,
                     Direction::Credit => LedgerDirection::Credit,
+                    _ => return Err(ErrorCode::Storage),
                 },
                 amount: value.amount.try_into()?,
                 at: value.at.0,
@@ -84,12 +87,12 @@ pub mod model {
 
         fn try_from(value: LedgerLine) -> Result<Self, Self::Error> {
             let reference = match value.reference {
-                EntryRefWire::Request(id) => EntryRef::Request(RequestId(id)),
+                EntryRefWire::Request(id) => EntryRef::Request(RequestId::new(id)),
                 EntryRefWire::Credit(id) => EntryRef::Credit(CreditIdWire(id).to_credit()?),
             };
-            Ok(Self {
+            Ok(Self::new(
                 reference,
-                account: match value.account {
+                match value.account {
                     LedgerAccountWire::Available(account) => {
                         LedgerAccount::Available(account.into())
                     }
@@ -97,15 +100,15 @@ pub mod model {
                     LedgerAccountWire::Revenue => LedgerAccount::Revenue,
                     LedgerAccountWire::Funding => LedgerAccount::Funding,
                 },
-                key: value.key_id.map(KeyId::from),
-                direction: match value.direction {
+                value.key_id.map(KeyId::from),
+                match value.direction {
                     LedgerDirection::Debit => Direction::Debit,
                     LedgerDirection::Credit => Direction::Credit,
                 },
-                amount: value.amount.into(),
-                at: UnixMillis(value.at),
-                basis: None,
-            })
+                value.amount.into(),
+                UnixMillis::new(value.at),
+                None,
+            ))
         }
     }
     /// 按账户和时间范围查账单。

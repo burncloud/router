@@ -33,6 +33,7 @@ impl TryFrom<CustomerType> for CustomerTypeWire {
             CustomerType::Cheapest => Self::Cheapest,
             CustomerType::Stable => Self::Stable,
             CustomerType::Quality => Self::Quality,
+            _ => return Err(ErrorCode::Storage),
         })
     }
 }

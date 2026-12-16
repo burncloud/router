@@ -50,7 +50,7 @@ use crate::billing::{ActiveHolds, FencedWallet};
 use crate::price_reviews::{self, PriceReviewEndpoints};
 use crate::ConfigError;
 
-const ALL_OPEN_HOLDS_CUTOFF: UnixMillis = UnixMillis(i64::MAX.cast_unsigned());
+const ALL_OPEN_HOLDS_CUTOFF: UnixMillis = UnixMillis::new(i64::MAX.cast_unsigned());
 const HOLD_ACTION_EVENT: &str = "admin_hold_action";
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -149,8 +149,8 @@ trait HoldOps: Send + Sync {
 fn hold_identity(hold: &HoldWire) -> (AccountId, RequestId, HoldId) {
     (
         hold.account.clone().into(),
-        RequestId(hold.request_id.clone()),
-        HoldId(hold.hold_id.clone()),
+        RequestId::new(hold.request_id.clone()),
+        HoldId::new(hold.hold_id.clone()),
     )
 }
 fn exceeds_held(amount: Money, held: Money) -> bool {
@@ -873,24 +873,17 @@ const fn resolve_quote(quote: QuoteWire) -> Result<MoneyWire, ErrorCode> {
     }
 }
 fn admin_settle_basis(hold: &HoldWire) -> PricingBasis {
-    let zero_usd = Money {
-        currency: Currency::Usd,
-        minor_units: 0,
-    };
-    let prices = TokenPrices {
-        input: zero_usd,
-        cached_input: zero_usd,
-        output: zero_usd,
-    };
-    PricingBasis {
-        channel: ChannelId(String::from("admin")),
-        model: ModelId(String::from("admin")),
-        price: SellingPriceVersionId(String::from("admin")),
-        cost: prices,
-        selling: prices,
-        customer: CustomerType::Stable,
-        at: UnixMillis(hold.created_at),
-    }
+    let zero_usd = Money::new(Currency::Usd, 0);
+    let prices = TokenPrices::new(zero_usd, zero_usd, zero_usd);
+    PricingBasis::new(
+        ChannelId::new(String::from("admin")),
+        ModelId::new(String::from("admin")),
+        SellingPriceVersionId::new(String::from("admin")),
+        prices,
+        prices,
+        CustomerType::Stable,
+        UnixMillis::new(hold.created_at),
+    )
 }
 type S = String;
 type LedgerRow = (S, S, S, Option<S>, S, S, i64, i64);
@@ -1021,8 +1014,8 @@ fn build_catalog_record(req: &UpsertCatalogRequest, now: UnixMillis) -> Option<C
         CatalogStatusWire::Delisted => ListingStatus::Delisted,
     };
     Some(CatalogRecord {
-        model: ModelId(req.model.clone()),
-        channel: ChannelId(req.channel.clone()),
+        model: ModelId::new(req.model.clone()),
+        channel: ChannelId::new(req.channel.clone()),
         status,
         max_output_tokens: req.max_output_tokens,
         updated_at: now,
@@ -1142,14 +1135,14 @@ mod tests {
             minor_units: 42,
         };
         assert_eq!(resolve_quote(QuoteWire::Priced(priced)), Ok(priced));
-        let pending = PendingHold {
-            hold: fixtures::hold("h-1"),
-            account: fixtures::account("alice"),
-            request: fixtures::request("req-1"),
-            key: fixtures::key("key-1"),
-            amount: fixtures::money(Currency::Cny, 99),
-            created_at: fixtures::at(1234),
-        };
+        let pending = PendingHold::new(
+            fixtures::hold("h-1"),
+            fixtures::account("alice"),
+            fixtures::request("req-1"),
+            fixtures::key("key-1"),
+            fixtures::money(Currency::Cny, 99),
+            fixtures::at(1234),
+        );
         let mapped = HoldWire::try_from(pending)?;
         assert_eq!(
             super::hold_identity(&mapped),

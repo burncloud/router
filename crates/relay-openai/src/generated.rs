@@ -153,11 +153,7 @@ impl Generated {
             .input
             .iter()
             .try_fold(0_u64, |n, s| n.checked_add(bpe::count(s)?))?;
-        Some(TokenUsage {
-            input_tokens,
-            cached_input_tokens: 0,
-            output_tokens,
-        })
+        Some(TokenUsage::new(input_tokens, 0, output_tokens))
     }
 }
 

@@ -196,10 +196,7 @@ fn rejected(
 
 fn limited(spend: Option<SpendLimit>, per_minute: Option<u32>) -> RelayGateway<Stack> {
     stack_with(
-        Some(KeyLimit {
-            spend,
-            requests_per_minute: per_minute.map(fixtures::rpm),
-        }),
+        Some(KeyLimit::new(spend, per_minute.map(fixtures::rpm))),
         config(3),
     )
 }
@@ -288,10 +285,10 @@ fn spend_limits_become_key_caps() {
     );
     assert_eq!(
         *lock(&gateway.services().wallet.caps),
-        [Some(KeyCap {
-            since: since(LimitPeriod::Daily, fixtures::at(NOW)),
-            limit: usd(HELD - 1),
-        })]
+        [Some(KeyCap::new(
+            since(LimitPeriod::Daily, fixtures::at(NOW)),
+            usd(HELD - 1)
+        ))]
     );
     let gateway = limited(
         Some(fixtures::spending(

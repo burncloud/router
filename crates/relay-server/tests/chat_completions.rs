@@ -333,15 +333,15 @@ async fn check_attempt_metrics<
         .snapshot(&channel, &model, fixtures::at(1))
         .await?;
     let version = snapshot.version();
-    let basis = billing::model::PricingBasis {
-        channel: channel.clone(),
-        model: model.clone(),
-        price: version.id.clone(),
-        cost: version.cost,
-        selling: version.selling,
-        customer: CustomerType::Stable,
-        at: version.effective_at,
-    };
+    let basis = billing::model::PricingBasis::new(
+        channel.clone(),
+        model.clone(),
+        version.id.clone(),
+        version.cost,
+        version.selling,
+        CustomerType::Stable,
+        version.effective_at,
+    );
     let listener = Arc::new(listener);
     for (index, status) in [200, 200, 503].into_iter().enumerate() {
         let peer = Arc::clone(&listener);
@@ -543,11 +543,11 @@ impl supply::ports::Catalog for AllowCat {
     ) -> impl std::future::Future<
         Output = Result<supply::model::ModelRoute, supply::errors::CatalogError<Self::Error>>,
     > + Send {
-        std::future::ready(Ok(supply::model::ModelRoute {
-            model: m.clone(),
-            channel: fixtures::channel("ch-openai"),
-            upstream_model: m.clone(),
-        }))
+        std::future::ready(Ok(supply::model::ModelRoute::new(
+            m.clone(),
+            fixtures::channel("ch-openai"),
+            m.clone(),
+        )))
     }
 }
 async fn check_listings_race<S: relay_gateway::Services<Adapter = relay_openai::OpenAiChat>>(

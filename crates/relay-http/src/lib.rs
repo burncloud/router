@@ -944,7 +944,7 @@ mod tests {
         let upstream = HttpUpstream::new(url.clone(), key);
         assert_eq!(upstream.url(), &url);
         assert_eq!(upstream.timeouts(), Timeouts::DEFAULT);
-        let any_channel = kernel::model::ChannelId(String::from("ch-any"));
+        let any_channel = kernel::model::ChannelId::new(String::from("ch-any"));
         assert!(upstream.has_channel(&any_channel));
         assert_eq!(upstream.channel_url(&any_channel), Some(&url));
         let debug = format!("{upstream:?}");
@@ -1137,7 +1137,7 @@ mod tests {
         let key = UpstreamKey::new("sk-tls-secret").unwrap();
         let up =
             HttpUpstream::with_tls_config(url, key, Timeouts::DEFAULT, test_tls_client_config());
-        let ch = kernel::model::ChannelId(String::from("ch-tls"));
+        let ch = kernel::model::ChannelId::new(String::from("ch-tls"));
         let limit = Duration::from_secs(5);
         let mut reply = tokio::time::timeout(limit, up.call(&ch, b"{\"m\":1}".to_vec(), false))
             .await
@@ -1194,8 +1194,8 @@ mod tests {
         let secret = "sk-untrusted-tls-secret";
         let tls_url = UpstreamUrl::parse(&format!("https://{tls_addr}/v1")).unwrap();
         let untrusted = HttpUpstream::new(tls_url.clone(), UpstreamKey::new(secret).unwrap());
-        let ch_tls = kernel::model::ChannelId(String::from("ch-https"));
-        let ch_http = kernel::model::ChannelId(String::from("ch-http"));
+        let ch_tls = kernel::model::ChannelId::new(String::from("ch-https"));
+        let ch_http = kernel::model::ChannelId::new(String::from("ch-http"));
         let limit = Duration::from_secs(5);
         let err = tokio::time::timeout(limit, untrusted.call(&ch_tls, b"{}".to_vec(), false))
             .await

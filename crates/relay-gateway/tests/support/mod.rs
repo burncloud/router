@@ -504,11 +504,11 @@ pub fn sample_version(
     rate: Rate,
     at: UnixMillis,
 ) -> SellingPriceVersion {
-    let prices = TokenPrices {
-        input: fixtures::money(rate.currency, rate.input),
-        cached_input: fixtures::money(rate.currency, rate.cached),
-        output: fixtures::money(rate.currency, rate.output),
-    };
+    let prices = TokenPrices::new(
+        fixtures::money(rate.currency, rate.input),
+        fixtures::money(rate.currency, rate.cached),
+        fixtures::money(rate.currency, rate.output),
+    );
     fixtures::sale_at_cost(
         fixtures::price(format!("sv-{}-{}", channel.0, model.0)),
         channel.clone(),
@@ -527,15 +527,15 @@ pub fn sample_basis() -> PricingBasis {
         GPT,
         fixtures::at(NOW),
     );
-    PricingBasis {
-        channel: version.channel,
-        model: version.model,
-        price: version.id,
-        cost: version.cost,
-        selling: version.selling,
-        customer: CustomerType::Stable,
-        at: fixtures::at(NOW),
-    }
+    PricingBasis::new(
+        version.channel,
+        version.model,
+        version.id,
+        version.cost,
+        version.selling,
+        CustomerType::Stable,
+        fixtures::at(NOW),
+    )
 }
 
 impl Quoted for PriceTable {
@@ -841,15 +841,15 @@ impl LedgerWallet {
         amount: u64,
         (at, basis): (u64, PricingBasis),
     ) {
-        books.entries.push(Entry {
-            reference: EntryRef::Request(request.clone()),
+        books.entries.push(Entry::new(
+            EntryRef::Request(request.clone()),
             account,
-            key: Some(key.clone()),
+            Some(key.clone()),
             direction,
-            amount: usd(amount),
-            at: fixtures::at(at),
-            basis: Some(basis),
-        });
+            usd(amount),
+            fixtures::at(at),
+            Some(basis),
+        ));
     }
 }
 
