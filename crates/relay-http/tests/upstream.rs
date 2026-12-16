@@ -966,6 +966,36 @@ async fn text_client(name: &str) -> (TcpListener, HttpUpstream) {
 }
 
 #[tokio::test]
+async fn streaming_conversion_returns_deltas_then_the_confirmed_reading() {
+    let (listener, client) = text_client("compatible-sse-v1").await;
+    let mut input: serde_json::Value = serde_json::from_slice(&text_input()).unwrap();
+    input["stream"] = serde_json::json!(true);
+    input["stream_options"] = serde_json::json!({"include_usage":true});
+    let srv = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let req = read_http_request(&mut stream).await;
+        assert_eq!(req.header("accept"), Some("text/event-stream"));
+        let wire=concat!(
+            "data: {\"object\":\"chat.completion.chunk\",\"model\":\"pinned\",\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n",
+            "data: [DONE]\n\n");
+        let out=format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{wire}",wire.len());
+        stream.write_all(out.as_bytes()).await.unwrap();
+    });
+    let input = input.to_string().into_bytes();
+    let model = public_model();
+    let channel = ch();
+    let request = client.call_model(&channel, &model, input, true);
+    let mut r = timeout(TEST_TIMEOUT, request).await.unwrap().unwrap();
+    let text = String::from_utf8(read_all_chunks(&mut r.body).await).unwrap();
+    assert!(text.contains(r#""content":"hi""#));
+    assert!(text.contains(r#""model":"public""#));
+    assert!(text.ends_with("data: [DONE]\n\n"));
+    assert!(r.body.consumed_protocol_body());
+    assert!(!r.body.protocol_failed());
+    timeout(TEST_TIMEOUT, srv).await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn text_protocol_unsupported_inputs_stay_local() {
     let (listener, client) = text_client("gemini").await;
     let input = String::from_utf8(text_input()).unwrap();
@@ -1176,4 +1206,47 @@ fn keys_and_endpoints_keep_unwind_guarantees() {
     fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
     check::<relay_http::UpstreamKey>();
     check::<relay_http::ChannelEndpoint>();
+}
+
+async fn inspect_worker(status: u16, body: String) -> bool {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let client =
+        HttpUpstream::from_channels([(ch(), usage_endpoint(&url).unwrap())], Timeouts::DEFAULT)
+            .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let req = read_http_request(&mut stream).await;
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.target, "/v1/models");
+        assert_eq!(req.header("authorization"), Some("Bearer usage-fixture"));
+        let (first, rest) = body.split_at(10);
+        let reply = format!(
+            "HTTP/1.1 {status} Reply\r\nTransfer-Encoding: chunked\r\n\r\na\r\n{first}\r\n{:x}\r\n{rest}\r\n0\r\n\r\n",
+            rest.len()
+        );
+        stream.write_all(reply.as_bytes()).await.unwrap();
+    });
+    let ready = client.local_model_ready(&ch(), "loaded").await;
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+    ready
+}
+
+#[tokio::test]
+async fn listing_requires_success_a_single_ready_model_and_at_most_four_kibibytes() {
+    let body = r#"{"ready":true,"data":[{"id":"loaded"}]}"#;
+    assert!(inspect_worker(200, body.to_owned()).await);
+    assert!(!inspect_worker(201, body.to_owned()).await);
+    assert!(!inspect_worker(200, body.replace("true", "false")).await);
+    assert!(!inspect_worker(200, body.replace("loaded", "other")).await);
+    assert!(!inspect_worker(200, body.replace("}]", r#"},{"id":"extra"}]"#)).await);
+    for size in [4096, 4097, 4100] {
+        assert_eq!(
+            inspect_worker(200, format!("{body:<size$}")).await,
+            size == 4096
+        );
+    }
 }

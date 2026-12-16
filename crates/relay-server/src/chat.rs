@@ -106,6 +106,24 @@ fn current_attempt() -> Option<(String, String)> {
         .ok()
         .flatten()
 }
+
+#[tokio::test]
+async fn attempt_context_restores_the_enclosing_dispatch() {
+    assert_eq!(current_attempt(), None);
+    let item = ("account".to_owned(), "trace".to_owned());
+    CURRENT_ATTEMPT
+        .scope(std::cell::RefCell::new(Some(item.clone())), async {
+            assert_eq!(current_attempt(), Some(item.clone()));
+            CURRENT_ATTEMPT
+                .scope(std::cell::RefCell::new(None), async {
+                    assert_eq!(current_attempt(), None);
+                })
+                .await;
+            assert_eq!(current_attempt(), Some(item));
+        })
+        .await;
+    assert_eq!(current_attempt(), None);
+}
 /// 将网关事件与故障按行写入结构化 `JSON` 日志的 [`Report`] 实现，默认写往标准错误，不含密钥或令牌。
 pub struct JsonReport(Mutex<Box<dyn Write + Send>>);
 impl fmt::Debug for JsonReport {
@@ -1253,6 +1271,61 @@ impl<P> From<GatewayError<PrepareError, P>> for ChatFailure {
         Self(status, code, param)
     }
 }
+#[test]
+fn request_options_respect_ranges_and_require_explicit_streaming() {
+    let valid = |v: serde_json::Value| valid_parameters(v.to_string().as_bytes());
+    for (name, low, high) in [
+        ("temperature", 0, 2),
+        ("top_p", 0, 1),
+        ("presence_penalty", -2, 2),
+        ("frequency_penalty", -2, 2),
+    ] {
+        assert!(valid(json!({name:low})));
+        assert!(valid(json!({name:high})));
+        assert!(!valid(json!({name:low-1})));
+        assert!(!valid(json!({name:high+1})));
+        assert!(!valid(json!({name:"1"})));
+    }
+    assert!(valid(json!({"modalities":["text"],"seed":-1})));
+    assert!(!valid(json!({"modalities":["audio"]})));
+    assert!(!valid(json!({"seed":1.5})));
+    let options = json!({"include_usage":true});
+    assert!(valid(json!({"stream":true,"stream_options":options})));
+    assert!(!valid(json!({"stream":false,"stream_options":options})));
+    assert!(!valid(json!({"stream_options":options})));
+    for bad in [json!({"include_usage":1}), json!({"other":true}), json!([])] {
+        assert!(!valid(json!({"stream":true,"stream_options":bad})));
+    }
+}
+
+#[test]
+fn messages_allow_only_known_roles_and_nonempty_text_parts() {
+    let valid =
+        |rows: serde_json::Value| valid_parameters(json!({"messages":rows}).to_string().as_bytes());
+    let part = json!({"type":"text","text":"hi"});
+    let row = json!({"role":"user","content":[part]});
+    for role in ["user", "assistant", "system", "developer"] {
+        assert!(valid(json!([{"role":role,"content":[part]}])));
+    }
+    assert!(valid(json!([{"role":"user","content":"hi"}])));
+    assert!(valid(json!(vec![row.clone(); 1024])));
+    assert!(!valid(json!(vec![row; 1025])));
+    assert!(!valid(json!([])));
+    assert!(!valid(json!([{"role":"tool","content":"hello"}])));
+    assert!(!valid(
+        json!([{"role":"user","content":"hello","extra":true}])
+    ));
+    for content in [
+        json!([]),
+        json!(false),
+        json!([{"type":"text","text":4}]),
+        json!([{"type":"image","text":"x"}]),
+        json!([{"type":"text","text":"hi","extra":1}]),
+    ] {
+        assert!(!valid(json!([{"role":"user","content":content}])));
+    }
+}
+
 fn valid_parameters(body: &[u8]) -> bool {
     use serde_json::Value;
     let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) else {
@@ -1746,6 +1819,17 @@ mod tests {
             reference.price(&usage).unwrap(),
             snap.price(&usage).unwrap()
         );
+        let same = raw.replace("cached_minor=1", "cached_minor=2");
+        let equal = StaticPrices::new(&[toml::from_str(&same).unwrap()]);
+        let equal = equal
+            .snapshot(&ch, &usage.model, UnixMillis(42))
+            .await
+            .unwrap();
+        assert_eq!(
+            equal.version().selling.cached_input,
+            equal.version().selling.input
+        );
+        assert_eq!(equal.price(&usage).unwrap().minor_units, 96);
         let big = raw.replace("input_minor=2", "input_minor=9223372036855");
         let invalid = StaticPrices::new(&[toml::from_str(&big).unwrap()]);
         assert!(invalid
@@ -2804,4 +2888,21 @@ mod task_observation {
         assert!(tasks.begin_hold(&a, &r).unwrap().is_none());
         assert_eq!(tasks.counts(), (0, 0));
     }
+}
+
+#[tokio::test]
+async fn closing_admission_preserves_in_flight_counts_until_drop() {
+    let tasks = ActiveTasks::default();
+    let a = AccountId("a".into());
+    let r = RequestId("r".into());
+    let permit = tasks.begin_hold(&a, &r).unwrap().unwrap();
+    tasks.close();
+    assert_eq!(tasks.counts(), (0, 1));
+    assert!(tasks
+        .begin_hold(&a, &RequestId("later".into()))
+        .unwrap()
+        .is_none());
+    assert!(tasks.try_spawn(async {}).is_err());
+    drop(permit);
+    assert_eq!(tasks.counts(), (0, 0));
 }

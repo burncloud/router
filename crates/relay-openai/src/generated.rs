@@ -160,3 +160,82 @@ impl Generated {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Generated;
+    use serde_json::{json, Value};
+
+    fn prepare(messages: &Value, ceiling: u64) -> Option<Generated> {
+        let request = json!({"model":"gpt-4o","messages":messages});
+        Generated::prepare(request.as_object().unwrap(), ceiling)
+    }
+
+    fn observe(g: &mut Generated, text: &str, reason: &Value) -> Option<()> {
+        let chunk = json!({"choices":[{"delta":{"content":text},"finish_reason":reason}]});
+        g.observe(
+            &serde_json::to_vec(&chunk).unwrap(),
+            chunk.as_object().unwrap(),
+            true,
+        )
+    }
+
+    #[test]
+    fn message_limit_and_role_and_field_checks_are_independent() {
+        let msg = json!({"role":"user","content":"x"});
+        for (n, accepted) in [(0, false), (1, true), (1024, true), (1025, false)] {
+            assert_eq!(
+                prepare(&Value::Array(vec![msg.clone(); n]), 1).is_some(),
+                accepted
+            );
+        }
+        for msg in [
+            json!({"role":"tool","content":"x"}),
+            json!({"role":"user","content":"x","name":"u"}),
+            json!({"role":"user","content":[{"type":"image","text":"x"}]}),
+            json!({"role":"user","content":[{"type":"text","text":"x","extra":null}]}),
+        ] {
+            assert!(prepare(&json!([msg]), 1).is_none());
+        }
+    }
+
+    #[test]
+    fn only_supported_text_and_finish_reasons_allow_an_estimate() {
+        let mut g = prepare(
+            &json!([{ "role":"developer","content":[{"type":"text","text":"Hello"}]}]),
+            2,
+        )
+        .unwrap();
+        assert_eq!(format!("{g:?}"), "Generated { .. }");
+        for reason in ["content_filter", "tool_calls", "unknown"] {
+            assert!(observe(&mut g.clone(), "Hello world", &json!(reason)).is_none());
+        }
+        for reason in ["length", "stop"] {
+            let mut copy = g.clone();
+            observe(&mut copy, "Hello world", &json!(reason)).unwrap();
+            let usage = copy.usage().unwrap();
+            assert_eq!((usage.input_tokens, usage.output_tokens), (1, 2));
+            assert!(observe(&mut copy, "more", &Value::Null).is_none());
+        }
+        observe(&mut g, "Hello world", &Value::Null).unwrap();
+        assert_eq!(g.usage().unwrap().output_tokens, 2);
+        assert_eq!(format!("{g:?}"), "Generated { .. }");
+        observe(&mut g, "!", &Value::Null).unwrap();
+        assert!(g.usage().is_none());
+    }
+
+    #[test]
+    fn counts_cumulative_input_and_output_in_bytes() {
+        let prefix = "a".repeat(262_141);
+        let mut messages =
+            json!([{ "role":"system","content":prefix},{"role":"user","content":"云"}]);
+        let mut g = prepare(&messages, 1).unwrap();
+        messages[1]["content"] = json!("云!");
+        assert!(prepare(&messages, 1).is_none());
+        observe(&mut g, &prefix, &Value::Null).unwrap();
+        assert!(observe(&mut g.clone(), "云!", &Value::Null).is_none());
+        observe(&mut g, "云", &Value::Null).unwrap();
+        assert_eq!(g.output.len(), 262_144);
+        assert!(observe(&mut g, "x", &Value::Null).is_none());
+    }
+}
