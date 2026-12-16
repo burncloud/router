@@ -1,5 +1,8 @@
 #![deny(warnings)]
 
+#[path = "billing/receipts.rs"]
+mod receipts;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -1045,5 +1048,174 @@ async fn permanent_rejections_clear_pending_and_active_while_overdraft_remains()
     );
     assert_ledger(&pool).await;
     lock.release().await;
+    schema.cleanup().await;
+}
+
+#[tokio::test]
+async fn restart_recovers_confirmed_charge_when_context_write_failed() {
+    use relay_server::billing::PersistingWallet;
+    let Some(url) = database_url() else { return };
+    let (schema, pool) = schema_pool(&url).await;
+    let scoped = lease_test_url(&url, &schema);
+    let ttl = Duration::from_secs(30);
+    let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lease");
+    let fenced = ok(lock.connect_wallet().await);
+    let raw = fenced.wallet();
+    let wallet = PersistingWallet::fenced(&fenced, ActiveHolds::default());
+    let (a, k, r) = ids("restore");
+    let mut basis = test_basis();
+    basis.customer = CustomerType::Quality;
+    basis.cost.cached_input = usd(103);
+    basis.selling.input = usd(207);
+    basis.selling.output = usd(304);
+    ok(raw.open_account(&a, Currency::Usd).await);
+    ok(raw.credit(&a, &CreditId("initial".into()), usd(200)).await);
+    let hold = ok(wallet.hold(&a, &r, &k, None, usd(40)).await);
+    let sql = |q| sqlx::query(q).execute(&pool);
+    ok(sql("CREATE FUNCTION refuse_context() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'context unavailable'; END; $$").await);
+    ok(sql("CREATE TRIGGER refuse_context BEFORE INSERT ON hold_settlement_contexts FOR EACH ROW EXECUTE FUNCTION refuse_context()").await);
+    let result = wallet.settle(&a, &r, &hold, usd(101), &basis).await;
+    assert!(matches!(result, Err(WalletError::Storage(_))));
+    assert!(ok(raw.hold_settlement_context(&a, &r).await).is_none());
+    drop(wallet);
+    lock.release().await;
+    ok(sql("DROP TRIGGER refuse_context ON hold_settlement_contexts").await);
+    let next = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("successor");
+    let wallet = ok(next.connect_wallet().await).wallet();
+    let saved = ok(wallet.hold_settlement_context(&a, &r).await).expect("confirmed amount lost");
+    assert_eq!(saved.resolved_amount, Some(usd(101)));
+    assert_eq!(saved.basis, basis);
+    assert_eq!(ok(wallet.held(&a, &r).await), usd(40));
+    let again = ok(next.connect_wallet().await).wallet();
+    ok(again.settle(&a, &r, &hold, usd(101), &basis).await);
+    assert_eq!(ok(wallet.balance(&a, Currency::Usd).await).minor_units, 99);
+    assert_ledger(&pool).await;
+    next.release().await;
+    schema.cleanup().await;
+}
+
+#[tokio::test]
+async fn interrupted_release_blocks_charges_and_accepts_only_original_token() {
+    use relay_server::billing::PersistingWallet;
+    let Some(url) = database_url() else { return };
+    let (schema, pool) = schema_pool(&url).await;
+    let scoped = lease_test_url(&url, &schema);
+    let ttl = Duration::from_secs(30);
+    let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lease");
+    let fenced = ok(lock.connect_wallet().await);
+    let raw = fenced.wallet();
+    let wallet = PersistingWallet::fenced(&fenced, ActiveHolds::default());
+    let (a, k, r) = ids("release");
+    ok(raw.open_account(&a, Currency::Usd).await);
+    ok(raw.credit(&a, &CreditId("fund".into()), usd(300)).await);
+    let hold = ok(wallet.hold(&a, &r, &k, None, usd(110)).await);
+    let sql = |q| sqlx::query(q).execute(&pool);
+    ok(sql("CREATE FUNCTION refuse_close() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'update failed'; END; $$").await);
+    ok(sql("CREATE TRIGGER refuse_close BEFORE UPDATE ON holds FOR EACH ROW EXECUTE FUNCTION refuse_close()").await);
+    assert!(matches!(
+        wallet.release(&a, &r, &hold).await,
+        Err(WalletError::Storage(_))
+    ));
+    lock.release().await;
+    ok(sql("DROP TRIGGER refuse_close ON holds").await);
+    let next = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("successor");
+    let fenced = ok(next.connect_wallet().await);
+    let raw = fenced.wallet();
+    let basis = test_basis();
+    let charge = raw
+        .record_hold_settlement(&a, &r, &hold, usd(37), &basis)
+        .await;
+    assert!(
+        charge.is_err(),
+        "a failed request must never become billable"
+    );
+    assert!(ok(raw.hold_settlement_context(&a, &r).await).is_none());
+    assert!(raw.settle(&a, &r, &hold, usd(37), &basis).await.is_err());
+    assert_eq!(ok(raw.held(&a, &r).await), usd(110));
+    let wallet = PersistingWallet::fenced(&fenced, ActiveHolds::default());
+    let wrong = billing::model::HoldId("wrong".into());
+    assert!(matches!(
+        wallet.release(&a, &r, &wrong).await,
+        Err(WalletError::Rejected(BillingRejection::HoldMismatch))
+    ));
+    ok(wallet.release(&a, &r, &hold).await);
+    assert!(matches!(
+        wallet.release(&a, &r, &hold).await,
+        Err(WalletError::Rejected(BillingRejection::AlreadyReleased))
+    ));
+    assert_eq!(ok(wallet.balance(&a, Currency::Usd).await).minor_units, 300);
+    assert_ledger(&pool).await;
+    next.release().await;
+    schema.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_confirmed_charge_survives_release_and_conflicting_settlement_after_restart() {
+    use relay_server::billing::PersistingWallet;
+    let Some(url) = database_url() else { return };
+    let (schema, pool) = schema_pool(&url).await;
+    let scoped = lease_test_url(&url, &schema);
+    let ttl = Duration::from_secs(30);
+    let lock = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("lease");
+    let fenced = ok(lock.connect_wallet().await);
+    let raw = fenced.wallet();
+    let wallet = PersistingWallet::fenced(&fenced, ActiveHolds::default());
+    let (a, k, r) = ids("immutable");
+    let basis = test_basis();
+    let charge = usd(6_000_000_000);
+    ok(raw.open_account(&a, Currency::Usd).await);
+    ok(raw.credit(&a, &CreditId("fund".into()), usd(200)).await);
+    let hold = ok(wallet.hold(&a, &r, &k, None, usd(40)).await);
+    let failed = wallet.settle(&a, &r, &hold, charge, &basis).await;
+    assert!(matches!(
+        failed,
+        Err(WalletError::Rejected(
+            BillingRejection::OverdraftLimitExceeded
+        ))
+    ));
+    lock.release().await;
+    let successor = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("takeover");
+    let fenced = ok(successor.connect_wallet().await);
+    let wallet = PersistingWallet::fenced(&fenced, ActiveHolds::default());
+    assert!(wallet.release(&a, &r, &hold).await.is_err());
+    assert!(wallet
+        .settle(&a, &r, &hold, usd(102), &basis)
+        .await
+        .is_err());
+    assert!(
+        wallet.pending().is_empty(),
+        "amount conflict pinned active hold"
+    );
+    let mut wrong_price = basis.clone();
+    wrong_price.price = SellingPriceVersionId("different".into());
+    assert!(wallet
+        .settle(&a, &r, &hold, charge, &wrong_price)
+        .await
+        .is_err());
+    assert!(
+        wallet.pending().is_empty(),
+        "price conflict pinned active hold"
+    );
+    assert!(matches!(
+        wallet.settle(&a, &r, &hold, charge, &basis).await,
+        Err(WalletError::Rejected(
+            BillingRejection::OverdraftLimitExceeded
+        ))
+    ));
+    successor.release().await;
+    let third = ok(InstanceLock::try_acquire(&scoped, ttl).await).expect("restart");
+    let raw = ok(third.connect_wallet().await).wallet();
+    assert!(raw.release(&a, &r, &hold).await.is_err());
+    let saved = ok(raw.hold_settlement_context(&a, &r).await).expect("confirmed");
+    assert_eq!(
+        (saved.resolved_amount, &saved.basis),
+        (Some(charge), &basis)
+    );
+    assert_eq!(ok(raw.held(&a, &r).await), usd(40));
+    ok(raw.credit(&a, &CreditId("repay".into()), charge).await);
+    ok(raw.settle(&a, &r, &hold, charge, &basis).await);
+    assert_eq!(ok(raw.balance(&a, Currency::Usd).await).minor_units, 200);
+    assert_ledger(&pool).await;
+    third.release().await;
     schema.cleanup().await;
 }

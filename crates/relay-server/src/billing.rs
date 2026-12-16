@@ -25,6 +25,8 @@ use tokio::{
     time::Instant,
 };
 
+mod receipt;
+
 fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -290,6 +292,7 @@ pub struct FencedWallet<C = SystemClock>(
     Arc<PostgresWallet<C>>,
     Arc<tokio::sync::Mutex<()>>,
     Arc<AtomicBool>,
+    sqlx::PgPool,
 );
 impl<C> Clone for FencedWallet<C> {
     fn clone(&self) -> Self {
@@ -297,6 +300,7 @@ impl<C> Clone for FencedWallet<C> {
             Arc::clone(&self.0),
             Arc::clone(&self.1),
             Arc::clone(&self.2),
+            self.3.clone(),
         )
     }
 }
@@ -306,6 +310,47 @@ impl<C> fmt::Debug for FencedWallet<C> {
     }
 }
 impl<C> FencedWallet<C> {
+    pub(crate) async fn validate_open_hold(
+        &self,
+        account: &AccountId,
+        request: &RequestId,
+        hold: &HoldId,
+    ) -> PRes<()> {
+        let row: Option<(String, bool)> = sqlx::query_as(
+            "SELECT state, hold_token=$3 FROM holds WHERE account=$1 AND request=$2",
+        )
+        .bind(&account.0)
+        .bind(&request.0)
+        .bind(&hold.0)
+        .fetch_optional(&self.3)
+        .await
+        .map_err(|err| WalletError::Storage(PostgresError::Database(Box::new(err))))?;
+        let (state, matches) = row.ok_or(WalletError::Rejected(BillingRejection::HoldNotFound))?;
+        match state.as_str() {
+            "open" if matches => Ok(()),
+            "open" => Err(WalletError::Rejected(BillingRejection::HoldMismatch)),
+            "released" => Err(WalletError::Rejected(BillingRejection::AlreadyReleased)),
+            "settled" => Err(WalletError::Rejected(BillingRejection::AlreadySettled)),
+            _ => Err(WalletError::Storage(PostgresError::UnknownHold)),
+        }
+    }
+
+    pub(crate) async fn pending_release(
+        &self,
+        account: &AccountId,
+        request: &RequestId,
+    ) -> Result<Option<HoldId>, PostgresError> {
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT hold_token FROM relay_pending_releases WHERE account=$1 AND request=$2",
+        )
+        .bind(&account.0)
+        .bind(&request.0)
+        .fetch_optional(&self.3)
+        .await
+        .map_err(|err| PostgresError::Database(Box::new(err)))?;
+        Ok(row.map(HoldId))
+    }
+
     /// 返回受单实例租约围栏保护的底层 [`PostgresWallet`]。
     #[must_use]
     pub fn wallet(&self) -> Arc<PostgresWallet<C>> {
@@ -430,7 +475,7 @@ impl InstanceLock {
         let check = |held| lease_ok(held, self.1.load(Ordering::Acquire));
         let mut ok = check(check_holder(&mut tx, holder).await?);
         if ok {
-            for ddl in FENCE_DDL {
+            for ddl in FENCE_DDL.into_iter().chain(receipt::SCHEMA) {
                 exec_tx(&mut tx, ddl).await?;
             }
             ok = check(check_holder(&mut tx, holder).await?);
@@ -442,8 +487,14 @@ impl InstanceLock {
             return Err(BillingError::Connect(sqlx::Error::PoolClosed));
         }
         tx.commit().await?;
-        let w = Arc::new(PostgresWallet::new(pool, clock));
-        Ok(FencedWallet(w, Arc::clone(&self.2), Arc::clone(&self.1)))
+        let w = Arc::new(PostgresWallet::new(pool.clone(), clock));
+        receipt::restore(&pool, &w).await?;
+        Ok(FencedWallet(
+            w,
+            Arc::clone(&self.2),
+            Arc::clone(&self.1),
+            pool,
+        ))
     }
     /// 停止续约、终止本实例全部钱包会话并删除租约行，确保释放后已借出的事务也无法提交。
     pub async fn release(mut self) {
@@ -539,6 +590,17 @@ pub async fn scan_holds_once_with_lookup<C: Clock + Send + Sync, L: HoldUsageLoo
     let (wl, mut sc) = (&fenced.0, ScanAcc(&mut out, report));
     for ph in holds {
         if !active.contains(&ph.account, &ph.request) {
+            match fenced.pending_release(&ph.account, &ph.request).await {
+                Ok(Some(_)) => {
+                    sc.0.kept_pending += 1;
+                    continue;
+                }
+                Err(err) => {
+                    sc.lk_fail(ph, err);
+                    continue;
+                }
+                Ok(None) => {}
+            }
             let od = is_overdue_24h(now.0.saturating_sub(ph.created_at.0));
             let ctx = match wl.hold_settlement_context(&ph.account, &ph.request).await {
                 Ok(ctx) => ctx,
@@ -689,6 +751,7 @@ fn pending_fault_event(key: &PendingKey, detail: &str) -> Fault {
 pub struct PersistingWallet<C = SystemClock> {
     active: ActiveWallet<PostgresWallet<C>>,
     pending: PendingSettlements,
+    receipts: Option<sqlx::PgPool>,
     lease: Option<Arc<AtomicBool>>,
     serial: Arc<tokio::sync::Mutex<()>>,
     tasks: Option<crate::chat::ActiveTasks>,
@@ -698,6 +761,7 @@ impl<C> Clone for PersistingWallet<C> {
         Self {
             active: ActiveWallet(Arc::clone(&self.active.0), self.active.1.clone()),
             pending: self.pending.clone(),
+            receipts: self.receipts.clone(),
             lease: self.lease.clone(),
             serial: Arc::clone(&self.serial),
             tasks: self.tasks.clone(),
@@ -711,6 +775,7 @@ impl<C> PersistingWallet<C> {
         Self {
             active: ActiveWallet(raw, active),
             pending: PendingSettlements::default(),
+            receipts: None,
             lease: None,
             serial: Arc::default(),
             tasks: None,
@@ -724,6 +789,7 @@ impl<C> PersistingWallet<C> {
     #[must_use]
     pub fn fenced(fenced: &FencedWallet<C>, active: ActiveHolds) -> Self {
         let mut wallet = Self::new(fenced.wallet(), active);
+        wallet.receipts = Some(fenced.3.clone());
         wallet.lease = Some(Arc::clone(&fenced.2));
         wallet.serial = Arc::clone(&fenced.1);
         wallet
@@ -747,11 +813,37 @@ impl<C> PersistingWallet<C> {
     }
 }
 impl<C: Clock + Send + Sync> PersistingWallet<C> {
+    pub(crate) async fn confirm_delivery(
+        &self,
+        a: &AccountId,
+        r: &RequestId,
+        h: &HoldId,
+        amount: Money,
+        basis: &PricingBasis,
+    ) -> PRes<()> {
+        self.check()?;
+        let pool = self
+            .receipts
+            .as_ref()
+            .ok_or(WalletError::Storage(PostgresError::UnknownEntry))?;
+        let key = (a.clone(), r.clone(), h.clone());
+        receipt::stage(pool, &key, amount, basis).await?;
+        self.check()
+    }
     async fn write(&self, k: &PendingKey, amt: Money, b: &PricingBasis) -> PRes<()> {
         self.check()?;
         let raw = &self.active.0;
         let ctx = raw.record_hold_settlement(&k.0, &k.1, &k.2, amt, b).await?;
         self.check()?;
+        if let Some(pool) = &self.receipts {
+            if ctx.resolved_amount != Some(amt) || ctx.basis != *b {
+                self.pending.finish(k);
+                return Err(WalletError::Storage(PostgresError::UnknownEntry));
+            }
+            receipt::transferred(pool, k)
+                .await
+                .map_err(|err| WalletError::Storage(PostgresError::Database(Box::new(err))))?;
+        }
         let amt = ctx.resolved_amount.unwrap_or(amt);
         raw.settle(&k.0, &k.1, &k.2, amt, &ctx.basis).await
     }
@@ -774,7 +866,13 @@ impl<C: Clock + Send + Sync> PersistingWallet<C> {
                 break;
             }
             if let Some((amount, basis)) = self.pending.get(&key) {
-                let result = self.write(&key, amount, &basis).await;
+                let result = async {
+                    if let Some(pool) = &self.receipts {
+                        receipt::stage(pool, &key, amount, &basis).await?;
+                    }
+                    self.write(&key, amount, &basis).await
+                }
+                .await;
                 self.complete(&key, &result, report);
             }
         }
@@ -811,6 +909,10 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
     }
     async fn release(&self, a: &AccountId, r: &RequestId, h: &HoldId) -> PRes<()> {
         self.check()?;
+        if let Some(pool) = &self.receipts {
+            receipt::mark_release(pool, a, r, h).await?;
+            self.check()?;
+        }
         self.active.release(a, r, h).await
     }
     fn settle(
@@ -825,6 +927,9 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
         let (amt, bas) = self.pending.record(&self.active.1, &key, amount, basis);
         async move {
             self.check()?;
+            if let Some(pool) = &self.receipts {
+                receipt::stage(pool, &key, amt, &bas).await?;
+            }
             let _serial = self.serial.lock().await;
             let result = self.write(&key, amt, &bas).await;
             if result.is_ok() {
