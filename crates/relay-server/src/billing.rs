@@ -27,6 +27,7 @@ use tokio::{
 
 mod dispatch;
 mod receipt;
+pub(crate) use receipt::OpenStatus;
 mod supplier;
 pub(crate) use usage::counts as usage_counts;
 mod usage;

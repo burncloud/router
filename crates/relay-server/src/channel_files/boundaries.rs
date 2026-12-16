@@ -1,0 +1,196 @@
+use super::{ChannelUpstreamConfig, UpstreamConfig};
+use relay_http::ConfigError;
+
+#[test]
+fn strict_client_rejects_inline_values_even_when_the_url_is_valid() {
+    let options: UpstreamConfig =
+        toml::from_str("require_key_files=true\nurl='https://fixture.invalid/v1'\nkey='fixture'")
+            .unwrap();
+    let mut channel: ChannelUpstreamConfig =
+        toml::from_str("channel='sample'\nurl='https://fixture.invalid/v1'\nkey='fixture'")
+            .unwrap();
+    assert!(channel.endpoint().is_ok());
+    assert_eq!(options.client().unwrap_err(), ConfigError::InvalidKey);
+    assert_eq!(
+        options
+            .channels_client(std::slice::from_ref(&channel))
+            .unwrap_err(),
+        ConfigError::InvalidKey
+    );
+    channel.key_file = Some("fixture.key".into());
+    assert_eq!(channel.endpoint().unwrap_err(), ConfigError::InvalidKey);
+}
+
+#[cfg(not(unix))]
+#[test]
+fn file_references_are_unavailable_without_unix_metadata() {
+    let config = std::path::Path::new("fixture.toml");
+    assert!(super::private_key(config, "fixture.key").is_none());
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::super::{parse_contents, private_key, resolve, validate_opened, ModelConfig};
+    use super::{ChannelUpstreamConfig, UpstreamConfig};
+    use std::fs;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("channel-{label}-{}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            set_mode(&path, 0o700);
+            let fixture = Self(path);
+            fixture.write("config.toml", "");
+            fixture
+        }
+
+        fn write(&self, name: &str, data: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, data).unwrap();
+            set_mode(&path, 0o600);
+            path
+        }
+
+        fn config(&self) -> PathBuf {
+            self.0.join("config.toml")
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn names_must_have_the_extension_and_fit_the_exact_byte_budget() {
+        let fixture = Fixture::new("names");
+        let at_limit = format!("{}.key", "a".repeat(124));
+        let too_long = format!("b{at_limit}");
+        for name in ["A1_b-c.test.key", &at_limit] {
+            fixture.write(name, "synthetic");
+            assert_eq!(
+                private_key(&fixture.config(), name).as_deref(),
+                Some("synthetic")
+            );
+        }
+        for name in [
+            "no_extension",
+            "x.txt",
+            "a.KEY",
+            ".hidden.key",
+            "a+b.key",
+            &too_long,
+        ] {
+            fixture.write(name, "synthetic");
+            assert!(private_key(&fixture.config(), name).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn content_size_is_checked_on_disk_and_again_after_reading() {
+        let fixture = Fixture::new("size");
+        let read = |value: &str| {
+            fixture.write("test.key", value);
+            private_key(&fixture.config(), "test.key")
+        };
+        let boundary = "x".repeat(4096);
+        assert_eq!(read(&boundary).as_deref(), Some(boundary.as_str()));
+        assert_eq!(
+            read(&format!("{}\n", "x".repeat(4095))),
+            Some("x".repeat(4095))
+        );
+        assert!(read(&format!("{boundary}\n")).is_none());
+        assert!(parse_contents("x".repeat(4097), 4097).is_none());
+        for expected in [2, 4] {
+            assert!(parse_contents("abc".into(), expected).is_none());
+        }
+        assert_eq!(parse_contents("abc".into(), 3).as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn directory_and_opened_file_must_be_private_and_unchanged() {
+        let fixture = Fixture::new("metadata");
+        let config = fixture.config();
+        let file = fixture.write("single.key", "synthetic");
+        let metadata = file.metadata().unwrap();
+        let (owner, device, inode) = (metadata.uid(), metadata.dev(), metadata.ino());
+        assert!(validate_opened(&metadata, owner, device, inode).is_some());
+        assert!(validate_opened(&metadata, owner ^ 1, device, inode).is_none());
+        assert!(validate_opened(&metadata, owner, device ^ 1, inode).is_none());
+        assert!(validate_opened(&metadata, owner, device, inode ^ 1).is_none());
+        let read = || private_key(&config, "single.key");
+        for mode in [0o720, 0o702] {
+            set_mode(&fixture.0, mode);
+            assert!(read().is_none());
+        }
+        set_mode(&fixture.0, 0o700);
+        let link = fixture.0.join("alias");
+        symlink(&fixture.0, &link).unwrap();
+        assert!(private_key(&link.join("config.toml"), "single.key").is_none());
+        assert!(read().is_some());
+        fs::hard_link(&file, fixture.0.join("second.key")).unwrap();
+        assert!(read().is_none());
+        assert!(private_key(&config, "second.key").is_none());
+    }
+
+    #[test]
+    fn file_channel_validates_transport_and_each_model_mapping() {
+        let fixture = Fixture::new("channels");
+        fixture.write("fixture.key", "synthetic");
+        let config = fixture.config();
+        let model = ModelConfig {
+            id: "model".into(),
+            max_output_tokens: 32,
+            input_minor: 1,
+            cached_minor: 1,
+            output_minor: 1,
+        };
+        let options: UpstreamConfig = toml::from_str("require_key_files=true").unwrap();
+        let channel: ChannelUpstreamConfig = toml::from_str(
+            "channel='sample'\nurl='https://fixture.invalid/v1'\nkey_file='fixture.key'",
+        )
+        .unwrap();
+        let check = |url: &str, provider: &str| {
+            let mut ch = channel.clone();
+            ch.url = url.into();
+            ch.models.insert("model".into(), provider.into());
+            resolve(
+                &config,
+                &options,
+                std::slice::from_mut(&mut ch),
+                std::slice::from_ref(&model),
+            )?;
+            Some(ch)
+        };
+        for url in [
+            "https://fixture.invalid/v1",
+            "http://127.0.0.1/v1",
+            "http://[::1]/v1",
+        ] {
+            let loaded = check(url, &"z".repeat(256)).unwrap();
+            assert!(options.channels_client(&[loaded]).is_ok());
+        }
+        for url in [
+            "http://fixture.invalid/v1",
+            "ftp://127.0.0.1/v1",
+            "ftp://fixture.invalid/v1",
+        ] {
+            assert!(check(url, "provider").is_none());
+        }
+        for name in ["", "a b", "a\u{7f}b", &"z".repeat(257)] {
+            assert!(check(&channel.url, name).is_none());
+        }
+        let mut global = options.clone();
+        global.key = Some("inline-fixture".into());
+        assert!(resolve(&config, &global, &mut [channel], &[model]).is_none());
+    }
+}

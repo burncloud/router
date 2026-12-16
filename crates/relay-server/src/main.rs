@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use relay_gateway::RelayGateway;
 use relay_openai::OpenAiChat;
 use relay_server::chat::{ActiveTasks, ChatServices, JsonReport};
-use relay_server::{billing, catalog, identity, migrate, pricing, ModelConfig, UpstreamConfig};
+use relay_server::{billing, catalog, identity, migrate, pricing, ModelConfig};
 use relay_server::{AdminServices, Bound, Config, ConfigError, DatabaseConfig, ServeError};
 use runtime::ports::Report as _;
 use tokio::runtime::Builder;
@@ -416,7 +416,8 @@ where
         let (cat, list, cat_pool) = catalog::connect_pair_with_pool(db.url())
             .await
             .map_err(ie)?;
-        let rt = catalog::Routes::new(cat).with_models_pool(cat_pool.clone());
+        let rt =
+            catalog::Routes::new(config.catalog_reader(cat)).with_models_pool(cat_pool.clone());
         let (pr, pr_pool) = connect_prices(db.url()).await?;
         let admin_svc = AdminServices::new(Arc::clone(&wl), Arc::clone(&ks))
             .with_key_limits(limits.clone())
@@ -426,8 +427,7 @@ where
             .with_catalog(supply_postgres::PostgresCatalog::new(cat_pool))
             .with_price_reviews(pr_pool.clone());
         let lim = config.models().iter().map(ModelConfig::limit);
-        let default_up = UpstreamConfig::default();
-        let up = config.upstream().unwrap_or(&default_up);
+        let up = config.upstream().cloned().unwrap_or_default();
         let (ad, uc) = (
             OpenAiChat::new(lim).map_err(ie)?,
             up.channels_client(config.channels()).map_err(ie)?,
@@ -441,7 +441,7 @@ where
         let svc = ChatServices::with_postgres_limits(ks, wl, ad, uc, pr, limits, report)
             .with_account_access(pr_pool.clone())
             .with_metrics(pr_pool)
-            .with_listings(list)
+            .with_listings(config.catalog_reader(list))
             .with_customer_types(ct)
             .with_persisting(wallet.clone(), tasks.clone());
         lock.ensure_live().await.map_err(ie)?;
