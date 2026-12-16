@@ -163,3 +163,44 @@ pub(in crate::billing) async fn collect<C>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Binding, Error};
+
+    #[tokio::test]
+    async fn retaining_a_lookup_requires_exactly_one_matching_dispatch() {
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE relay_dispatches ON COMMIT DROP AS
+             SELECT '00000000-0000-0000-0000-000000000041'::uuid AS trace,
+                 'acct'::text AS account, 'req'::text AS request, 'held'::text AS hold_token,
+                 'ch'::text AS channel, 'model'::text AS upstream_model, 'hash'::bytea AS endpoint_hash,
+                 TRUE AS capacity_bound, TRUE AS lookup_required, FALSE AS accepted, NULL::int AS rejected_status;
+             CREATE TEMP TABLE relay_capacity_lookups ON COMMIT DROP AS
+             SELECT trace,account,request,hold_token,channel,upstream_model,endpoint_hash
+             FROM relay_dispatches WITH NO DATA;",
+        )
+        .execute(&mut *tx).await.unwrap();
+        let mut binding = Binding {
+            trace: "00000000-0000-0000-0000-000000000041".into(),
+            hold: "unrelated".into(),
+            pool: pool.clone(),
+        };
+        assert!(matches!(
+            binding.retain_lookup(&mut tx).await,
+            Err(Error::Conflict)
+        ));
+        binding.hold = "held".into();
+        binding.retain_lookup(&mut tx).await.unwrap();
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT trace::text,request,hold_token FROM relay_capacity_lookups")
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(binding.trace, "req".into(), binding.hold)]);
+        tx.rollback().await.unwrap();
+    }
+}
