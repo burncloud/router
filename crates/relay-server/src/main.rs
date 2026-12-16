@@ -540,6 +540,19 @@ where
     result.and(check)
 }
 
+fn drain_complete(active: usize, admitting: usize, unpersisted: Option<usize>) -> bool {
+    active == 0 && admitting == 0 && unpersisted == Some(0)
+}
+
+#[test]
+fn drain_requires_quiescence_and_an_explicit_handoff_count() {
+    assert!(drain_complete(0, 0, Some(0)));
+    assert!(!drain_complete(1, 0, Some(0)));
+    assert!(!drain_complete(0, 1, Some(0)));
+    assert!(!drain_complete(0, 0, Some(1)));
+    assert!(!drain_complete(0, 0, None));
+}
+
 async fn report_drain(
     tasks: &ActiveTasks,
     wallet: &billing::PersistingWallet,
@@ -552,7 +565,7 @@ async fn report_drain(
         .and_then(Result::ok);
     let (persisted, unpersisted) = staged.unzip();
     write_status(serde_json::json!({"event":"gateway_drain","active":active,"admitting":admitting,"pending_settlements":wallet.pending().len(),"handed_off":persisted,"unpersisted":unpersisted}).to_string());
-    if active != 0 || admitting != 0 || unpersisted != Some(0) {
+    if !drain_complete(active, admitting, unpersisted) {
         return Err(MainError::IncompleteDrain);
     }
     logs.0

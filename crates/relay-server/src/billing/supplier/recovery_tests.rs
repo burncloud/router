@@ -858,3 +858,38 @@ async fn missing_dispatch_pointer_is_not_proof_of_no_inference() {
     }
     cleanup(lease, db, &schema).await;
 }
+
+#[tokio::test]
+async fn interrupted_admission_releases_only_the_matching_unsent_hold_once() {
+    use crate::billing::Probe;
+    let (lease, wallet, db, schema) = isolated("interrupted").await;
+    let a = AccountId("meter".into());
+    let key = KeyId("key".into());
+    let request = RequestId("interrupted".into());
+    let good = Probe::begin(&wallet.3, &a, &request, &key, usd(200))
+        .await
+        .unwrap();
+    let wrong = Probe::begin(&wallet.3, &a, &request, &key, usd(201))
+        .await
+        .unwrap();
+    good.resolve(&a, &request).await.unwrap();
+    let p = create_hold(&wallet, &request.0).await;
+    assert!(Probe::begin(&wallet.3, &a, &request, &key, usd(200))
+        .await
+        .is_err());
+    assert!(wrong.resolve(&a, &request).await.is_err());
+    let state = async || {
+        sqlx::query_scalar::<_, String>("SELECT state FROM holds WHERE request='interrupted'")
+            .fetch_one(&wallet.3)
+            .await
+            .unwrap()
+    };
+    assert_eq!(state().await, "open");
+    good.resolve(&a, &request).await.unwrap();
+    assert_eq!(state().await, "released");
+    good.resolve(&a, &request).await.unwrap();
+    assert_eq!(state().await, "released");
+    let balance = wallet.0.balance(&p.account, Currency::Usd).await.unwrap();
+    assert_eq!(balance.minor_units, 1000);
+    cleanup(lease, db, &schema).await;
+}

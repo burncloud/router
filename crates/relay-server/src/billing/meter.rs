@@ -264,3 +264,43 @@ pub(super) async fn restore(pool: &PgPool) -> Result<(), PostgresError> {
             })?;
     }
 }
+
+#[test]
+fn recomputed_amount_requires_nonnegative_counts_and_matching_currency() {
+    use billing::model::{SellingPriceVersionId, TokenPrices};
+    use kernel::model::{ChannelId, CustomerType, ModelId, UnixMillis};
+    let usd = |minor_units| Money {
+        currency: Currency::Usd,
+        minor_units,
+    };
+    let rates = TokenPrices {
+        input: usd(2_000_000),
+        cached_input: usd(1_000_000),
+        output: usd(10_000_000),
+    };
+    let b = PricingBasis {
+        channel: ChannelId("c".into()),
+        model: ModelId("m".into()),
+        price: SellingPriceVersionId("v".into()),
+        customer: CustomerType::Stable,
+        at: UnixMillis(1),
+        cost: rates,
+        selling: rates,
+    };
+    let check = |counts, amount| verify_amount(&b, counts, amount, 200);
+    let counts = [10, 3, 7];
+    check(counts, usd(93)).unwrap();
+    check([10, 0, 7], usd(90)).unwrap();
+    for altered in [[-10, 3, 7], [10, -3, 7], [10, 3, -7]] {
+        assert!(check(altered, usd(93)).is_err());
+    }
+    assert!(check(counts, usd(94)).is_err());
+    assert!(check(
+        counts,
+        Money {
+            currency: Currency::Cny,
+            minor_units: 93
+        }
+    )
+    .is_err());
+}

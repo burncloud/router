@@ -231,3 +231,30 @@ pub(super) fn finish<R: Report>(
         }
     }
 }
+
+#[tokio::test]
+async fn completed_trace_is_scoped_to_the_exact_dispatch() {
+    use ::billing::model::HoldId;
+    let account = AccountId("a".into());
+    let request = RequestId("r".into());
+    let hold = HoldId("h".into());
+    let channel = ChannelId("c".into());
+    let id = Request {
+        channel: channel.clone(),
+        customer: account.0.clone(),
+        request: request.0.clone(),
+    };
+    let proof = Binding::test_binding("trace", &hold.0);
+    let read = || completed_trace(&account, &request, &hold, &channel);
+    assert!(read().is_none());
+    COMPLETED
+        .scope(RefCell::new(Some((id, proof))), async {
+            assert_eq!(read().as_deref(), Some("trace"));
+            assert!(completed_trace(&AccountId("b".into()), &request, &hold, &channel).is_none());
+            assert!(completed_trace(&account, &RequestId("s".into()), &hold, &channel).is_none());
+            assert!(completed_trace(&account, &request, &HoldId("i".into()), &channel).is_none());
+            assert!(completed_trace(&account, &request, &hold, &ChannelId("d".into())).is_none());
+        })
+        .await;
+    assert!(read().is_none());
+}
