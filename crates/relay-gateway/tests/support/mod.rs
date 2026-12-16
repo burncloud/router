@@ -722,6 +722,7 @@ pub struct LedgerWallet {
     pub release_faults: AtomicU32,
     pub release_lost_acks: AtomicU32,
     pub hold_fault: AtomicBool,
+    pub hold_rejection: Mutex<Option<BillingRejection>>,
     pub hold_lost_acks: AtomicU32,
     pub holds_before_storage_fault: AtomicU32,
     hold_attempts: AtomicU32,
@@ -891,6 +892,9 @@ impl Wallet for LedgerWallet {
         let result = (|| {
             if self.hold_fault.load(Ordering::SeqCst) {
                 return Err(WalletError::Storage(StoreDown));
+            }
+            if let Some(reason) = lock(&self.hold_rejection).take() {
+                return Err(WalletError::Rejected(reason));
             }
             let limit = self.holds_before_storage_fault.load(Ordering::SeqCst);
             if limit > 0 {
