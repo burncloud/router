@@ -142,7 +142,10 @@ fn identity(path: &Path) -> Option<Deployment> {
 }
 
 #[cfg(not(unix))]
-fn identity(_: &Path) -> Option<Deployment> {
+use unsupported_identity as identity;
+
+#[cfg(any(not(unix), test))]
+fn unsupported_identity(_: &Path) -> Option<Deployment> {
     None
 }
 
@@ -184,12 +187,8 @@ impl Origin {
         let mut hash = Sha256::new();
         let mut reader = file.take(self.len.checked_add(1)?);
         let mut chunk = [0_u8; 8192];
-        loop {
-            let n = reader.read(&mut chunk).ok()?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&chunk[..n]);
+        while let Some(n) = std::num::NonZeroUsize::new(reader.read(&mut chunk).ok()?) {
+            hash.update(&chunk[..n.get()]);
         }
         let result: [u8; 32] = hash.finalize().into();
         (result == self.sha && identity(&self.path)? == self.identity).then_some(())
