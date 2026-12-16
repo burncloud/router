@@ -142,6 +142,53 @@ mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
     #[test]
+    fn fault_and_channel_events_require_specific_reasons_or_complete_context() {
+        let path = std::env::temp_dir().join(format!("relay-events-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let out = Outbox::new(path.clone()).unwrap();
+        let selected = |value: Value| out.record(format!("{value}\n").as_bytes()).is_some();
+        for reason in ["server_error", "rate_limited", "client_error"] {
+            assert_eq!(
+                selected(serde_json::json!({"event":"gateway_channel_failed","reason":reason})),
+                reason != "client_error"
+            );
+        }
+        for stage in ["settle", "release", "upstream"] {
+            let event = serde_json::json!({"event":"gateway_fault","stage":stage,"request":"q","account":"a"});
+            assert_eq!(selected(event.clone()), stage != "upstream");
+            for field in ["account", "request"] {
+                let mut partial = event.clone();
+                partial[field] = Value::Null;
+                assert!(!selected(partial));
+            }
+        }
+        out.check().unwrap();
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn storage_requires_an_absolute_canonical_private_directory_and_one_bounded_line() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("relay-path-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let path = root.join("data");
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        for size in [8192, 8193, 8194] {
+            let line = format!("{}\n", "x".repeat(size - 1));
+            assert_eq!(persist(&path, line.as_bytes()).is_ok(), size == 8192);
+        }
+        assert!(persist(&path, b"no terminator").is_err());
+        assert!(validate(&path.join("../data")).is_err());
+        let file = root.join("file");
+        fs::write(&file, b"x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(validate(&file).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(validate(&path).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn incident_receipt_requires_durability_replay_identity_and_open_store() {
         let path = std::env::temp_dir().join(format!("relay-test-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();

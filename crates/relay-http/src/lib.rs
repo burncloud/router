@@ -317,6 +317,21 @@ pub struct ChannelEndpoint {
 }
 
 impl ChannelEndpoint {
+    fn local_worker_uri(&self, alias: &str) -> Option<&Uri> {
+        let uri = &self.url.uri;
+        if self.protocol.is_some()
+            || self.lookup
+            || uri.scheme_str() != Some("http")
+            || uri.host() != Some("127.0.0.1")
+            || uri.port_u16().is_none()
+            || uri.path_and_query()?.as_str() != "/v1/chat/completions"
+            || alias.is_empty()
+        {
+            return None;
+        }
+        Some(uri)
+    }
+
     /// 用已校验的上游地址与密钥构造渠道端点。
     #[must_use]
     pub const fn new(url: UpstreamUrl, key: UpstreamKey) -> Self {
@@ -573,17 +588,7 @@ impl HttpUpstream {
         }
         let check = async {
             let endpoint = self.channels.as_ref()?.get(&channel.0)?;
-            let uri = &endpoint.url.uri;
-            if endpoint.protocol.is_some()
-                || endpoint.lookup
-                || uri.scheme_str() != Some("http")
-                || uri.host() != Some("127.0.0.1")
-                || uri.port_u16().is_none()
-                || uri.path_and_query()?.as_str() != "/v1/chat/completions"
-                || alias.is_empty()
-            {
-                return None;
-            }
+            let uri = endpoint.local_worker_uri(alias)?;
             let mut parts = uri.clone().into_parts();
             parts.path_and_query = Some("/v1/models".parse().ok()?);
             let req = Request::get(Uri::from_parts(parts).ok()?)
