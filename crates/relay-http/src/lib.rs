@@ -426,7 +426,7 @@ impl ByteStream for ResponseBody {
         if let Some(item) = self.buffered.take() {
             return Some(item);
         }
-        self.raw_next().await
+        self.convert_next().await
     }
 }
 impl ResponseBody {
