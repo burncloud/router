@@ -132,3 +132,16 @@ async fn verify_order_and_legacy(db: &mut PgConnection) {
     assert_eq!(result.data["settlement_errors"], 0);
     tx.rollback().await.unwrap();
 }
+
+#[test]
+fn input_limit_applies_to_the_whole_document_and_rejects_wrapped_forms() {
+    assert_eq!(super::LIMIT, 8_388_608);
+    let mut body = br#"{"action":"wallet"}"#.to_vec();
+    body.resize(8_388_608, b' ');
+    assert!(matches!(parse(body.as_slice()), Ok(Command::Wallet {})));
+    for _ in 0..2 {
+        body.push(b' ');
+        assert!(parse(body.as_slice()).is_err());
+    }
+    assert!(parse(br#"["wallet"]"#.as_slice()).is_err());
+}

@@ -1389,6 +1389,7 @@ fn default_services_methods_use_default_channel() {
         }
     }
     let only = DefaultOnly(stack());
+    assert!(!only.reject_response(&support::ScriptBody::default()));
     assert_eq!(only.pending_event(&support::ScriptMeter::default()), None);
     assert!(only.channel_registered(&ChannelId(String::from("any"))));
     assert_eq!(
@@ -1527,6 +1528,10 @@ fn client_disconnect_prefers_actual_and_refuses_empty_or_cached_estimates() {
         drop(reply);
         gateway.services().threads.join();
         assert!(gateway.services().upstream.exhausted.load(Ordering::SeqCst));
+        assert_eq!(
+            *lock(&gateway.services().observed_output),
+            [measured.then_some(20)]
+        );
         if let Some(cost) = amount {
             settled(&gateway, cost);
         } else {
@@ -2179,4 +2184,33 @@ fn request_snapshot_precedes_catalog_lookup() {
     }));
     assert!(matches!(outage, Err(GatewayError::Identity)));
     assert_eq!(holds(&gateway).len(), 1);
+}
+
+#[test]
+fn disconnected_over_budget_or_unrecorded_estimate_keeps_the_hold_open() {
+    for (tokens, reject) in [("2,0,1001", false), ("2,0,3", true)] {
+        let gateway = stack();
+        streaming(&gateway);
+        gateway
+            .services()
+            .reject_estimate
+            .store(reject, Ordering::SeqCst);
+        let mut script: Vec<Step> = (0..28).map(|_| chunk("text")).collect();
+        script.push(chunk(&format!("generated:{tokens}")));
+        script.push(chunk("done"));
+        gateway.services().upstream.push(Script::Reply(200, script));
+        let mut reply = call(&gateway, None, "gpt").unwrap();
+        assert_eq!(
+            block_on(reply.body.next_chunk()),
+            Some(Ok(b"text".to_vec()))
+        );
+        drop(reply);
+        gateway.services().threads.join();
+        one_hold(&gateway, HoldState::Open);
+        assert_eq!(calls(&gateway), (0, 0));
+        assert_eq!(gateway.services().wallet.revenue(), 0);
+        assert!(matches!(gateway.services().report.events().as_slice(),
+            [Event::Fault(f),Event::Unreadable(_)] if f.stage==Stage::Settle));
+        gateway.services().wallet.check_books();
+    }
 }
