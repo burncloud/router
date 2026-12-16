@@ -59,15 +59,19 @@ fn read_private_file(config: &Path, name: &str) -> Option<String> {
     let mut raw = String::new();
     file.take(4097).read_to_string(&mut raw).ok()?;
     let after = path.symlink_metadata().ok()?;
-    if !after.is_file()
-        || after.dev() != meta.dev()
-        || after.ino() != meta.ino()
-        || after.ctime() != meta.ctime()
-        || after.ctime_nsec() != meta.ctime_nsec()
-        || after.mode() != meta.mode()
-        || after.uid() != meta.uid()
-        || after.nlink() != 1
-    {
+    let snapshot = |m: &std::fs::Metadata| {
+        (
+            m.is_file(),
+            m.dev(),
+            m.ino(),
+            m.ctime(),
+            m.ctime_nsec(),
+            m.mode(),
+            m.uid(),
+            m.nlink(),
+        )
+    };
+    if snapshot(&after) != snapshot(&meta) {
         return None;
     }
     parse_contents(raw, meta.len())
