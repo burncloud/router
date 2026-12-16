@@ -191,6 +191,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "channel-registry"
+version = "0.1.0"
+source = "git+https://github.com/burncloud/supply?rev=a291a7bc72d6aab2db73311ad75850c801d3765e#a291a7bc72d6aab2db73311ad75850c801d3765e"
+dependencies = [
+ "kernel",
+ "sqlx",
+ "thiserror",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1214,6 +1224,7 @@ dependencies = [
  "billing-domain",
  "billing-memory",
  "billing-postgres",
+ "channel-registry",
  "futures-util",
  "identity",
  "identity-postgres",
@@ -1226,6 +1237,7 @@ dependencies = [
  "relay-gateway",
  "relay-http",
  "relay-openai",
+ "ring",
  "router",
  "runtime",
  "serde",

@@ -10,7 +10,9 @@ description = "可执行的网关服务：加载配置、监听端口、GET /hea
 [dependencies]
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
 billing = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
+billing-domain = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
 billing-postgres = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
+channel-registry = { git = "https://github.com/burncloud/supply", rev = "a291a7bc72d6aab2db73311ad75850c801d3765e", version = "=0.1.0" }
 futures-util = { version = "=0.3.34", default-features = false }
 identity = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
 identity-postgres = { git = "https://github.com/burncloud/identity", rev = "eb883ce547323bf0d987c22b54d975bf69fdd85e", version = "=0.2.0" }
@@ -23,6 +25,7 @@ relay-admin = { path = "../relay-admin", version = "=0.7.0" }
 relay-gateway = { path = "../relay-gateway", version = "=0.7.0" }
 relay-http = { path = "../relay-http", version = "=0.7.0" }
 relay-openai = { path = "../relay-openai", version = "=0.7.0" }
+ring = "=0.17.14"
 router = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
 runtime = { git = "https://github.com/burncloud/next", rev = "3a45b1a74590bccaa29e7acca6f77ebc847d5862", version = "=0.10.0" }
 serde = { version = "=1.0.230", features = ["derive"] }
@@ -37,9 +40,8 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "signal", "
 toml = { version = "=1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
-billing-domain = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
 billing-memory = { git = "https://github.com/burncloud/billing", rev = "ea8fbd3f1a25bd53b924175e37a39a165cdef94b", version = "=0.6.0" }
-tokio = { version = "=1.54.1", features = ["macros", "io-util", "time"] }
+tokio = { version = "=1.54.1", features = ["macros", "io-util", "time", "test-util"] }
 
 [lints]
 workspace = true
