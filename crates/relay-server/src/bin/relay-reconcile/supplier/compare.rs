@@ -293,6 +293,27 @@ mod checks {
         }
     }
     #[test]
+    fn zero_usage_matches_a_release_but_not_an_open_hold() {
+        let line = Line {
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_nanos: "0".into(),
+            ..billed()
+        };
+        let mut attempt = Expected {
+            state: "released".into(),
+            tokens: Some([0; 3]),
+            revenue: "0".into(),
+            ..current()
+        };
+        let released = compare(&attempt, Some(&line));
+        assert_eq!((released.matched, released.differences), (1, 0));
+        attempt.state = "open".into();
+        let pending = compare(&attempt, Some(&line));
+        assert_eq!((pending.matched, pending.differences), (0, 1));
+        assert_eq!(pending.sample[0]["reason"], "customer_settlement");
+    }
+    #[test]
     fn rejections_must_not_have_charges_or_current_usage() {
         let clean = || Expected {
             status: Some(300),
