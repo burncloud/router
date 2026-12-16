@@ -191,3 +191,14 @@ impl Binding {
         Ok(result.rows_affected() == 1)
     }
 }
+
+#[cfg(test)]
+impl Binding {
+    pub(crate) fn test_binding(trace: &str, hold: &str) -> Self {
+        Self {
+            trace: trace.into(),
+            hold: hold.into(),
+            pool: PgPool::connect_lazy("postgresql://127.0.0.1/test").unwrap(),
+        }
+    }
+}

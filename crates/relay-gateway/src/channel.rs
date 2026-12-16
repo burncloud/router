@@ -214,7 +214,9 @@ mod tests {
     #[test]
     fn dropped_receiver_closes_the_sender() {
         let (mut sender, receiver) = channel(NonZeroUsize::MIN);
+        assert!(!sender.is_closed());
         drop(receiver);
+        assert!(sender.is_closed());
         assert_eq!(poll_once(sender.send(bytes(1))), Poll::Ready(Err(Closed)));
     }
 
