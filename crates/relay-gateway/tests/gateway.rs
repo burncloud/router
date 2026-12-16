@@ -1,3 +1,7 @@
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
+use fixtures::usd;
 mod support;
 
 use std::sync::atomic::Ordering;
@@ -5,12 +9,10 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use billing::errors::BillingRejection;
-use billing::model::{KeyCap, SellingPriceVersionId};
+use billing::model::KeyCap;
 use billing::ports::Wallet;
-use identity::model::{KeyLimit, LimitPeriod, RequestsPerMinute, SpendLimit};
-use kernel::model::{
-    AccountId, ChannelId, Currency, CustomerType, KeyId, ModelId, Money, RequestId, UnixMillis,
-};
+use identity::model::{KeyLimit, LimitPeriod, SpendLimit};
+use kernel::model::{AccountId, Currency, CustomerType, KeyId, RequestId};
 use relay_gateway::{
     has_zero_selling, since, BodyInterrupted, CandidateRoute, ChannelFailed, ChannelFailure, Fault,
     GatewayConfig, GatewayError, MeterFailed, RelayGateway, ReplyBody, Services, Shortfall, Stage,
@@ -31,13 +33,6 @@ use support::{
 type Outcome = Result<Reply<ReplyBody>, GatewayError<Unsupported, PriceError>>;
 
 const HELD: u64 = 3 * 2 + MAX_OUTPUT * 10;
-
-fn usd(minor_units: u64) -> Money {
-    Money {
-        currency: Currency::Usd,
-        minor_units,
-    }
-}
 
 fn call(gateway: &RelayGateway<Stack>, idempotency_key: Option<&str>, body: &str) -> Outcome {
     block_on(gateway.handle(KEY, idempotency_key, body.as_bytes()))
@@ -93,7 +88,7 @@ fn one_hold(gateway: &RelayGateway<Stack>, state: HoldState) {
     assert_eq!(
         holds(gateway),
         [(
-            RequestId("gen-1".into()),
+            fixtures::request("gen-1"),
             Hold {
                 amount: usd(HELD),
                 state,
@@ -131,9 +126,9 @@ fn settled(gateway: &RelayGateway<Stack>, amount: u64) {
 
 fn principal_fields() -> (RequestId, AccountId, KeyId) {
     (
-        RequestId("gen-1".into()),
-        AccountId(ACCOUNT.into()),
-        KeyId(KEY_ID.into()),
+        fixtures::request("gen-1"),
+        fixtures::account(ACCOUNT),
+        fixtures::key(KEY_ID),
     )
 }
 
@@ -203,7 +198,7 @@ fn limited(spend: Option<SpendLimit>, per_minute: Option<u32>) -> RelayGateway<S
     stack_with(
         Some(KeyLimit {
             spend,
-            requests_per_minute: per_minute.map(RequestsPerMinute),
+            requests_per_minute: per_minute.map(fixtures::rpm),
         }),
         config(3),
     )
@@ -257,7 +252,7 @@ fn throttled_keys_are_rejected() {
     );
     assert_eq!(
         *lock(&gateway.services().limiter.calls),
-        [(KeyId(KEY_ID.into()), RequestsPerMinute(5), UnixMillis(NOW))]
+        [(fixtures::key(KEY_ID), fixtures::rpm(5), fixtures::at(NOW))]
     );
 }
 
@@ -284,10 +279,7 @@ fn admitted_keys_pass_the_limiter() {
 #[test]
 fn spend_limits_become_key_caps() {
     let gateway = limited(
-        Some(SpendLimit {
-            amount: usd(HELD - 1),
-            period: LimitPeriod::Daily,
-        }),
+        Some(fixtures::spending(usd(HELD - 1), LimitPeriod::Daily)),
         None,
     );
     assert_eq!(
@@ -297,18 +289,15 @@ fn spend_limits_become_key_caps() {
     assert_eq!(
         *lock(&gateway.services().wallet.caps),
         [Some(KeyCap {
-            since: since(LimitPeriod::Daily, UnixMillis(NOW)),
+            since: since(LimitPeriod::Daily, fixtures::at(NOW)),
             limit: usd(HELD - 1),
         })]
     );
     let gateway = limited(
-        Some(SpendLimit {
-            amount: Money {
-                currency: Currency::Cny,
-                minor_units: u64::MAX,
-            },
-            period: LimitPeriod::Lifetime,
-        }),
+        Some(fixtures::spending(
+            fixtures::money(Currency::Cny, u64::MAX),
+            LimitPeriod::Lifetime,
+        )),
         None,
     );
     assert_eq!(
@@ -316,10 +305,7 @@ fn spend_limits_become_key_caps() {
         GatewayError::Rejected(Rejection::CurrencyMismatch)
     );
     let gateway = limited(
-        Some(SpendLimit {
-            amount: usd(HELD),
-            period: LimitPeriod::Monthly,
-        }),
+        Some(fixtures::spending(usd(HELD), LimitPeriod::Monthly)),
         None,
     );
     run(
@@ -378,7 +364,7 @@ fn hold_storage_fault() -> Fault {
     Fault {
         stage: Stage::Hold,
         request: None,
-        account: Some(AccountId(ACCOUNT.into())),
+        account: Some(fixtures::account(ACCOUNT)),
         attempts: 1,
         detail: "Storage(StoreDown)".to_owned(),
     }
@@ -419,7 +405,7 @@ fn hold_storage_then_missing_hold_is_not_a_release_fault() {
             gateway
                 .services()
                 .wallet
-                .open_holds_created_before(UnixMillis(u64::MAX))
+                .open_holds_created_before(fixtures::at(u64::MAX))
         ),
         Ok(Vec::new())
     );
@@ -506,10 +492,7 @@ fn hold_storage_does_not_count_as_decided() {
         panic!("threshold");
     };
     let gateway = stack_with(
-        Some(KeyLimit {
-            spend: None,
-            requests_per_minute: None,
-        }),
+        Some(fixtures::unlimited()),
         GatewayConfig {
             unreadable_threshold: threshold,
             ..config(3)
@@ -568,7 +551,7 @@ fn idempotency_keys_are_checked_and_used() {
     };
     drain(reply.body);
     gateway.services().threads.join();
-    assert_eq!(holds(&gateway)[0].0, RequestId(longest.clone()));
+    assert_eq!(holds(&gateway)[0].0, fixtures::request(longest.clone()));
     assert_eq!(
         rejected(&gateway, KEY, Some(&longest), "gpt"),
         GatewayError::Rejected(Rejection::DuplicateRequest)
@@ -589,7 +572,7 @@ fn failure_before_headers_releases() {
         panic!("no fault recorded");
     };
     assert_eq!(fault.stage, Stage::Upstream);
-    assert_eq!(fault.request, Some(RequestId("gen-1".into())));
+    assert_eq!(fault.request, Some(fixtures::request("gen-1")));
 }
 
 #[test]
@@ -624,7 +607,7 @@ fn released_after_meter_failure(gateway: &RelayGateway<Stack>) {
             account,
             key,
             held: usd(HELD),
-            at: UnixMillis(NOW),
+            at: fixtures::at(NOW),
         })]
     );
 }
@@ -695,7 +678,7 @@ fn unreadable(gateway: &RelayGateway<Stack>) {
             account,
             key,
             held: usd(HELD),
-            at: UnixMillis(NOW),
+            at: fixtures::at(NOW),
         })]
     );
 }
@@ -749,10 +732,10 @@ fn pending_hold_is_listed_with_the_hold_id() {
     unreadable(&gateway);
     let wallet = &gateway.services().wallet;
     assert_eq!(
-        block_on(wallet.open_holds_created_before(UnixMillis(NOW))),
+        block_on(wallet.open_holds_created_before(fixtures::at(NOW))),
         Ok(Vec::new())
     );
-    let Ok(listed) = block_on(wallet.open_holds_created_before(UnixMillis(NOW + 1))) else {
+    let Ok(listed) = block_on(wallet.open_holds_created_before(fixtures::at(NOW + 1))) else {
         panic!("pending hold was not listed");
     };
     assert_eq!(listed.len(), 1);
@@ -764,7 +747,7 @@ fn pending_hold_is_listed_with_the_hold_id() {
     assert_eq!(pending.account, account);
     assert_eq!(pending.key, key);
     assert_eq!(pending.amount, usd(HELD));
-    assert_eq!(pending.created_at, UnixMillis(NOW));
+    assert_eq!(pending.created_at, fixtures::at(NOW));
     assert_eq!(
         block_on(wallet.settle(
             &pending.account,
@@ -813,10 +796,7 @@ fn gateway_rewrites_model_before_calling_upstream_and_releases_on_error() {
     );
 
     let failing = stack_with(
-        Some(KeyLimit {
-            spend: None,
-            requests_per_minute: None,
-        }),
+        Some(fixtures::unlimited()),
         GatewayConfig {
             unreadable_threshold: UnreadableThreshold::new(1, 1, 1).unwrap(),
             ..config(3)
@@ -866,8 +846,8 @@ fn gateway_rewrites_model_before_calling_upstream_and_releases_on_error() {
 
 fn route(channel: &str, upstream_model: &str) -> CandidateRoute {
     CandidateRoute {
-        channel: ChannelId(String::from(channel)),
-        upstream_model: ModelId(String::from(upstream_model)),
+        channel: fixtures::channel(String::from(channel)),
+        upstream_model: fixtures::model(String::from(upstream_model)),
     }
 }
 
@@ -891,9 +871,9 @@ fn failover_holds_max_and_settles_with_actual_channel_snapshot() {
     ]);
     {
         let mut map = lock(&gateway.services().prices.per_channel);
-        map.insert(ChannelId(String::from("ch-a")), Some(usd_rate(1, 0, 5)));
-        map.insert(ChannelId(String::from("ch-b")), Some(usd_rate(4, 2, 20)));
-        map.insert(ChannelId(String::from("ch-c")), Some(usd_rate(2, 1, 10)));
+        map.insert(fixtures::channel("ch-a"), Some(usd_rate(1, 0, 5)));
+        map.insert(fixtures::channel("ch-b"), Some(usd_rate(4, 2, 20)));
+        map.insert(fixtures::channel("ch-c"), Some(usd_rate(2, 1, 10)));
     }
     gateway.services().upstream.push(Script::Fail);
     gateway
@@ -913,9 +893,9 @@ fn failover_holds_max_and_settles_with_actual_channel_snapshot() {
     assert_eq!(
         *lock(&gateway.services().upstream.channels),
         [
-            ChannelId(String::from("ch-a")),
-            ChannelId(String::from("ch-c")),
-            ChannelId(String::from("ch-b")),
+            fixtures::channel("ch-a"),
+            fixtures::channel("ch-c"),
+            fixtures::channel("ch-b"),
         ]
     );
     assert_eq!(
@@ -933,34 +913,31 @@ fn failover_holds_max_and_settles_with_actual_channel_snapshot() {
     assert_eq!(calls(&gateway), (1, 0));
     let bases = gateway.services().wallet.settled_bases();
     assert_eq!(bases.len(), 3);
-    assert_eq!(bases[0].channel, ChannelId(String::from("ch-b")));
-    assert_eq!(
-        bases[0].price,
-        SellingPriceVersionId(String::from("sv-ch-b-gpt"))
-    );
-    assert_eq!(bases[0].at, UnixMillis(NOW));
+    assert_eq!(bases[0].channel, fixtures::channel("ch-b"));
+    assert_eq!(bases[0].price, fixtures::price("sv-ch-b-gpt"));
+    assert_eq!(bases[0].at, fixtures::at(NOW));
     assert_eq!(
         *lock(&gateway.services().prices.seen_at),
         [
-            (ChannelId(String::from("ch-a")), UnixMillis(NOW)),
-            (ChannelId(String::from("ch-b")), UnixMillis(NOW)),
-            (ChannelId(String::from("ch-c")), UnixMillis(NOW)),
+            (fixtures::channel("ch-a"), fixtures::at(NOW)),
+            (fixtures::channel("ch-b"), fixtures::at(NOW)),
+            (fixtures::channel("ch-c"), fixtures::at(NOW)),
         ]
     );
     assert_eq!(
         gateway.services().report.events(),
         [
             Event::ChannelFailed(ChannelFailed {
-                request: RequestId(String::from("req-fo-1")),
-                channel: ChannelId(String::from("ch-a")),
+                request: fixtures::request("req-fo-1"),
+                channel: fixtures::channel("ch-a"),
                 failure: ChannelFailure::ConnectFailed,
-                at: UnixMillis(NOW),
+                at: fixtures::at(NOW),
             }),
             Event::ChannelFailed(ChannelFailed {
-                request: RequestId(String::from("req-fo-1")),
-                channel: ChannelId(String::from("ch-c")),
+                request: fixtures::request("req-fo-1"),
+                channel: fixtures::channel("ch-c"),
                 failure: ChannelFailure::ServerError,
-                at: UnixMillis(NOW),
+                at: fixtures::at(NOW),
             }),
         ]
     );
@@ -976,8 +953,8 @@ fn ranking_orders_by_customer_type_and_records_basis() {
     ]);
     {
         let mut map = lock(&cheap.services().prices.per_channel);
-        map.insert(ChannelId(String::from("ch-fast")), Some(usd_rate(5, 2, 25)));
-        map.insert(ChannelId(String::from("ch-cheap")), Some(usd_rate(1, 0, 5)));
+        map.insert(fixtures::channel("ch-fast"), Some(usd_rate(5, 2, 25)));
+        map.insert(fixtures::channel("ch-cheap"), Some(usd_rate(1, 0, 5)));
     }
     cheap.services().upstream.push(Script::Reply(
         200,
@@ -988,7 +965,7 @@ fn ranking_orders_by_customer_type_and_records_basis() {
     cheap.services().threads.join();
     assert_eq!(
         *lock(&cheap.services().upstream.channels),
-        [ChannelId(String::from("ch-cheap"))]
+        [fixtures::channel("ch-cheap")]
     );
     assert_eq!(holds(&cheap)[0].1.amount, usd(3 * 5 + MAX_OUTPUT * 25));
     assert_eq!(holds(&cheap)[0].1.state, HoldState::Settled(3 + 1 + 2 * 5));
@@ -1007,16 +984,16 @@ fn ranking_orders_by_customer_type_and_records_basis() {
     {
         let mut map = lock(&qual.services().prices.per_channel);
         map.insert(
-            ChannelId(String::from("ch-unstable")),
+            fixtures::channel("ch-unstable"),
             Some(usd_rate(50, 10, 200)),
         );
-        map.insert(ChannelId(String::from("ch-slow")), Some(usd_rate(1, 0, 5)));
-        map.insert(ChannelId(String::from("ch-fast")), Some(usd_rate(3, 1, 15)));
+        map.insert(fixtures::channel("ch-slow"), Some(usd_rate(1, 0, 5)));
+        map.insert(fixtures::channel("ch-fast"), Some(usd_rate(3, 1, 15)));
     }
     {
         let mut m = lock(&qual.services().metrics);
         m.insert(
-            ChannelId(String::from("ch-unstable")),
+            fixtures::channel("ch-unstable"),
             ChannelMetrics {
                 requests: 5,
                 failures: 0,
@@ -1025,7 +1002,7 @@ fn ranking_orders_by_customer_type_and_records_basis() {
             },
         );
         m.insert(
-            ChannelId(String::from("ch-slow")),
+            fixtures::channel("ch-slow"),
             ChannelMetrics {
                 requests: 100,
                 failures: 0,
@@ -1034,7 +1011,7 @@ fn ranking_orders_by_customer_type_and_records_basis() {
             },
         );
         m.insert(
-            ChannelId(String::from("ch-fast")),
+            fixtures::channel("ch-fast"),
             ChannelMetrics {
                 requests: 100,
                 failures: 1,
@@ -1056,7 +1033,7 @@ fn ranking_orders_by_customer_type_and_records_basis() {
     qual.services().threads.join();
     assert_eq!(
         *lock(&qual.services().upstream.channels),
-        [ChannelId(String::from("ch-fast"))]
+        [fixtures::channel("ch-fast")]
     );
     assert_eq!(holds(&qual)[0].1.amount, usd(3 * 50 + MAX_OUTPUT * 200));
     assert_eq!(
@@ -1130,16 +1107,16 @@ fn failover_exhaustion_returns_last_retryable_or_upstream_error() {
         gw_429.services().report.events(),
         [
             Event::ChannelFailed(ChannelFailed {
-                request: RequestId(String::from("gen-1")),
-                channel: ChannelId(String::from("ch-1")),
+                request: fixtures::request("gen-1"),
+                channel: fixtures::channel("ch-1"),
                 failure: ChannelFailure::RateLimited,
-                at: UnixMillis(NOW),
+                at: fixtures::at(NOW),
             }),
             Event::ChannelFailed(ChannelFailed {
-                request: RequestId(String::from("gen-1")),
-                channel: ChannelId(String::from("ch-2")),
+                request: fixtures::request("gen-1"),
+                channel: fixtures::channel("ch-2"),
                 failure: ChannelFailure::TimedOut,
-                at: UnixMillis(NOW),
+                at: fixtures::at(NOW),
             }),
         ]
     );
@@ -1180,10 +1157,7 @@ fn failover_exhaustion_returns_last_retryable_or_upstream_error() {
     ));
 
     let tight = limited(
-        Some(SpendLimit {
-            amount: usd(HELD),
-            period: LimitPeriod::Lifetime,
-        }),
+        Some(fixtures::spending(usd(HELD), LimitPeriod::Lifetime)),
         None,
     );
     *lock(&tight.services().routes) = Some(vec![route("ch-1", "m1"), route("ch-2", "m2")]);
@@ -1252,28 +1226,19 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
     ]);
     {
         let mut map = lock(&gateway.services().prices.per_channel);
-        map.insert(ChannelId(String::from("ch-missing")), None);
-        map.insert(ChannelId(String::from("ch-zero")), Some(usd_rate(0, 0, 0)));
+        map.insert(fixtures::channel("ch-missing"), None);
+        map.insert(fixtures::channel("ch-zero"), Some(usd_rate(0, 0, 0)));
+        map.insert(fixtures::channel("ch-zero-in"), Some(usd_rate(0, 0, 10)));
+        map.insert(fixtures::channel("ch-zero-out"), Some(usd_rate(5, 1, 0)));
+        map.insert(fixtures::channel("ch-cny-cost"), Some(usd_rate(5, 1, 20)));
         map.insert(
-            ChannelId(String::from("ch-zero-in")),
-            Some(usd_rate(0, 0, 10)),
-        );
-        map.insert(
-            ChannelId(String::from("ch-zero-out")),
-            Some(usd_rate(5, 1, 0)),
-        );
-        map.insert(
-            ChannelId(String::from("ch-cny-cost")),
-            Some(usd_rate(5, 1, 20)),
-        );
-        map.insert(
-            ChannelId(String::from("ch-unreg")),
+            fixtures::channel("ch-unreg"),
             Some(usd_rate(500, 100, 5000)),
         );
-        map.insert(ChannelId(String::from("ch-ok")), Some(usd_rate(2, 1, 10)));
+        map.insert(fixtures::channel("ch-ok"), Some(usd_rate(2, 1, 10)));
     }
-    lock(&gateway.services().prices.bad_cost_currency).push(ChannelId(String::from("ch-cny-cost")));
-    lock(&gateway.services().unregistered).push(ChannelId(String::from("ch-unreg")));
+    lock(&gateway.services().prices.bad_cost_currency).push(fixtures::channel("ch-cny-cost"));
+    lock(&gateway.services().unregistered).push(fixtures::channel("ch-unreg"));
     gateway.services().upstream.push(Script::Reply(
         200,
         vec![chunk("usage:3,1,2"), chunk("done")],
@@ -1285,7 +1250,7 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
     assert_eq!(holds(&gateway)[0].1.amount, usd(3 * 2 + MAX_OUTPUT * 10));
     assert_eq!(
         *lock(&gateway.services().upstream.channels),
-        [ChannelId(String::from("ch-ok"))]
+        [fixtures::channel("ch-ok")]
     );
     assert_eq!(
         gateway
@@ -1323,7 +1288,7 @@ fn unpriced_and_unregistered_channels_emit_fault_without_channel_failed() {
 fn all_unregistered_channels_fail_without_holding() {
     let only_unreg = stack();
     *lock(&only_unreg.services().routes) = Some(vec![route("ch-unreg", "m3")]);
-    lock(&only_unreg.services().unregistered).push(ChannelId(String::from("ch-unreg")));
+    lock(&only_unreg.services().unregistered).push(fixtures::channel("ch-unreg"));
     assert_eq!(
         call(&only_unreg, Some("req-unreg"), "gpt").unwrap_err(),
         GatewayError::Upstream
@@ -1391,13 +1356,13 @@ fn default_services_methods_use_default_channel() {
     let only = DefaultOnly(stack());
     assert!(!only.reject_response(&support::ScriptBody::default()));
     assert_eq!(only.pending_event(&support::ScriptMeter::default()), None);
-    assert!(only.channel_registered(&ChannelId(String::from("any"))));
+    assert!(only.channel_registered(&fixtures::channel("any")));
     assert_eq!(
-        only.candidate_routes(&ModelId(String::from("gpt"))),
+        only.candidate_routes(&fixtures::model("gpt")),
         [route("default", "gpt")]
     );
     assert_eq!(
-        block_on(only.resolve_routes(&ModelId(String::from("gpt")))),
+        block_on(only.resolve_routes(&fixtures::model("gpt"))),
         Ok(Some(vec![route("default", "gpt")]))
     );
     assert!(only.model_not_found_error().is_none());
@@ -1405,13 +1370,13 @@ fn default_services_methods_use_default_channel() {
 
 #[test]
 fn zero_cached_input_selling_price_is_allowed_and_billed_at_input_rate() {
-    let ch = ChannelId(String::from("ch-zero-cached"));
-    let model = ModelId(String::from("gpt"));
-    let ok_ver = support::sample_version(&ch, &model, usd_rate(5, 0, 10), UnixMillis(NOW));
+    let ch = fixtures::channel("ch-zero-cached");
+    let model = fixtures::model("gpt");
+    let ok_ver = support::sample_version(&ch, &model, usd_rate(5, 0, 10), fixtures::at(NOW));
     assert!(!has_zero_selling(&ok_ver));
-    let zero_in = support::sample_version(&ch, &model, usd_rate(0, 0, 10), UnixMillis(NOW));
+    let zero_in = support::sample_version(&ch, &model, usd_rate(0, 0, 10), fixtures::at(NOW));
     assert!(has_zero_selling(&zero_in));
-    let zero_out = support::sample_version(&ch, &model, usd_rate(5, 1, 0), UnixMillis(NOW));
+    let zero_out = support::sample_version(&ch, &model, usd_rate(5, 1, 0), fixtures::at(NOW));
     assert!(has_zero_selling(&zero_out));
 
     let gateway = stack();
@@ -1577,7 +1542,7 @@ fn unrepresentable_cost_is_capped_with_exact_shortfall() {
                 key,
                 held: usd(HELD),
                 actual: ActualCost::Priced(usd(actual)),
-                at: UnixMillis(NOW),
+                at: fixtures::at(NOW),
             },
             Shortfall::Minor(actual - HELD),
         )]
@@ -1820,7 +1785,7 @@ fn settle_faults_after_retries_leave_the_hold() {
     };
     assert_eq!(fault.stage, Stage::Settle);
     assert_eq!(fault.attempts, 3);
-    assert_eq!(fault.account, Some(AccountId(ACCOUNT.into())));
+    assert_eq!(fault.account, Some(fixtures::account(ACCOUNT)));
     gateway.services().wallet.check_books();
 }
 
@@ -1884,8 +1849,8 @@ fn first_attempt_already_released_reports_fault() {
         panic!("expected one fault");
     };
     assert_eq!(fault.stage, Stage::Release);
-    assert_eq!(fault.request, Some(RequestId("gen-1".into())));
-    assert_eq!(fault.account, Some(AccountId(ACCOUNT.into())));
+    assert_eq!(fault.request, Some(fixtures::request("gen-1")));
+    assert_eq!(fault.account, Some(fixtures::account(ACCOUNT)));
     assert_eq!(fault.attempts, 1);
     assert_eq!(fault.detail, "AlreadyReleased");
     gateway.services().wallet.check_books();
@@ -1935,8 +1900,8 @@ fn retry_unexpected_rejection_reports_fault() {
             panic!("expected one fault");
         };
         assert_eq!(fault.stage, stage);
-        assert_eq!(fault.request, Some(RequestId("gen-1".into())));
-        assert_eq!(fault.account, Some(AccountId(ACCOUNT.into())));
+        assert_eq!(fault.request, Some(fixtures::request("gen-1")));
+        assert_eq!(fault.account, Some(fixtures::account(ACCOUNT)));
         assert_eq!(fault.attempts, 2);
         assert_eq!(fault.detail, "HoldMismatch");
         gateway.services().wallet.check_books();
@@ -2023,10 +1988,7 @@ fn unreadable_ratio_follows_each_outcome() {
         panic!("threshold");
     };
     let gateway = stack_with(
-        Some(KeyLimit {
-            spend: None,
-            requests_per_minute: None,
-        }),
+        Some(fixtures::unlimited()),
         GatewayConfig {
             unreadable_threshold: threshold,
             ..config(3)
@@ -2054,7 +2016,7 @@ fn unreadable_ratio_follows_each_outcome() {
     }
     assert_eq!(
         ratios,
-        [(2, 2, 2, UnixMillis(NOW)), (8, 4, 2, UnixMillis(NOW))]
+        [(2, 2, 2, fixtures::at(NOW)), (8, 4, 2, fixtures::at(NOW))]
     );
     assert_eq!(gateway.services().wallet.revenue(), gpt_price(1, 0, 1) * 3);
     gateway.services().wallet.check_books();
@@ -2176,7 +2138,7 @@ fn request_snapshot_precedes_catalog_lookup() {
     let basis = services.wallet.settled_bases();
     assert_eq!(
         (basis[0].at, basis[0].customer),
-        (UnixMillis(NOW), CustomerType::Cheapest)
+        (fixtures::at(NOW), CustomerType::Cheapest)
     );
     *lock(&services.customer) = Err("unavailable".to_owned());
     let outage: Outcome = block_on(gateway.handle_checked(KEY, Ok(None), b"gpt", async {

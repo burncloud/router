@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
+#[path = "../../../tests/fixtures.rs"]
+pub mod fixtures;
+
+use fixtures::usd;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::error::Error;
@@ -21,9 +25,9 @@ use billing_domain::{check_ledger, AccountFunds, CurrencyFunds, InvariantViolati
 use billing_memory::{ManualClock, MemoryWallet, WalletContract};
 use billing_postgres::PostgresWallet;
 use identity::errors::{KeyLifecycleError, KeyLifecycleRejection};
-use identity::model::{IssuedKey, KeyPlaintext, KeyPrefix};
+use identity::model::IssuedKey;
 use identity::ports::KeyLifecycle;
-use kernel::model::{AccountId, CreditId, Currency, KeyId, Money, RequestId, UnixMillis};
+use kernel::model::{AccountId, CreditId, Currency, Money, UnixMillis};
 use kernel::model::{AccountId as IdentityAccountId, KeyId as IdentityKeyId};
 use kernel::ports::Clock;
 use relay_admin::{
@@ -152,11 +156,11 @@ impl KeyLifecycle for MemoryAdmin {
         }
         state.next_key += 1;
         let id = state.next_key;
-        let issued = IssuedKey {
-            key: IdentityKeyId(format!("key-{id}")),
-            plaintext: KeyPlaintext(format!("sk-live-{id}")),
-            prefix: KeyPrefix(format!("sk-live-{id}")),
-        };
+        let issued = fixtures::issued(
+            fixtures::key(format!("key-{id}")),
+            format!("sk-live-{id}"),
+            format!("sk-live-{id}"),
+        );
         std::future::ready(Ok(issued))
     }
     fn revoke(
@@ -310,13 +314,7 @@ async fn open_credit_and_issue_key_succeed_without_leaking_credentials() -> Test
         let key = ("alice".to_owned(), "d1".to_owned());
         state.credits.get(&key).copied()
     };
-    assert_eq!(
-        recorded,
-        Some(Money {
-            currency: Currency::Usd,
-            minor_units: 500,
-        })
-    );
+    assert_eq!(recorded, Some(fixtures::usd(500)));
     server.stop().await
 }
 #[tokio::test]
@@ -472,18 +470,17 @@ where
         .ok(&["credit", "alice", "dep-cli", "USD", "500"])
         .await?;
     let issued: IssuedOutput = cli.ok(&["issue-key", "alice"]).await?;
-    let (alice, key) = (AccountId("alice".to_owned()), KeyId(issued.key_id.clone()));
-    let usd = |minor_units| Money {
-        currency: Currency::Usd,
-        minor_units,
-    };
+    let (alice, key) = (
+        fixtures::account("alice"),
+        fixtures::key(issued.key_id.clone()),
+    );
     let h1_id = wallet
-        .hold(&alice, &RequestId("req-1".to_owned()), &key, None, usd(100))
+        .hold(&alice, &fixtures::request("req-1"), &key, None, usd(100))
         .await
         .map_err(|e| format!("{e:?}"))?;
     set_now(1_700_000_000_001);
     let h2_id = wallet
-        .hold(&alice, &RequestId("req-2".to_owned()), &key, None, usd(80))
+        .hold(&alice, &fixtures::request("req-2"), &key, None, usd(80))
         .await
         .map_err(|e| format!("{e:?}"))?;
     set_now(1_731_536_000_000);
@@ -520,7 +517,7 @@ where
         Cli::env(url, token, &secrets),
         Cli::new(None, None, &secrets),
     );
-    let alice = AccountId("alice".to_owned());
+    let alice = fixtures::account("alice");
     let (st, rl) = ("settle-hold", "release-hold");
 
     assert_eq!(cli.list().await?, vec![h1.clone(), h2.clone()]);
@@ -580,7 +577,7 @@ where
 #[tokio::test]
 async fn cli_lists_settles_and_releases_holds_with_audit_log() -> TestResult {
     let token = secret();
-    let clock = ManualClock::new(UnixMillis(1_700_000_000_000));
+    let clock = ManualClock::new(fixtures::at(1_700_000_000_000));
     let wallet = Arc::new(MemoryWallet::new(clock));
     let keys = Arc::new(MemoryAdmin::default());
     keys.0
@@ -601,7 +598,7 @@ async fn cli_lists_settles_and_releases_holds_with_audit_log() -> TestResult {
             Ok(())
         }
     };
-    let tick = |ts| wallet.set_now(UnixMillis(ts));
+    let tick = |ts| wallet.set_now(fixtures::at(ts));
     let run = run_holds_flow(&server.url, &token, &*wallet, tick, check_mem, &log).await;
     server.stop().await?;
     run
@@ -669,7 +666,7 @@ fn database_url() -> Option<String> {
 struct TestClock(Arc<AtomicU64>);
 impl Clock for TestClock {
     fn now(&self) -> UnixMillis {
-        UnixMillis(self.0.load(Ordering::SeqCst))
+        fixtures::at(self.0.load(Ordering::SeqCst))
     }
 }
 struct SchemaGuard {
@@ -732,15 +729,15 @@ fn ucol(row: &PgRow, name: &str) -> TestResult<u64> {
 fn decode_entry(r: &PgRow) -> TestResult<Entry> {
     let kind: String = r.get("account_kind");
     let account = match (kind.as_str(), r.get::<Option<String>, _>("account_id")) {
-        ("available", Some(id)) => LedgerAccount::Available(AccountId(id)),
-        ("held", Some(id)) => LedgerAccount::Held(AccountId(id)),
+        ("available", Some(id)) => LedgerAccount::Available(fixtures::account(id)),
+        ("held", Some(id)) => LedgerAccount::Held(fixtures::account(id)),
         ("revenue", None) => LedgerAccount::Revenue,
         ("funding", None) => LedgerAccount::Funding,
         other => return Err(format!("unexpected account {other:?}").into()),
     };
     let reference = match r.get::<String, _>("reference_kind").as_str() {
-        "request" => EntryRef::Request(RequestId(r.get("reference"))),
-        "credit" => EntryRef::Credit(CreditId(r.get("reference"))),
+        "request" => EntryRef::Request(fixtures::request(r.get::<String, _>("reference"))),
+        "credit" => EntryRef::Credit(fixtures::credit(r.get::<String, _>("reference"))),
         other => return Err(format!("unexpected ref {other:?}").into()),
     };
     let direction = match r.get::<String, _>("direction").as_str() {
@@ -749,20 +746,16 @@ fn decode_entry(r: &PgRow) -> TestResult<Entry> {
         other => return Err(format!("unexpected dir {other:?}").into()),
     };
     let currency = pg_currency(&r.get::<String, _>("currency"))?;
-    let amount = Money {
-        currency,
-        minor_units: ucol(r, "amount")?,
-    };
-    let key = r.get::<Option<String>, _>("entry_key").map(KeyId);
-    Ok(Entry {
+    let amount = fixtures::money(currency, ucol(r, "amount")?);
+    let key = r.get::<Option<String>, _>("entry_key").map(fixtures::key);
+    Ok(fixtures::entry_without_basis(
         reference,
         account,
         key,
         direction,
         amount,
-        at: UnixMillis(ucol(r, "at")?),
-        basis: None,
-    })
+        fixtures::at(ucol(r, "at")?),
+    ))
 }
 async fn assert_pg_ledger(pool: &PgPool) -> TestResult {
     let acc_q = "SELECT account, currency, available, held FROM balances ORDER BY account COLLATE \"C\", currency";
@@ -772,7 +765,7 @@ async fn assert_pg_ledger(pool: &PgPool) -> TestResult {
         .map(|r| {
             let currency = pg_currency(&r.get::<String, _>("currency"))?;
             Ok(AccountFunds {
-                account: AccountId(r.get("account")),
+                account: fixtures::account(r.get::<String, _>("account")),
                 currency,
                 available: r.get::<i64, _>("available"),
                 held: ucol(r, "held")?,
@@ -809,8 +802,6 @@ async fn assert_pg_ledger(pool: &PgPool) -> TestResult {
 }
 #[tokio::test]
 async fn postgres_cli_zero_settlement_requires_a_confirmed_zero_amount() -> TestResult {
-    use billing::model::{PricingBasis, SellingPriceVersionId, TokenPrices};
-    use kernel::model::{ChannelId, CustomerType, ModelId};
     use relay_server::billing::{ActiveHolds, InstanceLock};
 
     let Some(url) = database_url() else {
@@ -833,33 +824,17 @@ async fn postgres_cli_zero_settlement_requires_a_confirmed_zero_amount() -> Test
     let run: TestResult = async {
         let _: OpenAccountResponse = cli.ok(&["open-account", "alice", "USD"]).await?;
         let _: CreditResponse = cli.ok(&["credit", "alice", "dep", "USD", "100"]).await?;
-        let usd = |minor_units| Money {
-            currency: Currency::Usd,
-            minor_units,
-        };
-        let account = AccountId("alice".into());
-        let request = RequestId("confirmed-zero".into());
-        let key = KeyId("key".into());
+            let account = fixtures::account("alice");
+        let request = fixtures::request("confirmed-zero");
+        let key = fixtures::key("key");
         let id = wallet
             .hold(&account, &request, &key, None, usd(100))
             .await
             .map_err(|e| format!("{e:?}"))?;
         let args = ["settle-hold", &id.0, "USD", "0"];
         cli.err(&args, 1, &["422", "zero price"]).await?;
-        let prices = TokenPrices {
-            input: usd(11),
-            cached_input: usd(5),
-            output: usd(29),
-        };
-        let basis = PricingBasis {
-            channel: ChannelId("channel".into()),
-            model: ModelId("model".into()),
-            price: SellingPriceVersionId("price".into()),
-            cost: prices,
-            selling: prices,
-            customer: CustomerType::Stable,
-            at: UnixMillis(1_700_000_000_000),
-        };
+        let prices = fixtures::prices(11, 5, 29);
+        let basis = fixtures::stable_basis(fixtures::channel("channel"), fixtures::model("model"), fixtures::price("price"), prices, fixtures::at(1_700_000_000_000));
         wallet
             .record_hold_settlement(&account, &request, &id, usd(0), &basis)
             .await
