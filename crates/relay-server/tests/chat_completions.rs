@@ -1136,23 +1136,27 @@ async fn conflicting_usage_keeps_funds_pending_and_valid_response_still_posts() 
         let ambiguous_cache = USAGE.replace(r#""cached_tokens":3"#, r#""cached_tokens":9,"cached_tokens":3"#);
         let nested = format!(r#"{{"usage":{ambiguous_cache}}}"#);
         let valid = format!(r#"{{"usage":{USAGE}}}"#);
+        let qiniu = r#"{"usage":{"prompt_tokens":86,"completion_tokens":21,"total_tokens":107,"prompt_tokens_details":{},"completion_tokens_details":{"reasoning_tokens":19}}}"#;
         let first = assert_billing_response(&fx, &listener, "json", false, &conflicting).await?;
         let second = assert_billing_response(&fx, &listener, "sse", true, &nested).await?;
         let _ = assert_billing_response(&fx, &listener, "valid", true, &valid).await?;
+        let _ = assert_billing_response(&fx, &listener, "qiniu", false, qiniu).await?;
         let holds: Vec<(String, String)> = sqlx::query_as(
             "SELECT request, state FROM holds WHERE account='alice' ORDER BY request",
         ).fetch_all(&fx.bp).await?;
         assert_eq!(holds, [
             ("json".into(), "open".into()),
+            ("qiniu".into(), "settled".into()),
             ("sse".into(), "open".into()),
             ("valid".into(), "settled".into()),
         ]);
         let charged: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT reference, amount FROM entries WHERE account_kind='revenue'",
+            "SELECT reference, amount FROM entries WHERE account_kind='revenue' ORDER BY reference",
         ).fetch_all(&fx.bp).await?;
         let cost = i64::try_from(COST)?;
-        assert_eq!(charged, [("valid".into(), cost)]);
-        assert_eq!(balance_row(&fx.bp).await?, (10_000 - first - second - cost, first + second, 10_000));
+        let qiniu_cost = 86 * 2 + 21 * 10;
+        assert_eq!(charged, [("qiniu".into(), qiniu_cost), ("valid".into(), cost)]);
+        assert_eq!(balance_row(&fx.bp).await?, (10_000 - first - second - cost - qiniu_cost, first + second, 10_000));
         let net: i64 = sqlx::query_scalar(
             "SELECT SUM(CASE WHEN direction='debit' THEN amount ELSE -amount END)::bigint FROM entries",
         ).fetch_one(&fx.bp).await?;

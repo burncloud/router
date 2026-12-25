@@ -278,6 +278,30 @@ fn whole_body_must_be_an_object_without_error() {
 }
 
 #[test]
+fn qiniu_and_standard_usage_count_each_token_once() {
+    let cases = [
+        (
+            r#"{"prompt_tokens":379,"completion_tokens":32,"total_tokens":411,"prompt_tokens_details":{},"completion_tokens_details":{}}"#,
+            usage::tokens(379, 0, 32),
+        ),
+        (
+            r#"{"prompt_tokens":86,"completion_tokens":21,"total_tokens":107,"prompt_tokens_details":{},"completion_tokens_details":{"reasoning_tokens":19}}"#,
+            usage::tokens(86, 0, 21),
+        ),
+        (
+            r#"{"prompt_tokens":13,"completion_tokens":107,"total_tokens":120,"prompt_tokens_details":{"text_tokens":13},"completion_tokens_details":{"reasoning_tokens":103,"text_tokens":107}}"#,
+            usage::tokens(13, 0, 107),
+        ),
+        (USAGE, EXPECTED),
+    ];
+    for (usage, expected) in cases {
+        assert_eq!(whole(&completion(usage)), (true, Ok(expected)));
+        let bytes = sse(&[CONTENT_CHUNK, &usage_chunk(usage), "[DONE]"], "\n\n");
+        assert_eq!(stream(&bytes), (true, Ok(expected)));
+    }
+}
+
+#[test]
 fn bad_usage_is_never_zero() {
     let cases = [
         (
@@ -306,7 +330,7 @@ fn bad_usage_is_never_zero() {
             MeterError::InvalidUsage,
         ),
         (
-            usage_without(&["prompt_tokens_details", "cached_tokens"]),
+            usage_without(&["completion_tokens"]),
             MeterError::InvalidUsage,
         ),
         (
@@ -551,6 +575,19 @@ fn duplicate_counters_and_nested_details_cannot_change_cost() {
     ] {
         let key = format!(r#""{field}":"#);
         let usage = USAGE.replace(&key, &format!("{key}{first},{key}"));
+        reject_ambiguous_billing(&usage_chunk(&usage));
+    }
+}
+
+#[test]
+fn invalid_detail_counts_are_not_treated_as_missing() {
+    for usage in [
+        usage_with(&["prompt_tokens_details", "cached_tokens"], &Value::Null),
+        usage_with(&["prompt_tokens_details", "text_tokens"], &json!(-1)),
+        usage_with(&["prompt_tokens_details", "text_tokens"], &json!(14)),
+        usage_with(&["completion_tokens_details", "text_tokens"], &json!("7")),
+        usage_with(&["completion_tokens_details", "text_tokens"], &json!(8)),
+    ] {
         reject_ambiguous_billing(&usage_chunk(&usage));
     }
 }
