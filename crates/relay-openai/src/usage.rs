@@ -24,16 +24,20 @@ struct WireUsage {
     completion_tokens_details: CompletionDetails,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct PromptDetails {
+    #[serde(rename = "text_tokens")]
+    text: u64,
     cached_tokens: u64,
     audio_tokens: u64,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct CompletionDetails {
+    #[serde(rename = "text_tokens")]
+    text: u64,
     #[serde(rename = "reasoning_tokens")]
     reasoning: u64,
     #[serde(rename = "audio_tokens")]
@@ -80,6 +84,11 @@ pub(crate) fn read_usage(
 }
 
 fn token_usage(wire: &WireUsage) -> Result<TokenUsage, MeterError> {
+    if wire.prompt_tokens_details.text > wire.prompt_tokens
+        || wire.completion_tokens_details.text > wire.completion_tokens
+    {
+        return Err(MeterError::InvalidUsage);
+    }
     if wire.prompt_tokens_details.audio_tokens != 0 || wire.completion_tokens_details.audio != 0 {
         return Err(MeterError::UnsupportedBillingItem("audio_tokens"));
     }
