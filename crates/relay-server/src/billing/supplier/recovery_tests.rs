@@ -461,7 +461,7 @@ async fn attempt(wallet: &FencedWallet, p: &PendingHold, client: &super::HttpUps
         basis: &b,
         upstream_model: &b.model,
     };
-    live.dispatch(&dispatch, client, false)
+    live.dispatch(&dispatch, client, false, None)
         .await
         .unwrap()
         .unwrap()

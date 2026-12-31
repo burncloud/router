@@ -40,6 +40,8 @@ mod channel_metrics;
 pub mod chat;
 pub mod fetcher;
 pub mod identity;
+mod local;
+pub use local::LocalRoutes;
 pub mod migrate;
 mod price_reviews;
 pub mod pricing;
@@ -113,6 +115,7 @@ pub struct ChannelUpstreamConfig {
     usage_lookup: bool,
     #[serde(default)]
     local_engine: bool,
+    local_identity: Option<local::Identity>,
     text_protocol: Option<String>,
 }
 impl fmt::Debug for ChannelUpstreamConfig {
@@ -420,6 +423,9 @@ impl Config {
                     &m,
                 )
                 .ok_or_else(pe)?;
+                if !local::validate(&ch) {
+                    return Err(pe());
+                }
                 up.as_ref()
                     .unwrap_or(&default_up)
                     .channels_client(&ch)

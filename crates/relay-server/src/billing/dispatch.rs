@@ -34,6 +34,7 @@ struct Attempt<'a> {
     endpoint: &'a str,
     lookup: bool,
     controlled: bool,
+    local_claim: Option<&'a str>,
 }
 
 async fn record(pool: &PgPool, attempt: Attempt<'_>) -> PRes<String> {
@@ -63,7 +64,14 @@ async fn record(pool: &PgPool, attempt: Attempt<'_>) -> PRes<String> {
     .fetch_one(&mut *tx)
     .await
     .map_err(receipt::storage)?;
-    super::history::dispatched(&mut tx, &trace).await?;
+    super::history::dispatched(
+        &mut tx,
+        &trace,
+        &attempt.basis.model.0,
+        attempt.local_claim,
+        attempt.endpoint,
+    )
+    .await?;
     tx.commit().await.map_err(receipt::storage)?;
     Ok(trace)
 }
@@ -78,6 +86,7 @@ impl<C> PersistingWallet<C> {
         request: &relay_gateway::Dispatch<'_>,
         upstream: &HttpUpstream,
         controlled: bool,
+        local_claim: Option<&str>,
     ) -> Result<Option<(HttpUpstream, Binding)>, String> {
         let basis = request.basis;
         let Some(pool) = &self.receipts else {
@@ -96,8 +105,9 @@ impl<C> PersistingWallet<C> {
             basis,
             upstream_model: request.upstream_model,
             controlled,
+            local_claim,
             endpoint,
-            lookup: upstream.usage_enabled(&basis.channel),
+            lookup: local_claim.is_none() && upstream.usage_enabled(&basis.channel),
         };
         let trace = record(pool, attempt).await.map_err(|_| failed())?;
         self.check().map_err(|_| failed())?;

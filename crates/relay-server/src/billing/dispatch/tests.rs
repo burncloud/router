@@ -126,6 +126,7 @@ async fn exercise_attempt(
                 endpoint: "http://127.0.0.1/",
                 lookup: true,
                 controlled: false,
+                local_claim: None,
             },
         )
     };

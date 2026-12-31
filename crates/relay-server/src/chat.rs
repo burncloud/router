@@ -565,6 +565,7 @@ pub struct ChatServices<L, P, R> {
     report: Arc<R>,
     config: GatewayConfig,
     listings: Option<PostgresCatalog>,
+    local: Option<crate::LocalRoutes>,
     metrics: Option<sqlx::PgPool>,
     customer_types: Option<PostgresKeys>,
 }
@@ -622,6 +623,7 @@ impl<L, P, R> ChatServices<L, P, R> {
             report: Arc::new(report),
             config,
             listings: None,
+            local: None,
             metrics: None,
             customer_types: None,
         }
@@ -630,6 +632,12 @@ impl<L, P, R> ChatServices<L, P, R> {
     #[must_use]
     pub fn with_listings(mut self, listings: PostgresCatalog) -> Self {
         self.listings = Some(listings);
+        self
+    }
+    /// Exclude every non-authorized channel before pricing, ranking and retries.
+    #[must_use]
+    pub fn with_local_routes(mut self, local: crate::LocalRoutes) -> Self {
+        self.local = Some(local);
         self
     }
     /// 在验证密钥时同步检查运营停用状态。查询失败时拒绝继续转发。
@@ -907,7 +915,14 @@ where
         if started.elapsed() >= self.upstream().timeouts().response_budget() {
             return None;
         }
-        let record = self.1.dispatch(&attempt, self.upstream(), self.3.is_some());
+        let claim = self
+            .0
+            .local
+            .as_ref()
+            .and_then(|p| p.claim(&attempt.basis.model));
+        let record = self
+            .1
+            .dispatch(&attempt, self.upstream(), self.3.is_some(), claim);
         let prepared = capacity::prepare(self.3.as_ref(), &attempt, self.report(), record, || {
             self.1.can_transmit()
         })
@@ -1062,6 +1077,9 @@ where
     ) -> Result<router::model::ModelAverages, String> {
         self.0.routing_metrics(model, candidates, at).await
     }
+    fn self_hosted(&self, model: &ModelId) -> bool {
+        self.0.self_hosted(model)
+    }
     fn channel_registered(&self, channel: &ChannelId) -> bool {
         self.0.channel_registered(channel)
     }
@@ -1127,29 +1145,35 @@ where
             .await
             .map_err(|_| String::from("reason=channel_metrics_unavailable"))
     }
+    fn self_hosted(&self, model: &ModelId) -> bool {
+        self.local
+            .as_ref()
+            .is_some_and(|p| p.engines.columns().1.contains(&model.0))
+    }
     fn channel_registered(&self, channel: &ChannelId) -> bool {
         self.upstream.has_channel(channel)
     }
     async fn list_routes(&self, model: &ModelId) -> Result<Vec<CandidateRoute>, String> {
-        let Some(listings) = &self.listings else {
-            return Err(String::from("listings not configured"));
-        };
-        let routes = listings
-            .channels(model)
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        Ok(routes
-            .into_iter()
-            .map(|route| CandidateRoute {
-                channel: route.channel,
-                upstream_model: route.upstream_model,
-            })
-            .collect())
+        self.resolve_routes(model)
+            .await?
+            .ok_or_else(|| String::from("unknown model"))
     }
     async fn resolve_routes(&self, model: &ModelId) -> Result<Option<Vec<CandidateRoute>>, String> {
         let Some(listings) = &self.listings else {
             return Err(String::from("listings not configured"));
         };
+        if let Some(local) = &self.local {
+            match local.resolve(model).await {
+                Ok(crate::local::Decision::External) => (),
+                Ok(crate::local::Decision::Local(route)) => {
+                    return Ok(Some(vec![CandidateRoute {
+                        channel: route.channel,
+                        upstream_model: route.upstream_model,
+                    }]));
+                }
+                Ok(crate::local::Decision::Denied) | Err(_) => return Ok(Some(Vec::new())),
+            }
+        }
         match listings.channels(model).await {
             Ok(rs) => Ok(Some(
                 rs.into_iter()
@@ -1223,8 +1247,8 @@ where
         return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated", None);
     };
     let (routes, gateway) = &*state;
-    match gateway.services().keys().authenticate(key).await {
-        Ok(Some(_)) => {}
+    let account = match gateway.services().keys().authenticate(key).await {
+        Ok(Some(principal)) => principal.account,
         Ok(None) => return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated", None),
         Err(_) => {
             return err_resp(
@@ -1233,8 +1257,8 @@ where
                 None,
             )
         }
-    }
-    let Ok(items) = routes.list_listed_models().await else {
+    };
+    let Ok(items) = routes.list_for(Some(&account.0)).await else {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable", None);
     };
     let payload = ModelListResponse {
@@ -1393,11 +1417,26 @@ where
     let idem = idempotency_header(&headers)
         .map_err(|()| ChatFailure(StatusCode::BAD_REQUEST, "invalid_idempotency_key", None));
     let (routes, gateway) = &*state;
-    let model = request_model(&body);
-    let check = async {
-        if let Some(model) = &model {
-            match routes.resolve(model).await {
-                Ok(_) => (),
+    let body = &body;
+    let model = &request_model(body);
+    let check = |account: AccountId| async move {
+        if let Some(model) = model {
+            match routes.authorize(model, &account.0).await {
+                Ok(()) => (),
+                Err(RouteError::NotAuthorized) => {
+                    return Err(ChatFailure(
+                        StatusCode::FORBIDDEN,
+                        "model_not_authorized",
+                        None,
+                    ));
+                }
+                Err(RouteError::LocalUnavailable) => {
+                    return Err(ChatFailure(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "local_model_unavailable",
+                        None,
+                    ));
+                }
                 Err(RouteError::UnknownModel) => {
                     return Err(ChatFailure(StatusCode::NOT_FOUND, "model_not_found", None));
                 }
@@ -1410,8 +1449,8 @@ where
                 }
             }
         }
-        if !valid_parameters(&body) {
-            let param = serde_json::from_slice::<serde_json::Value>(&body)
+        if !valid_parameters(body) {
+            let param = serde_json::from_slice::<serde_json::Value>(body)
                 .ok()
                 .and_then(|v| {
                     ["audio", "prediction", "web_search_options"]
@@ -1426,7 +1465,7 @@ where
         }
         let unavailable =
             || ChatFailure(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable", None);
-        if let Some(model) = &model {
+        if let Some(model) = model {
             if let Some(max_output_tokens) = routes
                 .signed_limit(model)
                 .await
@@ -1443,8 +1482,8 @@ where
         Ok(None)
     };
     let handled = scope_active_hold(async {
-        let handle = gateway.handle_with_adapter(key, idem, &body, check);
-        match &model {
+        let handle = gateway.handle_by_account(key, idem, body, check);
+        match model {
             Some(m) => CURRENT_MODEL.scope(m.0.clone(), handle).await,
             None => handle.await,
         }
@@ -1490,6 +1529,7 @@ const fn error_type(status: StatusCode) -> &'static str {
     match status.as_u16() {
         401 => "authentication_error",
         402 => "insufficient_quota",
+        403 => "permission_error",
         429 => "rate_limit_error",
         400 | 404 | 409 => "invalid_request_error",
         _ => "server_error",
@@ -1509,6 +1549,8 @@ fn error_message(code: &str, param: Option<&str>) -> Cow<'static, str> {
         "currency_mismatch" => "account currency mismatch",
         "invalid_idempotency_key" => "invalid idempotency key",
         "model_not_found" => "model is not available",
+        "model_not_authorized" => "model is not authorized for this account",
+        "local_model_unavailable" => "self-hosted model is unavailable",
         "invalid_request_body" => "request body is not a valid chat completions request",
         "unsupported_service_tier" => "only the default service tier is supported",
         "max_tokens_exceeds_model_limit" => "requested max output tokens exceed the model limit",
@@ -1686,6 +1728,36 @@ mod tests {
         assert!(leaks.iter().all(|s| !raw.contains(s)), "leaked: {raw}");
         Ok(())
     }
+    #[tokio::test]
+    async fn local_access_errors_preserve_the_public_contract(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (status, kind, code, message) in [
+            (
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "model_not_authorized",
+                "model is not authorized for this account",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                SRV,
+                "local_model_unavailable",
+                "self-hosted model is unavailable",
+            ),
+        ] {
+            check_resp(
+                (status, code, None),
+                status.as_u16(),
+                kind,
+                code,
+                None,
+                message,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn maps_all_errors_to_openai_bodies() -> Result<(), Box<dyn std::error::Error>> {
         let table: [G<P, &str>; 23] = [
@@ -2360,6 +2432,51 @@ mod tracked_compensation_tests {
         (lease, fenced)
     }
 
+    async fn reserved_models(pool: &sqlx::PgPool) -> crate::LocalRoutes {
+        let channel = serde_json::from_value(serde_json::json!({
+            "channel":"worker", "url":"http://127.0.0.1:1/v1/chat/completions",
+            "models":{"pilot":"loaded"}, "local_engine":true
+        }))
+        .unwrap();
+        crate::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            admin: None,
+            database: None,
+            upstream: None,
+            channels: vec![channel],
+            models: vec![],
+            pricing: None,
+        }
+        .local_routes(pool.clone())
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn missing_grant_cannot_turn_a_reserved_model_into_an_external_route() {
+        use crate::local::Decision;
+        let Some(env) = TestEnv::open("no_grant", &fixtures::account("local"), 10).await else {
+            return;
+        };
+        crate::catalog::from_pool(env.2.clone()).await.unwrap();
+        let routes = reserved_models(&env.2).await;
+        let renamed =
+            sqlx::query("UPDATE relay_local_grants SET model='previous' WHERE model='pilot'")
+                .execute(&env.2)
+                .await
+                .unwrap();
+        assert_eq!(renamed.rows_affected(), 1);
+        assert!(matches!(
+            routes.resolve(&fixtures::model("pilot")).await.unwrap(),
+            Decision::Denied
+        ));
+        assert!(matches!(
+            routes.resolve(&fixtures::model("gpt")).await.unwrap(),
+            Decision::External
+        ));
+        env.close().await;
+    }
+
     #[tokio::test]
     async fn dispatch_confirms_success_and_reports_a_missing_update() {
         use super::{ChatServices, StaticPrices};
@@ -2396,8 +2513,16 @@ mod tracked_compensation_tests {
             StaticPrices::new(&[model]),
             NoLimitReport,
             CaptureReport::default(),
-        )
-        .with_persisting(wallet, ActiveTasks::default());
+        );
+        let pilot = fixtures::model("pilot");
+        let external = fixtures::model("gpt");
+        assert!(!service.self_hosted(&pilot));
+        let service = service.with_local_routes(reserved_models(&env.2).await);
+        assert!(service.self_hosted(&pilot));
+        assert!(!service.self_hosted(&external));
+        let service = service.with_persisting(wallet, ActiveTasks::default());
+        assert!(service.self_hosted(&pilot));
+        assert!(!service.self_hosted(&external));
 
         for (name, channel, status, accepted) in [
             ("accepted", "lookup", 200, Some(true)),
