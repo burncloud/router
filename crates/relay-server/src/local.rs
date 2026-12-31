@@ -142,7 +142,20 @@ impl Config {
                     std::env::var_os("BURNCLOUD_QWEN_TOKENIZER").is_some(),
                 )? {
                     if index.is_none() {
-                        index = tokio::task::spawn_blocking(load_index).await.ok().flatten();
+                        index = tokio::task::spawn_blocking(|| {
+                            use std::io::Read;
+                            let path = std::env::var_os("BURNCLOUD_QWEN_TOKENIZER")?;
+                            let mut data = vec![];
+                            std::fs::File::open(path)
+                                .ok()?
+                                .take(11_422_655)
+                                .read_to_end(&mut data)
+                                .ok()?;
+                            relay_openai::Qwen::PILOT.load(&data)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
                     }
                     let counter = index.clone().ok_or_else(|| {
                         sqlx::Error::Protocol("local tokenizer unavailable".into())
@@ -170,18 +183,6 @@ impl Config {
             engines,
         })
     }
-}
-
-fn load_index() -> Option<relay_openai::Qwen> {
-    use std::io::Read;
-    let path = std::env::var_os("BURNCLOUD_QWEN_TOKENIZER")?;
-    let mut data = vec![];
-    std::fs::File::open(path)
-        .ok()?
-        .take(11_422_655)
-        .read_to_end(&mut data)
-        .ok()?;
-    relay_openai::Qwen::load(&data)
 }
 
 pub(crate) enum Decision {

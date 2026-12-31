@@ -17,7 +17,7 @@ fn run() -> Option<()> {
         .take(11_422_655)
         .read_to_end(&mut data)
         .ok()?;
-    let encoder = Qwen::load(&data)?;
+    let encoder = Qwen::PILOT.load(&data)?;
     let mode = args.next();
     if args.next().is_some() || mode.as_ref().is_some_and(|v| v != "--stdin") {
         return None;

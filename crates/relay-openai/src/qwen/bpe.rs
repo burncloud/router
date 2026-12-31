@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 use unicode_properties::{GeneralCategory as Cat, UnicodeGeneralCategory};
 
-const PIN: [u8; 32] = [
+pub(super) const PIN: [u8; 32] = [
     174, 177, 51, 7, 167, 26, 205, 143, 232, 24, 97, 217, 74, 213, 74, 182, 137, 223, 119, 51, 24,
     128, 158, 237, 60, 190, 121, 75, 68, 146, 218, 228,
 ];
@@ -54,12 +54,13 @@ fn span(s: &str, check: impl Fn(char) -> bool) -> usize {
 }
 fn prefix(s: &str) -> Option<usize> {
     let c = s.chars().next()?;
-    if c == '\'' {
-        for part in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
-            if s.get(..part.len())
+    if let Some(tail) = s.strip_prefix('\'') {
+        for part in ["s", "t", "re", "ve", "m", "ll", "d"] {
+            if tail
+                .get(..part.len())
                 .is_some_and(|v| v.eq_ignore_ascii_case(part))
             {
-                return Some(part.len());
+                return Some(part.len() + 1);
             }
         }
     }
@@ -90,9 +91,9 @@ fn prefix(s: &str) -> Option<usize> {
             return Some(last);
         }
     }
-    (white > 0).then_some(white)
+    Some(white)
 }
-fn byte_symbol(byte: u8) -> Option<char> {
+pub(super) fn byte_symbol(byte: u8) -> Option<char> {
     let direct = |b| matches!(b,33..=126|161..=172|174..=255);
     if direct(byte) {
         return Some(char::from(byte));
@@ -100,8 +101,8 @@ fn byte_symbol(byte: u8) -> Option<char> {
     char::from_u32(256 + u32::try_from((0..byte).filter(|b| !direct(*b)).count()).ok()?)
 }
 impl Encoder {
-    pub(super) fn load(data: &[u8]) -> Option<Self> {
-        if data.len() != 11_422_654 || Sha256::digest(data).as_slice() != PIN {
+    pub(super) fn load(data: &[u8], size: usize, pin: [u8; 32]) -> Option<Self> {
+        if data.len() != size || Sha256::digest(data).as_slice() != pin {
             return None;
         }
         let Artifact {
@@ -156,7 +157,7 @@ impl Encoder {
         let norm: String = text.nfc().collect();
         let mut remaining = norm.as_str();
         while !remaining.is_empty() {
-            let len = prefix(remaining)?;
+            let len = std::num::NonZeroUsize::new(prefix(remaining)?)?.get();
             self.piece(&remaining.as_bytes()[..len], ids)?;
             remaining = &remaining[len..];
         }
@@ -219,7 +220,7 @@ mod tests {
         assert_eq!(ids, [4]);
         assert!(e.ordinary("abc<think>", &mut ids).is_none());
         assert!(e.piece(&[3; 1025], &mut ids).is_none());
-        assert!(Encoder::load(&[0; 30]).is_none());
+        assert!(Encoder::load(&[0; 30], 11_422_654, PIN).is_none());
     }
 
     #[test]
@@ -243,7 +244,7 @@ mod tests {
         e.ordinary(&"a ".repeat(8192), &mut ids).unwrap();
         assert_eq!(ids.len(), 16384);
         assert!(e.ordinary(&"a ".repeat(8193), &mut ids).is_none());
-        assert!(Encoder::load(&vec![0; 11_422_654]).is_none());
+        assert!(Encoder::load(&vec![0; 11_422_654], 11_422_654, PIN).is_none());
     }
     #[test]
     fn contractions_and_separators() {

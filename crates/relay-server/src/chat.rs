@@ -109,13 +109,38 @@ fn current_attempt() -> Option<(String, String)> {
         .flatten()
 }
 
+fn owned_trace(account: &str) -> Option<String> {
+    current_attempt()
+        .filter(|(owner, _)| owner == account)
+        .map(|(_, trace)| trace)
+}
+
+fn alert_problem(saved: Option<bool>) -> Option<&'static str> {
+    match saved {
+        None => Some("reason=local_metering_trace_missing"),
+        Some(false) => Some("reason=local_metering_alert_failed"),
+        Some(true) => None,
+    }
+}
+
 #[tokio::test]
 async fn attempt_context_restores_the_enclosing_dispatch() {
+    assert_eq!(
+        alert_problem(None),
+        Some("reason=local_metering_trace_missing")
+    );
+    assert_eq!(
+        alert_problem(Some(false)),
+        Some("reason=local_metering_alert_failed")
+    );
+    assert_eq!(alert_problem(Some(true)), None);
     assert_eq!(current_attempt(), None);
     let item = ("account".to_owned(), "trace".to_owned());
     CURRENT_ATTEMPT
         .scope(std::cell::RefCell::new(Some(item.clone())), async {
             assert_eq!(current_attempt(), Some(item.clone()));
+            assert_eq!(owned_trace("account").as_deref(), Some("trace"));
+            assert_eq!(owned_trace("other"), None);
             CURRENT_ATTEMPT
                 .scope(std::cell::RefCell::new(None), async {
                     assert_eq!(current_attempt(), None);
@@ -1020,17 +1045,17 @@ where
             .as_ref()
             .filter(|p| p.qwen.contains_key(&basis.model.0))
         {
-            let sent = match current_attempt() {
-                Some((owner, trace)) if owner == account.0 => local.meter_fault(&trace).await,
-                _ => false,
+            let sent = match owned_trace(&account.0) {
+                Some(trace) => Some(local.meter_fault(&trace).await),
+                None => None,
             };
-            if !sent {
+            if let Some(reason) = alert_problem(sent) {
                 self.report().fault(&Fault {
                     request: Some(request.clone()),
                     account: Some(account.clone()),
                     stage: Stage::Settle,
                     attempts: 1,
-                    detail: String::from("reason=local_metering_alert_failed"),
+                    detail: String::from(reason),
                 });
             }
         }

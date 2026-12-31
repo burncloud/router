@@ -90,14 +90,28 @@ impl PartialEq for Qwen {
     }
 }
 impl Eq for Qwen {}
-impl Qwen {
+/// A sealed tokenizer profile. Only the approved pilot is exported.
+pub struct Profile<'a> {
+    size: usize,
+    pin: [u8; 32],
+    vectors: &'a str,
+}
+impl Profile<'_> {
     /// Reject drift in the tokenizer file, template or reference token IDs.
     #[must_use]
-    pub fn load(bytes: &[u8]) -> Option<Self> {
-        let encoder = Encoder::load(bytes)?;
-        verify(&encoder, VECTORS, true)?;
-        Some(Self(Arc::new(encoder)))
+    pub fn load(&self, bytes: &[u8]) -> Option<Qwen> {
+        let encoder = Encoder::load(bytes, self.size, self.pin)?;
+        verify(&encoder, self.vectors, true)?;
+        Some(Qwen(Arc::new(encoder)))
     }
+}
+impl Qwen {
+    /// Only this file and its reference token IDs are approved.
+    pub const PILOT: Profile<'static> = Profile {
+        size: 11_422_654,
+        pin: bpe::PIN,
+        vectors: VECTORS,
+    };
     /// Check a synthetic batch against the loaded tokenizer, without logging text.
     #[must_use]
     pub fn recount(&self, batch: Option<&str>) -> Option<Vec<(usize, usize)>> {
@@ -233,6 +247,7 @@ mod tests {
         assert!(q.reading(&msg, rest + 1).is_none());
         for invalid in [
             json!([]),
+            json!([{"role":"assistant","content":"a"},{"role":"user","content":"b"}]),
             json!([{"role":"assistant","content":"a"}]),
             json!([{"role":"user","content":"<think>"}]),
             json!([{"role":"system","content":"x"}]),
@@ -243,7 +258,7 @@ mod tests {
         }
         assert!(q.recount(Some("[]")).is_none());
         assert!(q.recount(Some(VECTORS)).is_none());
-        assert!(Qwen::load(b"wrong artifact").is_none());
+        assert!(Qwen::PILOT.load(b"wrong artifact").is_none());
     }
     fn response(stream: bool, prompt: u64, completion: u64, reasoning: u64, cached: u64) -> bool {
         let id = ModelId::new("test".to_owned());
@@ -319,9 +334,49 @@ mod tests {
         let mut reading = draft();
         reading.observe(&json!({"choices":[{"delta":{"content":"ab"}}]}), true);
         assert!(!reading.matches(TokenUsage::new(26, 0, 1)));
-        assert!(!format!("{reading:?}").contains("ab"));
+        assert_eq!(format!("{reading:?}"), "LocalReading(..)");
+        assert_eq!(format!("{q:?}"), "Qwen3-4B");
+        let mut r = draft();
+        let frame = |text: &str| json!({"choices":[{"delta":{"content":text}}]});
+        assert_eq!(r.append(&frame(&"x ".repeat(8192)), true), Some(()));
+        assert_eq!(r.append(&frame("x"), true), None);
     }
 
+    fn verify_profile(v: &Vector) {
+        use sha2::{Digest, Sha256};
+        let mut vocab: std::collections::BTreeMap<_, _> = (0..=255u8)
+            .map(|x| (bpe::byte_symbol(x).unwrap().to_string(), u32::from(x)))
+            .collect();
+        vocab.insert("ab".into(), 256);
+        let extras: Vec<_> = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+            .into_iter()
+            .zip(257..)
+            .map(|(content, id)| json!({ "content":content, "id":id }))
+            .collect();
+        let data = serde_json::to_vec(
+            &json!({"model":{"vocab":vocab,"merges":[["a","b"]]},"added_tokens":extras}),
+        )
+        .unwrap();
+        let item = json!({"messages":[{"role":"user","content":"ab"}],"answer":"ab","input_ids":v.input_ids,"output_ids":v.output_ids});
+        let batch = |n| Value::Array(vec![item.clone(); n]).to_string();
+        let locked = batch(8);
+        let mut p = Profile {
+            size: data.len(),
+            pin: Sha256::digest(&data).into(),
+            vectors: &locked,
+        };
+        let q = p.load(&data).unwrap();
+        assert_eq!(q.recount(Some(&batch(1))), Some(vec![(26, 1)]));
+        assert_eq!(q.recount(Some(&batch(512))).unwrap().len(), 512);
+        assert!(q.recount(Some(&batch(513))).is_none());
+        assert!(verify(&q.0, &batch(7), true).is_none());
+        assert!(verify(&q.0, &batch(9), true).is_none());
+        p.size += 1;
+        assert!(p.load(&data).is_none());
+        p.size -= 1;
+        p.pin[0] ^= 1;
+        assert!(p.load(&data).is_none());
+    }
     #[test]
     fn exact_reference_requires_every_id() {
         let e = bpe::fixture();
@@ -338,6 +393,7 @@ mod tests {
             output_ids: vec![256],
         };
         assert_eq!(check(&e, &v), Some((26, 1)));
+        verify_profile(&v);
         v.input_ids[0] += 1;
         assert!(check(&e, &v).is_none());
         v.input_ids[0] -= 1;
