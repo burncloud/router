@@ -141,6 +141,20 @@ fn t05_t08_unverified_usage_remains_pending_without_a_charge_receipt() {
 }
 
 #[test]
+fn t08_feed_error_blocks_charging_even_if_a_faulty_meter_returns_valid_usage() {
+    let gateway = local();
+    streaming(&gateway);
+    let steps = vec![
+        chunk("usage:2,0,5"),
+        chunk("nonsticky-feed-error"),
+        chunk("done"),
+    ];
+    let (_, chunks, broken) = run(&gateway, Script::Reply(200, steps));
+    pending(&gateway, 0);
+    assert!(broken && chunks.is_empty());
+}
+
+#[test]
 fn t08_confirmation_failure_does_not_trigger_background_settlement() {
     let gateway = local();
     gateway
