@@ -1934,3 +1934,7 @@ async fn tracked_spawn_admits_only_before_shutdown() {
     });
     assert!(tokio::time::timeout(LIMIT, rx).await.unwrap().is_err());
 }
+
+#[cfg(unix)]
+#[path = "server/local.rs"]
+mod local;

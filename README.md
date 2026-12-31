@@ -172,3 +172,30 @@ docker run --rm -p 8080:8080 -v /path/to/config.toml:/etc/relay-server/config.to
 同一账户加原请求号排他准入。若冻结提交时客户端离线，网关沿用钱包的事务锁，重新核对账户、请求、密钥编号、金额和派发记录。确认未派发的已提交冻结按原令牌持久化补偿。未决期间保留准入计数。停机日志 `gateway_drain` 的交接及未持久化数量针对尚在内存的待补结项。查询异常返回空值并使进程异常退出。未确认用量的原冻结仍在管理接口中单独核实。
 
 在 Unix 环境将 `BURN_CLOUD_ROUTER_OUTBOX` 设为预先创建的、受信的绝对路径目录，权限须为 0700。默认关闭。选定的计费、冻结、上游故障按内容摘要写入 0600 的 JSONL 文件。数据和目录同步成功后才生成回执。需要受信消费进程按实际尝试记录关联、去重和送达。回执只证明本地落盘。启用后放入 `SEALED` 文件将拒绝后续写入。写入失败或超时不返回成功回执，并使正常退出失败。普通日志队列溢出时，日志线程恢复输出后报告累计丢弃数。
+
+## 自建模型授权
+
+在受保护的渠道配置中为每个自建公共模型 ID 指定一个本机渠道和一个加载别名。沿用 `key_file` 轮换和启动时的回环就绪检查。以下配置仅显示渠道段，身份和文件名均为示例。
+
+```toml
+[[channels]]
+channel = "local-1"
+url = "http://127.0.0.1:9001/v1/chat/completions"
+key_file = "local.key"
+local_engine = true
+models = { pilot = "loaded" }
+[channels.local_identity]
+node = "node-1"
+gpu = "gpu-7"
+region = "us-west"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+revision = 2
+```
+
+启动会在 `relay_local_grants` 保留公共 ID。即使重启时移除渠道，也不能用同名第三方渠道继续服务。保留记录应一直存在，撤销时置 `revoked=true`。首次部署后，旧的本机渠道也须补齐身份与授权才能接单。
+
+受信的审批方须独立核实部署身份与地域，在 `relay_local_grants.binding` 写入 JSON 对象。字段为 `model`、`alias`、`channel`、`endpoint`、`key_ref`、`identity`，分别取公共 ID、加载别名、渠道 ID、完整 URL、密钥文件名、上例的身份对象。模型或部署变更时递增 `revision`。密钥明文不得写入绑定。路由器核对配置与审批记录，无法独立证明实际 GPU 和物理位置。
+
+获准客户须在 `relay_local_customers` 有匹配的 `model`、`account` 和 `revision`。两表都要设置有效的未来截止时间 `expires_at` 和 `revoked=false`。已上架且已定价的自建模型仅对获准客户可见。未获准客户请求有效自建模型返回 403。缺少有效绑定时返回 503。每次发送前在同一事务中复核授权并把绑定快照写入 `relay_attempts.local_binding`。
+
+设置测试库 `DATABASE_URL` 后运行 `cargo test --locked -p relay-server --test server local::`。集成测试只连接回环模拟服务。

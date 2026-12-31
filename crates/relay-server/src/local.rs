@@ -1,0 +1,175 @@
+//! A public ID assigned to local inference stays reserved across withdrawal,
+//! revocation and restarts. Selecting a channel by price cannot change its origin.
+
+use crate::{ChannelUpstreamConfig, Config};
+use kernel::model::{ChannelId, ModelId};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc};
+use supply::model::ModelRoute;
+
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS relay_local_grants (
+    model TEXT PRIMARY KEY, binding JSONB, expires_at TIMESTAMPTZ,
+    revoked BOOLEAN NOT NULL DEFAULT TRUE,
+    CHECK (revoked OR (binding IS NOT NULL AND expires_at IS NOT NULL AND isfinite(expires_at))))";
+
+pub(crate) const CUSTOMERS: &str = "CREATE TABLE IF NOT EXISTS relay_local_customers (
+    model TEXT REFERENCES relay_local_grants(model), account TEXT NOT NULL,
+    revision BIGINT NOT NULL CHECK(revision>0), expires_at TIMESTAMPTZ NOT NULL CHECK(isfinite(expires_at)),
+    revoked BOOLEAN NOT NULL DEFAULT TRUE, PRIMARY KEY(model, account))";
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Identity {
+    node: String,
+    gpu: String,
+    region: String,
+    sha256: String,
+    revision: u64,
+}
+
+impl Identity {
+    fn valid(&self) -> bool {
+        self.revision != 0
+            && i64::try_from(self.revision).is_ok()
+            && [&self.node, &self.gpu, &self.region].into_iter().all(|s| {
+                (1..=128).contains(&s.len())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+            })
+            && self.sha256.len() == 64
+            && self
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+}
+
+pub(crate) fn validate(channels: &[ChannelUpstreamConfig]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    channels.iter().all(|ch| {
+        if ch.local_engine {
+            ch.models.len() == 1
+                && ch.models.keys().all(|name| seen.insert(name))
+                && ch.local_identity.as_ref().is_none_or(Identity::valid)
+        } else {
+            ch.local_identity.is_none()
+        }
+    })
+}
+
+/// Exact local claims from the protected gateway configuration. A matching
+/// independent, unexpired grant is required for every new dispatch.
+#[derive(Clone)]
+pub struct LocalRoutes {
+    pool: Arc<AssertUnwindSafe<PgPool>>,
+    claims: Arc<BTreeMap<String, String>>,
+    pub(crate) engines: supply_postgres::LocalModels,
+}
+
+impl std::fmt::Debug for LocalRoutes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalRoutes(..)")
+    }
+}
+
+impl Config {
+    /// Reserve local public names. This never grants permission to serve them.
+    ///
+    /// # Errors
+    /// Refuse to start if the reservations cannot be persisted.
+    pub async fn local_routes(&self, pool: PgPool) -> Result<LocalRoutes, sqlx::Error> {
+        let engines = self.local_models();
+        let mut claims = BTreeMap::new();
+        for ch in self.channels().iter().filter(|ch| ch.local_engine) {
+            let (model, alias) = ch
+                .models
+                .first_key_value()
+                .ok_or(sqlx::Error::RowNotFound)?;
+            if let Some(identity) = &ch.local_identity {
+                let claim = serde_json::json!({
+                    "channel":ch.channel, "model":model, "alias":alias, "identity":identity,
+                    "endpoint":ch.url, "key_ref":ch.resolved_file
+                });
+                claims.insert(model.clone(), claim.to_string());
+            }
+        }
+        sqlx::query(
+            "INSERT INTO relay_local_grants(model) SELECT unnest($1::text[])
+                     ON CONFLICT (model) DO NOTHING",
+        )
+        .bind(engines.columns().1)
+        .execute(&pool)
+        .await?;
+        Ok(LocalRoutes {
+            pool: Arc::new(AssertUnwindSafe(pool)),
+            claims: Arc::new(claims),
+            engines,
+        })
+    }
+}
+
+pub(crate) enum Decision {
+    External,
+    Denied,
+    Local(ModelRoute),
+}
+
+impl LocalRoutes {
+    pub(crate) fn claim(&self, model: &ModelId) -> Option<&str> {
+        self.claims.get(&model.0).map(String::as_str)
+    }
+
+    pub(crate) fn json(&self) -> String {
+        serde_json::json!(&*self.claims).to_string()
+    }
+
+    pub(crate) async fn permitted(
+        &self,
+        model: &ModelId,
+        account: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let Some(claim) = self.claim(model) else {
+            return Ok(false);
+        };
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM relay_local_customers
+             WHERE model=$1 AND account=$2 AND NOT revoked AND expires_at>statement_timestamp()
+               AND revision::text=($3::text::jsonb#>>'{identity,revision}'))",
+        )
+        .bind(&model.0)
+        .bind(account)
+        .bind(claim)
+        .fetch_one(&self.pool.0)
+        .await
+    }
+
+    pub(crate) async fn resolve(&self, model: &ModelId) -> Result<Decision, sqlx::Error> {
+        if model.0.contains('\0') {
+            return Ok(Decision::External);
+        }
+        let selected: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT c.channel, g.binding->>'alias' FROM relay_local_grants g
+             LEFT JOIN catalog c ON c.model=g.model AND c.channel=g.binding->>'channel'
+               AND c.status='listed' AND NOT g.revoked AND g.expires_at>statement_timestamp()
+               AND g.binding=$2::text::jsonb
+               AND (NOT EXISTS (SELECT FROM catalog_feed_channels WHERE channel=c.channel)
+                 OR EXISTS (SELECT FROM catalog_feed_names WHERE channel=c.channel
+                            AND model=c.model AND upstream=g.binding->>'alias'))
+             WHERE g.model=$1",
+        )
+        .bind(&model.0)
+        .bind(self.claim(model))
+        .fetch_optional(&self.pool.0)
+        .await?;
+        Ok(match selected {
+            Some((Some(channel), Some(alias))) => Decision::Local(ModelRoute::new(
+                model.clone(),
+                ChannelId::new(channel),
+                ModelId::new(alias),
+            )),
+            None if !self.engines.columns().1.contains(&model.0) => Decision::External,
+            _ => Decision::Denied,
+        })
+    }
+}

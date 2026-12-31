@@ -15,6 +15,12 @@ pub enum RouteError<E> {
     /// 目录中不存在该模型或该模型已下架。
     #[error("unknown model")]
     UnknownModel,
+    /// No approved local route for this reserved model.
+    #[error("local model unavailable")]
+    LocalUnavailable,
+    /// The customer is not entitled to this self-hosted model revision.
+    #[error("model not authorized")]
+    NotAuthorized,
     /// 读取目录存储失败。
     #[error("catalog storage failure")]
     Storage(E),
@@ -51,7 +57,14 @@ const LIST_LISTED_SQL: &str =
        LEFT JOIN catalog_feed_channels f USING(channel)
        LEFT JOIN catalog_feed_names n USING(channel,model)
        LEFT JOIN unnest($1::text[], $2::text[], $3::text[]) e(ch, label, loaded) ON e.ch=channel
-       WHERE (e.ch IS NULL OR (e.label=model AND (n.upstream IS NULL OR e.loaded=n.upstream)))
+       LEFT JOIN relay_local_grants g USING(model)
+       WHERE ((g.revoked IS NULL AND e.ch IS NULL AND model <> ALL($2)) OR
+              (NOT g.revoked AND g.expires_at>statement_timestamp() AND e.label=model
+               AND g.binding=($4::text::jsonb->>model)::jsonb
+               AND (n.upstream IS NULL OR e.loaded=n.upstream)
+               AND EXISTS (SELECT FROM relay_local_customers k WHERE k.model=g.model AND k.account=$5
+                    AND NOT k.revoked AND k.expires_at>statement_timestamp()
+                    AND k.revision::text=(g.binding#>>'{identity,revision}'))))
          AND status = 'listed' AND (f.revision IS NULL OR n.upstream IS NOT NULL) GROUP BY model ORDER BY model COLLATE \"C\" ASC";
 
 const LIST_SELLABLE_SQL: &str = r#"
@@ -60,13 +73,20 @@ const LIST_SELLABLE_SQL: &str = r#"
     LEFT JOIN catalog_feed_channels f USING(channel)
     LEFT JOIN catalog_feed_names n USING(channel,model)
     LEFT JOIN unnest($1::text[], $2::text[], $3::text[]) e(ch, label, loaded) ON e.ch=c.channel
+    LEFT JOIN relay_local_grants g USING(model)
     JOIN LATERAL (
         SELECT input_currency,cached_input_currency,output_currency,input_minor,cached_input_minor,output_minor
         FROM selling_price_versions WHERE channel=c.channel AND model=c.model
           AND effective_at<=FLOOR(EXTRACT(EPOCH FROM statement_timestamp())*1000)::bigint
         ORDER BY effective_at DESC LIMIT 1
     ) p ON TRUE
-    WHERE (e.ch IS NULL OR (e.label=c.model AND (n.upstream IS NULL OR e.loaded=n.upstream)))
+    WHERE ((g.revoked IS NULL AND e.ch IS NULL AND c.model <> ALL($2)) OR
+           (NOT g.revoked AND g.expires_at>statement_timestamp() AND e.label=c.model
+            AND g.binding=($4::text::jsonb->>c.model)::jsonb
+            AND (n.upstream IS NULL OR e.loaded=n.upstream)
+            AND EXISTS (SELECT FROM relay_local_customers k WHERE k.model=g.model AND k.account=$5
+                 AND NOT k.revoked AND k.expires_at>statement_timestamp()
+                 AND k.revision::text=(g.binding#>>'{identity,revision}'))))
       AND c.status='listed' AND (f.revision IS NULL OR n.upstream IS NOT NULL)
       AND p.input_currency='USD' AND p.cached_input_currency='USD' AND p.output_currency='USD'
       AND p.input_minor>0 AND p.output_minor>0 AND p.cached_input_minor BETWEEN 0 AND p.input_minor
@@ -88,6 +108,7 @@ pub struct Routes<C> {
     models_pool: Option<ModelsPool>,
     live_prices: bool,
     engines: supply_postgres::LocalModels,
+    local: Option<crate::LocalRoutes>,
 }
 
 impl<C> Routes<C> {
@@ -99,6 +120,7 @@ impl<C> Routes<C> {
             models_pool: None,
             live_prices: false,
             engines: supply_postgres::LocalModels::empty(),
+            local: None,
         }
     }
 
@@ -106,6 +128,14 @@ impl<C> Routes<C> {
     #[must_use]
     pub fn with_local_models(mut self, engines: supply_postgres::LocalModels) -> Self {
         self.engines = engines;
+        self
+    }
+
+    /// Enforce the same local reservations during listing and preflight.
+    #[must_use]
+    pub fn with_local_routes(mut self, routes: crate::LocalRoutes) -> Self {
+        self.engines = routes.engines.clone();
+        self.local = Some(routes);
         self
     }
 
@@ -122,7 +152,7 @@ impl<C> Routes<C> {
               LEFT JOIN catalog_feed_channels f USING(channel)
               LEFT JOIN catalog_feed_names n USING(channel,model)
               LEFT JOIN unnest($2::text[], $3::text[], $4::text[]) e(ch, label, loaded) ON e.ch=c.channel
-              WHERE (e.ch IS NULL OR (e.label=c.model AND (n.upstream IS NULL OR e.loaded=n.upstream)))
+              WHERE ((e.ch IS NULL AND c.model <> ALL($3)) OR (e.label=c.model AND (n.upstream IS NULL OR e.loaded=n.upstream)))
                 AND c.model=$1 AND c.status='listed' AND (f.revision IS NULL OR n.upstream IS NOT NULL)")
               .bind(&model.0).bind(channels).bind(public).bind(loaded).fetch_one(&pool.0.0).await.map_err(ModelListError::Database)?;
         cap.map(|n| u64::try_from(n).map_err(|_| ModelListError::InvalidTimestamp))
@@ -149,6 +179,13 @@ impl<C> Routes<C> {
     ///
     /// 未绑定连接池、数据库查询失败或读到负时间戳时返回 [`ModelListError`]。
     pub async fn list_listed_models(&self) -> Result<Vec<ListedModel>, ModelListError> {
+        self.list_for(None).await
+    }
+
+    pub(crate) async fn list_for(
+        &self,
+        account: Option<&str>,
+    ) -> Result<Vec<ListedModel>, ModelListError> {
         let Some(pool) = &self.models_pool else {
             return Err(ModelListError::PoolNotConfigured);
         };
@@ -161,6 +198,8 @@ impl<C> Routes<C> {
         .bind(channels)
         .bind(public)
         .bind(loaded)
+        .bind(self.local.as_ref().map(crate::LocalRoutes::json))
+        .bind(account)
         .fetch_all(&pool.0 .0)
         .await
         .map_err(ModelListError::Database)?;
@@ -178,6 +217,25 @@ impl<C> Routes<C> {
 }
 
 impl<C: Catalog> Routes<C> {
+    pub(crate) async fn authorize(
+        &self,
+        model: &ModelId,
+        account: &str,
+    ) -> Result<(), RouteError<C::Error>> {
+        self.resolve(model).await?;
+        if let Some(policy) = &self.local {
+            if policy.engines.columns().1.contains(&model.0)
+                && !policy
+                    .permitted(model, account)
+                    .await
+                    .map_err(|_| RouteError::LocalUnavailable)?
+            {
+                return Err(RouteError::NotAuthorized);
+            }
+        }
+        Ok(())
+    }
+
     /// 按模型原文精确匹配一个渠道。不按前缀、别名或大小写回退，也不改选别的渠道。
     ///
     /// # Errors
@@ -185,6 +243,15 @@ impl<C: Catalog> Routes<C> {
     /// 目录里没有这个模型或已下架时返回 [`RouteError::UnknownModel`]。读取目录失败时返回
     /// [`RouteError::Storage`]。无法识别的目录错误保留在 [`RouteError::Unsupported`] 中。
     pub async fn resolve(&self, model: &ModelId) -> Result<ModelRoute, RouteError<C::Error>> {
+        if let Some(local) = &self.local {
+            match local.resolve(model).await {
+                Ok(crate::local::Decision::External) => (),
+                Ok(crate::local::Decision::Local(route)) => return Ok(route),
+                Ok(crate::local::Decision::Denied) | Err(_) => {
+                    return Err(RouteError::LocalUnavailable)
+                }
+            }
+        }
         self.catalog
             .lookup(model)
             .await
@@ -233,6 +300,12 @@ pub async fn from_pool_pair(
         .migrate()
         .await
         .map_err(CatalogConnectError::Migrate)?;
+    for statement in [crate::local::SCHEMA, crate::local::CUSTOMERS] {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .map_err(CatalogConnectError::Connect)?;
+    }
     Ok((catalog, PostgresCatalog::new(pool)))
 }
 

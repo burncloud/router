@@ -2,7 +2,9 @@
 use super::{receipt, PRes};
 use sqlx::PgConnection;
 
-pub(super) const SCHEMA: [&str; 19] = [
+pub(super) const SCHEMA: [&str; 22] = [
+    crate::local::SCHEMA,
+    crate::local::CUSTOMERS,
     "CREATE TABLE IF NOT EXISTS relay_attempt_epoch (
        singleton BOOLEAN PRIMARY KEY CHECK(singleton),
        first_ms BIGINT NOT NULL CHECK(first_ms>=0))",
@@ -16,6 +18,7 @@ pub(super) const SCHEMA: [&str; 19] = [
        registered_ms BIGINT NOT NULL DEFAULT floor(extract(epoch FROM clock_timestamp())*1000)::bigint
          CHECK(registered_ms>=0),
        FOREIGN KEY(account,request) REFERENCES holds(account,request))",
+    "ALTER TABLE relay_attempts ADD COLUMN IF NOT EXISTS local_binding JSONB",
     "CREATE INDEX IF NOT EXISTS relay_attempts_window ON relay_attempts(channel,registered_ms,trace)",
     "CREATE INDEX IF NOT EXISTS relay_attempts_request ON relay_attempts(account,request,ordinal)",
     "CREATE TABLE IF NOT EXISTS relay_attempt_responses (
@@ -44,13 +47,32 @@ pub(super) const SCHEMA: [&str; 19] = [
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION relay_enforce_instance_lease()",
 ];
 
-pub(super) async fn dispatched(conn: &mut PgConnection, trace: &str) -> PRes<()> {
+pub(super) async fn dispatched(
+    conn: &mut PgConnection,
+    trace: &str,
+    model: &str,
+    claim: Option<&str>,
+    endpoint: &str,
+) -> PRes<()> {
     sqlx::query_scalar::<_, bool>(
-        "INSERT INTO relay_attempts(trace,account,request,channel,upstream_model,quote)
-         SELECT trace,account,request,channel,upstream_model,quote FROM relay_dispatches
-         WHERE trace=$1::text::uuid RETURNING TRUE",
+        "WITH grant_row AS (SELECT * FROM relay_local_grants WHERE model=$2 FOR SHARE)
+         INSERT INTO relay_attempts(trace,account,request,channel,upstream_model,quote,local_binding)
+         SELECT d.trace,d.account,d.request,d.channel,d.upstream_model,d.quote,g.binding
+         FROM relay_dispatches d LEFT JOIN grant_row g ON TRUE
+         WHERE d.trace=$1::text::uuid AND (
+           (g.model IS NULL AND $3::text IS NULL) OR
+           (NOT g.revoked AND g.expires_at > clock_timestamp() AND g.binding=$3::text::jsonb
+           AND g.binding->>'channel'=d.channel AND g.binding->>'alias'=d.upstream_model
+           AND g.binding->>'model'=$2 AND g.binding->>'endpoint'=$4
+           AND EXISTS (SELECT FROM relay_local_customers k
+               WHERE k.model=g.model AND k.account=d.account AND NOT k.revoked
+                 AND k.expires_at>clock_timestamp() AND k.revision::text=(g.binding#>>'{identity,revision}')
+               FOR SHARE OF k))) RETURNING TRUE",
     )
     .bind(trace)
+    .bind(model)
+    .bind(claim)
+    .bind(endpoint)
     .fetch_one(conn)
     .await
     .map_err(receipt::storage)?;

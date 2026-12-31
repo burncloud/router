@@ -117,6 +117,11 @@ pub trait Services: Send + Sync + 'static {
     fn prices(&self) -> &Self::Prices;
     /// 返回钱包端口。
     fn wallet(&self) -> &Self::Wallet;
+
+    /// 自建模型只允许按授权上限内、可核对的完整用量扣款。其他渠道沿用原结算合同。
+    fn self_hosted(&self, _model: &ModelId) -> bool {
+        false
+    }
     /// 在下发响应头之前识别已收到 2xx 但无法核实的完整协议结果。
     /// 请求不能重发，不透传供应商原文，保留冻结等待核对。
     fn reject_response(&self, _body: &<Self::Upstream as Upstream>::Body) -> bool {
@@ -693,6 +698,25 @@ impl<S: Services> RelayGateway<S> {
         body: &[u8],
         preflight: impl core::future::Future<Output = Result<Option<S::Adapter>, E>> + Send,
     ) -> Result<Reply<ReplyBody>, E> {
+        self.handle_by_account(key, idempotency_key, body, |_| preflight)
+            .await
+    }
+
+    /// Give the model authorization check the account already authenticated by admission.
+    ///
+    /// # Errors
+    /// Admission or policy failure prevents holds and all dispatches.
+    pub async fn handle_by_account<E, F>(
+        &self,
+        key: &str,
+        idempotency_key: Result<Option<&str>, E>,
+        body: &[u8],
+        preflight: impl FnOnce(AccountId) -> F + Send,
+    ) -> Result<Reply<ReplyBody>, E>
+    where
+        E: From<Failure<S>> + Send,
+        F: core::future::Future<Output = Result<Option<S::Adapter>, E>> + Send,
+    {
         use CustomerType::{Cheapest, Quality, Stable};
         let (principal, spend) = self.admit(key).await?;
         let request = self.request_id(idempotency_key?)?;
@@ -712,7 +736,7 @@ impl<S: Services> RelayGateway<S> {
                 return Err(E::from(GatewayError::Identity));
             }
         };
-        let prepared = preflight
+        let prepared = preflight(principal.account.clone())
             .await?
             .as_ref()
             .unwrap_or_else(|| self.services.adapter())

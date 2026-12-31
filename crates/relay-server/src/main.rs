@@ -499,8 +499,9 @@ where
         let (cat, list, cat_pool) = catalog::connect_pair_with_pool(db.url())
             .await
             .map_err(ie)?;
+        let local = config.local_routes(cat_pool.clone()).await.map_err(ie)?;
         let rt = catalog::Routes::new(config.catalog_reader(cat))
-            .with_local_models(config.local_models())
+            .with_local_routes(local.clone())
             .with_priced_models_pool(cat_pool.clone());
         let (pr, pr_pool) = connect_prices(db.url()).await?;
         let capacity = load_capacity(config, db, &cat_pool).await?;
@@ -523,6 +524,7 @@ where
             .with_account_access(pr_pool.clone())
             .with_metrics(pr_pool)
             .with_listings(config.catalog_reader(list))
+            .with_local_routes(local)
             .with_customer_types(ct)
             .with_persisting(wallet.clone(), tasks.clone());
         let svc = match capacity {
