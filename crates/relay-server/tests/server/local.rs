@@ -244,6 +244,13 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     check(addr, &key, false, 503).await;
     assert_eq!(own.hits.load(SeqCst), 3);
     assert_eq!(other.hits.load(SeqCst), 0);
+    let required: Option<bool> = sqlx::query_scalar(
+        "SELECT bool_or(lookup_required) FROM relay_dispatches WHERE channel='z-local'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(required, Some(false));
     let matched: i64 = sqlx::query_scalar(
         "SELECT count(DISTINCT trace) FROM relay_attempts
         WHERE channel='z-local' AND local_binding=$1::text::jsonb",
