@@ -54,6 +54,7 @@ pub(super) async fn dispatched(
     model: &str,
     claim: Option<&str>,
     endpoint: &str,
+    max_output: Option<i64>,
 ) -> PRes<()> {
     sqlx::query_scalar::<_, bool>(
         "WITH grant_row AS (SELECT * FROM relay_local_grants WHERE model=$2 FOR SHARE)
@@ -65,6 +66,8 @@ pub(super) async fn dispatched(
            (NOT g.revoked AND g.expires_at > clock_timestamp() AND g.binding=$3::text::jsonb
            AND g.heartbeat_at>clock_timestamp()-interval '30 seconds'
            AND EXISTS (SELECT FROM relay_local_ready h WHERE h.model=g.model AND h.binding=g.binding AND h.probe_id=g.probe_id)
+           AND EXISTS (SELECT FROM relay_prepaid_admissions a WHERE a.account=d.account
+                   AND a.request=d.request AND a.hold_token=d.hold_token AND a.max_output >= $5)
            AND g.binding->>'channel'=d.channel AND g.binding->>'alias'=d.upstream_model
            AND g.binding->>'model'=$2 AND g.binding->>'endpoint'=$4
            AND EXISTS (SELECT FROM relay_local_customers k
@@ -76,6 +79,7 @@ pub(super) async fn dispatched(
     .bind(model)
     .bind(claim)
     .bind(endpoint)
+    .bind(max_output)
     .fetch_one(conn)
     .await
     .map_err(receipt::storage)?;

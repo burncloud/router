@@ -8,6 +8,16 @@ use sqlx::PgPool;
 use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc};
 use supply::model::ModelRoute;
 
+pub(crate) const POLICY: &str = "CREATE TABLE IF NOT EXISTS relay_prepaid_limits (
+    account text NOT NULL CHECK(account <> ''),
+    scope_key text NOT NULL,
+    budget_24h bigint NOT NULL CHECK(budget_24h >= 0),
+    rpm integer NOT NULL CHECK(rpm > 0),
+    concurrency integer NOT NULL CHECK(concurrency > 0),
+    max_output bigint NOT NULL CHECK(max_output > 0),
+    PRIMARY KEY(account, scope_key)
+)";
+
 pub(crate) const HEALTH: &str = include_str!("billing/migrations/local_health.sql");
 pub(crate) const ISOLATE: &str = "WITH attempt AS (
     SELECT trace,local_binding,local_probe FROM relay_attempts

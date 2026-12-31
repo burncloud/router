@@ -1,3 +1,4 @@
+mod limits;
 use super::{record, Attempt, PersistingWallet};
 use crate::billing::{ActiveHolds, InstanceLock};
 use crate::fixtures::{self, usd};
@@ -127,6 +128,7 @@ async fn exercise_attempt(
                 lookup: true,
                 controlled: false,
                 local_claim: None,
+                max_output: None,
             },
         )
     };
@@ -255,6 +257,15 @@ async fn check_retry_budget(live: &PersistingWallet, dispatch: &Dispatch<'_>, tr
     assert!(begin.elapsed() >= std::time::Duration::from_millis(125));
 }
 
+async fn fund_local(fenced: &crate::billing::FencedWallet, account: &AccountId) {
+    fenced.0.open_account(account, Currency::Usd).await.unwrap();
+    fenced
+        .0
+        .credit(account, &fixtures::credit("fund"), usd(100))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn local_dispatch_rechecks_grants_and_failed_handoff_cannot_be_recovered_as_a_charge() {
     let (mut db, schema, scoped) = isolated("local").await;
@@ -267,17 +278,10 @@ async fn local_dispatch_rechecks_grants_and_failed_handoff_cannot_be_recovered_a
     let active = ActiveHolds::default();
     let live = PersistingWallet::fenced(&fenced, active.clone());
     let account = fixtures::account("alice");
-    fenced
-        .0
-        .open_account(&account, Currency::Usd)
-        .await
-        .unwrap();
-    fenced
-        .0
-        .credit(&account, &fixtures::credit("fund"), usd(100))
-        .await
-        .unwrap();
+    fund_local(&fenced, &account).await;
     let basis = basis();
+    sqlx::query("INSERT INTO relay_prepaid_limits VALUES ('alice','',1000,5,5,16),('alice','*',1000,5,5,16)")
+        .execute(pool).await.unwrap();
     let request = fixtures::request("local-1");
     let hold = live
         .hold(&account, &request, &fixtures::key("key"), None, usd(10))
@@ -297,6 +301,7 @@ async fn local_dispatch_rechecks_grants_and_failed_handoff_cannot_be_recovered_a
                 lookup: false,
                 controlled: false,
                 local_claim: Some(claim),
+                max_output: Some(16),
             },
         )
     };

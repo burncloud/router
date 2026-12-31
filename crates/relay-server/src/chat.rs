@@ -842,6 +842,9 @@ where
         report -> Self::Report : &self.0.report;
         config -> GatewayConfig : &self.0.config;
     );
+    fn quota_rejection(&self, error: &billing_postgres::PostgresError) -> Option<Rejection> {
+        crate::billing::quota_rejection(error)
+    }
     fn reject_response(&self, body: &relay_http::ResponseBody) -> bool {
         body.protocol_failed()
     }
@@ -917,9 +920,10 @@ where
         }
         let model = &attempt.basis.model;
         let claim = self.0.local.as_ref().and_then(|p| p.claim(model));
+        let local = claim.map(|name| (name, body.as_slice()));
         let record = self
             .1
-            .dispatch(&attempt, self.upstream(), self.3.is_some(), claim);
+            .dispatch(&attempt, self.upstream(), self.3.is_some(), local);
         let prepared = capacity::prepare(self.3.as_ref(), &attempt, self.report(), record, || {
             self.1.can_transmit()
         })
@@ -1255,8 +1259,8 @@ where
         return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated", None);
     };
     let (routes, gateway) = &*state;
-    let account = match gateway.services().keys().authenticate(key).await {
-        Ok(Some(principal)) => principal.account,
+    let principal = match gateway.services().keys().authenticate(key).await {
+        Ok(Some(principal)) => principal,
         Ok(None) => return err_resp(StatusCode::UNAUTHORIZED, "unauthenticated", None),
         Err(_) => {
             return err_resp(
@@ -1266,7 +1270,10 @@ where
             )
         }
     };
-    let Ok(items) = routes.list_for(Some(&account.0)).await else {
+    let Ok(items) = routes
+        .list_for(Some(&principal.account.0), Some(&principal.key.0))
+        .await
+    else {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable", None);
     };
     let payload = ModelListResponse {
@@ -1410,6 +1417,50 @@ fn valid_parameters(body: &[u8]) -> bool {
         _ => false,
     })
 }
+async fn effective_adapter<C, S: Services<Adapter = OpenAiChat>>(
+    routes: &Routes<C>,
+    gateway: &RelayGateway<S>,
+    model: Option<&ModelId>,
+    account: &AccountId,
+    key: &KeyId,
+) -> Result<Option<OpenAiChat>, ChatFailure> {
+    let unavailable = || ChatFailure(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable", None);
+    if let Some(model) = model {
+        if let Some(max_output_tokens) = routes
+            .signed_limit(model)
+            .await
+            .map_err(|_| unavailable())?
+        {
+            if gateway.services().self_hosted(model) {
+                let cap = routes
+                    .local_limit(&account.0, &key.0)
+                    .await
+                    .map_err(|_| unavailable())?
+                    .ok_or(ChatFailure(
+                        StatusCode::FORBIDDEN,
+                        "model_not_authorized",
+                        None,
+                    ))?;
+                return Ok(Some(
+                    gateway
+                        .services()
+                        .adapter()
+                        .for_local_text(model, cap.min(max_output_tokens)),
+                ));
+            }
+            return OpenAiChat::new([relay_openai::ModelLimit {
+                model: model.clone(),
+                max_output_tokens,
+            }])
+            .map(Some)
+            .map_err(|_| unavailable());
+        }
+        if gateway.services().self_hosted(model) {
+            return Err(unavailable());
+        }
+    }
+    Ok(None)
+}
 async fn completions<C, S>(
     State(state): State<Arc<(Routes<C>, RelayGateway<S>)>>,
     headers: HeaderMap,
@@ -1427,7 +1478,7 @@ where
     let (routes, gateway) = &*state;
     let body = &body;
     let model = &request_model(body);
-    let check = |account: AccountId| async move {
+    let check = |Principal { account, key, .. }: Principal| async move {
         if let Some(model) = model {
             match routes.authorize(model, &account.0).await {
                 Ok(()) => (),
@@ -1471,26 +1522,10 @@ where
                 param,
             ));
         }
-        let unavailable =
-            || ChatFailure(StatusCode::SERVICE_UNAVAILABLE, "catalog_unavailable", None);
-        if let Some(model) = model {
-            if let Some(max_output_tokens) = routes
-                .signed_limit(model)
-                .await
-                .map_err(|_| unavailable())?
-            {
-                return OpenAiChat::new([relay_openai::ModelLimit {
-                    model: model.clone(),
-                    max_output_tokens,
-                }])
-                .map(Some)
-                .map_err(|_| unavailable());
-            }
-        }
-        Ok(None)
+        effective_adapter(routes, gateway, model.as_ref(), &account, &key).await
     };
     let handled = scope_active_hold(async {
-        let handle = gateway.handle_by_account(key, idem, body, check);
+        let handle = gateway.handle_by_principal(key, idem, body, check);
         match model {
             Some(m) => CURRENT_MODEL.scope(m.0.clone(), handle).await,
             None => handle.await,

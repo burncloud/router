@@ -25,6 +25,17 @@ use tokio::{
     time::Instant,
 };
 
+pub(crate) fn quota_rejection(cause: &PostgresError) -> Option<runtime::errors::Rejection> {
+    let PostgresError::Database(err) = cause else {
+        return None;
+    };
+    match err.as_database_error()?.code()?.as_ref() {
+        "BC402" => Some(runtime::errors::Rejection::LimitExceeded),
+        "BC429" => Some(runtime::errors::Rejection::RateLimited),
+        _ => None,
+    }
+}
+
 mod admission;
 pub(crate) use admission::Probe;
 mod completion;
@@ -111,14 +122,16 @@ impl<W: Wallet<Error: Send> + Send + Sync> ActiveWallet<W> {
         a: &AccountId,
         r: &RequestId,
         k: &KeyId,
-        cap: Option<KeyCap>,
-        amt: Money,
+        (cap, amt): (Option<KeyCap>, Money),
         permit: Option<crate::chat::HoldPermit>,
+        rolled_back: fn(&W::Error) -> bool,
     ) -> WRes<HoldId, W::Error> {
         self.1.insert(a.clone(), r.clone());
         let mut g = ActiveGuard(self.1.clone(), a.clone(), r.clone(), None, permit);
         let result = self.0.hold(a, r, k, cap, amt).await;
-        if matches!(result, Err(WalletError::Rejected(_))) {
+        if matches!(result, Err(WalletError::Rejected(_)))
+            || matches!(&result, Err(WalletError::Storage(cause)) if rolled_back(cause))
+        {
             if let Some(permit) = &mut g.4 {
                 permit.3 = None;
             }
@@ -147,7 +160,8 @@ impl<W: Wallet<Error: Send> + Send + Sync> Wallet for ActiveWallet<W> {
         cap: Option<KeyCap>,
         amt: Money,
     ) -> WRes<HoldId, Self::Error> {
-        self.hold_with_permit(a, r, k, cap, amt, None).await
+        self.hold_with_permit(a, r, k, (cap, amt), None, |_| false)
+            .await
     }
 }
 /// 钱包用的系统时钟。早于 Unix 纪元时取 0，超出 `u64` 时取 `u64::MAX`。
@@ -519,6 +533,10 @@ impl InstanceLock {
             {
                 exec_tx(&mut tx, ddl).await?;
             }
+            exec_tx(&mut tx, crate::local::POLICY).await?;
+            sqlx::raw_sql(include_str!("billing/migrations/prepaid_limits.sql"))
+                .execute(&mut *tx)
+                .await?;
             sqlx::raw_sql(crate::local::HEALTH)
                 .execute(&mut *tx)
                 .await?;
@@ -1141,7 +1159,9 @@ impl<C: Clock + Send + Sync> Wallet for PersistingWallet<C> {
             permit.3 = Some(Box::new(Probe::begin(pool, a, r, k, amount).await?));
         }
         self.active
-            .hold_with_permit(a, r, k, cap, amount, permit)
+            .hold_with_permit(a, r, k, (cap, amount), permit, |e| {
+                quota_rejection(e).is_some()
+            })
             .await
     }
     async fn release(&self, a: &AccountId, r: &RequestId, h: &HoldId) -> PRes<()> {

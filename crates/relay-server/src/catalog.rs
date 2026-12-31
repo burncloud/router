@@ -63,6 +63,8 @@ const LIST_LISTED_SQL: &str =
                AND EXISTS (SELECT FROM relay_local_ready h WHERE h.model=g.model AND h.binding=g.binding)
                AND g.binding=($4::text::jsonb->>model)::jsonb
                AND (n.upstream IS NULL OR e.loaded=n.upstream)
+               AND EXISTS (SELECT FROM relay_prepaid_limits p1 JOIN relay_prepaid_limits p2 USING(account)
+                 WHERE p1.account=$5 AND p1.scope_key='' AND p2.scope_key IN ('*',$6))
                AND EXISTS (SELECT FROM relay_local_customers k WHERE k.model=g.model AND k.account=$5
                     AND NOT k.revoked AND k.expires_at>statement_timestamp()
                     AND k.revision::text=(g.binding#>>'{identity,revision}'))))
@@ -86,7 +88,9 @@ const LIST_SELLABLE_SQL: &str = r#"
             AND EXISTS (SELECT FROM relay_local_ready h WHERE h.model=g.model AND h.binding=g.binding)
             AND g.binding=($4::text::jsonb->>c.model)::jsonb
             AND (n.upstream IS NULL OR e.loaded=n.upstream)
-            AND EXISTS (SELECT FROM relay_local_customers k WHERE k.model=g.model AND k.account=$5
+            AND EXISTS (SELECT FROM relay_prepaid_limits p1 JOIN relay_prepaid_limits p2 USING(account)
+                 WHERE p1.account=$5 AND p1.scope_key='' AND p2.scope_key IN ('*',$6))
+               AND EXISTS (SELECT FROM relay_local_customers k WHERE k.model=g.model AND k.account=$5
                  AND NOT k.revoked AND k.expires_at>statement_timestamp()
                  AND k.revision::text=(g.binding#>>'{identity,revision}'))))
       AND c.status='listed' AND (f.revision IS NULL OR n.upstream IS NOT NULL)
@@ -141,6 +145,31 @@ impl<C> Routes<C> {
         self
     }
 
+    pub(crate) async fn local_limit(
+        &self,
+        account: &str,
+        key: &str,
+    ) -> Result<Option<u64>, ModelListError> {
+        let pool = self
+            .models_pool
+            .as_ref()
+            .ok_or(ModelListError::PoolNotConfigured)?;
+        let limit: Option<i64> = sqlx::query_scalar(
+            "SELECT least(c.max_output,k.max_output) FROM relay_prepaid_limits c
+             JOIN relay_prepaid_limits k USING(account)
+             WHERE c.account=$1 AND c.scope_key='' AND k.scope_key IN ('*',$2)
+             ORDER BY (k.scope_key=$2) DESC LIMIT 1",
+        )
+        .bind(account)
+        .bind(key)
+        .fetch_optional(&pool.0 .0)
+        .await
+        .map_err(ModelListError::Database)?;
+        limit
+            .map(|n| u64::try_from(n).map_err(|_| ModelListError::InvalidTimestamp))
+            .transpose()
+    }
+
     pub(crate) async fn signed_limit(
         &self,
         model: &ModelId,
@@ -149,7 +178,7 @@ impl<C> Routes<C> {
             return Ok(None);
         };
         let (channels, public, loaded) = self.engines.columns();
-        let cap:Option<i64>=sqlx::query_scalar("SELECT CASE WHEN bool_or(f.revision IS NOT NULL)
+        let cap:Option<i64>=sqlx::query_scalar("SELECT CASE WHEN bool_or(f.revision IS NOT NULL OR e.ch IS NOT NULL)
               THEN min(c.max_output_tokens) END FROM catalog c
               LEFT JOIN catalog_feed_channels f USING(channel)
               LEFT JOIN catalog_feed_names n USING(channel,model)
@@ -181,12 +210,13 @@ impl<C> Routes<C> {
     ///
     /// 未绑定连接池、数据库查询失败或读到负时间戳时返回 [`ModelListError`]。
     pub async fn list_listed_models(&self) -> Result<Vec<ListedModel>, ModelListError> {
-        self.list_for(None).await
+        self.list_for(None, None).await
     }
 
     pub(crate) async fn list_for(
         &self,
         account: Option<&str>,
+        key: Option<&str>,
     ) -> Result<Vec<ListedModel>, ModelListError> {
         let Some(pool) = &self.models_pool else {
             return Err(ModelListError::PoolNotConfigured);
@@ -202,6 +232,7 @@ impl<C> Routes<C> {
         .bind(loaded)
         .bind(self.local.as_ref().map(crate::LocalRoutes::json))
         .bind(account)
+        .bind(key)
         .fetch_all(&pool.0 .0)
         .await
         .map_err(ModelListError::Database)?;
@@ -305,6 +336,7 @@ pub async fn from_pool_pair(
     for statement in [
         crate::local::SCHEMA,
         crate::local::CUSTOMERS,
+        crate::local::POLICY,
         crate::billing::CREATE_LEASE_SQL,
     ] {
         sqlx::query(statement)
