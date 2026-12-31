@@ -786,6 +786,7 @@ impl<S: Services> RelayGateway<S> {
                 hold_id,
                 held,
                 model: prepared.limit.model,
+                token_limit: prepared.limit.tokens,
                 customer,
                 at,
                 upstream_body: prepared.upstream_body,

@@ -1250,6 +1250,11 @@ pub struct Stack {
     pub routes_err: Mutex<Option<String>>,
     pub reject_success: AtomicBool,
     pub reject_estimate: AtomicBool,
+    pub local: AtomicBool,
+    pub reject_receipt: AtomicBool,
+    pub confirmations: AtomicUsize,
+    pub suspensions: Mutex<Vec<(AccountId, RequestId, HoldId, PricingBasis)>>,
+    pub estimates: AtomicUsize,
     pub observed_output: Mutex<Vec<Option<u64>>>,
     pub routes_missing: AtomicBool,
     pub not_found_err: AtomicBool,
@@ -1280,6 +1285,42 @@ impl Services for Stack {
     fn adapter(&self) -> &ScriptAdapter {
         &self.adapter
     }
+    fn self_hosted(&self, model: &ModelId) -> bool {
+        self.local.load(Ordering::SeqCst) && model.0 == "gpt"
+    }
+    fn response_tail_limit(&self, meter: &ScriptMeter) -> Option<usize> {
+        (self.local.load(Ordering::SeqCst) && (meter.done || meter.usage.is_some())).then_some(1024)
+    }
+    fn confirm_delivery(
+        &self,
+        _: &AccountId,
+        _: &RequestId,
+        _: &HoldId,
+        _: Money,
+        _: &PricingBasis,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.confirmations.fetch_add(1, Ordering::SeqCst);
+        ready(if self.reject_receipt.load(Ordering::SeqCst) {
+            Err("receipt unavailable".into())
+        } else {
+            Ok(())
+        })
+    }
+    fn suspend_unreadable(
+        &self,
+        account: &AccountId,
+        request: &RequestId,
+        hold: &HoldId,
+        basis: &PricingBasis,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        lock(&self.suspensions).push((
+            account.clone(),
+            request.clone(),
+            hold.clone(),
+            basis.clone(),
+        ));
+        ready(Ok(()))
+    }
     fn observe_response(
         &self,
         _: &SellingPriceVersion,
@@ -1298,6 +1339,7 @@ impl Services for Stack {
         _: &PricingBasis,
         _: TokenUsage,
     ) -> impl Future<Output = Result<(), String>> + Send {
+        self.estimates.fetch_add(1, Ordering::SeqCst);
         ready(if self.reject_estimate.load(Ordering::SeqCst) {
             Err("estimate not recorded".into())
         } else {
@@ -1419,6 +1461,11 @@ pub fn stack_with(limit: Option<KeyLimit>, settings: GatewayConfig) -> RelayGate
         routes_err: Mutex::new(None),
         reject_success: AtomicBool::new(false),
         reject_estimate: AtomicBool::new(false),
+        local: AtomicBool::new(false),
+        reject_receipt: AtomicBool::new(false),
+        confirmations: AtomicUsize::new(0),
+        suspensions: Mutex::default(),
+        estimates: AtomicUsize::new(0),
         observed_output: Mutex::default(),
         routes_missing: AtomicBool::new(false),
         not_found_err: AtomicBool::new(false),

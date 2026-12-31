@@ -137,10 +137,23 @@ pub(super) async fn capture(
     key: &PendingKey,
     amount: Money,
     basis: &PricingBasis,
-    [input, cached, output]: [i64; 3],
+    counts: [i64; 3],
 ) -> PRes<()> {
     let (a, r, h) = (&key.0 .0, &key.1 .0, &key.2 .0);
     let mut tx = receipt::lock_open(pool, a, r, h).await?;
+    capture_locked(&mut tx, key, amount, basis, counts, false).await?;
+    tx.commit().await.map_err(receipt::storage)
+}
+
+pub(super) async fn capture_locked(
+    tx: &mut PgConnection,
+    key: &PendingKey,
+    amount: Money,
+    basis: &PricingBasis,
+    [input, cached, output]: [i64; 3],
+    local: bool,
+) -> PRes<()> {
+    let (a, r, h) = (&key.0 .0, &key.1 .0, &key.2 .0);
     let completed = crate::chat::completed_trace(&key.0, &key.1, &key.2, &basis.channel);
     let (trace,held,prior):(String,i64,bool) = sqlx::query_as(
         "SELECT d.trace::text,h.amount,
@@ -154,10 +167,12 @@ pub(super) async fn capture(
             AND h.currency='usd' AND h.state='open' AND d.rejected_status IS NULL AND NOT d.rejection_final
             AND d.quote=$4 AND d.channel=$5 AND s.status BETWEEN 200 AND 299 AND NOT s.local_rejection
             AND ($6::text IS NULL OR d.trace::text=$6)
+            AND (NOT $7 OR (a.local_binding IS NOT NULL AND NOT d.lookup_required AND h.amount>=$8))
             AND NOT EXISTS (SELECT 1 FROM relay_pending_releases WHERE account=$1 AND request=$2)
           FOR UPDATE OF d")
         .bind(a).bind(r).bind(h).bind(receipt::encode(None,basis)?).bind(&basis.channel.0)
-        .bind(&completed).fetch_optional(&mut *tx).await.map_err(receipt::storage)?.ok_or_else(invalid)?;
+        .bind(&completed).bind(local)
+        .bind(i64::try_from(amount.minor_units).map_err(|_| invalid())?).fetch_optional(&mut *tx).await.map_err(receipt::storage)?.ok_or_else(invalid)?;
     verify_amount(basis, [input, cached, output], amount, held)?;
     if prior {
         sqlx::query(
@@ -192,7 +207,7 @@ pub(super) async fn capture(
         .await
         .map_err(receipt::storage)?;
     }
-    tx.commit().await.map_err(receipt::storage)
+    Ok(())
 }
 
 type Pending = (String, bool, i64, i64, i64);

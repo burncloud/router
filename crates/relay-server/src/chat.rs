@@ -1064,10 +1064,17 @@ where
     ) -> Result<(), String> {
         let values = crate::billing::usage_counts(tokens)
             .ok_or_else(|| String::from("meter count overflow"))?;
-        self.1
-            .confirm_delivery(account, request, hold, amount, basis, Some(values))
-            .await
-            .map_err(|_| String::from("charge receipt unavailable"))
+        if self.self_hosted(&basis.model) {
+            let key = (account.clone(), request.clone(), hold.clone());
+            self.1
+                .confirm_local_delivery(&key, amount, basis, values)
+                .await
+        } else {
+            self.1
+                .confirm_delivery(account, request, hold, amount, basis, Some(values))
+                .await
+        }
+        .map_err(|_| String::from("charge receipt unavailable"))
     }
     async fn routing_metrics(
         &self,

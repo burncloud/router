@@ -261,9 +261,32 @@ pub(super) async fn stage_charge(
     counts: Option<[i64; 3]>,
     supplier_trace: Option<&str>,
 ) -> PRes<()> {
+    let tx = lock_open(pool, &key.0 .0, &key.1 .0, &key.2 .0).await?;
+    stage_locked(tx, key, amount, basis, counts, supplier_trace).await
+}
+
+pub(super) async fn stage_local(
+    pool: &PgPool,
+    key: &PendingKey,
+    amount: Money,
+    basis: &PricingBasis,
+    counts: [i64; 3],
+) -> PRes<()> {
+    let mut tx = lock_open(pool, &key.0 .0, &key.1 .0, &key.2 .0).await?;
+    super::meter::capture_locked(&mut tx, key, amount, basis, counts, true).await?;
+    stage_locked(tx, key, amount, basis, Some(counts), None).await
+}
+
+async fn stage_locked(
+    mut tx: super::PgTx<'_>,
+    key: &PendingKey,
+    amount: Money,
+    basis: &PricingBasis,
+    counts: Option<[i64; 3]>,
+    supplier_trace: Option<&str>,
+) -> PRes<()> {
     let payload = encode(Some(amount), basis)?;
     let (a, r, h) = (&key.0 .0, &key.1 .0, &key.2 .0);
-    let mut tx = lock_open(pool, a, r, h).await?;
     if let Some(trace) = supplier_trace {
         super::completion::verified(&mut tx, key, trace, basis).await?;
     }

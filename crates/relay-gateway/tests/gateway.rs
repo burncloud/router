@@ -2,6 +2,8 @@
 pub mod fixtures;
 
 use fixtures::usd;
+#[path = "gateway/prepaid.rs"]
+mod prepaid;
 mod support;
 
 use std::sync::atomic::Ordering;
@@ -1376,6 +1378,7 @@ fn default_services_methods_use_default_channel() {
         }
     }
     let only = DefaultOnly(stack());
+    assert!(!only.self_hosted(&fixtures::model("gpt")));
     assert!(!only.reject_response(&support::ScriptBody::default()));
     assert_eq!(only.pending_event(&support::ScriptMeter::default()), None);
     assert!(only.channel_registered(&fixtures::channel("any")));

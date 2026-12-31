@@ -254,6 +254,17 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     .unwrap();
     assert_eq!(matched, 3);
     stop(child).await;
+    let usage: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT u.input_tokens,u.cached_input_tokens,u.output_tokens,e.amount
+           FROM relay_console_usage u JOIN holds h USING(account,request)
+           JOIN entries e ON e.reference=u.request AND e.reference_kind='request'
+          WHERE u.account='alice' AND h.state='settled'
+            AND e.account_kind='revenue' AND e.direction='credit'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(usage, [(10, 0, 5, 135)]);
     let without_local = TempFile::provider("local-gone", &base, "test-only");
     let (child, addr) = start_database_child(&without_local).await;
     check(addr, &key, false, 503).await;
