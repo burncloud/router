@@ -116,6 +116,38 @@ async fn price(pool: &PgPool, model: &str, channel: &str, rate: u64) {
     prices.store().insert_selling(v).await.unwrap();
 }
 
+async fn stale_probe(pool: &PgPool) -> String {
+    sqlx::query_scalar(
+        "UPDATE relay_local_grants SET probe_id=gen_random_uuid(),
+         heartbeat_at=clock_timestamp()-interval '31 seconds'
+         WHERE model='pilot' RETURNING probe_id::text",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn check_idle_expiry(pool: &PgPool) {
+    let probe = stale_probe(pool).await;
+    tokio::time::timeout(super::LIMIT, async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT probe_id IS NULL AND heartbeat_at IS NULL AND EXISTS (
+                SELECT FROM relay_local_alerts WHERE probe_id=$1::text::uuid
+                AND reason='heartbeat' AND isolated AND trace IS NULL
+             ) FROM relay_local_grants WHERE model='pilot'",
+        )
+        .bind(&probe)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(super::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("idle heartbeat sweep did not isolate the stale proof");
+}
+
 async fn grant(pool: &PgPool, binding: &Value, seconds: i32) {
     let row=sqlx::query("UPDATE relay_local_grants SET binding=$1::text::jsonb,
         expires_at=clock_timestamp()+make_interval(secs=>$2::int), revoked=FALSE WHERE model='pilot'")
@@ -148,49 +180,20 @@ async fn check_bad_claims(addr: SocketAddr, key: &str, pool: &PgPool, binding: &
     check(addr, key, false, 503).await;
 }
 
-async fn stale_probe(pool: &PgPool) -> String {
-    sqlx::query_scalar(
-        "UPDATE relay_local_grants SET probe_id=gen_random_uuid(),
-         heartbeat_at=clock_timestamp()-interval '31 seconds'
-         WHERE model='pilot' RETURNING probe_id::text",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap()
-}
-
-async fn check_idle_expiry(pool: &PgPool) {
-    let probe = stale_probe(pool).await;
-    // A later heartbeat write would itself run the guard. Only read until
-    // the background sweep has cleared this proof and committed its alert.
-    tokio::time::timeout(super::LIMIT, async {
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT probe_id IS NULL AND heartbeat_at IS NULL AND EXISTS (
-                SELECT FROM relay_local_alerts WHERE probe_id=$1::text::uuid
-                AND reason='heartbeat' AND isolated AND trace IS NULL
-             ) FROM relay_local_grants WHERE model='pilot'",
-        )
-        .bind(&probe)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-        {
-            tokio::time::sleep(super::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("idle heartbeat sweep did not isolate the stale proof");
-}
-
 async fn check_health(addr: SocketAddr, key: &str, pool: &PgPool, own: &Endpoint) {
     check(addr, key, false, 503).await;
-    check_idle_expiry(pool).await;
-    // A second stale proof must also be rejected before the next sweep.
-    stale_probe(pool).await;
+    sqlx::query(
+        "UPDATE relay_local_grants SET probe_id=gen_random_uuid(),
+         heartbeat_at=clock_timestamp()-interval '31 seconds'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
     check(addr, key, false, 503).await;
     let beat = "UPDATE relay_local_grants SET heartbeat_at=clock_timestamp()";
     sqlx::query(beat).execute(pool).await.unwrap();
     check(addr, key, false, 503).await;
+    check_idle_expiry(pool).await;
     let probe = prove(pool).await;
     sqlx::query(beat).execute(pool).await.unwrap();
     check_replies(addr, key, own).await;
@@ -312,8 +315,6 @@ async fn stop(mut child: Reap) {
 }
 
 async fn restart_with_sweep_failure(pool: &PgPool, cfg: &TempFile) -> (Reap, SocketAddr) {
-    // Fail every sweep from startup, including statements matching zero rows.
-    // Registration updates other columns and must still succeed.
     sqlx::query(
         "CREATE TRIGGER fail_sweep BEFORE UPDATE OF probe_id ON relay_local_grants
          FOR EACH STATEMENT EXECUTE FUNCTION relay_local_keep()",
