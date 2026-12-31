@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 const BODY: &str =
     r#"{"model":"pilot","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
-const ANSWER: &str = r#"{"id":"chatcmpl-pilot","choices":[{"message":{"content":"ok","role":"assistant"},"finish_reason":"stop","index":0}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{}}}"#;
+const ANSWER: &str = r#"{"id":"chatcmpl-pilot","model":"loaded","object":"chat.completion","choices":[{"message":{"content":"ok","role":"assistant"},"finish_reason":"stop","index":0}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{}}}"#;
 
 struct Endpoint {
     url: String,
@@ -45,10 +45,15 @@ impl Endpoint {
                         serde_json::from_str::<Value>(&body).unwrap()["model"],
                         alias
                     );
+                    let answer = if body.contains("wrong-alias") {
+                        ANSWER.replace("loaded", "unknown")
+                    } else {
+                        ANSWER.to_owned()
+                    };
                     (
                         StatusCode::from_u16(reply.load(SeqCst)).unwrap(),
                         [("content-type", "application/json")],
-                        ANSWER,
+                        answer,
                     )
                 }),
             );
@@ -121,6 +126,10 @@ async fn check(addr: SocketAddr, key: &str, visible: bool, status: u16) {
     );
     assert_eq!(listed.contains("\"pilot\""), visible, "{listed}");
     let result = exchange(addr, &post_json_req(CHAT, Some(key), BODY)).await;
+    if status == 200 {
+        assert!(result.contains(r#""model":"pilot""#), "{result}");
+        assert!(!result.contains("loaded"));
+    }
     assert!(
         result.starts_with(&format!("HTTP/1.1 {status}")),
         "{result}"
@@ -167,6 +176,17 @@ async fn check_customers(addr: SocketAddr, token: &str, key: &str, pool: &PgPool
         .await
         .unwrap();
     check(addr, &other, false, 403).await;
+}
+
+async fn check_replies(addr: SocketAddr, key: &str, own: &Endpoint) {
+    let bad = BODY.replace("hi", "wrong-alias");
+    let reply = exchange(addr, &post_json_req(CHAT, Some(key), &bad)).await;
+    assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
+    assert!(!reply.contains("unknown"));
+    for status in [200, 429, 503] {
+        own.status.store(status, SeqCst);
+        check(addr, key, true, status).await;
+    }
 }
 
 async fn stop(mut child: Reap) {
@@ -227,10 +247,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
         .unwrap();
     assert_eq!(before, 0);
     grant(&pool, &binding, 600).await;
-    for status in [200, 429, 503] {
-        own.status.store(status, SeqCst);
-        check(addr, &key, true, status).await;
-    }
+    check_replies(addr, &key, &own).await;
     sqlx::query("UPDATE relay_local_grants SET revoked=TRUE")
         .execute(&pool)
         .await
@@ -242,7 +259,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
         .await
         .unwrap();
     check(addr, &key, false, 503).await;
-    assert_eq!(own.hits.load(SeqCst), 3);
+    assert_eq!(own.hits.load(SeqCst), 4);
     assert_eq!(other.hits.load(SeqCst), 0);
     let matched: i64 = sqlx::query_scalar(
         "SELECT count(DISTINCT trace) FROM relay_attempts
@@ -252,7 +269,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(matched, 3);
+    assert_eq!(matched, 4);
     stop(child).await;
     let usage: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT u.input_tokens,u.cached_input_tokens,u.output_tokens,e.amount

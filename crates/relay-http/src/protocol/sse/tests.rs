@@ -6,7 +6,9 @@ use kernel::model::ModelId;
 
 fn decoder(d: Dialect) -> Decoder {
     let raw = br#"{"model":"public","messages":[{"role":"user","content":"Hi"}],"max_tokens":4}"#;
-    Decoder::new(Prepared::new(d, "public", "pinned", 4, raw).unwrap())
+    Decoder::new(Plan::Vendor(
+        Prepared::new(d, "public", "pinned", 4, raw).unwrap(),
+    ))
 }
 
 fn chat(content: &str, reason: &Value) -> Value {
@@ -381,4 +383,111 @@ async fn opt_in_is_explicit_and_each_dialect_selects_its_own_wire_format() {
             assert_eq!(options, name.starts_with("compatible"));
         }
     }
+}
+
+fn local() -> Decoder {
+    Decoder::new(Plan::Local {
+        public: "public".into(),
+        alias: "pinned".into(),
+    })
+}
+
+#[test]
+fn local_json_validates_before_renaming_and_preserves_usage() {
+    let valid = json!({"id":"a1", "model":"pinned", "object":"chat.completion",
+        "choices":[{"index":0, "message":{"role":"assistant","content":"56"}, "finish_reason":"length"}],
+        "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,
+                 "prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{}}});
+    let parse = |v: &Value| local_json(v.to_string().as_bytes(), "public", "pinned");
+    let normalized = strict(&parse(&valid).unwrap()).unwrap();
+    assert_eq!(normalized["model"], "public");
+    assert_eq!(normalized["choices"], valid["choices"]);
+    assert_eq!(normalized["usage"], valid["usage"]);
+    let mut absent = valid.clone();
+    absent.as_object_mut().unwrap().remove("usage");
+    assert!(strict(&parse(&absent).unwrap())
+        .unwrap()
+        .get("usage")
+        .is_none());
+    for (field, bad) in [
+        ("/id", json!("")),
+        ("/model", json!("public")),
+        ("/model", Value::Null),
+        ("/object", json!("chat.completion.chunk")),
+        ("/choices/0/index", json!(1)),
+        ("/choices/0/message/role", json!("user")),
+        ("/choices/0/message/content", json!("　 ")),
+        ("/choices/0/finish_reason", Value::Null),
+        ("/choices/0/finish_reason", json!("tool_calls")),
+        ("/choices", json!([])),
+        (
+            "/usage/completion_tokens_details",
+            json!({"reasoning_tokens":1}),
+        ),
+    ] {
+        let mut damaged = valid.clone();
+        *damaged.pointer_mut(field).unwrap() = bad;
+        assert!(parse(&damaged).is_none(), "{damaged}");
+    }
+    let duplicate = valid
+        .to_string()
+        .replace(r#""model":"pinned""#, r#""model":"other","model":"pinned""#);
+    assert!(local_json(duplicate.as_bytes(), "public", "pinned").is_none());
+    let mut damaged = valid;
+    damaged["error"] = json!({"message":"failed"});
+    assert!(parse(&damaged).is_none());
+}
+
+#[test]
+fn local_stream_requires_consistent_alias_text_reason_and_done() {
+    let delta = record(&chat("中文 56", &Value::Null));
+    let end = record(&chat("", &json!("stop")));
+    let mut usage = chat("", &Value::Null);
+    usage["choices"] = json!([]);
+    usage["usage"] = reading(4, 0, 2);
+    usage["usage"]["completion_tokens_details"] = json!({});
+    let meter = record(&usage);
+    let done = "data: [DONE]\r\n\r\n";
+    let valid = format!("{delta}{end}{meter}{done}");
+    let mut dec = local();
+    let mut out = Vec::new();
+    for b in valid.bytes() {
+        out.extend(dec.feed(&[b]).unwrap());
+    }
+    let first = String::from_utf8(out).unwrap();
+    assert!(first.contains("中文 56"));
+    assert!(!first.contains("stop") && !first.contains("total_tokens") && !first.contains("DONE"));
+    let tail = String::from_utf8(dec.finish().unwrap()).unwrap();
+    assert!(tail.contains(r#""finish_reason":"stop""#));
+    assert!(tail.contains(r#""completion_tokens_details":{}"#));
+    assert!(tail.ends_with("data: [DONE]\n\n"));
+    for text in [&first, &tail] {
+        assert!(text.contains(r#""model":"public""#));
+        assert!(!text.contains("pinned"));
+    }
+    for bad in [
+        valid.replace("中文 56", "  "),
+        valid.replace("stop", "error"),
+        valid.replace("pinned", "wrong"),
+        valid.replace(&meter, &meter.replace("pinned", "public")),
+        valid.replace(&end, &end.replace("c1", "c2")),
+        valid.replace(&end, ""),
+        valid.replace(done, ""),
+        format!("{valid}{delta}"),
+        format!("{valid}{done}"),
+        valid.replace(
+            r#""completion_tokens_details":{}"#,
+            r#""completion_tokens_details":{"reasoning_tokens":1}"#,
+        ),
+    ] {
+        let mut parser = local();
+        assert!(
+            parser.feed(bad.as_bytes()).is_none() || parser.finish().is_none(),
+            "{bad}"
+        );
+    }
+    let mut pending = local();
+    pending.feed(valid.replace(&meter, "").as_bytes()).unwrap();
+    let tail = String::from_utf8(pending.finish().unwrap()).unwrap();
+    assert!(!tail.contains("total_tokens") && tail.ends_with("data: [DONE]\n\n"));
 }

@@ -48,7 +48,7 @@ fn fields(value: &Value) -> usize {
     }
 }
 
-fn strict(raw: &[u8]) -> Option<Value> {
+pub(super) fn strict(raw: &[u8]) -> Option<Value> {
     let value: Value = serde_json::from_slice(raw).ok()?;
     let (mut quoted, mut escape, mut count) = (false, false, 0);
     for &b in raw {
@@ -93,8 +93,70 @@ struct State {
     reasoning: bool,
 }
 
+pub(super) enum Plan {
+    Vendor(Prepared),
+    Local { public: String, alias: String },
+}
+
+impl Plan {
+    fn customer(&self) -> &str {
+        match self {
+            Self::Vendor(p) => p.customer(),
+            Self::Local { public, .. } => public,
+        }
+    }
+    fn upstream(&self) -> &str {
+        match self {
+            Self::Vendor(p) => p.upstream(),
+            Self::Local { alias, .. } => alias,
+        }
+    }
+    fn dialect(&self) -> Dialect {
+        match self {
+            Self::Vendor(p) => p.dialect(),
+            Self::Local { .. } => Dialect::Compatible,
+        }
+    }
+}
+
+fn text_only(usage: &Value) -> bool {
+    usage
+        .pointer("/completion_tokens_details/reasoning_tokens")
+        .is_none_or(|n| n == 0)
+}
+
+pub(super) fn local_json(raw: &[u8], public: &str, alias: &str) -> Option<Vec<u8>> {
+    let mut v = strict(raw)?;
+    State::default().pin(&v["id"], &v["model"], alias)?;
+    let [choice] = v["choices"].as_array()?.as_slice() else {
+        return None;
+    };
+    let message = &choice["message"];
+    if v["object"] != "chat.completion"
+        || !v["error"].is_null()
+        || choice["index"] != 0
+        || !matches!(choice["finish_reason"].as_str()?, "stop" | "length")
+        || message["role"] != "assistant"
+        || message["content"].as_str()?.trim().is_empty()
+        || [
+            "reasoning",
+            "reasoning_content",
+            "tool_calls",
+            "function_call",
+            "refusal",
+        ]
+        .iter()
+        .any(|key| !message[*key].is_null())
+        || !text_only(&v["usage"])
+    {
+        return None;
+    }
+    v["model"] = json!(public);
+    serde_json::to_vec(&v).ok()
+}
+
 pub(crate) struct Decoder {
-    plan: Prepared,
+    plan: Plan,
     state: State,
     line: Vec<u8>,
     data: Option<Vec<u8>>,
@@ -104,7 +166,7 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    pub(super) fn new(plan: Prepared) -> Self {
+    pub(super) fn new(plan: Plan) -> Self {
         Self {
             plan,
             state: State::default(),
@@ -180,7 +242,7 @@ impl Decoder {
         if raw == b"[DONE]"
             && event.is_none()
             && !matches!(d, Dialect::Gemini | Dialect::Claude)
-            && s.usage.is_some()
+            && (s.usage.is_some() || matches!(self.plan, Plan::Local { .. }))
         {
             s.done = true;
             return Some(Value::Null);
@@ -203,7 +265,7 @@ impl Decoder {
         {
             return None;
         }
-        let usage = self.state.usage.take()?;
+        let usage = self.state.usage.take().unwrap_or(Value::Null);
         let reason = self.state.reason?;
         let mut bytes = self.emit(
             &json!([{"index":0,"finish_reason":reason,"delta":{}}]),
@@ -422,7 +484,10 @@ impl State {
             out,
         ))
     }
-    fn normalize(&self, plan: &Prepared, mut raw: Value) -> Option<Value> {
+    fn normalize(&self, plan: &Plan, mut raw: Value) -> Option<Value> {
+        let Plan::Vendor(plan) = plan else {
+            return (!self.text.trim().is_empty() && text_only(&raw)).then_some(raw);
+        };
         if self.text.is_empty() && self.tools == 0 {
             return None;
         }
