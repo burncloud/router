@@ -26,6 +26,7 @@ pub struct ModelLimit {
 pub struct OpenAiChat {
     max_output: BTreeMap<String, u64>,
     local_text: bool,
+    qwen: BTreeMap<String, crate::Qwen>,
 }
 
 impl OpenAiChat {
@@ -56,7 +57,13 @@ impl OpenAiChat {
         Ok(Self {
             max_output,
             local_text: false,
+            qwen: BTreeMap::new(),
         })
+    }
+
+    /// Bind a reserved local public ID to a verified tokenizer, independently of its wire alias.
+    pub fn register_qwen(&mut self, name: String, counter: crate::Qwen) {
+        self.qwen.insert(name, counter);
     }
 
     /// Pin the local worker to the narrower of the customer and server ceilings.
@@ -118,15 +125,26 @@ impl Adapter for OpenAiChat {
         }
         request.insert("service_tier".into(), Value::from("default"));
         let mut meter = OpenAiMeter::new(streaming);
-        meter.generated = crate::generated::Generated::prepare(&request, output_tokens);
+        let mut authorized = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        if self.local_text {
+            if let Some(counter) = self.qwen.get(&model) {
+                let reading = counter
+                    .reading(&request["messages"], output_tokens)
+                    .ok_or(PrepareError::InvalidBody)?;
+                authorized = reading.input;
+                meter.qwen = Some(reading);
+                request.insert(
+                    "chat_template_kwargs".into(),
+                    serde_json::json!({"enable_thinking":false}),
+                );
+            }
+        } else {
+            meter.generated = crate::generated::Generated::prepare(&request, output_tokens);
+        }
         Ok(Prepared {
             limit: ModelUsage::new(
                 ModelId::new(model),
-                TokenUsage::new(
-                    u64::try_from(body.len()).unwrap_or(u64::MAX),
-                    0,
-                    output_tokens,
-                ),
+                TokenUsage::new(authorized, 0, output_tokens),
             ),
             upstream_body: Value::Object(request).to_string().into_bytes(),
             streaming,

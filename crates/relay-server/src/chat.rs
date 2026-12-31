@@ -637,6 +637,9 @@ impl<L, P, R> ChatServices<L, P, R> {
     /// Exclude every non-authorized channel before pricing, ranking and retries.
     #[must_use]
     pub fn with_local_routes(mut self, local: crate::LocalRoutes) -> Self {
+        for (name, counter) in &local.qwen {
+            self.adapter.register_qwen(name.clone(), counter.clone());
+        }
         self.local = Some(local);
         self
     }
@@ -1011,6 +1014,26 @@ where
         hold: &HoldId,
         basis: &::billing::model::PricingBasis,
     ) -> Result<(), String> {
+        if let Some(local) = self
+            .0
+            .local
+            .as_ref()
+            .filter(|p| p.qwen.contains_key(&basis.model.0))
+        {
+            let sent = match current_attempt() {
+                Some((owner, trace)) if owner == account.0 => local.meter_fault(&trace).await,
+                _ => false,
+            };
+            if !sent {
+                self.report().fault(&Fault {
+                    request: Some(request.clone()),
+                    account: Some(account.clone()),
+                    stage: Stage::Settle,
+                    attempts: 1,
+                    detail: String::from("reason=local_metering_alert_failed"),
+                });
+            }
+        }
         let deferred = self
             .1
             .suspend(account, request, hold, basis)

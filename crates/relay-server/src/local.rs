@@ -88,6 +88,7 @@ pub(crate) fn validate(channels: &[ChannelUpstreamConfig]) -> bool {
 pub struct LocalRoutes {
     pool: Arc<AssertUnwindSafe<PgPool>>,
     claims: Arc<BTreeMap<String, String>>,
+    pub(crate) qwen: BTreeMap<String, relay_openai::Qwen>,
     pub(crate) engines: supply_postgres::LocalModels,
 }
 
@@ -95,6 +96,28 @@ impl std::fmt::Debug for LocalRoutes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LocalRoutes(..)")
     }
+}
+
+const PILOT: &str = "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5";
+fn qwen_profile(digest: &str, model: &str, locked: bool) -> Result<bool, sqlx::Error> {
+    if digest == PILOT {
+        return Ok(true);
+    }
+    if locked || model == "qwen3-4b-pilot:q4_k_m" {
+        return Err(sqlx::Error::Protocol("local weight mismatch".into()));
+    }
+    Ok(false)
+}
+#[test]
+fn pin_weight_even_with_a_different_public_alias() {
+    for locked in [false, true] {
+        for model in ["qwen3-4b-pilot:q4_k_m", "other"] {
+            assert!(qwen_profile(PILOT, model, locked).unwrap());
+        }
+        assert!(qwen_profile(&"a".repeat(64), "qwen3-4b-pilot:q4_k_m", locked).is_err());
+    }
+    assert!(qwen_profile(&"a".repeat(64), "other", true).is_err());
+    assert!(!qwen_profile(&"a".repeat(64), "other", false).unwrap());
 }
 
 impl Config {
@@ -105,12 +128,27 @@ impl Config {
     pub async fn local_routes(&self, pool: PgPool) -> Result<LocalRoutes, sqlx::Error> {
         let engines = self.local_models();
         let mut claims = BTreeMap::new();
+        let mut qwen = BTreeMap::new();
+        let mut index = None::<relay_openai::Qwen>;
         for ch in self.channels().iter().filter(|ch| ch.local_engine) {
             let (model, alias) = ch
                 .models
                 .first_key_value()
                 .ok_or(sqlx::Error::RowNotFound)?;
             if let Some(identity) = &ch.local_identity {
+                if qwen_profile(
+                    &identity.sha256,
+                    model,
+                    std::env::var_os("BURNCLOUD_QWEN_TOKENIZER").is_some(),
+                )? {
+                    if index.is_none() {
+                        index = tokio::task::spawn_blocking(load_index).await.ok().flatten();
+                    }
+                    let counter = index.clone().ok_or_else(|| {
+                        sqlx::Error::Protocol("local tokenizer unavailable".into())
+                    })?;
+                    qwen.insert(model.clone(), counter);
+                }
                 let claim = serde_json::json!({
                     "channel":ch.channel, "model":model, "alias":alias, "identity":identity,
                     "endpoint":ch.url, "key_ref":ch.resolved_file
@@ -128,9 +166,22 @@ impl Config {
         Ok(LocalRoutes {
             pool: Arc::new(AssertUnwindSafe(pool)),
             claims: Arc::new(claims),
+            qwen,
             engines,
         })
     }
+}
+
+fn load_index() -> Option<relay_openai::Qwen> {
+    use std::io::Read;
+    let path = std::env::var_os("BURNCLOUD_QWEN_TOKENIZER")?;
+    let mut data = vec![];
+    std::fs::File::open(path)
+        .ok()?
+        .take(11_422_655)
+        .read_to_end(&mut data)
+        .ok()?;
+    relay_openai::Qwen::load(&data)
 }
 
 pub(crate) enum Decision {
@@ -140,6 +191,15 @@ pub(crate) enum Decision {
 }
 
 impl LocalRoutes {
+    pub(crate) async fn meter_fault(&self, trace: &str) -> bool {
+        sqlx::query(ISOLATE)
+            .bind(trace)
+            .bind("metering")
+            .execute(&self.pool.0)
+            .await
+            .is_ok()
+    }
+
     pub(crate) fn claim(&self, model: &ModelId) -> Option<&str> {
         self.claims.get(&model.0).map(String::as_str)
     }
