@@ -4,9 +4,10 @@ use super::{
     exchange, fixtures, get_req, post_json_ok, post_json_req, secret, sha256_hex,
     start_database_child, wait_exit, LeaseProcessFixture, Reap, TempFile,
 };
+use axum::body::Body;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use relay_admin::{CREDIT, ISSUE_KEY, OPEN_ACCOUNT, UPSERT_CATALOG};
+use relay_admin::{CREDIT, ISSUE_KEY, OPEN_ACCOUNT, REVOKE_KEY, UPSERT_CATALOG};
 use relay_server::chat::{CHAT_COMPLETIONS_PATH as CHAT, MODELS_PATH as MODELS};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -15,8 +16,8 @@ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 
 const BODY: &str =
-    r#"{"model":"pilot","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
-const ANSWER: &str = r#"{"id":"chatcmpl-pilot","model":"loaded","object":"chat.completion","choices":[{"message":{"content":"ok","role":"assistant"},"finish_reason":"stop","index":0}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{}}}"#;
+    r#"{"model":"pilot","max_tokens":16,"messages":[{"role":"user","content":"7 * 8"}]}"#;
+const ANSWER: &str = r#"{"id":"chatcmpl-pilot","model":"loaded","object":"chat.completion","choices":[{"message":{"content":"56","role":"assistant"},"finish_reason":"stop","index":0}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{}}}"#;
 
 struct Endpoint {
     url: String,
@@ -41,10 +42,19 @@ impl Endpoint {
                 CHAT,
                 post(move |body: String| async move {
                     count.fetch_add(1, SeqCst);
-                    assert_eq!(
-                        serde_json::from_str::<Value>(&body).unwrap()["model"],
-                        alias
-                    );
+                    let request = serde_json::from_str::<Value>(&body).unwrap();
+                    assert_eq!(request["model"], alias);
+                    if request["stream"] == true {
+                        assert_eq!(request["stream_options"]["include_usage"], true);
+                        return (
+                            StatusCode::OK,
+                            [
+                                ("content-type", "text/event-stream"),
+                                ("connection", "close"),
+                            ],
+                            events(&request),
+                        );
+                    }
                     let answer = if body.contains("wrong-alias") {
                         ANSWER.replace("loaded", "unknown")
                     } else {
@@ -56,7 +66,7 @@ impl Endpoint {
                             ("content-type", "application/json"),
                             ("connection", "close"),
                         ],
-                        answer,
+                        Body::from(answer),
                     )
                 }),
             );
@@ -146,7 +156,7 @@ async fn check_bad_claims(addr: SocketAddr, key: &str, pool: &PgPool, binding: &
     check(addr, key, false, 503).await;
 }
 
-async fn check_health(addr: SocketAddr, key: &str, pool: &PgPool, own: &Endpoint) {
+async fn check_health(token: &str, addr: SocketAddr, key: &str, pool: &PgPool, own: &Endpoint) {
     check(addr, key, false, 503).await;
     sqlx::query(
         "UPDATE relay_local_grants SET probe_id=gen_random_uuid(),
@@ -161,7 +171,7 @@ async fn check_health(addr: SocketAddr, key: &str, pool: &PgPool, own: &Endpoint
     check(addr, key, false, 503).await;
     let probe = prove(pool).await;
     sqlx::query(beat).execute(pool).await.unwrap();
-    check_replies(addr, key, own).await;
+    check_replies(addr, token, key, own).await;
     check(addr, key, false, 503).await;
     sqlx::query(beat).execute(pool).await.unwrap();
     assert!(sqlx::query(
@@ -208,6 +218,9 @@ async fn check(addr: SocketAddr, key: &str, visible: bool, status: u16) {
     if status == 200 {
         assert!(result.contains(r#""model":"pilot""#), "{result}");
         assert!(!result.contains("loaded"));
+        let answer: Value = serde_json::from_str(&payload(&result)).unwrap();
+        assert_eq!(answer["choices"][0]["message"]["content"], "56");
+        assert_eq!(answer["choices"][0]["finish_reason"], "stop");
     }
     assert!(
         result.starts_with(&format!("HTTP/1.1 {status}")),
@@ -257,8 +270,127 @@ async fn check_customers(addr: SocketAddr, token: &str, key: &str, pool: &PgPool
     check(addr, &other, false, 403).await;
 }
 
-async fn check_replies(addr: SocketAddr, key: &str, own: &Endpoint) {
-    let bad = BODY.replace("hi", "wrong-alias");
+fn payload(raw: &str) -> String {
+    let (head, mut data) = raw.split_once("\r\n\r\n").unwrap();
+    if !head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        return data.to_owned();
+    }
+    let mut output = String::new();
+    loop {
+        let (length, remaining) = data.split_once("\r\n").unwrap();
+        let size = usize::from_str_radix(length, 16).unwrap();
+        let (chunk, rest) = remaining.split_at(size);
+        data = rest.strip_prefix("\r\n").unwrap();
+        if size == 0 {
+            assert_eq!(data, "");
+            return output;
+        }
+        output.push_str(chunk);
+    }
+}
+
+fn events(request: &Value) -> Body {
+    let marker = request["messages"][0]["content"].as_str().unwrap();
+    let frame = |choices: Value, usage: Value| {
+        let value = json!({"object":"chat.completion.chunk","id":marker,"model":"loaded",
+            "choices":choices,"usage":usage});
+        format!("data: {value}\n\n")
+    };
+    let delta = |value: Value, reason: Value| {
+        frame(
+            json!([{"index":0,"delta":value,"finish_reason":reason}]),
+            Value::Null,
+        )
+    };
+    let reading: Value = serde_json::from_str(ANSWER).unwrap();
+    let chunks = [
+        delta(json!({"role":"assistant","content":"5"}), Value::Null),
+        delta(json!({"content":"6"}), Value::Null),
+        delta(json!({}), json!("stop")),
+        frame(json!([]), reading["usage"].clone()),
+        "data: [DONE]\n\n".to_owned(),
+    ];
+    Body::from_stream(futures_util::stream::iter(
+        chunks.map(Ok::<_, std::convert::Infallible>),
+    ))
+}
+
+async fn stream_answer(addr: SocketAddr, key: &str, include: bool) {
+    let marker = if include { "sample-a" } else { "sample-b" };
+    let input = json!({"model":"pilot","messages":[{"role":"system","content":marker},{"role":"user","content":"7 * 8"}],
+        "max_tokens":16,"stream":true,"stream_options":{"include_usage":include}});
+    let reply = exchange(addr, &post_json_req(CHAT, Some(key), &input.to_string())).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply
+        .to_ascii_lowercase()
+        .contains("content-type: text/event-stream"));
+    let data = payload(&reply);
+    let mut answer = String::new();
+    let (mut finished, mut metered) = (false, false);
+    let prefix = data.strip_suffix("data: [DONE]\n\n").unwrap();
+    for event in prefix.split_terminator("\n\n") {
+        let chunk: Value = serde_json::from_str(event.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(chunk["object"], "chat.completion.chunk");
+        assert_eq!(chunk["model"], "pilot");
+        assert_eq!(chunk["id"], marker);
+        assert_eq!(chunk.get("usage").is_some(), include);
+        if !chunk["usage"].is_null() {
+            assert!(finished && !metered && chunk["choices"] == json!([]));
+            assert_eq!(chunk["usage"]["total_tokens"], 15);
+            metered = true;
+            continue;
+        }
+        assert!(!finished);
+        let choice = &chunk["choices"][0];
+        if let Some(content) = choice["delta"]["content"].as_str() {
+            answer.push_str(content);
+        }
+        if !choice["finish_reason"].is_null() {
+            assert_eq!(choice["finish_reason"], "stop");
+            finished = true;
+        }
+    }
+    assert_eq!(answer, "56");
+    assert!(finished);
+    assert_eq!(metered, include, "{data}");
+}
+
+async fn revoke(addr: SocketAddr, token: &str) {
+    let admin = format!("Bearer {token}");
+    let issued = post_json_ok::<Value>(addr, ISSUE_KEY.path, &admin, r#"{"account":"alice"}"#)
+        .await
+        .unwrap();
+    let key = format!("Bearer {}", issued["plaintext"].as_str().unwrap());
+    let list = get_req(MODELS, Some(&key));
+    let reply = exchange(addr, &list).await;
+    let catalog: Value = serde_json::from_str(&payload(&reply)).unwrap();
+    assert_eq!(catalog["object"], "list");
+    assert!(catalog["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "pilot" && m["owned_by"] == "burncloud"));
+    let payload = json!({"key_id":issued["key_id"]}).to_string();
+    post_json_ok::<Value>(addr, REVOKE_KEY.path, &admin, &payload)
+        .await
+        .unwrap();
+    for req in [list, post_json_req(CHAT, Some(&key), BODY)] {
+        let denied = exchange(addr, &req).await;
+        assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+        assert!(denied.contains("authentication_error"));
+    }
+}
+
+async fn check_replies(addr: SocketAddr, token: &str, key: &str, own: &Endpoint) {
+    revoke(addr, token).await;
+    tokio::join!(
+        stream_answer(addr, key, true),
+        stream_answer(addr, key, false)
+    );
+    let bad = BODY.replace("7 * 8", "wrong-alias");
     let reply = exchange(addr, &post_json_req(CHAT, Some(key), &bad)).await;
     assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
     assert!(!reply.contains("unknown"));
@@ -321,7 +453,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
         .unwrap();
     assert_eq!(before, 0);
     grant(&pool, &binding, 600).await;
-    check_health(addr, &key, &pool, &own).await;
+    check_health(&token, addr, &key, &pool, &own).await;
     sqlx::query("UPDATE relay_local_grants SET revoked=TRUE")
         .execute(&pool)
         .await
@@ -334,7 +466,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
         .await
         .unwrap();
     check(addr, &key, false, 503).await;
-    assert_eq!(own.hits.load(SeqCst), 4);
+    assert_eq!(own.hits.load(SeqCst), 6);
     assert_eq!(other.hits.load(SeqCst), 0);
     let matched: i64 = sqlx::query_scalar(
         "SELECT count(DISTINCT trace) FROM relay_attempts
@@ -344,7 +476,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(matched, 5);
+    assert_eq!(matched, 7);
     stop(child).await;
     let usage: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT u.input_tokens,u.cached_input_tokens,u.output_tokens,e.amount
@@ -356,7 +488,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(usage, [(10, 0, 5, 135)]);
+    assert_eq!(usage, [(10, 0, 5, 135); 3]);
     let without_local = TempFile::provider("local-gone", &base, "test-only");
     let (child, addr) = start_database_child(&without_local).await;
     check(addr, &key, false, 503).await;

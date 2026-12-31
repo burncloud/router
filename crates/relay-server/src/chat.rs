@@ -1497,17 +1497,60 @@ where
         }
     });
     match handled.await {
-        Ok(reply) => reply_resp(reply),
+        Ok(reply) => {
+            let local = model
+                .as_ref()
+                .is_some_and(|m| gateway.services().self_hosted(m));
+            let omit_usage = hide_usage(reply.streaming, reply.status, local, body);
+            reply_resp(reply, omit_usage)
+        }
         Err(ChatFailure(status, code, param)) => err_resp(status, code, param),
     }
 }
-fn reply_resp(reply: Reply<ReplyBody>) -> Response {
+fn hide_usage(streaming: bool, status: u16, local: bool, body: &[u8]) -> bool {
+    streaming
+        && status == 200
+        && local
+        && !serde_json::from_slice::<serde_json::Value>(body)
+            .is_ok_and(|v| v["stream_options"]["include_usage"] == true)
+}
+
+fn without_usage(bytes: &[u8]) -> io::Result<Bytes> {
+    let mut output = Vec::with_capacity(bytes.len());
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let frames = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    for event in frames.split_terminator("\n\n") {
+        let data = event.strip_prefix("data: ").ok_or_else(invalid)?;
+        if data == "[DONE]" {
+            output.extend_from_slice(b"data: [DONE]\n\n");
+            continue;
+        }
+        let mut frame: serde_json::Value = serde_json::from_str(data)?;
+        let usage = frame.as_object_mut().ok_or_else(invalid)?.remove("usage");
+        if usage.is_some_and(|v| !v.is_null()) && frame["choices"] == json!([]) {
+            continue;
+        }
+        output.extend_from_slice(b"data: ");
+        serde_json::to_writer(&mut output, &frame)?;
+        output.extend_from_slice(b"\n\n");
+    }
+    Ok(Bytes::from(output))
+}
+
+fn reply_resp(reply: Reply<ReplyBody>, omit_usage: bool) -> Response {
     let st = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let body = Body::from_stream(futures_util::stream::unfold(
         reply.body,
-        |mut b| async move {
+        move |mut b| async move {
             let chunk = router::ports::ByteStream::next_chunk(&mut b).await?;
-            Some((chunk.map(Bytes::from), b))
+            let public = chunk.map_err(io::Error::other).and_then(|bytes| {
+                if omit_usage {
+                    without_usage(&bytes)
+                } else {
+                    Ok(Bytes::from(bytes))
+                }
+            });
+            Some((public, b))
         },
     ));
     if reply.streaming {
@@ -1793,6 +1836,39 @@ mod tests {
         check_resp(got, 400, INV, bad.code(), Some("bad\"param"), bmsg).await?;
         Ok(())
     }
+    #[test]
+    fn filter_only_successful_private_usage_when_not_requested() {
+        for stream in [true, false] {
+            for local in [true, false] {
+                for status in [200, 400, 503] {
+                    let hide = |body: &[u8]| super::hide_usage(stream, status, local, body);
+                    assert!(!hide(br#"{"stream_options":{"include_usage":true}}"#));
+                    let expected = matches!((stream, status, local), (true, 200, true));
+                    for body in ["{}", r#"{"stream_options":{"include_usage":false}}"#] {
+                        assert_eq!(hide(body.as_bytes()), expected);
+                    }
+                }
+            }
+        }
+        let frames = b"data: {\"choices\":[1],\"usage\":null}\n\ndata: {\"choices\":[],\"usage\":{\"total_tokens\":2}}\n\ndata: [DONE]\n\n";
+        assert_eq!(
+            super::without_usage(frames).unwrap().as_ref(),
+            b"data: {\"choices\":[1]}\n\ndata: [DONE]\n\n"
+        );
+        for event in [
+            "{\"choices\":[],\"usage\":null}",
+            "{\"choices\":[1],\"usage\":{}}",
+        ] {
+            let frame = format!("data: {event}\n\n");
+            let filtered = super::without_usage(frame.as_bytes()).unwrap();
+            assert!(!filtered.is_empty());
+            assert!(!std::str::from_utf8(&filtered).unwrap().contains("usage"));
+        }
+        for invalid in ["partial", "data: [MISSING]\n\n", "data: []\n\n"] {
+            assert!(super::without_usage(invalid.as_bytes()).is_err());
+        }
+    }
+
     #[test]
     fn maps_errors_headers_and_models() -> Result<(), toml::de::Error> {
         let ok = br#"{"model":"gpt-4o","messages":[]}"#;
