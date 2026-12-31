@@ -514,6 +514,7 @@ where
             .with_catalog(supply_postgres::PostgresCatalog::new(cat_pool))
             .with_price_reviews(pr_pool.clone());
         let (ad, uc) = chat_protocol(config).await?;
+        fenced.register_local(&local).await.map_err(ie)?;
         let report = JsonReport::new(logs.normal_writer());
         let fenced = fenced
             .with_usage_source(uc.clone(), pr.clone(), &report)
@@ -752,7 +753,13 @@ fn spawn_pending_retry(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            wallet.retry(&report).await;
+            let (sweep, ()) = tokio::join!(
+                tokio::time::timeout(Duration::from_millis(500), wallet.expire_local()),
+                wallet.retry(&report)
+            );
+            if !matches!(sweep, Ok(Ok(()))) {
+                eprintln!("local heartbeat sweep failed");
+            }
         }
     })
 }

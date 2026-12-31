@@ -52,7 +52,10 @@ impl Endpoint {
                     };
                     (
                         StatusCode::from_u16(reply.load(SeqCst)).unwrap(),
-                        [("content-type", "application/json")],
+                        [
+                            ("content-type", "application/json"),
+                            ("connection", "close"),
+                        ],
                         answer,
                     )
                 }),
@@ -116,6 +119,82 @@ async fn grant(pool: &PgPool, binding: &Value, seconds: i32) {
         expires_at=clock_timestamp()+make_interval(secs=>$2::int), revoked=FALSE WHERE model='pilot'")
         .bind(binding.to_string()).bind(seconds).execute(pool).await.unwrap();
     assert_eq!(row.rows_affected(), 1);
+}
+
+const PROVE: &str = "UPDATE relay_local_grants SET probe_id=gen_random_uuid(),
+    heartbeat_at=clock_timestamp() WHERE model='pilot' RETURNING probe_id::text";
+
+async fn prove(pool: &PgPool) -> String {
+    sqlx::query_scalar(PROVE).fetch_one(pool).await.unwrap()
+}
+
+async fn check_bad_claims(addr: SocketAddr, key: &str, pool: &PgPool, binding: &Value) {
+    for field in [
+        "node", "gpu", "region", "sha256", "revision", "endpoint", "key_ref",
+    ] {
+        let mut mismatch = binding.clone();
+        if matches!(field, "endpoint" | "key_ref") {
+            mismatch[field] = json!("wrong");
+        } else {
+            mismatch["identity"][field] = json!("wrong");
+        }
+        grant(pool, &mismatch, 600).await;
+        assert!(sqlx::query(PROVE).execute(pool).await.is_err());
+        check(addr, key, false, 503).await;
+    }
+    grant(pool, binding, -1).await;
+    check(addr, key, false, 503).await;
+}
+
+async fn check_health(addr: SocketAddr, key: &str, pool: &PgPool, own: &Endpoint) {
+    check(addr, key, false, 503).await;
+    sqlx::query(
+        "UPDATE relay_local_grants SET probe_id=gen_random_uuid(),
+         heartbeat_at=clock_timestamp()-interval '31 seconds'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    check(addr, key, false, 503).await;
+    let beat = "UPDATE relay_local_grants SET heartbeat_at=clock_timestamp()";
+    sqlx::query(beat).execute(pool).await.unwrap();
+    check(addr, key, false, 503).await;
+    let probe = prove(pool).await;
+    sqlx::query(beat).execute(pool).await.unwrap();
+    check_replies(addr, key, own).await;
+    check(addr, key, false, 503).await;
+    sqlx::query(beat).execute(pool).await.unwrap();
+    assert!(sqlx::query(
+        "UPDATE relay_local_grants SET probe_id=$1::text::uuid,heartbeat_at=clock_timestamp()"
+    )
+    .bind(probe)
+    .execute(pool)
+    .await
+    .is_err());
+    check(addr, key, false, 503).await;
+    prove(pool).await;
+    own.task.abort();
+    check(addr, key, true, 502).await;
+    check(addr, key, false, 503).await;
+    let alerts: Vec<(String, bool)> =
+        sqlx::query_as("SELECT reason,isolated FROM relay_local_alerts ORDER BY reason")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        alerts,
+        [
+            ("connection".into(), true),
+            ("heartbeat".into(), true),
+            ("rate_limit".into(), false),
+            ("upstream_5xx".into(), true)
+        ]
+    );
+    assert!(sqlx::query("UPDATE relay_local_alerts SET isolated=false")
+        .execute(pool)
+        .await
+        .is_err());
+    prove(pool).await;
 }
 
 async fn check(addr: SocketAddr, key: &str, visible: bool, status: u16) {
@@ -230,30 +309,26 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
        "key_ref":"fixture.key","identity":{"node":"node-1","gpu":"gpu-7","region":"us-west","sha256":sha,"revision":2}});
     check(addr, &key, false, 503).await;
     grant(&pool, &binding, 600).await;
+    check(addr, &key, false, 503).await;
+    prove(&pool).await;
     check_customers(addr, &token, &key, &pool).await;
     check(addr, &key, false, 503).await;
     price(&pool, "pilot", "z-local", 9_000_000).await;
-    for field in ["node", "gpu", "region", "sha256", "revision"] {
-        let mut mismatch = binding.clone();
-        mismatch["identity"][field] = json!("wrong");
-        grant(&pool, &mismatch, 600).await;
-        check(addr, &key, false, 503).await;
-    }
-    grant(&pool, &binding, -1).await;
-    check(addr, &key, false, 503).await;
+    check_bad_claims(addr, &key, &pool, &binding).await;
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM holds")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(before, 0);
     grant(&pool, &binding, 600).await;
-    check_replies(addr, &key, &own).await;
+    check_health(addr, &key, &pool, &own).await;
     sqlx::query("UPDATE relay_local_grants SET revoked=TRUE")
         .execute(&pool)
         .await
         .unwrap();
     check(addr, &key, false, 503).await;
     grant(&pool, &binding, 600).await;
+    prove(&pool).await;
     sqlx::query("UPDATE catalog SET status='delisted' WHERE channel='z-local'")
         .execute(&pool)
         .await
@@ -269,7 +344,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(matched, 4);
+    assert_eq!(matched, 5);
     stop(child).await;
     let usage: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT u.input_tokens,u.cached_input_tokens,u.output_tokens,e.amount

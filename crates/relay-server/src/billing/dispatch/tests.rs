@@ -321,7 +321,10 @@ async fn local_dispatch_rechecks_grants_and_failed_handoff_cannot_be_recovered_a
         .execute(pool)
         .await
         .unwrap();
+    assert!(start().await.is_err());
+    sqlx::query(PROBE).execute(pool).await.unwrap();
     let trace = start().await.unwrap();
+    stale_fault(pool, &trace).await;
     let dispatched = Dispatch {
         account: &account,
         request: &request,
@@ -379,4 +382,27 @@ async fn assert_no_charge(fenced: &crate::billing::FencedWallet, active: &Active
     .await
     .unwrap();
     assert_eq!(result, (1, 0, 0, 0, 0));
+}
+
+const PROBE: &str = "UPDATE relay_local_grants SET probe_id=gen_random_uuid(),heartbeat_at=clock_timestamp(),
+        registered_by=current_setting('application_name'),registered_hash=sha256(convert_to(binding::text,'UTF8'))";
+
+async fn stale_fault(pool: &sqlx::PgPool, trace: &str) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(PROBE).execute(&mut *tx).await.unwrap();
+    sqlx::query(crate::local::ISOLATE)
+        .bind(trace)
+        .bind("connection")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM relay_local_ready),
+         (SELECT count(*) FROM relay_local_alerts WHERE NOT isolated)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1));
+    tx.rollback().await.unwrap();
 }

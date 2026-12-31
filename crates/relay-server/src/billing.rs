@@ -197,7 +197,7 @@ pub async fn connect_with_pool(
         .map_err(BillingError::Migrate)?;
     Ok((PostgresWallet::new(pool.clone(), SystemClock), pool))
 }
-const CREATE_LEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_instance_lease (id SMALLINT PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, app_name TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL)";
+pub(crate) const CREATE_LEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS relay_instance_lease (id SMALLINT PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, app_name TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL)";
 const PEEK_LEASE_SQL: &str =
     "SELECT expires_at <= clock_timestamp() FROM relay_instance_lease WHERE id = 1";
 const ACQUIRE_LEASE_SQL: &str = "INSERT INTO relay_instance_lease (id, holder, app_name, expires_at) VALUES (1, $1, $2, clock_timestamp() + make_interval(secs => $3)) ON CONFLICT (id) DO UPDATE SET holder = EXCLUDED.holder, app_name = EXCLUDED.app_name, expires_at = EXCLUDED.expires_at WHERE relay_instance_lease.expires_at <= clock_timestamp() RETURNING holder";
@@ -519,6 +519,9 @@ impl InstanceLock {
             {
                 exec_tx(&mut tx, ddl).await?;
             }
+            sqlx::raw_sql(crate::local::HEALTH)
+                .execute(&mut *tx)
+                .await?;
             ok = check(check_holder(&mut tx, holder).await?);
         }
         lock_m(&self.3).push(pool.clone());

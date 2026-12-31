@@ -8,6 +8,20 @@ use sqlx::PgPool;
 use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc};
 use supply::model::ModelRoute;
 
+pub(crate) const HEALTH: &str = include_str!("billing/migrations/local_health.sql");
+pub(crate) const ISOLATE: &str = "WITH attempt AS (
+    SELECT trace,local_binding,local_probe FROM relay_attempts
+    WHERE trace=$1::text::uuid AND local_probe IS NOT NULL
+), isolated AS (
+    UPDATE relay_local_grants g SET probe_id=NULL FROM attempt a
+    WHERE $2 <> 'rate_limit' AND g.model=a.local_binding->>'model'
+      AND g.binding=a.local_binding AND g.probe_id=a.local_probe
+    RETURNING g.model
+)
+INSERT INTO relay_local_alerts(probe_id,trace,reason,isolated)
+SELECT local_probe,trace,$2,EXISTS(SELECT FROM isolated) FROM attempt
+ON CONFLICT(trace) DO NOTHING";
+
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS relay_local_grants (
     model TEXT PRIMARY KEY, binding JSONB, expires_at TIMESTAMPTZ,
     revoked BOOLEAN NOT NULL DEFAULT TRUE,
@@ -153,6 +167,7 @@ impl LocalRoutes {
              LEFT JOIN catalog c ON c.model=g.model AND c.channel=g.binding->>'channel'
                AND c.status='listed' AND NOT g.revoked AND g.expires_at>statement_timestamp()
                AND g.binding=$2::text::jsonb
+               AND EXISTS (SELECT FROM relay_local_ready h WHERE h.model=g.model AND h.binding=g.binding)
                AND (NOT EXISTS (SELECT FROM catalog_feed_channels WHERE channel=c.channel)
                  OR EXISTS (SELECT FROM catalog_feed_names WHERE channel=c.channel
                             AND model=c.model AND upstream=g.binding->>'alias'))

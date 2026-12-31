@@ -60,6 +60,7 @@ const LIST_LISTED_SQL: &str =
        LEFT JOIN relay_local_grants g USING(model)
        WHERE ((g.revoked IS NULL AND e.ch IS NULL AND model <> ALL($2)) OR
               (NOT g.revoked AND g.expires_at>statement_timestamp() AND e.label=model
+               AND EXISTS (SELECT FROM relay_local_ready h WHERE h.model=g.model AND h.binding=g.binding)
                AND g.binding=($4::text::jsonb->>model)::jsonb
                AND (n.upstream IS NULL OR e.loaded=n.upstream)
                AND EXISTS (SELECT FROM relay_local_customers k WHERE k.model=g.model AND k.account=$5
@@ -82,6 +83,7 @@ const LIST_SELLABLE_SQL: &str = r#"
     ) p ON TRUE
     WHERE ((g.revoked IS NULL AND e.ch IS NULL AND c.model <> ALL($2)) OR
            (NOT g.revoked AND g.expires_at>statement_timestamp() AND e.label=c.model
+            AND EXISTS (SELECT FROM relay_local_ready h WHERE h.model=g.model AND h.binding=g.binding)
             AND g.binding=($4::text::jsonb->>c.model)::jsonb
             AND (n.upstream IS NULL OR e.loaded=n.upstream)
             AND EXISTS (SELECT FROM relay_local_customers k WHERE k.model=g.model AND k.account=$5
@@ -300,12 +302,20 @@ pub async fn from_pool_pair(
         .migrate()
         .await
         .map_err(CatalogConnectError::Migrate)?;
-    for statement in [crate::local::SCHEMA, crate::local::CUSTOMERS] {
+    for statement in [
+        crate::local::SCHEMA,
+        crate::local::CUSTOMERS,
+        crate::billing::CREATE_LEASE_SQL,
+    ] {
         sqlx::query(statement)
             .execute(&pool)
             .await
             .map_err(CatalogConnectError::Connect)?;
     }
+    sqlx::raw_sql(crate::local::HEALTH)
+        .execute(&pool)
+        .await
+        .map_err(CatalogConnectError::Connect)?;
     Ok((catalog, PostgresCatalog::new(pool)))
 }
 

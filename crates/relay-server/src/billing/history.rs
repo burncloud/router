@@ -2,7 +2,7 @@
 use super::{receipt, PRes};
 use sqlx::PgConnection;
 
-pub(super) const SCHEMA: [&str; 22] = [
+pub(super) const SCHEMA: [&str; 23] = [
     crate::local::SCHEMA,
     crate::local::CUSTOMERS,
     "CREATE TABLE IF NOT EXISTS relay_attempt_epoch (
@@ -19,6 +19,7 @@ pub(super) const SCHEMA: [&str; 22] = [
          CHECK(registered_ms>=0),
        FOREIGN KEY(account,request) REFERENCES holds(account,request))",
     "ALTER TABLE relay_attempts ADD COLUMN IF NOT EXISTS local_binding JSONB",
+    "ALTER TABLE relay_attempts ADD COLUMN IF NOT EXISTS local_probe UUID",
     "CREATE INDEX IF NOT EXISTS relay_attempts_window ON relay_attempts(channel,registered_ms,trace)",
     "CREATE INDEX IF NOT EXISTS relay_attempts_request ON relay_attempts(account,request,ordinal)",
     "CREATE TABLE IF NOT EXISTS relay_attempt_responses (
@@ -56,12 +57,14 @@ pub(super) async fn dispatched(
 ) -> PRes<()> {
     sqlx::query_scalar::<_, bool>(
         "WITH grant_row AS (SELECT * FROM relay_local_grants WHERE model=$2 FOR SHARE)
-         INSERT INTO relay_attempts(trace,account,request,channel,upstream_model,quote,local_binding)
-         SELECT d.trace,d.account,d.request,d.channel,d.upstream_model,d.quote,g.binding
+         INSERT INTO relay_attempts(trace,account,request,channel,upstream_model,quote,local_binding,local_probe)
+         SELECT d.trace,d.account,d.request,d.channel,d.upstream_model,d.quote,g.binding,g.probe_id
          FROM relay_dispatches d LEFT JOIN grant_row g ON TRUE
          WHERE d.trace=$1::text::uuid AND (
            (g.model IS NULL AND $3::text IS NULL) OR
            (NOT g.revoked AND g.expires_at > clock_timestamp() AND g.binding=$3::text::jsonb
+           AND g.heartbeat_at>clock_timestamp()-interval '30 seconds'
+           AND EXISTS (SELECT FROM relay_local_ready h WHERE h.model=g.model AND h.binding=g.binding AND h.probe_id=g.probe_id)
            AND g.binding->>'channel'=d.channel AND g.binding->>'alias'=d.upstream_model
            AND g.binding->>'model'=$2 AND g.binding->>'endpoint'=$4
            AND EXISTS (SELECT FROM relay_local_customers k
@@ -92,8 +95,75 @@ pub(super) async fn response(
     .bind(trace)
     .bind(i32::from(status))
     .bind(local)
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await
     .map_err(receipt::storage)?;
+    if !local && matches!(status, 429 | 500..=599) {
+        let reason = if status == 429 {
+            "rate_limit"
+        } else {
+            "upstream_5xx"
+        };
+        sqlx::query(crate::local::ISOLATE)
+            .bind(trace)
+            .bind(reason)
+            .execute(conn)
+            .await
+            .map_err(receipt::storage)?;
+    }
     Ok(())
+}
+
+impl<C> super::FencedWallet<C> {
+    /// Publish only the current lease holder's configured bindings.
+    ///
+    /// # Errors
+    /// Database failures prevent startup.
+    pub async fn register_local(&self, routes: &crate::LocalRoutes) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE relay_local_grants g
+             SET registered_hash=sha256(convert_to((($1::text::jsonb->>g.model)::jsonb)::text,'UTF8')),
+                 registered_by=i.app_name
+             FROM relay_instance_lease i WHERE i.expires_at>clock_timestamp()
+               AND i.app_name=current_setting('application_name')",
+        )
+        .bind(routes.json())
+        .execute(&self.3)
+        .await?;
+        Ok(())
+    }
+}
+
+impl<C> super::PersistingWallet<C> {
+    /// Persist a timeout event even when no customer requests arrive.
+    ///
+    /// # Errors
+    /// Returns the storage error if the sweep cannot commit.
+    pub async fn expire_local(&self) -> Result<(), sqlx::Error> {
+        if let Some(pool) = &self.receipts {
+            sqlx::query(
+                "UPDATE relay_local_grants SET probe_id=NULL
+                 WHERE probe_id IS NOT NULL AND heartbeat_at<=clock_timestamp()-interval '30 seconds'",
+            )
+            .execute(pool)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+impl super::Binding {
+    pub(crate) async fn connection_fault(&self, error: &relay_http::UpstreamError) {
+        use relay_http::UpstreamError::{Connect, FirstByteTimeout, ResponseHead};
+        if matches!(error, Connect(_) | ResponseHead(_) | FirstByteTimeout)
+            && sqlx::query(crate::local::ISOLATE)
+                .bind(&self.trace)
+                .bind("connection")
+                .execute(&self.pool)
+                .await
+                .is_err()
+        {
+            eprintln!("local connection alert failed");
+        }
+    }
 }
