@@ -1818,6 +1818,10 @@ mod tests {
             let bytes = axum::body::to_bytes(res.into_body(), 512).await.unwrap();
             let error = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
             assert_eq!(error["error"]["code"], "local_delivery_unverified");
+            assert_eq!(
+                error["error"]["message"],
+                "delivery could not be verified. Check the original request status before retrying"
+            );
             assert_eq!(error["error"]["type"], "server_error");
             assert!(!error.to_string().contains("private text"));
         }
