@@ -471,7 +471,26 @@ impl<C> super::FencedWallet<C> {
         .await
         .map_err(|err| PostgresError::Database(Box::new(err)))?;
         let Some((token, payload)) = row else {
-            return self.0.hold_settlement_context(account, request).await;
+            let saved = self.0.hold_settlement_context(account, request).await?;
+            if saved.is_some() {
+                return Ok(saved);
+            }
+            let fallback: Option<String> = sqlx::query_scalar(
+                "SELECT d.quote FROM relay_dispatches d JOIN relay_local_review_events e USING(account,request,trace)
+                 WHERE d.account=$1 AND d.request=$2 AND d.hold_token=$3 AND d.unreadable AND e.action='pending_review'",
+            ).bind(&account.0).bind(&request.0).bind(&hold.0).fetch_optional(&self.3).await
+              .map_err(|err| PostgresError::Database(Box::new(err)))?;
+            if let Some(raw) = fallback {
+                let (None, basis) = decode(&raw)? else {
+                    return Err(PostgresError::UnknownEntry);
+                };
+                self.0
+                    .save_hold_basis(account, request, hold, &basis)
+                    .await
+                    .map_err(super::recovery_error)?;
+                return self.0.hold_settlement_context(account, request).await;
+            }
+            return Ok(None);
         };
         if token != hold.0 {
             return Err(PostgresError::UnknownEntry);

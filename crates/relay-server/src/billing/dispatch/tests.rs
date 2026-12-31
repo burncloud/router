@@ -268,34 +268,39 @@ async fn fund_local(fenced: &crate::billing::FencedWallet, account: &AccountId) 
 
 #[tokio::test]
 async fn local_dispatch_rechecks_grants_and_failed_handoff_cannot_be_recovered_as_a_charge() {
-    let (mut db, schema, scoped) = isolated("local").await;
-    let lease = InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
-        .await
-        .unwrap()
-        .unwrap();
-    let fenced = lease.connect_wallet().await.unwrap();
-    let pool = &fenced.3;
-    let active = ActiveHolds::default();
-    let live = PersistingWallet::fenced(&fenced, active.clone());
-    let account = fixtures::account("alice");
-    fund_local(&fenced, &account).await;
-    let basis = basis();
-    sqlx::query("INSERT INTO relay_prepaid_limits VALUES ('alice','',1000,5,5,16),('alice','*',1000,5,5,16)")
-        .execute(pool).await.unwrap();
-    let request = fixtures::request("local-1");
-    let hold = live
-        .hold(&account, &request, &fixtures::key("key"), None, usd(10))
-        .await
-        .unwrap();
+    local_handoff("local", Review::Expired).await;
+}
+
+#[tokio::test]
+async fn fallback_review_is_durable_before_basis_recovery_and_expiry_is_atomic() {
+    local_handoff("fallback_review", Review::Fallback).await;
+}
+
+#[tokio::test]
+async fn local_review_only_accepts_the_original_verified_receipt() {
+    local_handoff("verified_review", Review::Verified).await;
+}
+
+enum Review {
+    Expired,
+    Fallback,
+    Verified,
+}
+
+async fn granted_attempt(
+    pool: &sqlx::PgPool,
+    (account, request, hold): &crate::billing::PendingKey,
+    basis: &PricingBasis,
+) -> String {
     let claim = r#"{"model":"test","channel":"local","alias":"test","endpoint":"http://127.0.0.1/","identity":{"revision":7}}"#;
     let start = || {
         record(
             pool,
             Attempt {
-                account: &account,
-                request: &request,
-                hold: &hold,
-                basis: &basis,
+                account,
+                request,
+                hold,
+                basis,
                 upstream_model: &basis.model,
                 endpoint: "http://127.0.0.1/",
                 lookup: false,
@@ -328,7 +333,31 @@ async fn local_dispatch_rechecks_grants_and_failed_handoff_cannot_be_recovered_a
         .unwrap();
     assert!(start().await.is_err());
     sqlx::query(PROBE).execute(pool).await.unwrap();
-    let trace = start().await.unwrap();
+    start().await.unwrap()
+}
+
+async fn local_handoff(label: &str, review: Review) {
+    let (mut db, schema, scoped) = isolated(label).await;
+    let lease = InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
+        .await
+        .unwrap()
+        .unwrap();
+    let fenced = lease.connect_wallet().await.unwrap();
+    let pool = &fenced.3;
+    let active = ActiveHolds::default();
+    let live = PersistingWallet::fenced(&fenced, active.clone());
+    let account = fixtures::account("alice");
+    fund_local(&fenced, &account).await;
+    let basis = basis();
+    sqlx::query("INSERT INTO relay_prepaid_limits VALUES ('alice','',1000,5,5,16),('alice','*',1000,5,5,16)")
+        .execute(pool).await.unwrap();
+    let request = fixtures::request("local-1");
+    let hold = live
+        .hold(&account, &request, &fixtures::key("key"), None, usd(10))
+        .await
+        .unwrap();
+    let key = (account.clone(), request.clone(), hold.clone());
+    let trace = granted_attempt(pool, &key, &basis).await;
     stale_fault(pool, &trace).await;
     let dispatched = Dispatch {
         account: &account,
@@ -341,7 +370,6 @@ async fn local_dispatch_rechecks_grants_and_failed_handoff_cannot_be_recovered_a
     live.record_response(&dispatched, &trace, 200, false)
         .await
         .unwrap();
-    let key = (account.clone(), request.clone(), hold.clone());
     sqlx::query(
         "ALTER TABLE relay_pending_charges ADD CONSTRAINT inject_failure CHECK(FALSE) NOT VALID",
     )
@@ -353,10 +381,34 @@ async fn local_dispatch_rechecks_grants_and_failed_handoff_cannot_be_recovered_a
         .await
         .is_err());
     assert!(live.pending().is_empty());
-    live.suspend(&account, &request, &hold, &basis)
-        .await
-        .unwrap();
-    assert_no_charge(&fenced, &active).await;
+    check_suspension(
+        pool,
+        &live,
+        &key,
+        &trace,
+        matches!(review, Review::Fallback),
+    )
+    .await;
+    let lease = match review {
+        Review::Expired => {
+            lease.release().await;
+            let next = InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
+                .await
+                .unwrap()
+                .unwrap();
+            let restored = next.connect_wallet().await.unwrap();
+            assert_no_charge(&restored, &active, &key, &trace).await;
+            next
+        }
+        Review::Fallback => {
+            assert_no_charge(&fenced, &active, &key, &trace).await;
+            lease
+        }
+        Review::Verified => {
+            check_verified(&fenced, &live, &key, &trace).await;
+            lease
+        }
+    };
     lease.release().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&mut db)
@@ -364,18 +416,193 @@ async fn local_dispatch_rechecks_grants_and_failed_handoff_cannot_be_recovered_a
         .unwrap();
 }
 
-async fn assert_no_charge(fenced: &crate::billing::FencedWallet, active: &ActiveHolds) {
+async fn check_verified(
+    fenced: &crate::billing::FencedWallet,
+    live: &PersistingWallet,
+    key: &crate::billing::PendingKey,
+    trace: &str,
+) {
     use crate::{billing::scan_holds_once, chat::NoLimitReport};
+    let pool = &fenced.3;
+    sqlx::query("ALTER TABLE relay_pending_charges DROP CONSTRAINT inject_failure")
+        .execute(pool)
+        .await
+        .unwrap();
+    let confirm = async || {
+        live.confirm_local_delivery(key, usd(3), &basis(), [1_000_000, 0, 1_000_000])
+            .await
+    };
+    assert!(fenced
+        .0
+        .record_hold_settlement(&key.0, &key.1, &key.2, usd(3), &basis())
+        .await
+        .is_err());
+    assert!(fenced
+        .0
+        .settle(&key.0, &key.1, &key.2, usd(3), &basis())
+        .await
+        .is_err());
+    assert_review(pool, trace, false).await;
+    let sql = "UPDATE relay_dispatches SET trace=gen_random_uuid() WHERE trace=$1::text::uuid";
+    sqlx::query(sql).bind(trace).execute(pool).await.unwrap();
+    assert!(confirm().await.is_err());
+    sqlx::query("UPDATE relay_dispatches SET trace=$1::text::uuid")
+        .bind(trace)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_review(pool, trace, false).await;
+    confirm().await.unwrap();
+    assert!(fenced
+        .0
+        .record_hold_settlement(&key.0, &key.1, &key.2, usd(4), &basis())
+        .await
+        .is_err());
+    let deadline: i64 =
+        sqlx::query_scalar("SELECT deadline_ms FROM relay_local_review_events LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let after = fixtures::at(u64::try_from(deadline).unwrap() + 1);
+    let active = ActiveHolds::default();
+    for _ in 0..2 {
+        scan_holds_once(fenced, &active, after, &NoLimitReport)
+            .await
+            .unwrap();
+    }
+    let events: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT action, verified_amount FROM relay_local_review_events WHERE trace=$1::text::uuid ORDER BY action")
+        .bind(trace).fetch_all(pool).await.unwrap();
+    assert_eq!(
+        events,
+        [
+            ("pending_review".into(), None),
+            ("settled".into(), None),
+            ("verified".into(), Some(3))
+        ]
+    );
+    let rows: (i64,i64,i64) = sqlx::query_as(
+        "SELECT b.available,b.held,(SELECT count(*) FROM entries WHERE account_kind='revenue' AND amount=3)
+         FROM balances b JOIN holds h USING(account) WHERE h.state='settled'")
+        .fetch_one(pool).await.unwrap();
+    assert_eq!(rows, (97, 0, 1));
+}
+
+async fn check_suspension(
+    pool: &sqlx::PgPool,
+    live: &PersistingWallet,
+    key: &crate::billing::PendingKey,
+    trace: &str,
+    fallback: bool,
+) {
+    if fallback {
+        sqlx::query(
+            "ALTER TABLE hold_settlement_contexts ADD CONSTRAINT fail_basis CHECK(FALSE) NOT VALID",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            live.suspend(&key.0, &key.1, &key.2, &basis())
+                .await
+                .unwrap(),
+            fallback
+        );
+        assert_review(pool, trace, false).await;
+    }
+    if fallback {
+        sqlx::query("ALTER TABLE hold_settlement_contexts DROP CONSTRAINT fail_basis")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    assert!(
+        sqlx::query("UPDATE relay_local_review_events SET actor = 'someone_else'")
+            .execute(pool)
+            .await
+            .is_err()
+    );
+}
+
+async fn assert_review(pool: &sqlx::PgPool, trace: &str, released: bool) {
+    let rows: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT action, (e.account='alice' AND e.request='local-1' AND e.trace=$1::text::uuid
+             AND e.actor=current_user AND e.deadline_ms=h.created_at+86400000
+             AND e.held_amount=10 AND e.currency='usd' AND e.occurred_at <= clock_timestamp())
+         FROM relay_local_review_events e JOIN holds h USING (account,request) ORDER BY action",
+    )
+    .bind(trace)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut expected = vec![("pending_review".to_owned(), true)];
+    if released {
+        expected.push(("released".to_owned(), true));
+    }
+    assert_eq!(rows, expected);
+    let balance: (i64, i64) =
+        sqlx::query_as("SELECT available,held FROM balances WHERE account='alice'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(balance, if released { (100, 0) } else { (90, 10) });
+}
+
+async fn assert_no_charge(
+    fenced: &crate::billing::FencedWallet,
+    active: &ActiveHolds,
+    key: &crate::billing::PendingKey,
+    trace: &str,
+) {
+    use crate::{billing::scan_holds_once, chat::NoLimitReport};
+    use billing::errors::{BillingRejection, WalletError};
+    use billing_postgres::ScanAlert;
     let pool = &fenced.3;
     let created: i64 = sqlx::query_scalar("SELECT created_at FROM holds")
         .fetch_one(pool)
         .await
         .unwrap();
-    let after = fixtures::at(u64::try_from(created).unwrap() + 86_400_001);
-    let report = scan_holds_once(fenced, active, after, &NoLimitReport)
+    let at = |age| fixtures::at(u64::try_from(created).unwrap() + age);
+    let scan = |now| scan_holds_once(fenced, active, now, &NoLimitReport);
+    let after = at(86_400_000);
+    for age in [86_399_998, 86_399_999] {
+        assert_eq!(scan(at(age)).await.unwrap().kept_pending, 1);
+        assert_review(pool, trace, false).await;
+    }
+    active.insert(key.0.clone(), key.1.clone());
+    assert_eq!(scan(after).await.unwrap().released_expired, 0);
+    active.remove(&key.0, &key.1);
+    assert_review(pool, trace, false).await;
+
+    sqlx::query("ALTER TABLE relay_local_review_events ADD CONSTRAINT fail_terminal CHECK(action='pending_review') NOT VALID")
+        .execute(pool).await.unwrap();
+    let failed = scan(after).await.unwrap();
+    assert_eq!(failed.released_expired, 0);
+    assert!(
+        matches!(failed.alerts.as_slice(), [ScanAlert::ReleaseFailed { pending, .. }] if pending.request==key.1)
+    );
+    assert_review(pool, trace, false).await;
+    sqlx::query("ALTER TABLE relay_local_review_events DROP CONSTRAINT fail_terminal")
+        .execute(pool)
         .await
         .unwrap();
+
+    let report = scan(after).await.unwrap();
     assert_eq!(report.released_expired, 1);
+    assert!(
+        matches!(report.alerts.as_slice(), [ScanAlert::ExpiredReleased { pending, released_at }] if pending.request == key.1 && pending.account == key.0 && *released_at == after)
+    );
+    assert_eq!(scan(after).await.unwrap().scanned, 0);
+    assert!(matches!(
+        fenced
+            .0
+            .settle(&key.0, &key.1, &key.2, usd(3), &basis())
+            .await,
+        Err(WalletError::Rejected(BillingRejection::AlreadyReleased))
+    ));
+    assert_review(pool, trace, true).await;
     let result: (i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM relay_attempts),
                 (SELECT count(*) FROM relay_meter_receipts),

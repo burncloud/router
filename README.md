@@ -50,7 +50,7 @@ BurnCloud 的模型中转。按 [burncloud/next](https://github.com/burncloud/ne
 
 - 流式按 SSE 行在字节层面跨块切分，`\n` 和 `\r\n` 都认，不做有损解码。`"usage": null` 跳过，出现两次非空 usage、`[DONE]` 之后还有数据、上游的 error 事件、响应里 `service_tier` 不是 `default`，都返回错误。读到 `data: [DONE]` 加空行后 `ended()` 为真。
 - 非流式读完整个响应体后取顶层 `usage`，响应体是完整 JSON 时 `ended()` 为真。`feed` 只累积字节，`ended()` 每次调用都解析整个响应体，所以调用方只能在上游读完后调一次，`relay-gateway` 就是这样做的。
-- 非流式响应体、流式 SSE 单行和单个事件 data 各有同一上限 `MAX_BUFFER_BYTES`（16 MiB）。超过时 `feed` 返回 `BufferLimitExceeded`，已缓冲的字节被丢弃，不会截断后再解析，之后的字节也不再累积；此时 `ended()` 为真，上游读完后按用量读不出处理。转发给客户端的响应体不受此上限影响。
+- 非流式响应体、流式 SSE 单行和单个事件 data 各有同一上限 `MAX_BUFFER_BYTES`（16 MiB）。超过时 `feed` 返回 `BufferLimitExceeded`，已缓冲的字节被丢弃，不会截断后再解析，之后的字节也不再累积。此时 `ended()` 为真，上游读完后按用量读不出处理。自建非流式成功响应也受此限制。
 - 用量必须包含 `prompt_tokens`、`completion_tokens`、`total_tokens` 和两个明细对象。`prompt_tokens_details` 支持 `cached_tokens`、`audio_tokens`、`text_tokens`，`completion_tokens_details` 支持 `reasoning_tokens`、`audio_tokens`、`accepted_prediction_tokens`、`rejected_prediction_tokens`、`text_tokens`。明细对象可以为空，省略的明细计数按 0 处理。文本和推理计数可能重叠，不另行累加。
 - 未知字段、计数不是 u64、总数与输入输出之和不符、缓存或输入文本数大于输入、推理或输出文本数大于输出、audio 或 prediction 不为 0，都返回错误。
 - 换算：`input_tokens = prompt_tokens - cached_tokens`，`cached_input_tokens = cached_tokens`，`output_tokens = completion_tokens`。
@@ -229,6 +229,14 @@ RETURNING probe_id;
 - 自建计量凭据、用量和待结算记录在一个事务中写入。写入失败时，禁止通过内存队列按该次失败记录补扣。未能确认用量的冻结由现有扫描器按 24 小时规则释放。
 
 此处的交付边界是网关确认计量并交接响应，无法证明下游应用已读取最后一个字节。测试使用回环服务和独立测试账本。
+
+### 自建 JSON 交付和待核处置
+
+自建非流式请求必须等到计量核验、费用凭据写入和内部响应正常结束后才能发送 HTTP 200。核验冲突或确认交付失败返回 HTTP 502，错误码为 `local_delivery_unverified`，不包含推理内容。SSE 继续流式交付。失败时不发成功终帧。经控制台入口提交的请求可凭 `X-Request-ID` 查询 `GET /v1/requests/{id}`，未决请求不要换键重试。
+
+按账户和原请求号查询 `relay_local_review_events`。记录包括原派发 trace、冻结额、币种、冻结截止时间、数据库执行身份及操作时间。首次挂起写入 `pending_review`，恢复租约或重复挂起不会延长窗口。仅当原派发的计量回执在截止前通过检查，才写入 `verified` 并按确认金额结算。管理端手填金额不能替代计量。结算或释放与终态审计同事务提交，审计失败时保留冻结并告警。
+
+自建待核冻结在创建满 24 小时后的首次扫描进入释放流程。处理中的请求、已有有效计量回执的请求不会按超期释放。释放后禁止补扣。扫描间隔、数据库不可用等因素可能推迟实际处置。控制台的待核提醒从提交与冻结中较早的时间起算。
 
 ### 第一版自建模型的双级限额
 

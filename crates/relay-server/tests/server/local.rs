@@ -434,10 +434,77 @@ async fn check_replies(addr: SocketAddr, token: &str, key: &str, own: &Endpoint,
     let reply = exchange(addr, &post_json_req(CHAT, Some(key), &bad)).await;
     assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
     assert!(!reply.contains("unknown"));
+    sqlx::query(
+        "ALTER TABLE relay_pending_charges ADD CONSTRAINT fail_delivery CHECK(FALSE) NOT VALID",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let failed = exchange(addr, &post_json_req(CHAT, Some(key), BODY)).await;
+    assert!(failed.starts_with("HTTP/1.1 502"), "{failed}");
+    let response: Value = serde_json::from_str(&payload(&failed)).unwrap();
+    assert_eq!(response["error"]["code"], "local_delivery_unverified");
+    assert!(response.get("choices").is_none() && response.get("usage").is_none());
+    sqlx::query("ALTER TABLE relay_pending_charges DROP CONSTRAINT fail_delivery")
+        .execute(pool)
+        .await
+        .unwrap();
+    refuse_manual_charge(addr, token, pool).await;
     for status in [200, 429, 503] {
         own.status.store(status, SeqCst);
         check(addr, key, true, status).await;
     }
+}
+
+async fn refuse_manual_charge(addr: SocketAddr, token: &str, pool: &PgPool) {
+    use relay_admin::{ListHoldsResponse, LIST_HOLDS, SETTLE_HOLD};
+    let adm = format!("Bearer {token}");
+    let hold = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let pending: Option<String> = sqlx::query_scalar(
+                "SELECT request FROM relay_local_review_events WHERE action='pending_review'",
+            )
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some(req) = pending {
+                let open: ListHoldsResponse = post_json_ok(addr, LIST_HOLDS.path, &adm, "{}")
+                    .await
+                    .unwrap();
+                if let Some(h) = open
+                    .holds
+                    .iter()
+                    .map(relay_admin::SuspendedWire::hold)
+                    .find(|h| h.request_id == req)
+                {
+                    break h.clone();
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let command = json!({"hold":hold, "quote":{"priced":{"currency":"USD","minor_units":135}}});
+    let raw = exchange(
+        addr,
+        &post_json_req(SETTLE_HOLD.path, Some(&adm), &command.to_string()),
+    )
+    .await;
+    assert!(raw.starts_with("HTTP/1.1 409"));
+    let response: Value = serde_json::from_str(&payload(&raw)).unwrap();
+    assert_eq!(response, json!({"code":"wrong_action"}));
+    let clean: bool = sqlx::query_scalar(
+        "SELECT h.state='open' AND c.resolved_amount IS NULL AND u.request IS NULL
+         FROM holds h JOIN hold_settlement_contexts c USING(account,request)
+         LEFT JOIN relay_console_usage u USING(account,request)
+         WHERE account='alice' AND request=$1",
+    )
+    .bind(hold.request_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(clean);
 }
 
 async fn stop(mut child: Reap) {
@@ -506,7 +573,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
         .await
         .unwrap();
     check(addr, &key, false, 503).await;
-    assert_eq!(own.hits.load(SeqCst), 6);
+    assert_eq!(own.hits.load(SeqCst), 7);
     assert_eq!(other.hits.load(SeqCst), 0);
     let matched: i64 = sqlx::query_scalar(
         "SELECT count(DISTINCT trace) FROM relay_attempts
@@ -516,7 +583,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(matched, 7);
+    assert_eq!(matched, 8);
     stop(child).await;
     let usage: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT u.input_tokens,u.cached_input_tokens,u.output_tokens,e.amount

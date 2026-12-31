@@ -1584,6 +1584,9 @@ where
             let local = model
                 .as_ref()
                 .is_some_and(|m| gateway.services().self_hosted(m));
+            if matches!((local, reply.streaming, reply.status), (true, false, 200)) {
+                return verified_json(reply.body).await;
+            }
             let omit_usage = hide_usage(reply.streaming, reply.status, local, body);
             reply_resp(reply, omit_usage)
         }
@@ -1618,6 +1621,20 @@ fn without_usage(bytes: &[u8]) -> io::Result<Bytes> {
         output.extend_from_slice(b"\n\n");
     }
     Ok(Bytes::from(output))
+}
+
+async fn verified_json(mut body: impl router::ports::ByteStream) -> Response {
+    let failed = || err_resp(StatusCode::BAD_GATEWAY, "local_delivery_unverified", None);
+    let Some(Ok(bytes)) = body.next_chunk().await else {
+        return failed();
+    };
+    if bytes.is_empty()
+        || bytes.len() > relay_openai::MAX_BUFFER_BYTES
+        || body.next_chunk().await.is_some()
+    {
+        return failed();
+    }
+    (StatusCode::OK, [(CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 
 fn reply_resp(reply: Reply<ReplyBody>, omit_usage: bool) -> Response {
@@ -1685,6 +1702,9 @@ fn error_message(code: &str, param: Option<&str>) -> Cow<'static, str> {
         "model_not_found" => "model is not available",
         "model_not_authorized" => "model is not authorized for this account",
         "local_model_unavailable" => "self-hosted model is unavailable",
+        "local_delivery_unverified" => {
+            "delivery could not be verified. Check the original request status before retrying"
+        }
         "invalid_request_body" => "request body is not a valid chat completions request",
         "unsupported_service_tier" => "only the default service tier is supported",
         "max_tokens_exceeds_model_limit" => "requested max output tokens exceed the model limit",
@@ -1769,6 +1789,48 @@ mod tests {
 
     use super::{err_resp, error_mapping, error_type, idempotency_header, request_model};
     use super::{AtomicRequestIds, NoLimitReport, StaticPrices, TokioSpawn};
+
+    #[tokio::test]
+    async fn local_json_requires_one_bounded_confirmed_frame_and_clean_end_before_headers() {
+        struct Frames(std::vec::IntoIter<Result<Vec<u8>, ()>>);
+        impl router::ports::ByteStream for Frames {
+            type Error = ();
+            fn next_chunk(
+                &mut self,
+            ) -> impl std::future::Future<Output = Option<Result<Vec<u8>, ()>>> + Send {
+                std::future::ready(self.0.next())
+            }
+        }
+        let limit = relay_openai::MAX_BUFFER_BYTES;
+        let reply = |v: Vec<_>| super::verified_json(Frames(v.into_iter()));
+        let secret = || Ok(b"private text".to_vec());
+        for frames in [
+            vec![],
+            vec![Err(())],
+            vec![Ok(vec![])],
+            vec![Ok(vec![0; limit + 1])],
+            vec![secret(), Err(())],
+            vec![secret(), secret()],
+        ] {
+            let res = reply(frames).await;
+            assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(res.headers()[CONTENT_TYPE], "application/json");
+            let bytes = axum::body::to_bytes(res.into_body(), 512).await.unwrap();
+            let error = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+            assert_eq!(error["error"]["code"], "local_delivery_unverified");
+            assert_eq!(error["error"]["type"], "server_error");
+            assert!(!error.to_string().contains("private text"));
+        }
+        let mut full = b"{}".to_vec();
+        full.resize(limit, b' ');
+        let res = reply(vec![Ok(full.clone())]).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(
+            axum::body::to_bytes(res.into_body(), limit).await.unwrap(),
+            full
+        );
+    }
 
     const AUTH: &str = "authentication_error";
     const QUOTA: &str = "insufficient_quota";
