@@ -283,8 +283,8 @@ where
                 return Err(ErrorCode::NotSuspended);
             }
             let _guard = fenced.settlement_lock().await;
-            fenced
-                .validate_open_hold(&account, &target, &id)
+            let requires_meter = fenced
+                .open_hold_requires_meter(&account, &target, &id)
                 .await
                 .map_err(ErrorCode::from)?;
             if let Some((token, _)) = fenced
@@ -314,6 +314,9 @@ where
                 return Err(ErrorCode::ZeroPrice);
             }
             let context = context.ok_or(ErrorCode::MissingPrice)?;
+            if requires_meter && context.resolved_amount.is_none() {
+                return Err(ErrorCode::WrongAction);
+            }
             if context.resolved_amount.is_some_and(|saved| saved != amount) {
                 return Err(ErrorCode::AmountChanged);
             }

@@ -353,14 +353,16 @@ impl<C> fmt::Debug for FencedWallet<C> {
     }
 }
 impl<C> FencedWallet<C> {
-    pub(crate) async fn validate_open_hold(
+    pub(crate) async fn open_hold_requires_meter(
         &self,
         account: &AccountId,
         request: &RequestId,
         hold: &HoldId,
-    ) -> PRes<()> {
-        let row: Option<(String, bool)> = sqlx::query_as(
-            "SELECT state, hold_token=$3 FROM holds WHERE account=$1 AND request=$2",
+    ) -> PRes<bool> {
+        let row: Option<(String, bool, bool)> = sqlx::query_as(
+            "SELECT state, hold_token=$3, EXISTS(
+                SELECT FROM relay_attempts WHERE account=$1 AND request=$2 AND local_binding IS NOT NULL
+             ) FROM holds WHERE account=$1 AND request=$2",
         )
         .bind(&account.0)
         .bind(&request.0)
@@ -368,9 +370,10 @@ impl<C> FencedWallet<C> {
         .fetch_optional(&self.3)
         .await
         .map_err(|err| WalletError::Storage(PostgresError::Database(Box::new(err))))?;
-        let (state, matches) = row.ok_or(WalletError::Rejected(BillingRejection::HoldNotFound))?;
+        let (state, matches, local) =
+            row.ok_or(WalletError::Rejected(BillingRejection::HoldNotFound))?;
         match state.as_str() {
-            "open" if matches => Ok(()),
+            "open" if matches => Ok(local),
             "open" => Err(WalletError::Rejected(BillingRejection::HoldMismatch)),
             "released" => Err(WalletError::Rejected(BillingRejection::AlreadyReleased)),
             "settled" => Err(WalletError::Rejected(BillingRejection::AlreadySettled)),
@@ -540,6 +543,9 @@ impl InstanceLock {
             sqlx::raw_sql(crate::local::HEALTH)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::raw_sql(include_str!("billing/migrations/review_events.sql"))
+                .execute(&mut *tx)
+                .await?;
             ok = check(check_holder(&mut tx, holder).await?);
         }
         lock_m(&self.3).push(pool.clone());
@@ -553,6 +559,12 @@ impl InstanceLock {
         meter::restore(&pool).await?;
         receipt::restore(&pool, &w).await?;
         dispatch::restore(&pool, &w).await?;
+        sqlx::query(
+            "INSERT INTO relay_local_review_events(account, request, trace, action, held_amount, currency, deadline_ms)
+             SELECT * FROM relay_open_local_reviews ON CONFLICT DO NOTHING",
+        )
+        .execute(&pool)
+        .await?;
         Ok(FencedWallet(
             w,
             Arc::clone(&self.2),
@@ -774,7 +786,7 @@ async fn scan_batch<C: Clock + Send + Sync, L: HoldUsageLookup, R: Report>(
                 }
                 Ok(None) => {}
             }
-            let od = is_overdue_24h(now.0.saturating_sub(ph.created_at.0));
+            let od = hold_expired(fenced, &ph, now).await;
             let ctx = match fenced
                 .recover_context(&ph.account, &ph.request, &ph.hold)
                 .await
@@ -849,6 +861,22 @@ async fn scan_batch<C: Clock + Send + Sync, L: HoldUsageLookup, R: Report>(
         }
     }
 }
+async fn hold_expired<C>(fenced: &FencedWallet<C>, hold: &PendingHold, now: UnixMillis) -> bool {
+    let age = now.0.saturating_sub(hold.created_at.0);
+    if age == EXPIRE_AGE_MILLIS {
+        return sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM relay_local_review_events
+             WHERE account=$1 AND request=$2 AND action='pending_review')",
+        )
+        .bind(&hold.account.0)
+        .bind(&hold.request.0)
+        .fetch_one(&fenced.3)
+        .await
+        .unwrap_or(false);
+    }
+    is_overdue_24h(age)
+}
+
 const fn is_overdue_24h(age: u64) -> bool {
     age > EXPIRE_AGE_MILLIS
 }
