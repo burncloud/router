@@ -198,6 +198,26 @@ revision = 2
 
 获准客户须在 `relay_local_customers` 有匹配的 `model`、`account` 和 `revision`。两表都要设置有效的未来截止时间 `expires_at` 和 `revoked=false`。已上架且已定价的自建模型仅对获准客户可见。未获准客户请求有效自建模型返回 403。缺少有效绑定时返回 503。每次发送前在同一事务中复核授权并把绑定快照写入 `relay_attempts.local_binding`。
 
+### 实算回执、心跳与故障隔离
+
+Router 在启动探测后登记当前租约和完整配置的 SHA-256。受信核验方须独立核实本机 GPU、模型、部署和实际推理结果。只有该核验方可写入已归档实算回执的非零 UUID。不得将客户端提供的 UUID 或单纯的存活探测当成实算证据。示例参数依次为公共模型、核验时的完整绑定、租约应用名和实算回执号。
+
+```sql
+UPDATE relay_local_grants SET probe_id=$4::uuid, heartbeat_at=clock_timestamp()
+WHERE model=$1 AND binding=$2::jsonb AND registered_by=$3 AND NOT revoked
+  AND expires_at>clock_timestamp() AND probe_id IS NULL RETURNING probe_id;
+```
+
+核验方每次确认本机心跳后，用相同四个条件参数执行下列语句。两次有效心跳须间隔小于 30 秒。两条语句均须核对返回的回执号，零行或空值表示未获准。
+
+```sql
+UPDATE relay_local_grants SET heartbeat_at=clock_timestamp()
+WHERE model=$1 AND binding=$2::jsonb AND registered_by=$3 AND probe_id=$4::uuid
+RETURNING probe_id;
+```
+
+心跳失效、授权撤销、绑定或租约换代、上游 5xx 和连接故障均停止后续派单。恢复须有新实算回执。429 只记录限流。目录和派单复核 `relay_local_ready`，每次派单保存当时的回执号。迟到故障不能隔离新回执。只追加表 `relay_local_probes` 保存回执关联，`relay_local_alerts` 保存故障类型、时间、回执号、可用的追踪号及是否执行隔离。外部告警投递与签收由受控监控系统对接，本服务不发送通知。
+
 设置测试库 `DATABASE_URL` 后运行 `cargo test --locked -p relay-server --test server local::`。集成测试只连接回环模拟服务。
 
 ## 自建模型的冻结与结算

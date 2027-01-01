@@ -10,7 +10,9 @@ use relay_admin::{CREDIT, ISSUE_KEY, OPEN_ACCOUNT, UPSERT_CATALOG};
 use relay_server::chat::{CHAT_COMPLETIONS_PATH as CHAT, MODELS_PATH as MODELS};
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 
@@ -52,7 +54,10 @@ impl Endpoint {
                     };
                     (
                         StatusCode::from_u16(reply.load(SeqCst)).unwrap(),
-                        [("content-type", "application/json")],
+                        [
+                            ("content-type", "application/json"),
+                            ("connection", "close"),
+                        ],
                         answer,
                     )
                 }),
@@ -111,11 +116,121 @@ async fn price(pool: &PgPool, model: &str, channel: &str, rate: u64) {
     prices.store().insert_selling(v).await.unwrap();
 }
 
+async fn stale_probe(pool: &PgPool) -> String {
+    sqlx::query_scalar(
+        "UPDATE relay_local_grants SET probe_id=gen_random_uuid(),
+         heartbeat_at=clock_timestamp()-interval '31 seconds'
+         WHERE model='pilot' RETURNING probe_id::text",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn check_idle_expiry(pool: &PgPool) {
+    let probe = stale_probe(pool).await;
+    tokio::time::timeout(super::LIMIT, async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT probe_id IS NULL AND heartbeat_at IS NULL AND EXISTS (
+                SELECT FROM relay_local_alerts WHERE probe_id=$1::text::uuid
+                AND reason='heartbeat' AND isolated AND trace IS NULL
+             ) FROM relay_local_grants WHERE model='pilot'",
+        )
+        .bind(&probe)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(super::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("idle heartbeat sweep did not isolate the stale proof");
+}
+
 async fn grant(pool: &PgPool, binding: &Value, seconds: i32) {
     let row=sqlx::query("UPDATE relay_local_grants SET binding=$1::text::jsonb,
         expires_at=clock_timestamp()+make_interval(secs=>$2::int), revoked=FALSE WHERE model='pilot'")
         .bind(binding.to_string()).bind(seconds).execute(pool).await.unwrap();
     assert_eq!(row.rows_affected(), 1);
+}
+
+const PROVE: &str = "UPDATE relay_local_grants SET probe_id=gen_random_uuid(),
+    heartbeat_at=clock_timestamp() WHERE model='pilot' RETURNING probe_id::text";
+
+async fn prove(pool: &PgPool) -> String {
+    sqlx::query_scalar(PROVE).fetch_one(pool).await.unwrap()
+}
+
+async fn check_bad_claims(addr: SocketAddr, key: &str, pool: &PgPool, binding: &Value) {
+    for field in [
+        "node", "gpu", "region", "sha256", "revision", "endpoint", "key_ref",
+    ] {
+        let mut mismatch = binding.clone();
+        if matches!(field, "endpoint" | "key_ref") {
+            mismatch[field] = json!("wrong");
+        } else {
+            mismatch["identity"][field] = json!("wrong");
+        }
+        grant(pool, &mismatch, 600).await;
+        assert!(sqlx::query(PROVE).execute(pool).await.is_err());
+        check(addr, key, false, 503).await;
+    }
+    grant(pool, binding, -1).await;
+    check(addr, key, false, 503).await;
+}
+
+async fn check_health(addr: SocketAddr, key: &str, pool: &PgPool, own: &Endpoint) {
+    check(addr, key, false, 503).await;
+    sqlx::query(
+        "UPDATE relay_local_grants SET probe_id=gen_random_uuid(),
+         heartbeat_at=clock_timestamp()-interval '31 seconds'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    check(addr, key, false, 503).await;
+    let beat = "UPDATE relay_local_grants SET heartbeat_at=clock_timestamp()";
+    sqlx::query(beat).execute(pool).await.unwrap();
+    check(addr, key, false, 503).await;
+    check_idle_expiry(pool).await;
+    let probe = prove(pool).await;
+    sqlx::query(beat).execute(pool).await.unwrap();
+    check_replies(addr, key, own).await;
+    check(addr, key, false, 503).await;
+    sqlx::query(beat).execute(pool).await.unwrap();
+    assert!(sqlx::query(
+        "UPDATE relay_local_grants SET probe_id=$1::text::uuid,heartbeat_at=clock_timestamp()"
+    )
+    .bind(probe)
+    .execute(pool)
+    .await
+    .is_err());
+    check(addr, key, false, 503).await;
+    prove(pool).await;
+    own.task.abort();
+    check(addr, key, true, 502).await;
+    check(addr, key, false, 503).await;
+    let alerts: Vec<(String, bool)> =
+        sqlx::query_as("SELECT reason,isolated FROM relay_local_alerts ORDER BY reason")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        alerts,
+        [
+            ("connection".into(), true),
+            ("heartbeat".into(), true),
+            ("heartbeat".into(), true),
+            ("rate_limit".into(), false),
+            ("upstream_5xx".into(), true)
+        ]
+    );
+    assert!(sqlx::query("UPDATE relay_local_alerts SET isolated=false")
+        .execute(pool)
+        .await
+        .is_err());
+    prove(pool).await;
 }
 
 async fn check(addr: SocketAddr, key: &str, visible: bool, status: u16) {
@@ -199,6 +314,39 @@ async fn stop(mut child: Reap) {
     assert!(wait_exit(&mut child).await.success());
 }
 
+async fn restart_with_sweep_failure(pool: &PgPool, cfg: &TempFile) -> (Reap, SocketAddr) {
+    sqlx::query(
+        "CREATE TRIGGER fail_sweep BEFORE UPDATE OF probe_id ON relay_local_grants
+         FOR EACH STATEMENT EXECUTE FUNCTION relay_local_keep()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let _slot = super::database_start_slot().await;
+    let mut process = super::Command::new(super::EXE)
+        .arg(&cfg.0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = process.stderr.take().unwrap();
+    let mut child = Reap(Some(process));
+    let failed = Arc::new(tokio::sync::Notify::new());
+    let signal = failed.clone();
+    let _reader = tokio::task::spawn_blocking(move || {
+        for line in BufReader::new(stderr).lines() {
+            if line.unwrap() == "local heartbeat sweep failed" {
+                signal.notify_one();
+            }
+        }
+    });
+    let addr = child.addr().await;
+    tokio::time::timeout(super::LIMIT, failed.notified())
+        .await
+        .expect("failed heartbeat sweep went unreported");
+    (child, addr)
+}
+
 #[tokio::test]
 async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     let Some(db) = LeaseProcessFixture::create("local_only").await else {
@@ -230,30 +378,26 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
        "key_ref":"fixture.key","identity":{"node":"node-1","gpu":"gpu-7","region":"us-west","sha256":sha,"revision":2}});
     check(addr, &key, false, 503).await;
     grant(&pool, &binding, 600).await;
+    check(addr, &key, false, 503).await;
+    prove(&pool).await;
     check_customers(addr, &token, &key, &pool).await;
     check(addr, &key, false, 503).await;
     price(&pool, "pilot", "z-local", 9_000_000).await;
-    for field in ["node", "gpu", "region", "sha256", "revision"] {
-        let mut mismatch = binding.clone();
-        mismatch["identity"][field] = json!("wrong");
-        grant(&pool, &mismatch, 600).await;
-        check(addr, &key, false, 503).await;
-    }
-    grant(&pool, &binding, -1).await;
-    check(addr, &key, false, 503).await;
+    check_bad_claims(addr, &key, &pool, &binding).await;
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM holds")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(before, 0);
     grant(&pool, &binding, 600).await;
-    check_replies(addr, &key, &own).await;
+    check_health(addr, &key, &pool, &own).await;
     sqlx::query("UPDATE relay_local_grants SET revoked=TRUE")
         .execute(&pool)
         .await
         .unwrap();
     check(addr, &key, false, 503).await;
     grant(&pool, &binding, 600).await;
+    prove(&pool).await;
     sqlx::query("UPDATE catalog SET status='delisted' WHERE channel='z-local'")
         .execute(&pool)
         .await
@@ -270,7 +414,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(matched, 4);
+    assert_eq!(matched, 5);
     stop(child).await;
     let usage: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT u.input_tokens,u.cached_input_tokens,u.output_tokens,e.amount
@@ -284,7 +428,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     .unwrap();
     assert_eq!(usage, [(10, 0, 5, 135)]);
     let without_local = TempFile::provider("local-gone", &base, "test-only");
-    let (child, addr) = start_database_child(&without_local).await;
+    let (child, addr) = restart_with_sweep_failure(&pool, &without_local).await;
     check(addr, &key, false, 503).await;
     check_external_model(addr, &key, &other).await;
     stop(child).await;

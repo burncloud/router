@@ -930,13 +930,8 @@ where
             Err(capacity::Failure::Storage) => return Some(Err(DispatchError::Storage)),
         };
         let trace = client.as_ref().map(|(_, binding)| binding.trace.clone());
-        let _ = CURRENT_ATTEMPT.try_with(|slot| {
-            slot.replace(
-                trace
-                    .as_ref()
-                    .map(|id| (attempt.account.0.clone(), id.clone())),
-            );
-        });
+        let linked = trace.clone().map(|id| (attempt.account.0.clone(), id));
+        let _ = CURRENT_ATTEMPT.try_with(|slot| slot.replace(linked));
         let http = client
             .as_ref()
             .map_or_else(|| self.upstream(), |(http, _)| http)
@@ -949,6 +944,9 @@ where
             http.call_model(attempt.channel, model, body, streaming)
                 .await
         };
+        if let (Some((_, binding)), Some(_), Err(error)) = (&client, claim, &reply) {
+            binding.connection_fault(error).await;
+        }
         let observed = match &reply {
             Ok(response) => Some((response.status, response.body.local_rejection())),
             Err(
