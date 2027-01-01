@@ -118,6 +118,11 @@ pub trait Services: Send + Sync + 'static {
     /// 返回钱包端口。
     fn wallet(&self) -> &Self::Wallet;
 
+    /// Classify explicit policy rejections returned by a transactional wallet.
+    fn quota_rejection(&self, _error: &<Self::Wallet as Wallet>::Error) -> Option<Rejection> {
+        None
+    }
+
     /// 自建模型只允许按授权上限内、可核对的完整用量扣款。其他渠道沿用原结算合同。
     fn self_hosted(&self, _model: &ModelId) -> bool {
         false
@@ -717,6 +722,25 @@ impl<S: Services> RelayGateway<S> {
         E: From<Failure<S>> + Send,
         F: core::future::Future<Output = Result<Option<S::Adapter>, E>> + Send,
     {
+        self.handle_by_principal(key, idempotency_key, body, |p| preflight(p.account))
+            .await
+    }
+
+    /// Run preflight with the authenticated account and key ID before any hold.
+    ///
+    /// # Errors
+    /// Admission, pricing or policy failure prevents dispatch.
+    pub async fn handle_by_principal<E, F>(
+        &self,
+        key: &str,
+        idempotency_key: Result<Option<&str>, E>,
+        body: &[u8],
+        preflight: impl FnOnce(Principal) -> F + Send,
+    ) -> Result<Reply<ReplyBody>, E>
+    where
+        E: From<Failure<S>> + Send,
+        F: core::future::Future<Output = Result<Option<S::Adapter>, E>> + Send,
+    {
         use CustomerType::{Cheapest, Quality, Stable};
         let (principal, spend) = self.admit(key).await?;
         let request = self.request_id(idempotency_key?)?;
@@ -736,7 +760,7 @@ impl<S: Services> RelayGateway<S> {
                 return Err(E::from(GatewayError::Identity));
             }
         };
-        let prepared = preflight(principal.account.clone())
+        let prepared = preflight(principal.clone())
             .await?
             .as_ref()
             .unwrap_or_else(|| self.services.adapter())
@@ -770,6 +794,11 @@ impl<S: Services> RelayGateway<S> {
             Err(error) => {
                 if let Some(failure) = hold_failure::<S>(&error) {
                     return Err(failure);
+                }
+                if let WalletError::Storage(cause) = &error {
+                    if let Some(rejection) = services.quota_rejection(cause) {
+                        return Err(rejection.into());
+                    }
                 }
                 self.fault(Stage::Hold, Some(&principal), &error);
                 return Err(GatewayError::Storage);

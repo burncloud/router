@@ -460,3 +460,53 @@ fn whitespace_and_colons_inside_escaped_keys_do_not_mask_duplicate_fields() {
         PrepareError::InvalidBody
     );
 }
+
+#[test]
+fn local_body_uses_the_narrowest_ceiling_and_never_relaxes_the_model_filter() {
+    let model = routing::model("gpt-4o-mini");
+    let original = chat();
+    let local = original.for_local_text(&model, 37);
+    for (extra, expected) in [
+        (json!({}), 37),
+        (json!({"max_tokens":7}), 7),
+        (json!({"max_completion_tokens":37}), 37),
+    ] {
+        let prepared = local.prepare(&request(&extra)).unwrap();
+        let body: Value = serde_json::from_slice(&prepared.upstream_body).unwrap();
+        assert_eq!(body["max_tokens"], expected);
+        assert!(body.get("max_completion_tokens").is_none());
+        assert_eq!(prepared.limit.tokens.output_tokens, expected);
+    }
+    assert_eq!(
+        local
+            .prepare(&request(&json!({"max_tokens":38})))
+            .unwrap_err(),
+        PrepareError::MaxTokensExceedsModelLimit
+    );
+    assert_eq!(
+        local
+            .prepare(&request(&json!({"model":"gpt-long"})))
+            .unwrap_err(),
+        PrepareError::ModelNotFound
+    );
+    assert_eq!(
+        original
+            .for_local_text(&model, 0)
+            .prepare(&request(&json!({})))
+            .unwrap_err(),
+        PrepareError::MaxTokensExceedsModelLimit
+    );
+    let largest = original
+        .for_local_text(&model, u64::MAX)
+        .prepare(&request(&json!({})))
+        .unwrap();
+    assert_eq!(largest.limit.tokens.output_tokens, 16384);
+    let cloud: Value = serde_json::from_slice(
+        &original
+            .prepare(&request(&json!({})))
+            .unwrap()
+            .upstream_body,
+    )
+    .unwrap();
+    assert!(cloud.get("max_tokens").is_none());
+}

@@ -46,6 +46,13 @@ impl Endpoint {
                     count.fetch_add(1, SeqCst);
                     let request = serde_json::from_str::<Value>(&body).unwrap();
                     assert_eq!(request["model"], alias);
+                    if alias == "loaded" {
+                        assert_eq!(
+                            request["max_tokens"],
+                            if body.contains("sample-a") { 21 } else { 16 }
+                        );
+                        assert!(request.get("max_completion_tokens").is_none());
+                    }
                     if request["stream"] == true {
                         assert_eq!(request["stream_options"]["include_usage"], true);
                         return (
@@ -206,7 +213,8 @@ async fn check_health(token: &str, addr: SocketAddr, key: &str, pool: &PgPool, o
     check_idle_expiry(pool).await;
     let probe = prove(pool).await;
     sqlx::query(beat).execute(pool).await.unwrap();
-    check_replies(addr, token, key, own).await;
+    quota_checks(addr, key, pool, own).await;
+    check_replies(addr, token, key, own, pool).await;
     check(addr, key, false, 503).await;
     sqlx::query(beat).execute(pool).await.unwrap();
     assert!(sqlx::query(
@@ -260,7 +268,7 @@ async fn check(addr: SocketAddr, key: &str, visible: bool, status: u16) {
     }
     assert!(
         result.starts_with(&format!("HTTP/1.1 {status}")),
-        "{result}"
+        "expected {status}, received {result}"
     );
     if status == 403 {
         assert!(result.contains("model_not_authorized") && result.contains("permission_error"));
@@ -304,6 +312,8 @@ async fn check_customers(addr: SocketAddr, token: &str, key: &str, pool: &PgPool
         .await
         .unwrap();
     check(addr, &other, false, 403).await;
+    check(addr, key, false, 403).await;
+    sqlx::query("INSERT INTO relay_prepaid_limits VALUES ('alice','',0,100,8,45),('alice','*',100000,100,6,21)").execute(pool).await.unwrap();
 }
 
 fn payload(raw: &str) -> String {
@@ -356,8 +366,11 @@ fn events(request: &Value) -> Body {
 
 async fn stream_answer(addr: SocketAddr, key: &str, include: bool) {
     let marker = if include { "sample-a" } else { "sample-b" };
-    let input = json!({"model":"pilot","messages":[{"role":"system","content":marker},{"role":"user","content":"7 * 8"}],
-        "max_tokens":16,"stream":true,"stream_options":{"include_usage":include}});
+    let mut input = json!({"model":"pilot","messages":[{"role":"system","content":marker},{"role":"user","content":"7 * 8"}],
+        "stream":true,"stream_options":{"include_usage":include}});
+    if !include {
+        input["max_completion_tokens"] = json!(16);
+    }
     let reply = exchange(addr, &post_json_req(CHAT, Some(key), &input.to_string())).await;
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(reply
@@ -420,12 +433,39 @@ async fn revoke(addr: SocketAddr, token: &str) {
     }
 }
 
-async fn check_replies(addr: SocketAddr, token: &str, key: &str, own: &Endpoint) {
+async fn quota_checks(addr: SocketAddr, key: &str, pool: &PgPool, own: &Endpoint) {
+    check(addr, key, true, 402).await;
+    sqlx::query("UPDATE relay_prepaid_limits SET budget_24h=100000 WHERE scope_key=''")
+        .execute(pool)
+        .await
+        .unwrap();
+    let too_long = BODY.replace(":16", ":22");
+    let reply = exchange(addr, &post_json_req(CHAT, Some(key), &too_long)).await;
+    assert!(
+        reply.starts_with("HTTP/1.1 400") && reply.contains("max_tokens_exceeds_model_limit"),
+        "{reply}"
+    );
+    let stats:(i64,i64,i64,i64)=sqlx::query_as("SELECT available,held,(SELECT count(*) FROM holds),(SELECT count(*) FROM relay_prepaid_admissions) FROM balances WHERE account='alice'").fetch_one(pool).await.unwrap();
+    assert_eq!(stats, (1_000_000, 0, 0, 0));
+    assert_eq!(own.hits.load(SeqCst), 0);
+}
+
+async fn check_replies(addr: SocketAddr, token: &str, key: &str, own: &Endpoint, pool: &PgPool) {
     revoke(addr, token).await;
     tokio::join!(
         stream_answer(addr, key, true),
         stream_answer(addr, key, false)
     );
+    sqlx::query("UPDATE relay_prepaid_limits SET rpm=2")
+        .execute(pool)
+        .await
+        .unwrap();
+    check(addr, key, true, 429).await;
+    assert_eq!(own.hits.load(SeqCst), 2);
+    sqlx::query("UPDATE relay_prepaid_limits SET rpm=100")
+        .execute(pool)
+        .await
+        .unwrap();
     let bad = BODY.replace("7 * 8", "wrong-alias");
     let reply = exchange(addr, &post_json_req(CHAT, Some(key), &bad)).await;
     assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");

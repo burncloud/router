@@ -35,6 +35,7 @@ struct Attempt<'a> {
     lookup: bool,
     controlled: bool,
     local_claim: Option<&'a str>,
+    max_output: Option<i64>,
 }
 
 async fn record(pool: &PgPool, attempt: Attempt<'_>) -> PRes<String> {
@@ -70,6 +71,7 @@ async fn record(pool: &PgPool, attempt: Attempt<'_>) -> PRes<String> {
         &attempt.basis.model.0,
         attempt.local_claim,
         attempt.endpoint,
+        attempt.max_output,
     )
     .await?;
     tx.commit().await.map_err(receipt::storage)?;
@@ -86,7 +88,7 @@ impl<C> PersistingWallet<C> {
         request: &relay_gateway::Dispatch<'_>,
         upstream: &HttpUpstream,
         controlled: bool,
-        local_claim: Option<&str>,
+        local_request: Option<(&str, &[u8])>,
     ) -> Result<Option<(HttpUpstream, Binding)>, String> {
         let basis = request.basis;
         let Some(pool) = &self.receipts else {
@@ -98,6 +100,10 @@ impl<C> PersistingWallet<C> {
             .channel_url(&basis.channel)
             .ok_or_else(failed)?
             .as_str();
+        let local_claim = local_request.map(|(claim, _)| claim);
+        let max_output = local_request.and_then(|(_, body)| {
+            serde_json::from_slice::<serde_json::Value>(body).ok()?["max_tokens"].as_i64()
+        });
         let attempt = Attempt {
             account: request.account,
             request: request.request,
@@ -106,6 +112,7 @@ impl<C> PersistingWallet<C> {
             upstream_model: request.upstream_model,
             controlled,
             local_claim,
+            max_output,
             endpoint,
             lookup: local_claim.is_none() && upstream.usage_enabled(&basis.channel),
         };

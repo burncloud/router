@@ -25,6 +25,7 @@ pub struct ModelLimit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiChat {
     max_output: BTreeMap<String, u64>,
+    local_text: bool,
 }
 
 impl OpenAiChat {
@@ -52,7 +53,23 @@ impl OpenAiChat {
         if max_output.is_empty() {
             return Err(ConfigError::NoModels);
         }
-        Ok(Self { max_output })
+        Ok(Self {
+            max_output,
+            local_text: false,
+        })
+    }
+
+    /// Pin the local worker to the narrower of the customer and server ceilings.
+    /// An unknown ID is never added to the adapter by this operation.
+    #[must_use]
+    pub fn for_local_text(&self, model: &ModelId, ceiling: u64) -> Self {
+        let mut result = self.clone();
+        result.max_output.retain(|name, _| name == &model.0);
+        for limit in result.max_output.values_mut() {
+            *limit = (*limit).min(ceiling);
+        }
+        result.local_text = true;
+        result
     }
 }
 
@@ -89,6 +106,13 @@ impl Adapter for OpenAiChat {
             Some(tokens) => tokens,
             None => model_max,
         };
+        if self.local_text {
+            if output_tokens == 0 {
+                return Err(PrepareError::MaxTokensExceedsModelLimit);
+            }
+            request.remove("max_completion_tokens");
+            request.insert("max_tokens".into(), Value::from(output_tokens));
+        }
         if streaming {
             include_usage(&mut request)?;
         }
