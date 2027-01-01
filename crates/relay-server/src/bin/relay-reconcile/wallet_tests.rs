@@ -1,3 +1,4 @@
+mod refunds;
 use super::{parse, Command, Verdict};
 use sqlx::{Connection, PgConnection};
 
