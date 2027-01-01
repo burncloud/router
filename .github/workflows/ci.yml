@@ -2,26 +2,30 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
   merge_group:
   push:
     branches: [main]
+  schedule:
+    - cron: '17 18 * * *' # 02:17 Asia/Shanghai
+  workflow_dispatch:
 
 permissions:
   contents: read
   pull-requests: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   rust:
     uses: burncloud/ci/.github/workflows/rust.yml@latest
     with:
+      concurrency-key: ${{ github.event_name }}
       postgres: true
       run-proptest: true
-      run-mutants: true
+      run-mutants: ${{ github.event_name != 'push' }}
 
   docker:
     runs-on: ubuntu-latest
