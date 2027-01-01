@@ -188,3 +188,98 @@ impl LocalRoutes {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn identity() -> Identity {
+        Identity {
+            node: "node_1".into(),
+            gpu: "GPU-1:slot.0".into(),
+            region: "us-west".into(),
+            sha256: "01abcdef".repeat(8),
+            revision: 1,
+        }
+    }
+
+    #[test]
+    fn each_identity_component_has_to_pass_independently() {
+        let base = identity();
+        assert!(base.valid());
+        for revision in [0, 1, 2, i64::MAX as u64, 1u64 << 63, u64::MAX] {
+            let changed = Identity {
+                revision,
+                ..base.clone()
+            };
+            assert_eq!(changed.valid(), (1..=i64::MAX as u64).contains(&revision));
+        }
+        for (value, ok) in [
+            ("a".repeat(128), true),
+            ("x".into(), true),
+            (String::new(), false),
+            ("b".repeat(129), false),
+            ("ab c".into(), false),
+            (".. /".into(), false),
+            ("a/b".into(), false),
+            ("a\0b".into(), false),
+            ("区域".into(), false),
+        ] {
+            for mut id in [base.clone(), base.clone(), base.clone()]
+                .into_iter()
+                .enumerate()
+            {
+                match id.0 {
+                    0 => id.1.node = value.clone(),
+                    1 => id.1.gpu = value.clone(),
+                    _ => id.1.region = value.clone(),
+                }
+                assert_eq!(id.1.valid(), ok);
+            }
+        }
+        for sha256 in [
+            "0".repeat(63),
+            "0".repeat(65),
+            "G".repeat(64),
+            "A".repeat(64),
+            "z".repeat(64),
+            String::new(),
+        ] {
+            assert!(!Identity {
+                sha256,
+                ..base.clone()
+            }
+            .valid());
+        }
+    }
+
+    #[test]
+    fn local_channels_are_single_model_unique_and_never_external_claims() {
+        let channel: ChannelUpstreamConfig = serde_json::from_value(json!({
+            "channel":"a","url":"http://127.0.0.1:1/v1/chat/completions",
+            "models":{"one":"loaded"},"local_engine":true,"local_identity":identity()
+        }))
+        .unwrap();
+        let only = |ch: &ChannelUpstreamConfig| validate(std::slice::from_ref(ch));
+        assert!(only(&channel));
+        let mut other = channel.clone();
+        other.channel = "b".into();
+        assert!(!validate(&[channel.clone(), other.clone()]));
+        other.models = BTreeMap::from([("two".into(), "loaded".into())]);
+        assert!(validate(&[channel.clone(), other.clone()]));
+        other.models.insert("three".into(), "alternate".into());
+        assert!(!only(&other));
+        other.models.clear();
+        assert!(!only(&other));
+        let mut altered = channel;
+        altered.local_identity.as_mut().unwrap().revision = 0;
+        assert!(!only(&altered));
+        altered.local_identity = None;
+        assert!(only(&altered));
+        altered.local_engine = false;
+        assert!(only(&altered));
+        altered.local_identity = Some(identity());
+        assert!(!only(&altered));
+    }
+}
