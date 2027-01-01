@@ -1,7 +1,9 @@
 //! T05. The wallet balance is deliberately larger than the admitted budget.
 use super::{basis, fixtures, isolated, usd, Currency, InstanceLock, Wallet};
-use crate::billing::{FencedWallet, PRes};
-use billing::{errors::WalletError, model::HoldId};
+use crate::billing::{ActiveHolds, FencedWallet, PRes, PersistingWallet};
+use crate::chat::ActiveTasks;
+use billing::errors::{BillingRejection, WalletError};
+use billing::model::HoldId;
 use billing_postgres::PostgresError;
 
 async fn hold(db: &FencedWallet, who: &str, id: &str, key: &str, n: u64) -> PRes<HoldId> {
@@ -122,7 +124,39 @@ async fn rate_and_slots(db: &FencedWallet) {
     assert_eq!(before, (1000, 0, 2, 2, 9));
 }
 
-#[tokio::test]
+async fn known_failures_free_the_permit_before_retry(db: &FencedWallet) {
+    let tasks = ActiveTasks::default();
+    let active = ActiveHolds::default();
+    let live = PersistingWallet::fenced(db, active.clone()).with_tasks(tasks.clone());
+    let account = fixtures::account("carol");
+    let request = fixtures::request("allowed");
+    let key = fixtures::key("enabled");
+    let try_hold = |amount| live.hold(&account, &request, &key, None, usd(amount));
+
+    rejected(try_hold(101).await, "BC402");
+    assert_eq!(tasks.counts(), (0, 0), "budget rollback must be final");
+    assert!(!active.contains(&account, &request));
+    assert!(matches!(
+        try_hold(1001).await,
+        Err(WalletError::Rejected(BillingRejection::InsufficientBalance))
+    ));
+    assert_eq!(tasks.counts(), (0, 0), "wallet rejection must be final");
+    assert!(!active.contains(&account, &request));
+    let token = crate::billing::scope_active_hold(async {
+        let token = try_hold(10).await.unwrap();
+        assert_eq!(tasks.counts(), (0, 1));
+        assert!(tasks.try_spawn(async {}).is_ok());
+        token
+    })
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), tasks.drain())
+        .await
+        .unwrap();
+    assert_eq!(tasks.counts(), (0, 0));
+    release(db, "carol", "allowed", &token).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn t05_prepaid_limits_are_atomic_across_keys_but_isolated_by_account() {
     let (mut conn, schema, scoped) = isolated("prepaid").await;
     let lease = InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
@@ -154,8 +188,7 @@ async fn t05_prepaid_limits_are_atomic_across_keys_but_isolated_by_account() {
         .execute(&db.3).await.unwrap();
     rejected(hold(&db, "carol", "fail", "enabled", 10).await, "23514");
     assert_eq!(snapshot(&db, "carol").await, before);
-    let token = hold(&db, "carol", "allowed", "enabled", 10).await.unwrap();
-    release(&db, "carol", "allowed", &token).await;
+    known_failures_free_the_permit_before_retry(&db).await;
     lease.release().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&mut conn)

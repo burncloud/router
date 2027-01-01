@@ -287,6 +287,8 @@ impl UsageMeter for ScriptMeter {
         let text = String::from_utf8_lossy(bytes);
         if text == "done" {
             self.done = true;
+        } else if text == "nonsticky-feed-error" {
+            return Err(MeterFault::Garbled);
         } else if text == "garbled" {
             self.failure.get_or_insert(MeterFault::Garbled);
         } else if let Some(values) = text.strip_prefix("generated:") {
