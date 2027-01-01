@@ -1380,6 +1380,10 @@ fn default_services_methods_use_default_channel() {
     let only = DefaultOnly(stack());
     assert!(!only.self_hosted(&fixtures::model("gpt")));
     assert!(!only.reject_response(&support::ScriptBody::default()));
+    assert_eq!(
+        only.response_tail_limit(&support::ScriptMeter::default()),
+        None
+    );
     assert_eq!(only.pending_event(&support::ScriptMeter::default()), None);
     assert!(only.channel_registered(&fixtures::channel("any")));
     assert_eq!(
