@@ -1,4 +1,5 @@
 mod sse;
+use sse::Plan;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -241,7 +242,7 @@ impl ResponseBody {
         matches!(self.conversion, Conversion::Complete | Conversion::Invalid)
     }
 
-    async fn convert(&mut self, status: u16, plan: Prepared) -> Result<Vec<u8>, StreamError> {
+    async fn convert(&mut self, status: u16, plan: Plan) -> Result<Vec<u8>, StreamError> {
         let mut bytes = Vec::new();
         while let Some(chunk) = self.next_chunk().await {
             let data = chunk?;
@@ -249,11 +250,18 @@ impl ResponseBody {
             bytes.extend_from_slice(&data);
         }
         self.conversion = Conversion::Complete;
-        let completion = plan
-            .finish(status, &bytes)
-            .map_err(|_| StreamError::Protocol)?;
-        let normalized =
-            serde_json::to_vec(completion.chat()).map_err(|_| StreamError::Protocol)?;
+        let normalized = match plan {
+            Plan::Vendor(plan) => {
+                let completion = plan
+                    .finish(status, &bytes)
+                    .map_err(|_| StreamError::Protocol)?;
+                serde_json::to_vec(completion.chat()).map_err(|_| StreamError::Protocol)?
+            }
+            Plan::Local { public, alias } if status == 200 => {
+                sse::local_json(&bytes, &public, &alias).ok_or(StreamError::Protocol)?
+            }
+            Plan::Local { .. } => return Err(StreamError::Protocol),
+        };
         check_body_size(0, normalized.len())?;
         Ok(normalized)
     }
@@ -308,11 +316,51 @@ impl HttpUpstream {
         ) else {
             return Ok(rejected());
         };
-        let mut reply = self.send(request).await?;
+        let reply = self.send(request).await?;
+        Ok(self
+            .convert_reply(reply, Plan::Vendor(plan), streaming)
+            .await)
+    }
+
+    /// Validate the selected loopback alias before exposing the public ID.
+    /// Defer final token and cost checks to the prepaid gateway.
+    ///
+    /// # Errors
+    /// Returns connection and response header failures from the HTTP client.
+    pub async fn call_local_model(
+        &self,
+        channel: &ChannelId,
+        public: &ModelId,
+        alias: &ModelId,
+        body: Vec<u8>,
+        streaming: bool,
+    ) -> Result<UpstreamReply<ResponseBody>, UpstreamError> {
+        let endpoint = self.channels.as_ref().and_then(|map| map.get(&channel.0));
+        if endpoint
+            .and_then(|ep| ep.local_worker_uri(&alias.0))
+            .is_none()
+            || !sse::strict(&body).is_some_and(|v| v["model"] == alias.0)
+        {
+            return Ok(rejected());
+        }
+        let reply = self.call(channel, body, streaming).await?;
+        let plan = Plan::Local {
+            public: public.0.clone(),
+            alias: alias.0.clone(),
+        };
+        Ok(self.convert_reply(reply, plan, streaming).await)
+    }
+
+    async fn convert_reply(
+        &self,
+        mut reply: UpstreamReply<ResponseBody>,
+        plan: Plan,
+        streaming: bool,
+    ) -> UpstreamReply<ResponseBody> {
         let body = &mut reply.body;
         if streaming && reply.status == 200 {
             body.conversion = Conversion::Streaming(Box::new(sse::Decoder::new(plan)));
-            return Ok(reply);
+            return reply;
         }
         let result = match reply.status {
             200..=299 => {
@@ -336,7 +384,7 @@ impl HttpUpstream {
             };
         }
         body.buffered = Some(result);
-        Ok(reply)
+        reply
     }
 }
 

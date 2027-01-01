@@ -915,11 +915,8 @@ where
         if started.elapsed() >= self.upstream().timeouts().response_budget() {
             return None;
         }
-        let claim = self
-            .0
-            .local
-            .as_ref()
-            .and_then(|p| p.claim(&attempt.basis.model));
+        let model = &attempt.basis.model;
+        let claim = self.0.local.as_ref().and_then(|p| p.claim(model));
         let record = self
             .1
             .dispatch(&attempt, self.upstream(), self.3.is_some(), claim);
@@ -940,12 +937,18 @@ where
                     .map(|id| (attempt.account.0.clone(), id.clone())),
             );
         });
-        let mut reply = client
+        let http = client
             .as_ref()
             .map_or_else(|| self.upstream(), |(http, _)| http)
-            .within_window(started)
-            .call_model(attempt.channel, &attempt.basis.model, body, streaming)
-            .await;
+            .within_window(started);
+        let alias = attempt.upstream_model;
+        let mut reply = if self.self_hosted(model) {
+            http.call_local_model(attempt.channel, model, alias, body, streaming)
+                .await
+        } else {
+            http.call_model(attempt.channel, model, body, streaming)
+                .await
+        };
         let observed = match &reply {
             Ok(response) => Some((response.status, response.body.local_rejection())),
             Err(
