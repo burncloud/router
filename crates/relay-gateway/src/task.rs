@@ -36,6 +36,7 @@ pub(crate) struct Job<S: Services> {
     pub(crate) hold_id: HoldId,
     pub(crate) held: Money,
     pub(crate) model: ModelId,
+    pub(crate) token_limit: TokenUsage,
     pub(crate) customer: CustomerType,
     pub(crate) at: UnixMillis,
     pub(crate) upstream_body: Vec<u8>,
@@ -52,6 +53,10 @@ struct Forward {
 }
 
 impl Forward {
+    fn deliverable(&self) -> bool {
+        !self.broken && self.sender.as_ref().is_some_and(|s| !s.is_closed())
+    }
+
     fn new(sender: Sender) -> Self {
         Self {
             sender: Some(sender),
@@ -113,6 +118,22 @@ impl Forward {
     }
 }
 
+fn report_exhausted<S: Services>(
+    services: &S,
+    principal: &Principal,
+    request: &RequestId,
+    attempts: u32,
+    detail: String,
+) {
+    services.report().fault(&Fault {
+        stage: Stage::Upstream,
+        request: Some(request.clone()),
+        account: Some(principal.account.clone()),
+        attempts,
+        detail,
+    });
+}
+
 pub(crate) async fn relay<S: Services>(
     services: Arc<S>,
     watch: Arc<Watch>,
@@ -124,15 +145,11 @@ pub(crate) async fn relay<S: Services>(
         principal,
         request,
         hold_id,
-        held,
         model,
-        customer,
-        at,
-        upstream_body,
-        streaming,
         mut meter,
-        candidates,
+        ..
     } = job;
+    let prepaid = services.self_hosted(&model).then_some(job.token_limit);
     let mut forward = Forward::new(sender);
     let (mut reply, selected_prices) = match try_candidates(
         services,
@@ -141,12 +158,12 @@ pub(crate) async fn relay<S: Services>(
             request: &request,
             hold: &hold_id,
             model: &model,
-            customer,
-            at,
+            customer: job.customer,
+            at: job.at,
         },
-        &upstream_body,
-        streaming,
-        candidates,
+        &job.upstream_body,
+        job.streaming,
+        job.candidates,
     )
     .await
     {
@@ -155,13 +172,7 @@ pub(crate) async fn relay<S: Services>(
         AttemptResult::ExhaustedNoResponse { attempts, detail } => {
             let called = detail.is_some();
             if let Some(detail) = detail {
-                services.report().fault(&Fault {
-                    stage: Stage::Upstream,
-                    request: Some(request.clone()),
-                    account: Some(principal.account.clone()),
-                    attempts,
-                    detail,
-                });
+                report_exhausted(services, &principal, &request, attempts, detail);
             }
             release(services, &principal, &request, &hold_id).await;
             forward.send(Message::Failed).await;
@@ -175,8 +186,16 @@ pub(crate) async fn relay<S: Services>(
     if !success {
         release(services, &principal, &request, &hold_id).await;
     }
-    let (rejected, finished, meter_failed) =
-        stream_reply(services, &mut reply, &mut meter, &mut forward, success).await;
+    let local = prepaid.is_some();
+    let (rejected, finished, meter_failed) = stream_reply(
+        services,
+        &mut reply,
+        &mut meter,
+        &mut forward,
+        success,
+        local,
+    )
+    .await;
     let Some(prices) = selected_prices.filter(|_| success) else {
         count(services, watch, false, services.clock().now());
         return;
@@ -199,16 +218,17 @@ pub(crate) async fn relay<S: Services>(
         &principal,
         &request,
         &hold_id,
-        held,
+        job.held,
         SuccessOutcome {
             forward,
+            prepaid,
             model,
-            customer,
-            at,
+            customer: job.customer,
+            at: job.at,
             prices,
             tokens,
             estimated,
-            ended,
+            ended: ended && !(local && rejected),
             meter_failed,
         },
     )
@@ -222,13 +242,15 @@ async fn stream_reply<S: Services>(
     meter: &mut Meter<S>,
     forward: &mut Forward,
     success: bool,
+    prepaid: bool,
 ) -> (bool, bool, bool) {
     if success && services.reject_response(&reply.body) {
         forward.send(Message::Failed).await;
         return (true, false, true);
     }
     forward.send(Message::Head(reply.status)).await;
-    let (finished, failed) = stream_body(services, &mut reply.body, meter, forward, success).await;
+    let (finished, failed) =
+        stream_body(services, &mut reply.body, meter, forward, success, prepaid).await;
     if success && services.reject_response(&reply.body) {
         forward.terminal = None;
         forward.broken = true;
@@ -408,9 +430,13 @@ async fn stream_body<S: Services>(
     meter: &mut Meter<S>,
     forward: &mut Forward,
     meter_body: bool,
+    prepaid: bool,
 ) -> (bool, bool) {
     let mut meter_failed = false;
     loop {
+        if prepaid && !forward.deliverable() {
+            return (false, meter_failed);
+        }
         let chunk = match body.next_chunk().await {
             Some(Ok(bytes)) => Some(bytes),
             Some(Err(_)) => None,
@@ -442,6 +468,7 @@ async fn stream_body<S: Services>(
 
 struct SuccessOutcome<S: Services> {
     forward: Forward,
+    prepaid: Option<TokenUsage>,
     model: ModelId,
     customer: CustomerType,
     at: UnixMillis,
@@ -450,6 +477,50 @@ struct SuccessOutcome<S: Services> {
     estimated: bool,
     ended: bool,
     meter_failed: bool,
+}
+
+fn within_authorization(
+    limit: TokenUsage,
+    reading: Option<TokenUsage>,
+    held: Money,
+    actual: Option<Money>,
+) -> bool {
+    reading.is_some_and(|t| {
+        t.cached_input_tokens == 0
+            && (1..=limit.input_tokens).contains(&t.input_tokens)
+            && (1..=limit.output_tokens).contains(&t.output_tokens)
+    }) && actual.is_some_and(|cost| {
+        cost.currency == held.currency
+            && (1..=held.minor_units).contains(&cost.minor_units)
+            && i64::try_from(cost.minor_units).is_ok()
+    })
+}
+
+async fn suspend<S: Services>(
+    services: &S,
+    watch: &Watch,
+    principal: &Principal,
+    request: &RequestId,
+    hold_id: &HoldId,
+    held: Money,
+    basis: &PricingBasis,
+) -> bool {
+    let saved = services
+        .suspend_unreadable(&principal.account, request, hold_id, basis)
+        .await;
+    if let Err(error) = &saved {
+        fault(services, Stage::Settle, principal, request, 1, error);
+    }
+    let at = services.clock().now();
+    services.report().usage_unreadable(&UsageUnreadable {
+        request: request.clone(),
+        account: principal.account.clone(),
+        key: principal.key.clone(),
+        held,
+        at,
+    });
+    count(services, watch, true, at);
+    saved.is_ok()
 }
 
 async fn finish_success<S: Services>(
@@ -461,21 +532,37 @@ async fn finish_success<S: Services>(
     held: Money,
     outcome: SuccessOutcome<S>,
 ) {
-    let SuccessOutcome {
-        mut forward,
-        model,
-        customer,
-        at,
-        prices,
-        tokens,
-        estimated,
-        ended,
-        meter_failed,
-    } = outcome;
-    let basis = pricing_basis(prices.version(), customer, at);
-    let actual = tokens.and_then(|tokens| prices.price(&ModelUsage::new(model, tokens)).ok());
+    let mut forward = outcome.forward;
+    let prepaid = outcome.prepaid;
+    let tokens = outcome.tokens;
+    let estimated = outcome.estimated;
+    let basis = pricing_basis(outcome.prices.version(), outcome.customer, outcome.at);
+    let actual = tokens.and_then(|t| {
+        outcome
+            .prices
+            .price(&ModelUsage::new(outcome.model, t))
+            .ok()
+    });
     let mut settled_tokens = tokens;
-    if let Some(reading) = tokens.filter(|_| estimated) {
+    let mut pending = outcome.ended || estimated;
+    if let Some(limit) = prepaid {
+        pending = outcome.ended && forward.deliverable();
+        if !pending
+            || estimated
+            || outcome.meter_failed
+            || !within_authorization(limit, tokens, held, actual)
+        {
+            settled_tokens = None;
+            forward.terminal = None;
+            forward.broken = true;
+            let reason = if pending {
+                "reason=unverified_local_charge"
+            } else {
+                "reason=incomplete_local_delivery"
+            };
+            fault(services, Stage::Settle, principal, request, 1, &reason);
+        }
+    } else if let Some(reading) = tokens.filter(|_| estimated) {
         if !actual.is_some_and(|cost| {
             cost.currency == held.currency && cost.minor_units <= held.minor_units
         }) || services
@@ -483,14 +570,8 @@ async fn finish_success<S: Services>(
             .await
             .is_err()
         {
-            fault(
-                services,
-                Stage::Settle,
-                principal,
-                request,
-                1,
-                &"reason=unverified_estimate",
-            );
+            let reason = "reason=unverified_estimate";
+            fault(services, Stage::Settle, principal, request, 1, &reason);
             settled_tokens = None;
         }
     }
@@ -513,34 +594,25 @@ async fn finish_success<S: Services>(
                     fault(services, Stage::Settle, principal, request, 1, &e);
                     forward.send(Message::Broken).await;
                     drop(forward);
+                    if prepaid.is_some() {
+                        suspend(services, watch, principal, request, hold_id, held, &basis).await;
+                        return;
+                    }
                 }
             }
             settle(services, principal, request, hold_id, amount, &basis).await;
             count(services, watch, false, services.clock().now());
         }
-        None if ended || estimated => {
-            if let Err(error) = services
-                .suspend_unreadable(&principal.account, request, hold_id, &basis)
-                .await
-            {
-                fault(services, Stage::Settle, principal, request, 1, &error);
-                forward.send(Message::Broken).await;
-            } else {
+        None if pending => {
+            if suspend(services, watch, principal, request, hold_id, held, &basis).await {
                 forward.complete().await;
+            } else {
+                forward.send(Message::Broken).await;
             }
-            let at = services.clock().now();
-            services.report().usage_unreadable(&UsageUnreadable {
-                request: request.clone(),
-                account: principal.account.clone(),
-                key: principal.key.clone(),
-                held,
-                at,
-            });
-            count(services, watch, true, at);
         }
         None => {
             forward.complete().await;
-            if meter_failed {
+            if outcome.meter_failed {
                 services.report().meter_failed(&MeterFailed {
                     request: request.clone(),
                     account: principal.account.clone(),
@@ -782,6 +854,25 @@ mod tests {
 
     fn money(currency: Currency, minor_units: u64) -> Money {
         Money::new(currency, minor_units)
+    }
+
+    #[test]
+    fn t05_local_pricing_errors_never_fall_back_to_the_held_amount() {
+        let limit = super::TokenUsage::new(3, 0, 10);
+        let held = money(Currency::Usd, 50);
+        for actual in [
+            None,
+            Some(money(Currency::Cny, 30)),
+            Some(money(Currency::Usd, 51)),
+            Some(money(Currency::Usd, 0)),
+        ] {
+            assert!(!super::within_authorization(
+                limit,
+                Some(limit),
+                held,
+                actual
+            ));
+        }
     }
 
     #[test]

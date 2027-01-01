@@ -244,13 +244,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     check(addr, &key, false, 503).await;
     assert_eq!(own.hits.load(SeqCst), 3);
     assert_eq!(other.hits.load(SeqCst), 0);
-    let required: Option<bool> = sqlx::query_scalar(
-        "SELECT bool_or(lookup_required) FROM relay_dispatches WHERE channel='z-local'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(required, Some(false));
+    check_local_lookup(&pool).await;
     let matched: i64 = sqlx::query_scalar(
         "SELECT count(DISTINCT trace) FROM relay_attempts
         WHERE channel='z-local' AND local_binding=$1::text::jsonb",
@@ -261,20 +255,45 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     .unwrap();
     assert_eq!(matched, 3);
     stop(child).await;
+    let usage: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT u.input_tokens,u.cached_input_tokens,u.output_tokens,e.amount
+           FROM relay_console_usage u JOIN holds h USING(account,request)
+           JOIN entries e ON e.reference=u.request AND e.reference_kind='request'
+          WHERE u.account='alice' AND h.state='settled'
+            AND e.account_kind='revenue' AND e.direction='credit'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(usage, [(10, 0, 5, 135)]);
     let without_local = TempFile::provider("local-gone", &base, "test-only");
     let (child, addr) = start_database_child(&without_local).await;
     check(addr, &key, false, 503).await;
-    assert_eq!(other.hits.load(SeqCst), 0);
-    let ordinary = exchange(
-        addr,
-        &post_json_req(CHAT, Some(&key), &BODY.replace("pilot", "other")),
-    )
-    .await;
-    assert!(ordinary.starts_with("HTTP/1.1 200"), "{ordinary}");
-    assert_eq!(other.hits.load(SeqCst), 1);
+    check_external_model(addr, &key, &other).await;
     stop(child).await;
     own.task.abort();
     other.task.abort();
     pool.close().await;
     db.cleanup().await;
+}
+
+async fn check_local_lookup(pool: &PgPool) {
+    let required: Option<bool> = sqlx::query_scalar(
+        "SELECT bool_or(lookup_required) FROM relay_dispatches WHERE channel='z-local'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(required, Some(false));
+}
+
+async fn check_external_model(addr: SocketAddr, key: &str, other: &Endpoint) {
+    assert_eq!(other.hits.load(SeqCst), 0);
+    let ordinary = exchange(
+        addr,
+        &post_json_req(CHAT, Some(key), &BODY.replace("pilot", "other")),
+    )
+    .await;
+    assert!(ordinary.starts_with("HTTP/1.1 200"), "{ordinary}");
+    assert_eq!(other.hits.load(SeqCst), 1);
 }

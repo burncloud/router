@@ -2,6 +2,8 @@
 pub mod fixtures;
 
 use fixtures::usd;
+#[path = "gateway/prepaid.rs"]
+mod prepaid;
 mod support;
 
 use std::sync::atomic::Ordering;

@@ -20,9 +20,9 @@ fn basis() -> PricingBasis {
     )
 }
 
-async fn isolated() -> (PgConnection, String, String) {
+async fn isolated(label: &str) -> (PgConnection, String, String) {
     let url = std::env::var("DATABASE_URL").expect("requires local PostgreSQL");
-    let schema = format!("dispatch_rejection_{}", std::process::id());
+    let schema = format!("dispatch_{label}_{}", std::process::id());
     let mut db = PgConnection::connect(&url).await.unwrap();
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&mut db)
@@ -35,7 +35,7 @@ async fn isolated() -> (PgConnection, String, String) {
 
 #[tokio::test]
 async fn stale_rejection_cannot_replace_a_retry_or_an_accepted_response() {
-    let (mut db, schema, scoped) = isolated().await;
+    let (mut db, schema, scoped) = isolated("rejection").await;
     let acquire = async || {
         InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
             .await
@@ -253,4 +253,130 @@ async fn check_retry_budget(live: &PersistingWallet, dispatch: &Dispatch<'_>, tr
         .await
         .is_err());
     assert!(begin.elapsed() >= std::time::Duration::from_millis(125));
+}
+
+#[tokio::test]
+async fn local_dispatch_rechecks_grants_and_failed_handoff_cannot_be_recovered_as_a_charge() {
+    let (mut db, schema, scoped) = isolated("local").await;
+    let lease = InstanceLock::try_acquire(&scoped, InstanceLock::DEFAULT_TTL)
+        .await
+        .unwrap()
+        .unwrap();
+    let fenced = lease.connect_wallet().await.unwrap();
+    let pool = &fenced.3;
+    let active = ActiveHolds::default();
+    let live = PersistingWallet::fenced(&fenced, active.clone());
+    let account = fixtures::account("alice");
+    fenced
+        .0
+        .open_account(&account, Currency::Usd)
+        .await
+        .unwrap();
+    fenced
+        .0
+        .credit(&account, &fixtures::credit("fund"), usd(100))
+        .await
+        .unwrap();
+    let basis = basis();
+    let request = fixtures::request("local-1");
+    let hold = live
+        .hold(&account, &request, &fixtures::key("key"), None, usd(10))
+        .await
+        .unwrap();
+    let claim = r#"{"model":"test","channel":"local","alias":"test","endpoint":"http://127.0.0.1/","identity":{"revision":7}}"#;
+    let start = || {
+        record(
+            pool,
+            Attempt {
+                account: &account,
+                request: &request,
+                hold: &hold,
+                basis: &basis,
+                upstream_model: &basis.model,
+                endpoint: "http://127.0.0.1/",
+                lookup: false,
+                controlled: false,
+                local_claim: Some(claim),
+            },
+        )
+    };
+    sqlx::query(
+        "INSERT INTO relay_local_grants VALUES('test',$1::text::jsonb,
+                 clock_timestamp()+interval '30 minutes',FALSE)",
+    )
+    .bind(claim)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(start().await.is_err());
+    for query in [
+        "INSERT INTO relay_local_customers VALUES('test','alice',7,clock_timestamp()+interval '1 hour',TRUE)",
+        "UPDATE relay_local_grants SET revoked=TRUE",
+        "UPDATE relay_local_customers SET revoked=FALSE",
+    ] {
+        sqlx::query(query).execute(pool).await.unwrap();
+        assert!(start().await.is_err());
+    }
+    sqlx::query("UPDATE relay_local_grants SET revoked=FALSE")
+        .execute(pool)
+        .await
+        .unwrap();
+    let trace = start().await.unwrap();
+    let dispatched = Dispatch {
+        account: &account,
+        request: &request,
+        hold: &hold,
+        channel: &basis.channel,
+        basis: &basis,
+        upstream_model: &basis.model,
+    };
+    live.record_response(&dispatched, &trace, 200, false)
+        .await
+        .unwrap();
+    let key = (account.clone(), request.clone(), hold.clone());
+    sqlx::query(
+        "ALTER TABLE relay_pending_charges ADD CONSTRAINT inject_failure CHECK(FALSE) NOT VALID",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(live
+        .confirm_local_delivery(&key, usd(3), &basis, [1_000_000, 0, 1_000_000])
+        .await
+        .is_err());
+    assert!(live.pending().is_empty());
+    live.suspend(&account, &request, &hold, &basis)
+        .await
+        .unwrap();
+    assert_no_charge(&fenced, &active).await;
+    lease.release().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut db)
+        .await
+        .unwrap();
+}
+
+async fn assert_no_charge(fenced: &crate::billing::FencedWallet, active: &ActiveHolds) {
+    use crate::{billing::scan_holds_once, chat::NoLimitReport};
+    let pool = &fenced.3;
+    let created: i64 = sqlx::query_scalar("SELECT created_at FROM holds")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let after = fixtures::at(u64::try_from(created).unwrap() + 86_400_001);
+    let report = scan_holds_once(fenced, active, after, &NoLimitReport)
+        .await
+        .unwrap();
+    assert_eq!(report.released_expired, 1);
+    let result: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM relay_attempts),
+                (SELECT count(*) FROM relay_meter_receipts),
+                (SELECT count(*) FROM relay_pending_charges),
+                (SELECT count(*) FROM relay_console_usage),
+                (SELECT count(*) FROM entries WHERE account_kind='revenue')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(result, (1, 0, 0, 0, 0));
 }

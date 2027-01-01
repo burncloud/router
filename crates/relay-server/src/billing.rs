@@ -1019,6 +1019,22 @@ impl<C> PersistingWallet<C> {
     }
 }
 impl<C: Clock + Send + Sync> PersistingWallet<C> {
+    pub(crate) async fn confirm_local_delivery(
+        &self,
+        key: &PendingKey,
+        amount: Money,
+        basis: &PricingBasis,
+        counts: [i64; 3],
+    ) -> PRes<()> {
+        self.check()?;
+        let pool = self
+            .receipts
+            .as_ref()
+            .ok_or(WalletError::Storage(PostgresError::UnknownEntry))?;
+        receipt::stage_local(pool, key, amount, basis, counts).await?;
+        self.check()
+    }
+
     pub(crate) async fn confirm_delivery(
         &self,
         a: &AccountId,
