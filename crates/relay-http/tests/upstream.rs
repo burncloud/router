@@ -1241,3 +1241,76 @@ async fn listing_requires_success_a_single_ready_model_and_at_most_four_kibibyte
         );
     }
 }
+
+#[tokio::test]
+async fn local_chat_requires_a_loopback_chat_endpoint_and_the_pinned_request_alias() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (channel, public, alias) = (ch(), routing::model("pilot"), routing::model("loaded"));
+    for (path, request) in [
+        ("/v1/models", r#"{"model":"loaded"}"#),
+        ("/v1/chat/completions", r#"{"model":"pilot"}"#),
+        (
+            "/v1/chat/completions",
+            r#"{"model":"other","model":"loaded"}"#,
+        ),
+        ("/v1/chat/completions", "{}"),
+    ] {
+        let endpoint = usage_endpoint(&format!("http://{addr}{path}")).unwrap();
+        let client = HttpUpstream::from_channels([(ch(), endpoint)], Timeouts::DEFAULT).unwrap();
+        let call = client.call_local_model(
+            &channel,
+            &public,
+            &alias,
+            request.as_bytes().to_vec(),
+            false,
+        );
+        let reply = tokio::select! {
+            _ = listener.accept() => panic!("invalid request reached the worker: {path} {request}"),
+            result = call => result.unwrap(),
+        };
+        assert_eq!(reply.status, 400);
+        assert!(reply.body.local_rejection());
+    }
+}
+
+#[tokio::test]
+async fn local_chat_exposes_a_verified_completion_only_for_http_200() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = usage_endpoint(&format!("http://{addr}/v1/chat/completions")).unwrap();
+    let client = HttpUpstream::from_channels([(ch(), endpoint)], Timeouts::DEFAULT).unwrap();
+    let (channel, public, alias) = (ch(), routing::model("pilot"), routing::model("loaded"));
+    let request = br#"{"model":"loaded","messages":[{"role":"user","content":"7 * 8"}]}"#;
+    let answer = r#"{"id":"c1","model":"loaded","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"56"},"finish_reason":"stop"}]}"#;
+    for status in [200, 201, 299] {
+        let worker = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let captured = read_http_request(&mut stream).await;
+            assert_eq!(captured.target, "/v1/chat/completions");
+            assert_eq!(captured.body, request);
+            let response = format!("HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}",answer.len());
+            stream.write_all(response.as_bytes()).await.unwrap();
+        };
+        let call = client.call_local_model(&channel, &public, &alias, request.to_vec(), false);
+        let ((), reply) = timeout(TEST_TIMEOUT, async { tokio::join!(worker, call) })
+            .await
+            .unwrap();
+        let mut reply = reply.unwrap();
+        assert_eq!(reply.status, status);
+        assert!(reply.body.consumed_protocol_body());
+        assert_eq!(reply.body.protocol_failed(), status != 200);
+        if status == 200 {
+            let bytes = read_all_chunks(&mut reply.body).await;
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["model"], "pilot");
+            assert_eq!(v["choices"][0]["message"]["content"], "56");
+        } else {
+            assert!(matches!(
+                reply.body.next_chunk().await,
+                Some(Err(StreamError::Protocol))
+            ));
+            assert!(reply.body.next_chunk().await.is_none());
+        }
+    }
+}
