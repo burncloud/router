@@ -1737,6 +1737,36 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    async fn local_access_errors_preserve_the_public_contract(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (status, kind, code, message) in [
+            (
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "model_not_authorized",
+                "model is not authorized for this account",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                SRV,
+                "local_model_unavailable",
+                "self-hosted model is unavailable",
+            ),
+        ] {
+            check_resp(
+                (status, code, None),
+                status.as_u16(),
+                kind,
+                code,
+                None,
+                message,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn maps_all_errors_to_openai_bodies() -> Result<(), Box<dyn std::error::Error>> {
         let table: [G<P, &str>; 23] = [
             R::Unauthenticated.into(),
@@ -2410,6 +2440,51 @@ mod tracked_compensation_tests {
         (lease, fenced)
     }
 
+    async fn reserved_models(pool: &sqlx::PgPool) -> crate::LocalRoutes {
+        let channel = serde_json::from_value(serde_json::json!({
+            "channel":"worker", "url":"http://127.0.0.1:1/v1/chat/completions",
+            "models":{"pilot":"loaded"}, "local_engine":true
+        }))
+        .unwrap();
+        crate::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            admin: None,
+            database: None,
+            upstream: None,
+            channels: vec![channel],
+            models: vec![],
+            pricing: None,
+        }
+        .local_routes(pool.clone())
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn missing_grant_cannot_turn_a_reserved_model_into_an_external_route() {
+        use crate::local::Decision;
+        let Some(env) = TestEnv::open("no_grant", &fixtures::account("local"), 10).await else {
+            return;
+        };
+        crate::catalog::from_pool(env.2.clone()).await.unwrap();
+        let routes = reserved_models(&env.2).await;
+        let renamed =
+            sqlx::query("UPDATE relay_local_grants SET model='previous' WHERE model='pilot'")
+                .execute(&env.2)
+                .await
+                .unwrap();
+        assert_eq!(renamed.rows_affected(), 1);
+        assert!(matches!(
+            routes.resolve(&fixtures::model("pilot")).await.unwrap(),
+            Decision::Denied
+        ));
+        assert!(matches!(
+            routes.resolve(&fixtures::model("gpt")).await.unwrap(),
+            Decision::External
+        ));
+        env.close().await;
+    }
+
     #[tokio::test]
     async fn dispatch_confirms_success_and_reports_a_missing_update() {
         use super::{ChatServices, StaticPrices};
@@ -2446,8 +2521,16 @@ mod tracked_compensation_tests {
             StaticPrices::new(&[model]),
             NoLimitReport,
             CaptureReport::default(),
-        )
-        .with_persisting(wallet, ActiveTasks::default());
+        );
+        let pilot = fixtures::model("pilot");
+        let external = fixtures::model("gpt");
+        assert!(!service.self_hosted(&pilot));
+        let service = service.with_local_routes(reserved_models(&env.2).await);
+        assert!(service.self_hosted(&pilot));
+        assert!(!service.self_hosted(&external));
+        let service = service.with_persisting(wallet, ActiveTasks::default());
+        assert!(service.self_hosted(&pilot));
+        assert!(!service.self_hosted(&external));
 
         for (name, channel, status, accepted) in [
             ("accepted", "lookup", 200, Some(true)),

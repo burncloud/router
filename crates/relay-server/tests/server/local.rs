@@ -405,6 +405,7 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     check(addr, &key, false, 503).await;
     assert_eq!(own.hits.load(SeqCst), 4);
     assert_eq!(other.hits.load(SeqCst), 0);
+    check_local_lookup(&pool).await;
     let matched: i64 = sqlx::query_scalar(
         "SELECT count(DISTINCT trace) FROM relay_attempts
         WHERE channel='z-local' AND local_binding=$1::text::jsonb",
@@ -429,17 +430,31 @@ async fn local_model_never_fails_over_to_a_cheaper_external_alias() {
     let without_local = TempFile::provider("local-gone", &base, "test-only");
     let (child, addr) = restart_with_sweep_failure(&pool, &without_local).await;
     check(addr, &key, false, 503).await;
-    assert_eq!(other.hits.load(SeqCst), 0);
-    let ordinary = exchange(
-        addr,
-        &post_json_req(CHAT, Some(&key), &BODY.replace("pilot", "other")),
-    )
-    .await;
-    assert!(ordinary.starts_with("HTTP/1.1 200"), "{ordinary}");
-    assert_eq!(other.hits.load(SeqCst), 1);
+    check_external_model(addr, &key, &other).await;
     stop(child).await;
     own.task.abort();
     other.task.abort();
     pool.close().await;
     db.cleanup().await;
+}
+
+async fn check_local_lookup(pool: &PgPool) {
+    let required: Option<bool> = sqlx::query_scalar(
+        "SELECT bool_or(lookup_required) FROM relay_dispatches WHERE channel='z-local'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(required, Some(false));
+}
+
+async fn check_external_model(addr: SocketAddr, key: &str, other: &Endpoint) {
+    assert_eq!(other.hits.load(SeqCst), 0);
+    let ordinary = exchange(
+        addr,
+        &post_json_req(CHAT, Some(key), &BODY.replace("pilot", "other")),
+    )
+    .await;
+    assert!(ordinary.starts_with("HTTP/1.1 200"), "{ordinary}");
+    assert_eq!(other.hits.load(SeqCst), 1);
 }
