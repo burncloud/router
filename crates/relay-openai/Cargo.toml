@@ -15,6 +15,8 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order", "arbitrary_precision"] }
 thiserror = "=2.0.21"
 
+sha2 = { version = "=0.11.3", default-features = false }
+unicode-normalization = "=0.1.26"
 unicode-properties = { version = "=0.1.5", default-features = false, features = ["general-category"] }
 
 [build-dependencies]

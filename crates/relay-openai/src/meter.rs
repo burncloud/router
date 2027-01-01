@@ -12,6 +12,7 @@ use crate::usage::read_usage;
 pub struct OpenAiMeter {
     mode: Mode,
     pub(crate) generated: Option<Generated>,
+    pub(crate) qwen: Option<crate::qwen::Reading>,
     failure: Option<MeterError>,
     limit: usize,
 }
@@ -66,6 +67,7 @@ impl OpenAiMeter {
         Self {
             mode,
             generated: None,
+            qwen: None,
             failure: None,
             limit: crate::MAX_BUFFER_BYTES,
         }
@@ -105,12 +107,13 @@ impl StreamState {
         bytes: &[u8],
         failure: &mut Option<MeterError>,
         generated: &mut Option<Generated>,
+        qwen: &mut Option<crate::qwen::Reading>,
     ) {
         if matches!(*failure, Some(MeterError::BufferLimitExceeded)) {
             return;
         }
         for event in self.splitter.push(bytes) {
-            let outcome = self.event(&event, failure.is_some(), generated);
+            let outcome = self.event(&event, failure.is_some(), generated, qwen);
             if let (Err(error), None) = (outcome, *failure) {
                 *failure = Some(error);
             }
@@ -125,6 +128,7 @@ impl StreamState {
         data: &[u8],
         failed: bool,
         generated: &mut Option<Generated>,
+        qwen: &mut Option<crate::qwen::Reading>,
     ) -> Result<(), MeterError> {
         if self.done {
             return Err(MeterError::DataAfterDone);
@@ -140,6 +144,9 @@ impl StreamState {
             return Err(MeterError::InvalidEvent);
         };
         self.usage = read_usage(data, &chunk, self.usage)?;
+        if let Some(reading) = qwen {
+            reading.observe(&Value::Object(chunk.clone()), true);
+        }
         if self.usage.is_some()
             || generated
                 .as_mut()
@@ -184,7 +191,12 @@ impl UsageMeter for OpenAiMeter {
 
     fn feed(&mut self, bytes: &[u8]) -> Result<(), MeterError> {
         match &mut self.mode {
-            Mode::Stream(state) => state.feed(bytes, &mut self.failure, &mut self.generated),
+            Mode::Stream(state) => state.feed(
+                bytes,
+                &mut self.failure,
+                &mut self.generated,
+                &mut self.qwen,
+            ),
             Mode::Whole(body) => feed_whole(body, bytes, self.limit, &mut self.failure),
         }
         self.failure.map_or(Ok(()), Err)
@@ -227,10 +239,24 @@ impl UsageMeter for OpenAiMeter {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        match self.mode {
-            Mode::Stream(state) => state.usage.ok_or(MeterError::MissingUsage),
-            Mode::Whole(body) => whole_usage(&body),
+        let mut independent = self.qwen;
+        let reported = match self.mode {
+            Mode::Stream(state) => state.usage.ok_or(MeterError::MissingUsage)?,
+            Mode::Whole(body) => {
+                let usage = whole_usage(&body)?;
+                if let Some(reading) = &mut independent {
+                    reading.observe(
+                        &serde_json::from_slice(&body).map_err(|_| MeterError::InvalidEvent)?,
+                        false,
+                    );
+                }
+                usage
+            }
+        };
+        if independent.is_some_and(|reading| !reading.matches(reported)) {
+            return Err(MeterError::InvalidUsage);
         }
+        Ok(reported)
     }
 }
 
@@ -248,6 +274,7 @@ impl OpenAiMeter {
         Self {
             mode,
             generated: None,
+            qwen: None,
             failure: None,
             limit,
         }

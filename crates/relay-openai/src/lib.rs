@@ -6,6 +6,8 @@ mod bpe;
 mod error;
 mod generated;
 mod meter;
+mod qwen;
+pub use qwen::Qwen;
 mod sse;
 mod usage;
 
@@ -47,6 +49,8 @@ mod manifest {
                 "serde",
                 "serde_json",
                 "thiserror",
+                "sha2",
+                "unicode-normalization",
                 "unicode-properties"
             ]
         );

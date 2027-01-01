@@ -109,13 +109,38 @@ fn current_attempt() -> Option<(String, String)> {
         .flatten()
 }
 
+fn owned_trace(account: &str) -> Option<String> {
+    current_attempt()
+        .filter(|(owner, _)| owner == account)
+        .map(|(_, trace)| trace)
+}
+
+fn alert_problem(saved: Option<bool>) -> Option<&'static str> {
+    match saved {
+        None => Some("reason=local_metering_trace_missing"),
+        Some(false) => Some("reason=local_metering_alert_failed"),
+        Some(true) => None,
+    }
+}
+
 #[tokio::test]
 async fn attempt_context_restores_the_enclosing_dispatch() {
+    assert_eq!(
+        alert_problem(None),
+        Some("reason=local_metering_trace_missing")
+    );
+    assert_eq!(
+        alert_problem(Some(false)),
+        Some("reason=local_metering_alert_failed")
+    );
+    assert_eq!(alert_problem(Some(true)), None);
     assert_eq!(current_attempt(), None);
     let item = ("account".to_owned(), "trace".to_owned());
     CURRENT_ATTEMPT
         .scope(std::cell::RefCell::new(Some(item.clone())), async {
             assert_eq!(current_attempt(), Some(item.clone()));
+            assert_eq!(owned_trace("account").as_deref(), Some("trace"));
+            assert_eq!(owned_trace("other"), None);
             CURRENT_ATTEMPT
                 .scope(std::cell::RefCell::new(None), async {
                     assert_eq!(current_attempt(), None);
@@ -637,6 +662,9 @@ impl<L, P, R> ChatServices<L, P, R> {
     /// Exclude every non-authorized channel before pricing, ranking and retries.
     #[must_use]
     pub fn with_local_routes(mut self, local: crate::LocalRoutes) -> Self {
+        for (name, counter) in &local.qwen {
+            self.adapter.register_qwen(name.clone(), counter.clone());
+        }
         self.local = Some(local);
         self
     }
@@ -1011,6 +1039,26 @@ where
         hold: &HoldId,
         basis: &::billing::model::PricingBasis,
     ) -> Result<(), String> {
+        if let Some(local) = self
+            .0
+            .local
+            .as_ref()
+            .filter(|p| p.qwen.contains_key(&basis.model.0))
+        {
+            let sent = match owned_trace(&account.0) {
+                Some(trace) => Some(local.meter_fault(&trace).await),
+                None => None,
+            };
+            if let Some(reason) = alert_problem(sent) {
+                self.report().fault(&Fault {
+                    request: Some(request.clone()),
+                    account: Some(account.clone()),
+                    stage: Stage::Settle,
+                    attempts: 1,
+                    detail: String::from(reason),
+                });
+            }
+        }
         let deferred = self
             .1
             .suspend(account, request, hold, basis)

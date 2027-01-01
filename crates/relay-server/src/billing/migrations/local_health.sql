@@ -14,10 +14,21 @@ CREATE TABLE IF NOT EXISTS relay_local_alerts (
     event_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     probe_id uuid NOT NULL REFERENCES relay_local_probes(probe_id),
     trace uuid UNIQUE,
-    reason text NOT NULL CHECK(reason IN ('heartbeat','upstream_5xx','connection','rate_limit')),
+    reason text NOT NULL CHECK(reason IN ('heartbeat','upstream_5xx','connection','rate_limit','metering')),
     isolated boolean NOT NULL,
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+DO $upgrade$
+BEGIN
+    IF EXISTS (SELECT FROM pg_constraint WHERE conrelid='relay_local_alerts'::regclass
+       AND conname='relay_local_alerts_reason_check'
+       AND pg_get_constraintdef(oid) NOT LIKE '%metering%') THEN
+        ALTER TABLE relay_local_alerts DROP CONSTRAINT relay_local_alerts_reason_check,
+            ADD CONSTRAINT relay_local_alerts_reason_check
+            CHECK(reason IN ('heartbeat','upstream_5xx','connection','rate_limit','metering'));
+    END IF;
+END
+$upgrade$;
 CREATE OR REPLACE FUNCTION relay_local_keep() RETURNS trigger
     LANGUAGE plpgsql AS $$
 BEGIN
